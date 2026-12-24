@@ -107,7 +107,7 @@ Wallpaper Engine scenes also need the shared files that come with Wallpaper Engi
 With [Blood](https://github.com/anomalyco/blood) 0.0.22 and the Xcode command line tools:
 
 ```sh
-blood pkg lock
+blood pkg fetch
 blood check && blood test
 scripts/package.sh 1.0.0   # out/release: the app as DMG and ZIP
 ```

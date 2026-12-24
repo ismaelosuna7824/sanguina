@@ -47,6 +47,9 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
 
+      - name: Fetch the packages in package.lock
+        run: blood pkg fetch
+
       - name: Package and sign
         env:
           SANGUINA_RELEASE_KEY: ${{ secrets.SANGUINA_RELEASE_KEY }}

@@ -1,0 +1,320 @@
+/// What the package asks of macOS, as services that tests replace. The `.Live` layers sit on the
+/// `host_*.m` files, which only carry things over: every decision is taken on this side.
+namespace gestor
+
+pub extern service Bridge {
+    priv fn app_start(name: [u8], id: [u8], root: [u8]) = "gestor_app_start"
+    priv fn app_wait(seconds: f64) = "gestor_app_wait"
+    priv fn event_next(mut kind: i32, mut number: u64) -> i64 = "gestor_event_next"
+    priv fn event_take(mut out: [u8]) = "gestor_event_take"
+    priv fn app_poke(id: [u8], root: [u8]) = "gestor_app_poke"
+    priv fn window_open(url: [u8], title: [u8]) = "gestor_window_open"
+    priv fn window_close() = "gestor_window_close"
+    priv fn window_state() -> i32 = "gestor_window_state"
+    priv fn window_number() -> i64 = "gestor_window_number"
+    priv fn run_script(js: [u8]) = "gestor_run_script"
+    priv fn answer_file(request: u64, path: [u8], mime: [u8], cache: [u8], policy: [u8], max: u64) = "gestor_answer_file"
+    priv fn answer_thumb(request: u64, path: [u8], cached: [u8], cache: [u8]) = "gestor_answer_thumb"
+    priv fn answer_error(request: u64, status: i32) = "gestor_answer_error"
+    priv fn menu_set(items: [u8], tip: [u8], paused: i32) = "gestor_menu_set"
+    priv fn main_menu_set(titles: [u8]) = "gestor_main_menu_set"
+    priv fn hotkeys_set(on: i32) -> i32 = "gestor_hotkeys_set"
+    priv fn pick(tag: u64, kind: i32, title: [u8], button: [u8], extensions: [u8]) = "gestor_pick"
+    priv fn displays(mut out: [u8]) -> u64 = "gestor_displays"
+    priv fn set_language(code: [u8]) = "gestor_set_language"
+    priv fn running_apps(mut out: [u8]) -> u64 = "gestor_running_apps"
+    priv fn open_url(url: [u8]) -> i32 = "gestor_open_url"
+    priv fn open_folder(path: [u8]) -> i32 = "gestor_open_folder"
+    priv fn executable(mut out: [u8]) -> u64 = "gestor_executable"
+    priv fn child_start(argv: [u8], log: [u8]) -> u64 = "gestor_child_start"
+    priv fn child_send(child: u64, text: [u8]) = "gestor_child_send"
+    priv fn child_line(child: u64) -> i64 = "gestor_child_line"
+    priv fn child_take(child: u64, mut out: [u8]) = "gestor_child_take"
+    priv fn child_ended(child: u64) -> i32 = "gestor_child_ended"
+    priv fn child_errors(child: u64, mut out: [u8]) -> u64 = "gestor_child_errors"
+    priv fn child_pid(child: u64) -> i32 = "gestor_child_pid"
+    priv fn child_memory(child: u64) -> u64 = "gestor_child_memory"
+    priv fn child_stop(child: u64) = "gestor_child_stop"
+    priv fn children_stop_all(seconds: f64) = "gestor_children_stop_all"
+}
+
+priv fn int(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+/// The parts, each followed by a zero byte.
+priv fn zero_ended(parts: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for p in parts {
+        out.push_str(p)
+        out.push_byte(0)
+    }
+    out
+}
+
+/// The parts of [[zero_ended]] bytes.
+priv fn split_zero(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 0)
+        out.push(std.text.from_utf8_lossy(raw[at..end]))
+        at = end + 1
+    }
+    out
+}
+
+/// Text that the bridge writes into a buffer of at most `most` bytes.
+priv fn buffer_text(most: u64, read: (mut [u8]) -> u64) -> str {
+    let out: Vec<u8> = Vec.filled(most, 0u8)
+    let n = read(mut out)
+    std.text.from_utf8_lossy(out[0..std.num.min(n, most)])
+}
+
+// ---- processes ---------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CannotStart { pub program: str }
+
+/// How a process ended.
+@derive(Eq, Show)
+pub struct Ending { pub ok: bool, pub why: str }
+
+/// Programs that talk in lines. All of them end with this one.
+pub service Children default Children.Live {
+    /// Starts `argv[0]`, a path. What it writes to stderr is also added to `log`.
+    fn start(argv: [str], log: str) -> u64 fails { CannotStart }
+    /// Writes `text` and a line end to its stdin.
+    fn send(child: u64, text: str)
+    /// The next complete line of its stdout.
+    fn line(child: u64) -> Option<str>
+    /// How it ended, once its output is read to the end; `.None` while it runs.
+    fn ended(child: u64) -> Option<Ending>
+    fn pid(child: u64) -> i32
+    /// Memory it uses, in bytes; 0 when unknown.
+    fn memory(child: u64) -> u64
+    /// Asks it to end, kills it if it does not, and forgets it.
+    fn stop(child: u64)
+}
+
+pub layer Children.Live: Children needs { Bridge } {
+    fn start(argv: [str], log: str) -> u64 fails { CannotStart } {
+        let child = Bridge.child_start(zero_ended(argv), std.bytes.of_str(log))
+        if child == 0 { fail CannotStart { program: argv[0].clone() } }
+        child
+    }
+    fn send(child: u64, text: str) { Bridge.child_send(child, std.bytes.of_str("$text\n")) }
+    fn line(child: u64) -> Option<str> {
+        let n = Bridge.child_line(child)
+        if n < 0 { return .None }
+        let out: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+        Bridge.child_take(child, mut out)
+        .Some(std.text.from_utf8_lossy(out))
+    }
+    fn ended(child: u64) -> Option<Ending> {
+        let code = Bridge.child_ended(child)
+        if code < 0 { return .None }
+        let out: Vec<u8> = Vec.filled(4096, 0u8)
+        let n = Bridge.child_errors(child, mut out)
+        .Some(Ending { ok: code == 0, why: last_error_line(std.text.from_utf8_lossy(out[0..n])) })
+    }
+    fn pid(child: u64) -> i32 { Bridge.child_pid(child) }
+    fn memory(child: u64) -> u64 { Bridge.child_memory(child) }
+    fn stop(child: u64) { Bridge.child_stop(child) }
+}
+
+/// The last line that says something, without the program's name, cut to a readable length.
+priv fn last_error_line(text: str) -> str {
+    let last = ""
+    for l in std.text.split_views(text, "\n") { if !trim(l).is_empty() { last = trim(l).to_owned() } }
+    if last.starts_with("fondo: ") { last = last["fondo: ".len()..].clone() }
+    shorten(last)
+}
+
+/// At most 160 bytes, cut between two characters.
+pub fn shorten(line: str) -> str {
+    if line.len() <= 160 { return line.clone() }
+    let end: u64 = 157
+    while !std.text.is_char_boundary(line, end) { end -= 1 }
+    "${line[..end]}…"
+}
+
+// ---- windows, menus and the system ---------------------------------------------------------------
+
+/// Something that happened outside.
+@derive(Eq, Show)
+pub enum Happened {
+    /// The page sent text.
+    Message { text: str }
+    /// The page wants an address of ours; answer with one of the `answer_*`.
+    Wanted { request: u64, path: str, query: str }
+    Menu { id: str }
+    /// The index in [[HOTKEYS]].
+    Hotkey { index: u64 }
+    WindowClosed
+    Dropped { paths: Vec<str> }
+    /// Files are being dragged over the window, or no longer.
+    Dragging { over: bool }
+    /// The user opened the application again.
+    Activated
+    DisplaysChanged
+    Quit
+    /// The answer to `pick`; no paths when the user cancelled.
+    Picked { tag: u64, paths: Vec<str> }
+    /// The page's process died.
+    PageLost
+}
+
+/// What each global hotkey does, all with Control and Option.
+pub const HOTKEYS: [str; 3] = ["pause", "mute", "next"]
+
+@derive(Copy, Eq, Show)
+pub enum PickKind { File, Folder }
+
+/// One entry of the menu.
+@derive(Eq, Show)
+pub struct MenuItem {
+    /// Empty for a line between groups.
+    pub id: str = ""
+    pub title: str = ""
+}
+
+/// The entries of the application's own menu: what the system expects of a window with text fields.
+/// Each is the key of its text.
+pub const MAIN_MENU: [str; 11] = [
+    "tray.exit", "mac.menu.edit", "mac.menu.undo", "mac.menu.redo", "mac.menu.cut", "mac.menu.copy",
+    "mac.menu.paste", "mac.menu.selectAll", "mac.menu.window", "mac.menu.minimize", "mac.menu.close",
+]
+
+@derive(Eq, Show)
+pub struct Display {
+    /// The decimal `CGDirectDisplayID`.
+    pub id: str
+    /// The rectangle in points, `y` down from the main display's top.
+    pub x: i32, pub y: i32, pub width: u32, pub height: u32
+    pub pixel_width: u32, pub pixel_height: u32
+    pub primary: bool
+}
+
+@derive(Eq, Show)
+pub struct RunningApp { pub name: str, pub bundle_id: str }
+
+pub service Desktop default Desktop.Live {
+    /// Waits for something to happen, at most `seconds`.
+    fn wait(seconds: f64)
+    fn next() -> Option<Happened>
+    /// Shows the window, creating it when there is none.
+    fn open_window(title: str)
+    fn close_window()
+    fn window_open() -> bool
+    /// Whether the window can be seen at all.
+    fn window_visible() -> bool
+    fn run_script(js: str)
+    fn answer(request: u64, reply: Reply)
+    fn set_menu(items: [MenuItem], tip: str, paused: bool)
+    /// The titles of the application's own menu, in the order of [[MAIN_MENU]].
+    fn set_main_menu(titles: [str])
+    /// Registers or removes [[HOTKEYS]]; false when another application has one of them.
+    fn set_hotkeys(on: bool) -> bool
+    /// Asks for a file or folder; [[Happened.Picked]] brings the answer.
+    fn pick(tag: u64, kind: PickKind, title: str, button: str, extensions: [str])
+    fn displays() -> Vec<Display>
+    /// The language of what macOS itself writes in our panels and menus.
+    fn set_language(code: str)
+    fn running_apps() -> Vec<RunningApp>
+    /// Opens an address with the application that handles it.
+    fn open_url(url: str) -> bool
+    fn open_folder(path: str) -> bool
+}
+
+pub layer Desktop.Live: Desktop needs { Bridge } {
+    fn wait(seconds: f64) { Bridge.app_wait(seconds) }
+    fn next() -> Option<Happened> {
+        let kind: i32 = 0
+        let number: u64 = 0
+        let n = Bridge.event_next(mut kind, mut number)
+        if n < 0 { return .None }
+        let raw: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+        Bridge.event_take(mut raw)
+        .Some(match kind {
+            1 => .Message { text: std.text.from_utf8_lossy(raw) },
+            2 => {
+                let parts = split_zero(raw)
+                .Wanted { request: number, path: if parts.len() > 0 { parts[0].clone() } else { "" }, query: if parts.len() > 1 { parts[1].clone() } else { "" } }
+            }
+            3 => .Menu { id: std.text.from_utf8_lossy(raw) },
+            4 => .Hotkey { index: number },
+            5 => .WindowClosed,
+            6 => .Dropped { paths: split_zero(raw) },
+            7 => .Dragging { over: number != 0 },
+            8 => .Activated,
+            9 => .DisplaysChanged,
+            11 => .Picked { tag: number, paths: split_zero(raw) },
+            12 => .PageLost,
+            _ => .Quit,
+        })
+    }
+    fn open_window(title: str) { Bridge.window_open(std.bytes.of_str("$ORIGIN/index.html"), std.bytes.of_str(title)) }
+    fn close_window() { Bridge.window_close() }
+    fn window_open() -> bool { Bridge.window_state() != 0 }
+    fn window_visible() -> bool { Bridge.window_state() == 2 }
+    fn run_script(js: str) { Bridge.run_script(std.bytes.of_str(js)) }
+    fn answer(request: u64, reply: Reply) {
+        match reply {
+            .File { path, mime, cache } => Bridge.answer_file(request, std.bytes.of_str(path), std.bytes.of_str(mime), std.bytes.of_str(cache), std.bytes.of_str(file_policy(mime)), max_bytes(mime)),
+            .Thumb { path, cached, cache } => Bridge.answer_thumb(request, std.bytes.of_str(path), std.bytes.of_str(cached), std.bytes.of_str(cache)),
+            .Refused { status } => Bridge.answer_error(request, status.to_i32()),
+        }
+    }
+    fn set_menu(items: [MenuItem], tip: str, paused: bool) {
+        let parts: Vec<str> = []
+        for i in items {
+            parts.push(i.id.clone())
+            parts.push(i.title.clone())
+        }
+        Bridge.menu_set(zero_ended(parts), std.bytes.of_str(tip), int(paused))
+    }
+    fn set_main_menu(titles: [str]) { Bridge.main_menu_set(zero_ended(titles)) }
+    fn set_hotkeys(on: bool) -> bool { Bridge.hotkeys_set(int(on)) != 0 }
+    fn pick(tag: u64, kind: PickKind, title: str, button: str, extensions: [str]) {
+        Bridge.pick(tag, if kind == .Folder { 1 } else { 0 }, std.bytes.of_str(title), std.bytes.of_str(button), zero_ended(extensions))
+    }
+    fn displays() -> Vec<Display> {
+        parse_displays(buffer_text(8192, { mut out => Bridge.displays(mut out) }))
+    }
+    fn set_language(code: str) { Bridge.set_language(std.bytes.of_str(code)) }
+    fn running_apps() -> Vec<RunningApp> {
+        let text = buffer_text(65_536, { mut out => Bridge.running_apps(mut out) })
+        let out: Vec<RunningApp> = []
+        for l in std.text.split_views(text, "\n") {
+            let row = l.to_owned()
+            let parts = std.text.split_views(row, "\t")
+            if parts.len() == 2 { out.push(RunningApp { bundle_id: parts[0].to_owned(), name: parts[1].to_owned() }) }
+        }
+        out
+    }
+    fn open_url(url: str) -> bool { Bridge.open_url(std.bytes.of_str(url)) != 0 }
+    fn open_folder(path: str) -> bool { Bridge.open_folder(std.bytes.of_str(path)) != 0 }
+}
+
+/// Reads one display per line, its numbers separated by spaces.
+priv fn parse_displays(text: str) -> Vec<Display> {
+    let out: Vec<Display> = []
+    for l in std.text.split_views(text, "\n") {
+        let n: Vec<i64> = []
+        let row = l.to_owned()
+        for part in std.text.split_views(row, " ") {
+            let value = try { std.num.parse_i64(part.to_owned())? } catch { _ => break }
+            n.push(value)
+        }
+        if n.len() != 8 { continue }
+        out.push(Display {
+            id: "${n[0]}",
+            x: n[1].to_i32(), y: n[2].to_i32(), width: n[3].to_u32(), height: n[4].to_u32(),
+            pixel_width: n[5].to_u32(), pixel_height: n[6].to_u32(),
+            primary: n[7] != 0,
+        })
+    }
+    out
+}
+
+/// Everything above on the real system. Provide it next to `Bridge` and `UpdateBridge`.
+pub bundle Live = { Children.Live, Desktop.Live, Platform.Live }

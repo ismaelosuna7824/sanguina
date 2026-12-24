@@ -1,0 +1,373 @@
+/// Turns the ES module of a SceneScript into a function that can be evaluated.
+namespace guion
+
+/// The function that makes a script: every property has its own scope. Takes `thisLayer`,
+/// `thisScene`, `thisObject` and the choices of the user, and returns what the script exports.
+priv fn wrap_factory(body: str) -> str {
+    let out = str.with_capacity(body.len() + FACTORY_HEAD.len() + FACTORY_TAIL.len())
+    out.push(FACTORY_HEAD)
+    out.push(body)
+    out.push(FACTORY_TAIL)
+    out
+}
+
+/// Whether a script hides the names it uses. Obfuscators replace the names of its variables with
+/// `_0x` and a number, and write the rest in a way that a search does not find.
+pub fn is_obfuscated(source: str) -> bool {
+    let at: u64 = 0
+    for _ in 0..10 {
+        at = (source.find_from("_0x", at) catch { std.NotFound => return false }) + 3
+    }
+    true
+}
+
+/// Replaces the imports of a script with constants and drops its `export` keywords, wherever they
+/// are: a minified script has all of them in one line.
+priv fn module_to_body(source: str) -> str {
+    let body = str.with_capacity(source.len() + 64)
+    // Everything before this byte is already in `body`.
+    let copied: u64 = 0
+    let s = Scanner {}
+    while s.next(source) is .Some(token) {
+        let .Word { start, end, depth, is_member } = token else { continue }
+        if depth != 0 || is_member { continue }
+        let word = source[start..end]
+        let replaced: Option<Replaced> = if word == "export" { replace_export(source[end..source.len()]) }
+            else if word == "import" { replace_import(source[end..source.len()]) }
+            else { .None }
+        if replaced is .Some(r) {
+            body.push(source[copied..start])
+            body.push(r.text)
+            s.at = end + r.length
+            copied = s.at
+            // What follows starts a statement.
+            s.last = ';'
+            s.word_start = s.word_end
+        }
+    }
+    body.push(source[copied..source.len()])
+    body
+}
+
+/// Adds a call to `__weLoop` to the condition of every loop, which stops the ones that take too
+/// long without losing what the other scripts keep. `for (… of …)` has none, so it is left as is.
+priv fn guard_loops(source: str) -> str {
+    let out = str.with_capacity(source.len() + 256)
+    let copied: u64 = 0
+    // Brackets that are open in each `for (` that has not reached its condition.
+    let headers: Vec<u64> = []
+    let s = Scanner {}
+    while s.next(source) is .Some(token) {
+        match token {
+            .Word { start, end, depth, is_member } => {
+                if is_member { continue }
+                let word = source[start..end]
+                if word == "while" {
+                    let open = skip_blank(source, end)
+                    if byte_at(source, open) == '(' {
+                        out.push(source[copied..open + 1])
+                        out.push("__weLoop(),")
+                        copied = open + 1
+                    }
+                } else if word == "for" && byte_at(source, skip_blank(source, end)) == '(' {
+                    headers.push(depth + 1)
+                }
+            }
+            .Semicolon { end, depth } => {
+                if headers.is_empty() || headers[headers.len() - 1] != depth { continue }
+                headers.truncate(headers.len() - 1)
+                out.push(source[copied..end])
+                out.push(if byte_at(source, skip_blank(source, end)) == ';' { "__weLoop()" } else { "__weLoop()," })
+                copied = end
+            }
+            .Close { depth } => {
+                while !headers.is_empty() && headers[headers.len() - 1] > depth { headers.truncate(headers.len() - 1) }
+            }
+        }
+    }
+    out.push(source[copied..source.len()])
+    out
+}
+
+/// How many bytes to drop, and what to write in their place.
+priv struct Replaced { length: u64, text: str }
+
+/// Reads what follows `export`.
+priv fn replace_export(rest: str) -> Option<Replaced> {
+    let spaces = skip_spaces(rest, 0)
+    if byte_at(rest, spaces) == '{' {
+        let end = rest.find_from("}", spaces + 1) catch { std.NotFound => return .None }
+        let text = ""
+        let list = rest[spaces + 1..end].clone()
+        for name in list.split(",") {
+            let at = name.find(" as ") catch { std.NotFound => continue }
+            text.push("const ${trim(name[at + 4..name.len()])} = ${trim(name[0..at])};")
+        }
+        return .Some(Replaced { length: end + 1, text })
+    }
+    let value = spaces + 7
+    let has_default = rest[spaces..rest.len()].starts_with("default")
+        && (!is_word_byte(byte_at(rest, value)) || skip_spaces(rest, value) > value)
+    .Some(Replaced { length: if has_default { skip_spaces(rest, value) } else { spaces }, text: "" })
+}
+
+/// Reads what follows `import`.
+priv fn replace_import(rest: str) -> Option<Replaced> {
+    let b: [u8] = rest
+    // `import(…)` and `import.meta` are expressions.
+    let first = byte_at(rest, skip_spaces(rest, 0))
+    if first == '(' || first == '.' { return .None }
+    let open: u64 = 0
+    while open < b.len() && b[open] != '\'' && b[open] != '"' { open += 1 }
+    if open == b.len() { return .None }
+    let close = open + 1
+    while close < b.len() && b[close] != b[open] { close += 1 }
+    if close == b.len() { return .None }
+
+    let names = trim(rest[0..open])
+    if names.ends_with("from") { names = trim(names[0..names.len() - 4]) }
+    if names.starts_with("*") {
+        names = trim(names[1..names.len()])
+        if names.starts_with("as") { names = trim(names[2..names.len()]) }
+    }
+    let list = names.to_owned()
+    let text = ""
+    if !names.is_empty() {
+        let module = std.json.encode(rest[open + 1..close].clone())
+        text = "const ${list.replace(" as ", ": ")} = globalThis.__WE_MODULES[$module] || {};"
+    }
+    let length = close + 1
+    if byte_at(rest, length) == ';' { length += 1 }
+    .Some(Replaced { length, text })
+}
+
+/// The byte at a position, or 0 past the end.
+priv fn byte_at(s: str, at: u64) -> u8 { if at < s.len() { s.byte(at) } else { 0 } }
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 0x80 }
+
+priv fn is_ascii_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Where the spaces that start at `at` end, with the ones of Unicode.
+priv fn skip_spaces(s: str, at: u64) -> u64 {
+    loop (i: u64 = at) {
+        let b = byte_at(s, i)
+        if is_ascii_space(b) { continue(i + 1) }
+        if b < 0x80 { break i }
+        let c = std.text.decode_char(s, i)
+        if !is_wide_space(c.c) { break i }
+        continue(i + c.len)
+    }
+}
+
+priv fn is_wide_space(c: u32) -> bool {
+    c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029
+        || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn trim(s: str) -> view str {
+    let start = skip_spaces(s, 0)
+    // The last byte that is followed by nothing but spaces.
+    let end = start
+    let at = start
+    while at < s.len() {
+        let next = skip_spaces(s, at)
+        if next == at {
+            at += std.text.decode_char(s, at).len
+            end = at
+        } else {
+            at = next
+        }
+    }
+    s[start..end]
+}
+
+/// Where the spaces and comments that start at `at` end.
+priv fn skip_blank(s: str, at: u64) -> u64 {
+    loop (i: u64 = at) {
+        let next = skip_spaces(s, i)
+        if byte_at(s, next) != '/' { break next }
+        let end = if byte_at(s, next + 1) == '/' { "\n" } else if byte_at(s, next + 1) == '*' { "*/" } else { break next }
+        continue(past(s, end, next + 2))
+    }
+}
+
+/// Where the next `end` ends, from `at` on.
+priv fn past(s: str, end: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    (s.find_from(end, at) catch { std.NotFound => return s.len() }) + end.len()
+}
+
+/// `depth` is how many brackets are open around it.
+@derive(Copy)
+priv enum Token {
+    Word { start: u64, end: u64, depth: u64, is_member: bool }
+    Semicolon { end: u64, depth: u64 }
+    Close { depth: u64 }
+}
+
+/// Finds the words of a script that are not inside strings, comments or regular expressions.
+priv struct Scanner {
+    at: u64 = 0
+    /// How many brackets are open.
+    depth: u64 = 0
+    /// How many brackets were open at each `${` that is still open.
+    templates: Vec<u64> = []
+    /// Whether each open parenthesis is the head of an `if`, a loop or a `with`.
+    heads: Vec<bool> = []
+    /// Whether the last parenthesis that closed was one of those.
+    after_head: bool = false
+    /// Last byte that is not in a space or a comment.
+    last: u8 = ';'
+    /// Last word, if nothing but spaces and comments follow it.
+    word_start: u64 = 0
+    word_end: u64 = 0
+}
+
+priv fn Scanner.next(mut s: Scanner, source: str) -> Option<Token> {
+    let b: [u8] = source
+    while s.at < b.len() {
+        let start = s.at
+        let byte = b[start]
+        let last = byte
+        let found: Option<Token> = .None
+        if is_ascii_space(byte) {
+            s.at += 1
+            continue
+        }
+        if byte == '/' && start + 1 < b.len() && (b[start + 1] == '/' || b[start + 1] == '*') {
+            s.at = past(source, if b[start + 1] == '/' { "\n" } else { "*/" }, start + 2)
+            continue
+        }
+        if is_word_byte(byte) {
+            while s.at < b.len() && is_word_byte(b[s.at]) { s.at += 1 }
+            let is_member = s.last == '.'
+            s.last = byte
+            s.word_start = start
+            s.word_end = s.at
+            return .Some(.Word { start, end: s.at, depth: s.depth, is_member })
+        }
+        if byte == '/' && s.expects_value(source) {
+            skip_regex(b, mut s.at)
+        } else if byte == '\'' || byte == '"' {
+            skip_quoted(b, mut s.at)
+        } else if byte == '`' {
+            last = s.skip_template(b)
+        } else if byte == '(' || byte == '[' || byte == '{' {
+            if byte == '(' {
+                let word = source[s.word_start..s.word_end]
+                s.heads.push(word == "if" || word == "while" || word == "for" || word == "with")
+            }
+            s.depth += 1
+            s.at += 1
+        } else if byte == ')' || byte == ']' || byte == '}' {
+            if s.depth > 0 { s.depth -= 1 }
+            if byte == ')' { s.after_head = s.heads.pop() ?? false }
+            if byte == '}' && !s.templates.is_empty() && s.templates[s.templates.len() - 1] == s.depth {
+                s.templates.truncate(s.templates.len() - 1)
+                last = s.skip_template(b)
+            } else {
+                s.at += 1
+            }
+            found = .Some(.Close { depth: s.depth })
+        } else {
+            s.at += 1
+            if byte == ';' { found = .Some(.Semicolon { end: s.at, depth: s.depth }) }
+        }
+        s.last = last
+        s.word_start = s.word_end
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+/// Whether a value can come next, so that a slash starts a regular expression.
+priv fn Scanner.expects_value(s: Scanner, source: str) -> bool {
+    let word = source[s.word_start..s.word_end]
+    if word.is_empty() {
+        if s.last == ')' { return s.after_head }
+        return s.last != ']' && s.last != '}' && s.last != '\'' && s.last != '"' && s.last != '`'
+    }
+    for w in ["return", "typeof", "case", "in", "of", "delete", "void", "throw", "new"] {
+        if word == w { return true }
+    }
+    false
+}
+
+/// Moves after a byte. Of an escaped character, it only sees the backslash.
+priv fn step_over(b: [u8], mut at: u64) -> u8 {
+    let byte = b[at]
+    at = std.num.min(at + (if byte == '\\' { 2 } else { 1 }), b.len())
+    byte
+}
+
+priv fn skip_quoted(b: [u8], mut at: u64) {
+    let quote = b[at]
+    at += 1
+    while at < b.len() {
+        let byte = step_over(b, mut at)
+        if byte == quote || byte == '\n' { return }
+    }
+}
+
+priv fn skip_regex(b: [u8], mut at: u64) {
+    let in_class = false
+    at += 1
+    while at < b.len() {
+        let byte = step_over(b, mut at)
+        if byte == '[' { in_class = true }
+        if byte == ']' { in_class = false }
+        if byte == '\n' || (byte == '/' && !in_class) { return }
+    }
+}
+
+/// Moves to the end of a template, or into its next `${`. Returns the byte that stands for what was
+/// skipped.
+priv fn Scanner.skip_template(mut s: Scanner, b: [u8]) -> u8 {
+    let previous: u8 = 0
+    s.at += 1
+    while s.at < b.len() {
+        let byte = step_over(b, mut s.at)
+        if byte == '`' { return '`' }
+        if byte == '{' && previous == '$' {
+            s.templates.push(s.depth)
+            s.depth += 1
+            return '{'
+        }
+        previous = byte
+    }
+    '`'
+}
+
+priv const FACTORY_HEAD: str = r#"(function(thisLayer, thisScene, thisObject, __propOverrides) {
+'use strict';
+const createScriptProperties = function() { return globalThis.__createScriptPropertiesWithOverrides(__propOverrides); };
+"#
+
+priv const FACTORY_TAIL: str = r#"
+if (typeof scriptProperties === 'object' && scriptProperties !== null && __propOverrides) {
+    for (const __k in __propOverrides) {
+        if (Object.prototype.hasOwnProperty.call(__propOverrides, __k) && !Object.prototype.hasOwnProperty.call(scriptProperties, __k)) {
+            scriptProperties[__k] = __propOverrides[__k];
+        }
+    }
+}
+return {
+    init: typeof init === 'function' ? init : null,
+    update: typeof update === 'function' ? update : null,
+    cursorDown: typeof cursorDown === 'function' ? cursorDown : null,
+    cursorUp: typeof cursorUp === 'function' ? cursorUp : null,
+    cursorClick: typeof cursorClick === 'function' ? cursorClick : null,
+    cursorMove: typeof cursorMove === 'function' ? cursorMove : null,
+    cursorEnter: typeof cursorEnter === 'function' ? cursorEnter : null,
+    cursorLeave: typeof cursorLeave === 'function' ? cursorLeave : null,
+    layer: thisLayer,
+    mediaPropertiesChanged: typeof mediaPropertiesChanged === 'function' ? mediaPropertiesChanged : null,
+    mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' ? mediaThumbnailChanged : null,
+    mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' ? mediaPlaybackChanged : null,
+    mediaTimelineChanged: typeof mediaTimelineChanged === 'function' ? mediaTimelineChanged : null,
+    mediaStatusChanged: typeof mediaStatusChanged === 'function' ? mediaStatusChanged : null,
+    applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : null,
+    animationEvent: typeof animationEvent === 'function' ? animationEvent : null,
+};
+})"#

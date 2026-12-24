@@ -1,0 +1,4 @@
+namespace biblioteca
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "biblioteca"

@@ -1,0 +1,128 @@
+namespace fuentes.wikimedia
+
+priv const API: str = "https://commons.wikimedia.org/w/api.php?action=query&format=json"
+priv const FILE_PAGE: str = "https://commons.wikimedia.org/wiki/"
+priv const IMAGE_INFO: str = "&prop=imageinfo&iiprop=url%7Csize%7Cmime%7Cextmetadata&iiextmetadatafilter=LicenseShortName%7CArtist%7CImageDescription&iiurlwidth=360"
+priv const PER_PAGE: u64 = 16
+/// The largest file worth listing: what a download accepts.
+priv const MAX_FILE_BYTES: u64 = 150 * 1024 * 1024
+/// Without a search, page N lists category N.
+priv const CATEGORIES: [str; 6] = [
+    "Category:Time-lapse_videos",
+    "Category:Looped_videos",
+    "Category:Videos_of_clouds",
+    "Category:Videos_of_water",
+    "Category:Videos_of_nature",
+    "Category:Videos_of_night_skies",
+]
+
+pub fn search_url(text: str, page: u64) -> str {
+    if text.is_empty() {
+        let category = CATEGORIES[std.num.min(page - 1, CATEGORIES.len() - 1)]
+        return "$API&generator=categorymembers&gcmtitle=${fuentes.text.url_encode(category)}&gcmtype=file&gcmlimit=$PER_PAGE$IMAGE_INFO"
+    }
+    let q = fuentes.text.url_encode("filetype:video $text")
+    "$API&generator=search&gsrnamespace=6&gsrsearch=$q&gsrlimit=$PER_PAGE&gsroffset=${(page - 1) * PER_PAGE}$IMAGE_INFO"
+}
+
+pub fn search(text: str, page: u64, installed: Set<str>) -> fuentes.Page needs { std.sys.Process } fails { fuentes.Error } {
+    let doc = fuentes.fetch_json(search_url(text, page), "Wikimedia Commons JSON response", || false)?
+    let found = parse(doc.root(), page, installed)?
+    if text.is_empty() { found.total_pages = CATEGORIES.len() }
+    found
+}
+
+/// `id` is a file title (`File:Name.webm`) or its page link. The `wm-` ID of our listings is a hash
+/// of the title, which Commons cannot look up.
+pub fn find_item(id: str) -> fuentes.Item needs { std.sys.Process } fails { fuentes.Error } {
+    let title = (fuentes.text.strip_prefix(id, FILE_PAGE) ?? id).to_owned()
+    if !title.starts_with("File:") {
+        fail .Refused { why: "Wikimedia Commons cannot look up `$id`; pass the file title (`File:...`), its page link or the item's JSON from the listing" }
+    }
+    // A link is already percent-encoded.
+    let param = if title.len() < id.len() { title.replace("&", "%26") } else { fuentes.text.url_encode(title) }
+    let doc = fuentes.fetch_json("$API&titles=$param$IMAGE_INFO", "Wikimedia Commons JSON response", || false)?
+    let items = parse(doc.root(), 1, Set.new())?.items
+    if items.is_empty() { fail .Refused { why: "Wikimedia Commons has no openly licensed video of a usable size at `$id`" } }
+    items[0].clone()
+}
+
+pub fn parse(root: std.json.DocNode, page: u64, installed: Set<str>) -> fuentes.Page fails { fuentes.Error } {
+    if root.get("error") is .Some(error) && fuentes.text.json_str(error, "info") is .Some(info) {
+        fail .Network { why: "Wikimedia Commons: $info" }
+    }
+    let items: Vec<fuentes.Item> = []
+    let more = false
+    if root.get("query") is .Some(query) && query.get("pages") is .Some(pages) {
+        more = root.get("continue").is_some()
+        let it = pages.fields()
+        while it.next(pages) is .Some(field) {
+            if move parse_item(field.value, installed) is .Some(item) { items.push(item) }
+        }
+    }
+    items.sort_by({ a, b => a.title.cmp(b.title) })
+    fuentes.Page {
+        source: "wikimedia"
+        page
+        total_pages: if more { page + 1 } else { page }
+        total_count: items.len()
+        items
+    }
+}
+
+priv fn parse_item(entry: std.json.DocNode, installed: Set<str>) -> Option<fuentes.Item> {
+    let raw_title = fuentes.text.json_str(entry, "title")?
+    let info = entry.get("imageinfo")?.at(0)?
+    let mime = fuentes.text.json_str(info, "mime") ?? ""
+    if mime != "video/webm" && mime != "video/mp4" && mime != "video/ogg" { return .None }
+    let download_url = fuentes.text.json_str(info, "url")?
+    let license = fuentes.text.strip_html(extra(info, "LicenseShortName") ?? "")
+    if !is_open_license(license) { return .None }
+    let size = fuentes.text.json_u64(info, "size") ?? 0
+    if size > MAX_FILE_BYTES { return .None }
+
+    let author = fuentes.text.strip_html(extra(info, "Artist") ?? "")
+    if author.is_empty() { author = "Wikimedia Commons Contributor" }
+    let description = fuentes.text.strip_html(extra(info, "ImageDescription") ?? "")
+    let width = fuentes.text.json_u64(info, "width") ?? 0
+    let height = fuentes.text.json_u64(info, "height") ?? 0
+    let name = fuentes.text.strip_prefix(raw_title, "File:") ?? raw_title
+    let stem = name[0..(try { name.rfind(".")? } catch { NotFound { .. } => name.len() })]
+    let id = "wm-${std.text.fmt_hex_u64(fnv1a_64(raw_title), 12)}"
+    .Some(fuentes.Item {
+        installed: installed.contains(id)
+        id
+        source: "wikimedia"
+        title: stem.clone().replace("_", " ")
+        description: fuentes.text.truncate(description, 240)
+        preview_url: fuentes.text.json_str(info, "thumburl") ?? ""
+        download_url
+        source_url: fuentes.text.json_str(info, "descriptionurl") ?? "$FILE_PAGE${fuentes.text.url_encode(raw_title)}"
+        author: fuentes.text.truncate(author, 80)
+        license
+        wallpaper_type: "Video"
+        resolution: if width > 0 && height > 0 { .Some("$width x $height") } else { .None }
+        file_size_bytes: size
+        tags: ["Wikimedia", "Loop"]
+    })
+}
+
+/// Value of one `extmetadata` entry.
+priv fn extra(info: std.json.DocNode, key: str) -> Option<str> {
+    fuentes.text.json_str(info.get("extmetadata")?.get(key)?, "value")
+}
+
+pub fn is_open_license(license: str) -> bool {
+    let low = std.text.ascii_lower_str(license)
+    low.starts_with("pd") || low.contains("cc0") || low.contains("public domain") || low.contains("pd-")
+        || low.contains("cc by") || low.contains("cc-by")
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 0x0100_0000_01b3
+    }
+    h
+}

@@ -1,0 +1,540 @@
+/// Scripts, timelines, the pointer, album covers and everything else that moves a scene.
+namespace escena
+
+fn quoted_text(s: str) -> str { std.json.encode(s) }
+
+/// A property that a script computes.
+fn scripted(source: str, value: str) -> str { "{\"script\":${quoted_text(source)},\"value\":$value}" }
+
+const FLAT_64: str = r#""orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0""#
+
+test "a layer follows a bone until a timeline reaches an event" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let follow = scripted("let offset; export function update(value) { const bone = thisScene.getLayer('Head').getBoneTransform(0).translation(); offset = offset || value.subtract(bone); return offset.add(bone); }", "\"44 40 0\"")
+        let vanish = quoted_text("export function animationEvent(event) { if (event.name === 'end') thisLayer.visible = false; }")
+        let head = layer("head", r#""id":1,"name":"Head","origin":"32 32 0","size":"64 64","animationlayers":[{"animation":77}]"#)
+        let mask = layer("bg", "\"id\":2,\"name\":\"Mask\",\"size\":\"4 4\",\"origin\":$follow,\"angles\":{\"script\":$vanish,\"value\":\"0 0 0\",\"animation\":{\"c0\":[{\"frame\":0,\"value\":0},{\"frame\":10,\"value\":0}],\"options\":{\"events\":[{\"frame\":10,\"name\":\"end\"}],\"fps\":10,\"length\":10,\"mode\":\"single\"}}}")
+        let f = files_with(small_scene("$head,$mask"), [255; 4])
+        f.text("models/head.json", r#"{"material":"materials/bg.json","puppet":"models/head.mdl"}"#)
+        let corner = skinned(0.0, 0.0, 0.0, 0.0)
+        f.add("models/head.mdl", puppet_file("materials/bg.json", [corner, corner, corner], [0, 1, 2], TestRig { rest: 12.0, bind: 12.0, slide: .Some((12.0, -12.0)) }))
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        let steps: Vec<(f32, bool, f32)> = [(0.0, true, 44.0), (0.5, true, 32.0), (1.0, false, 20.0)]
+        for (time, is_shown, x) in steps {
+            let _ = s.draw(mut g, (64, 64), time)?
+            let state = s.nodes[1].state
+            std.test.assert_eq("shown at $time", state.visible, is_shown)
+            std.test.assert_eq("place at $time", state.origin, [x, 40.0, 0.0])
+        }
+    }
+}
+
+test "a text that a script writes is drawn again when it changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let clock = scripted("export function update(v) { return engine.runtime < 0.5 ? '11:11' : '88:88'; }", "\"00:00\"")
+        let f = files_with(scene_of(r#""clearcolor":"0 0 0","orthogonalprojection":{"width":256,"height":128}"#, "{\"id\":1,\"name\":\"Clock\",\"origin\":\"128 64 0\",\"size\":\"240 100\",\"pointsize\":36.0,\"text\":$clock}"), [0; 4])
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        assert (s.report().texts, s.report().scripts) == (1, 1)
+        let first = s.draw(mut g, (256, 128), 0.1)?
+        let later = s.draw(mut g, (256, 128), 1.0)?
+        assert first.lit(128) > 50 && later.lit(128) > 50
+        assert first.pixels != later.pixels
+    }
+}
+
+test "a text keeps its font when it changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let drawn: Vec<Vec<u8>> = []
+        for text in ["\"8:15\"", scripted("export function update() { return '8:15'; }", "\"x\"")] {
+            drawn.push(draw_once(mut g, files_with(small_scene("{\"name\":\"T\",\"text\":$text,\"pointsize\":4,\"origin\":\"32 32 0\",\"size\":\"64 64\"}"), [0; 4]))?.pixels.clone())
+        }
+        assert drawn[0] == drawn[1]
+    }
+}
+
+test "a size of text that is not a number means the default one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let drawn: Vec<Vec<u8>> = []
+        for size in ["\"nan\"", "24"] {
+            drawn.push(draw_once(mut g, files_with(small_scene("{\"id\":1,\"name\":\"T\",\"text\":\"abc\",\"pointsize\":$size,\"origin\":\"32 32 0\",\"size\":\"64 64\"}"), [0; 4]))?.pixels.clone())
+        }
+        assert drawn[0] == drawn[1]
+    }
+}
+
+test "the script of a shader constant reads other layers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let boost = scripted("export function update(v) { const m = thisScene.getLayer('Marker'); return engine.runtime < 0.5 ? 0.0 : (m ? m.alpha : 0.0); }", "0.0")
+        let fx = effect("boost", ",\"visible\":true,\"passes\":[{\"constantshadervalues\":{\"boost\":$boost}}]")
+        let marker = layer("bg", r#""id":1,"name":"Marker","origin":"32 32 0","size":"64 64","alpha":0.8"#)
+        let f = files_with(small_scene(joined([marker, ",", layer("bg", "\"id\":2,\"name\":\"Scripted\",\"origin\":\"32 32 0\",\"size\":\"64 64\",\"effects\":[$fx]")])), [40, 40, 40, 255])
+        f.effect("boost", PLACED, drawing_with("uniform float g_Boost; // {\"material\":\"boost\",\"default\":0.0}", "vec4(saturate(c.r + g_Boost), c.gba)"))
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        assert s.report().scripts == 1
+        assert s.draw(mut g, (64, 64), 0.1)?.shows(32, 32, [40, 40, 40])
+        assert s.draw(mut g, (64, 64), 1.0)?.shows(32, 32, [244, 40, 40])
+    }
+}
+
+fn cover_of(id: u64, w: u32, h: u32, move rgba: Vec<u8>) -> Option<Cover> { .Some(Cover { id, width: w, height: h, rgba: move rgba }) }
+
+fn playing(cover: Option<Cover>) -> guion.Media {
+    let art: Option<guion.Cover> = if cover is .Some(c) { .Some(guion.Cover { id: c.id }) } else { .None }
+    guion.Media { cover: art }
+}
+
+fn shows_cover(name: str) -> str { "\"instance\":{\"usertextures\":[{\"name\":\"$name\",\"type\":\"system\"}]}" }
+
+test "covers take the shape of the layer and leave the placeholder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let (now, before) = (shows_cover("$$mediaThumbnail"), shows_cover("$$mediaPreviousThumbnail"))
+        let objects = joined([
+            layer("bg", "\"name\":\"Square\",\"origin\":\"16 48 0\",\"size\":\"32 32\",$now"), ","
+            layer("bg", "\"name\":\"Wide\",\"origin\":\"32 16 0\",\"size\":\"60 20\",$now"), ","
+            layer("bg", "\"name\":\"Before\",\"origin\":\"48 48 0\",\"size\":\"32 32\",$before")
+        ])
+        let f = Files {}
+        f.text("scene.json", small_scene(objects))
+        // 3 by 4 pixels in a file of 4 by 4: the padding must not cut the cover.
+        f.image("bg", "fallback_test", tex(0, 0, (4, 4), (3, 4), pixels_of([90, 90, 90, 255], 16)))
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        assert s.uses_media()
+        let gray: [i32; 3] = [90, 90, 90]
+        let orange: [i32; 3] = [200, 100, 50]
+        let empty = s.draw(mut g, (64, 64), 0.0)?
+        assert empty.shows(3, 16, gray) && empty.shows(32, 48, gray) && empty.shows(48, 16, gray)
+
+        // Three columns: red, green and blue. A square layer shows the middle one.
+        let columns: Vec<u8> = []
+        for i in 0u64..96 * 32 { for k in 0u64..4 { columns.push(if k == 3 || k == i % 96 / 32 { 255 } else { 0 }) } }
+        let wide = cover_of(1, 96, 32, move columns)
+        s.set_media(mut g, playing(wide), wide)?
+        let p = s.draw(mut g, (64, 64), 0.0)?
+        for x in [3u64, 16, 29] { assert p.shows(x, 16, [0, 255, 0]) }
+        assert p.shows(6, 48, [255, 0, 0]) && p.shows(32, 48, [0, 255, 0]) && p.shows(58, 48, [0, 0, 255])
+        assert p.shows(48, 16, gray)
+
+        let plain = cover_of(2, 8, 8, pixels_of([200, 100, 50, 255], 64))
+        s.set_media(mut g, playing(plain), plain)?
+        let q = s.draw(mut g, (64, 64), 0.0)?
+        assert q.shows(3, 16, orange) && q.shows(58, 48, orange) && q.shows(48, 16, [0, 255, 0])
+
+        s.set_media(mut g, guion.Media {}, .None)?
+        let r = s.draw(mut g, (64, 64), 0.0)?
+        assert r.shows(16, 16, gray) && r.shows(48, 16, orange)
+    }
+}
+
+test "covers fade with the timeline that a script plays" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // The transition of the official guide: the cover before on top, fading out.
+        let f = files_with(small_scene(r#"{"name":"Album","image":"models/bg.json","origin":"32 32 0","size":"64 64",
+            "instance":{"usertextures":[{"name":"$mediaThumbnail","type":"system"}]},"effects":[
+            {"id":7,"file":"effects/blend/effect.json","passes":[{"usertextures":[null,{"name":"$mediaPreviousThumbnail","type":"system"}],
+             "constantshadervalues":{"multiply":{"animation":{"c0":[{"frame":0,"value":1},{"frame":10,"value":0}],
+             "options":{"fps":10,"length":10,"mode":"single","startpaused":true}},
+             "script":"export function mediaThumbnailChanged(event) { thisObject.getAnimation().play(); }","value":0}}}]},
+            {"id":8,"file":"effects/tint/effect.json","visible":{"script":"export function mediaThumbnailChanged(event) { thisObject.visible = !event.hasThumbnail; }","value":true},
+             "passes":[{"constantshadervalues":{"color":{"script":"export function update(value) { return new Vec3(value.x, 0.5, 1); }","value":"0.2 0 0"}}}]}]}"#), [255; 4])
+        f.effect("blend", PLACED, drawing_with("uniform sampler2D g_Texture1; // {\"default\":\"util/white\"}\nuniform float g_Multiply; // {\"material\":\"multiply\",\"default\":1}", "mix(c, texSample2D(g_Texture1, v_TexCoord), g_Multiply)"))
+        f.effect("tint", PLACED, drawing_with("uniform vec3 g_TintColor; // {\"material\":\"color\",\"default\":\"1 1 1\"}", "vec4(c.rgb * g_TintColor, 1.0)"))
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        assert s.report().effects == 2
+        // Without music, the script tints the placeholder.
+        let tinted: [i32; 3] = [51, 128, 255]
+        assert s.draw(mut g, (64, 64), 1.0)?.shows(32, 32, tinted)
+        let red = cover_of(1, 8, 8, pixels_of([200, 0, 0, 255], 64))
+        s.set_media(mut g, playing(red), red)?
+        assert s.draw(mut g, (64, 64), 3.0)?.shows(32, 32, [200, 0, 0])
+        let blue = cover_of(2, 8, 8, pixels_of([0, 0, 200, 255], 64))
+        s.set_media(mut g, playing(blue), blue)?
+        assert s.draw(mut g, (64, 64), 3.0)?.shows(32, 32, [200, 0, 0])
+        assert s.draw(mut g, (64, 64), 3.5)?.shows(32, 32, [100, 0, 100])
+        assert s.draw(mut g, (64, 64), 5.0)?.shows(32, 32, [0, 0, 200])
+        s.set_media(mut g, guion.Media {}, .None)?
+        assert s.draw(mut g, (64, 64), 8.0)?.shows(32, 32, tinted)
+    }
+}
+
+/// Whether the columns of a picture that a dot covers are exactly those from `from` to before `to`.
+fn check_dot(p: Picture, from: u64, to: u64, what: str) needs { std.test.Asserts } {
+    for x in [2u64, 13, 19, 24, 32, 40, 45, 50, 60] {
+        std.test.assert_eq("$what: column $x", p.shows(x, 32, if x >= from && x < to { WHITE } else { BLACK }), true)
+    }
+}
+
+test "the zoom follows its timeline, its script and the option of the user" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let timeline = r#"{"animation":{"c0":[{"frame":0,"value":3},{"frame":60,"value":1}],"options":{"fps":30,"length":60,"mode":"single"}},"value":3}"#
+        let script = scripted("export function update(value) { return 1; }", "3")
+        let option = r#"{"user":"zoom","value":3}"#
+        let camera = r#",{"camera":"default","name":"","origin":"16 0 0","zoom":2}"#
+        let hidden = r#",{"camera":"default","name":"","zoom":3,"visible":false}"#
+        let cases: Vec<(str, str, f32, u64, u64)> = [
+            ("1", "", 0.0, 27, 37), (timeline.clone(), "", 0.0, 17, 47), (timeline.clone(), "", 2.0, 27, 37), (script.clone(), "", 0.0, 27, 37)
+            (option.clone(), "", 0.0, 22, 42), ("1", camera.clone(), 0.0, 0, 10), ("1", hidden.clone(), 0.0, 27, 37)
+        ]
+        for (zoom, others, time, from, to) in cases {
+            let dot = layer("bg", r#""name":"Dot","origin":"32 32 0","size":"10 10""#)
+            let a = files_with(scene_of("$FLAT_64,\"zoom\":$zoom", "$dot$others"), [255; 4]).assets()?
+            a.overrides.insert("zoom", std.json.Value.from_i64(2))
+            let s = Scene.open_assets(mut g, move a, OpenOptions { path: "", format: .Rgba8 })?
+            defer Scene.close(move s, mut g)
+            // Scripts run once the camera is set, so what they do to it shows in the next frame.
+            let _ = s.draw(mut g, (64, 64), time)?
+            check_dot(s.draw(mut g, (64, 64), time)?, from, to, "zoom $zoom$others at $time")
+        }
+    }
+}
+
+test "an event before the first frame wins over what scripts started with" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let title = scripted("export function init() { return ''; } export function mediaPropertiesChanged(event) { thisLayer.text = event.title; }", "\"Placeholder\"")
+        let s = load(mut g, files_with(small_scene("{\"name\":\"Title\",\"origin\":\"32 32 0\",\"size\":\"64 32\",\"text\":$title}"), [0; 4]))?
+        defer Scene.close(move s, mut g)
+        assert s.texts[0].shown == .Some("")
+        s.set_media(mut g, guion.Media { title: "Song" }, .None)?
+        let _ = s.draw(mut g, (64, 64), 0.0)?
+        assert s.texts[0].shown == .Some("Song")
+    }
+}
+
+test "scripts run even if what they belong to is not drawn" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let f = files_with(small_scene(r#"{"name":"Dot","image":"models/bg.json","origin":"32 32 0","size":"20 20",
+              "alpha":{"script":"export function update() { return shared.effect && shared.group && shared.sound ? 1 : 0; }","value":1},
+              "effects":[{"file":"effects/none/effect.json","visible":false,"passes":[{"constantshadervalues":{"speed":{"value":1,"script":"export function init() { shared.effect = true; }"}}}]}]},
+            {"name":"Group","image":"models/util/composelayer.json","size":"10 10","visible":{"script":"export function init() { shared.group = true; }","value":true}},
+            {"name":"Music","sound":["sounds/none.mp3"],"origin":{"script":"export function init() { shared.sound = true; }","value":"0 0 0"}}"#), [255; 4])
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        assert s.report().scripts == 4
+        assert s.draw(mut g, (64, 64), 0.0)?.shows(32, 32, WHITE)
+    }
+}
+
+test "scripts move the camera unless a camera layer is active" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let follow = "let start; export function update(value) { const camera = thisScene.getCameraTransforms(); start = start || camera.eye.subtract(thisLayer.origin); camera.eye = thisLayer.origin.add(start); thisScene.setCameraTransforms(camera); return value; }"
+        let zoom_in = "export function update(value) { thisScene.setCameraTransforms({ zoom: 2 }); return value; }"
+        let moving = r#"{"animation":{"relative":true,"c0":[{"frame":0,"value":0},{"frame":30,"value":16}],"c1":[{"frame":0,"value":0}],"c2":[{"frame":0,"value":0}],"options":{"fps":30,"length":30,"mode":"single"}},"value":"5 5 0"}"#
+        let camera = r#",{"camera":"default","name":"","origin":"0 0 0"}"#
+        let cases: Vec<(str, str, u64, u64)> = [
+            (follow.clone(), "", 11, 21), (zoom_in.clone(), "", 22, 42), (follow.clone(), camera.clone(), 27, 37), (zoom_in.clone(), camera.clone(), 27, 37)
+        ]
+        for (source, others, from, to) in cases {
+            let dot = layer("bg", r#""name":"Dot","origin":"32 32 0","size":"10 10""#)
+            let guide = layer("bg", "\"name\":\"Guide\",\"origin\":$moving,\"size\":\"1 1\",\"visible\":${scripted(source, "true")}")
+            let s = load(mut g, files_with(small_scene("$dot,$guide$others"), [255; 4]))?
+            defer Scene.close(move s, mut g)
+            // The camera starts wherever the layer is, so a half played opening would leave it aside.
+            assert s.resume_time(0.5) == 0.0 && s.resume_time(1.5) == 1.5
+            for time in [0.0f32, 1.0, 1.1] { let _ = s.draw(mut g, (64, 64), time)? }
+            check_dot(s.draw(mut g, (64, 64), 1.2)?, from, to, "$source$others")
+        }
+    }
+}
+
+/// What the scripts have written to `shared.log` since the last call.
+fn Scene.new_log(mut s: Scene, mut seen: u64) -> str needs { guion.Js } {
+    let shared = s.scripts[0].shared_values()
+    let log = if shared.get_view("log") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let fresh = log[std.num.min(seen, log.len())..].trim()
+    seen = log.len()
+    fresh
+}
+
+test "clicks reach the layers under the pointer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let listen = scripted("const add = (what) => { shared.log += thisLayer.name + '.' + what + ' '; }; export function init() { shared.log = ''; } export function cursorEnter() { add('enter'); } export function cursorLeave() { add('leave'); } export function cursorDown() { add('down'); } export function cursorMove() { add('move'); } export function cursorUp() { add('up'); } export function cursorClick(event) { add('click at ' + event.localPosition.x); }", "\"1 1 1\"")
+        // The holder is twice as big and turned a quarter: the button covers from (36, 24) to (44, 56).
+        let objects = joined([
+            layer("bg", "\"id\":1,\"name\":\"Back\",\"origin\":\"32 32 0\",\"size\":\"64 64\",\"color\":$listen"), ","
+            layer("bg", r#""id":2,"name":"Holder","origin":"40 40 0","size":"0 0","scale":"2 2 1","angles":"0 0 1.5707963","color":"1 1 1""#), ","
+            layer("bg", "\"name\":\"Button\",\"origin\":\"0 0 0\",\"size\":\"16 4\",\"parent\":2,\"visible\":false,\"color\":$listen"), ","
+            layer("bg", r#""name":"Guard","origin":"8 32 0","size":"16 64","disablepropagation":true,"color":"1 1 1""#), ","
+            layer("bg", "\"name\":\"Off\",\"origin\":\"32 32 0\",\"size\":\"64 64\",\"solid\":false,\"color\":$listen")
+        ])
+        let s = load(mut g, files_with(small_scene(objects), [255; 4]))?
+        defer Scene.close(move s, mut g)
+        assert s.has_pointer_scripts()
+        let _ = s.draw(mut g, (64, 64), 0.0)?
+        let seen: u64 = 0
+        let on_button: [f32; 2] = [0.6, 0.2]
+        let beside: [f32; 2] = [0.8, 0.2]
+        s.pointer_move(on_button)
+        assert s.new_log(mut seen) == "Button.enter Back.enter Button.move Back.move"
+        s.pointer_down(on_button)
+        // The same press, noticed again.
+        s.pointer_down(on_button)
+        assert s.new_log(mut seen) == "Button.down Back.down"
+        s.pointer_up(on_button)
+        let released = s.new_log(mut seen)
+        assert released.starts_with("Button.up Back.up Button.click at 13.6")
+        assert released.contains(" Back.click at 38.4")
+
+        // Pressed on the button and released beside it: only the background is clicked.
+        s.pointer_down(on_button)
+        let _ = s.new_log(mut seen)
+        s.pointer_move(beside)
+        assert s.new_log(mut seen) == "Button.move Back.move"
+        s.pointer_up(beside)
+        let elsewhere = s.new_log(mut seen)
+        assert elsewhere.starts_with("Back.up Button.up Back.click") && elsewhere.ends_with("Button.leave")
+
+        // Nothing under the guard is clicked, but the pointer is still over it.
+        s.pointer_down([0.1, 0.5])
+        s.pointer_release()
+        assert s.new_log(mut seen) == ""
+        s.pointer_follow(.None)
+        assert s.new_log(mut seen) == "Back.leave"
+        assert s.layers_under([0.6, 0.9]) == ["Back"]
+    }
+}
+
+test "scripts know the size of the text that is shown" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let title = scripted("export function update() { return engine.runtime < 1 ? 'iiii' : 'iiiiiiiiiiii'; }", "\"Song\"")
+        let reads = scripted("export function update() { shared.width = thisScene.getLayer('Title').size.x; }", "\"1 1 1\"")
+        let boxed = layer("bg", "\"name\":\"Box\",\"origin\":\"200 32 0\",\"size\":\"10 10\",\"scale\":$reads")
+        let f = files_with(scene_of(r#""orthogonalprojection":{"width":400,"height":64}"#, "{\"name\":\"Title\",\"origin\":\"200 32 0\",\"size\":\"300 20\",\"pointsize\":6,\"font\":\"systemfont_arial\",\"text\":$title},$boxed"), [255; 4])
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        let widths: Vec<f64> = []
+        for time in [0.0f32, 0.1, 2.0, 2.1] {
+            let _ = s.draw(mut g, (400, 64), time)?
+            let shared = s.scripts[0].shared_values()
+            widths.push(if shared.get_view("width") is .Some(w) { w.as_f64() ?? 0.0 } else { 0.0 })
+        }
+        assert widths[1] > 10.0 && widths[1] < 60.0
+        assert widths[3] / widths[1] > 2.8 && widths[3] / widths[1] < 3.2
+    }
+}
+
+test "scripts show the effects of other layers, and hidden ones cost nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let control = scripted("export function update() { const time = engine.runtime; const face = thisScene.getLayer('Face'); face.getEffect('Red').visible = time === 1 || time === 3; face.getEffect('Green').visible = time === 2 || time === 3; face.getEffect(2).visible = time !== 4; return 0; }", "0")
+        let effects = joined([effect("red", r#","name":"Red","visible":false,"passes":[{}]"#), ",", effect("green", r#","name":"Green","visible":false,"passes":[{}]"#), ",", effect("blue", r#","name":"Blue","visible":true,"passes":[{}]"#)])
+        let face = layer("bg", "\"name\":\"Face\",\"origin\":\"32 32 0\",\"size\":\"20 20\",\"effects\":[$effects]")
+        let mouse = layer("bg", "\"name\":\"Mouse\",\"origin\":\"8 8 0\",\"size\":\"2 2\",\"alpha\":$control")
+        let f = files_with(small_scene("$face,$mouse"), [255; 4])
+        f.text("materials/bg.json", r#"{"passes":[{"shader":"genericimage2","textures":["bg"]}]}"#)
+        // Each one takes away half of its color.
+        f.effect("red", PLACED, drawing("c * vec4(0.5, 1.0, 1.0, 1.0)"))
+        f.effect("green", PLACED, drawing("c * vec4(1.0, 0.5, 1.0, 1.0)"))
+        f.effect("blue", PLACED, drawing("c * vec4(1.0, 1.0, 0.5, 1.0)"))
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        assert s.report().effects == 3
+        let steps: Vec<(f32, [i32; 3], u64)> = [
+            (0.0, [255, 255, 128], 1), (1.0, [128, 255, 128], 3), (2.0, [255, 128, 128], 2), (3.0, [128, 128, 128], 3), (4.0, [255, 255, 255], 1), (5.0, [255, 255, 128], 1)
+        ]
+        for (time, color, passes) in steps {
+            std.test.assert_eq("color at $time", s.draw(mut g, (64, 64), time)?.shows(32, 32, color), true)
+            let l: view ImageLayer = s.images[0]
+            let count: u64 = 0
+            for p in l.passes { if l.runs(p, false) { count += 1 } }
+            std.test.assert_eq("passes at $time", count, passes)
+        }
+    }
+}
+
+test "layers move against the pointer and take theirs with them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let objects = joined([
+            layer("bg", r#""id":1,"name":"Near","origin":"32 32 0","size":"8 8","parallaxDepth":"1 1""#), ","
+            layer("bg", r#""id":2,"name":"Attached","parent":1,"origin":"0 -16 0","size":"4 4","parallaxDepth":"1 1""#), ","
+            layer("bg", r#""id":3,"name":"Far","origin":"8 8 0","size":"4 4","parallaxDepth":"0 0""#)
+        ])
+        // Four pixels for each unit, with the pointer at the bottom left corner: 8 units away.
+        let cases: Vec<(f32, [f32; 2], [(u64, u64); 3])> = [
+            (0.5, [0.0, 1.0], [(160, 96), (160, 160), (32, 224)]), (-0.5, [0.0, 1.0], [(96, 160), (96, 224), (32, 224)]), (0.5, [0.5, 0.5], [(128, 128), (128, 192), (32, 224)])
+        ]
+        for (influence, pointer, places) in cases {
+            let general = "$FLAT_64,\"cameraparallax\":true,\"cameraparallaxamount\":0.5,\"cameraparallaxdelay\":0,\"cameraparallaxmouseinfluence\":$influence"
+            let s = load(mut g, files_with(scene_of(general, objects), [255; 4]))?
+            defer Scene.close(move s, mut g)
+            assert s.uses_pointer()
+            let p = Picture { width: 256, pixels: s.render_rgba(mut g, 256, 256, Input { time: 0.0, pointer: .Some(pointer) })? }
+            for (x, y) in places { std.test.assert_eq("$influence at $x, $y", p.shows(x, y, WHITE), true) }
+            if pointer[0] == 0.0 { assert p.shows(128, 128, BLACK) && p.shows(128, 192, BLACK) }
+        }
+    }
+}
+
+test "the pointer stays on what a zoomed scene shows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let s = load(mut g, files_with(scene_of("$FLAT_64,\"zoom\":4", ""), [0; 4]))?
+        defer Scene.close(move s, mut g)
+        let _ = s.draw(mut g, (64, 64), 0.0)?
+        assert s.world_at([0.5, 0.5]) == [32.0, 32.0, 0.0]
+        assert s.world_at([1.0, 0.0]) == [40.0, 40.0, 0.0]
+    }
+}
+
+test "a hidden group hides its layers until a script shows it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // The group is off the center, and nothing in it says where the script moves it.
+        let f = files_with(small_scene(r#"{"id":1,"name":"Widget","image":"models/bg.json","origin":"16 32 0","size":"2 2","alpha":0},
+            {"id":2,"parent":1,"name":"Holder","image":"models/bg.json","size":"2 2","alpha":0,"visible":{"script":"export function mediaPlaybackChanged(event) { thisLayer.visible = event.state !== MediaPlaybackEvent.PLAYBACK_STOPPED; }","value":false}},
+            {"id":3,"parent":2,"name":"Cover","image":"models/bg.json","size":"20 20","alpha":{"script":"export function update() { thisLayer.visible = true; return 0.5; }","value":1}}"#), [255; 4])
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        assert s.draw(mut g, (64, 64), 0.0)?.shows(16, 32, BLACK)
+        s.set_media(mut g, guion.Media { title: "A", state: .Playing }, .None)?
+        for time in [0.1f32, 0.2, 0.3] {
+            let p = s.draw(mut g, (64, 64), time)?
+            assert p.shows(16, 32, [128, 128, 128]) && p.shows(40, 32, BLACK)
+        }
+        s.set_media(mut g, guion.Media { title: "B", state: .Stopped }, .None)?
+        assert s.draw(mut g, (64, 64), 0.4)?.shows(16, 32, BLACK)
+    }
+}
+
+test "layers that scripts create stay where they were put" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // The script places the bars as it loads, and only their height changes later.
+        let bars = scripted("const bars = [thisLayer];\nexport function init() { for (let i = 1; i < 4; i++) { const bar = thisScene.createLayer('models/bg.json'); bar.origin = new Vec3(8 + 16 * i, 32, 0); bars.push(bar); } }\nexport function update() { for (const bar of bars) bar.scale = new Vec3(1, 1 + engine.runtime, 1); }", "true")
+        let s = load(mut g, files_with(small_scene(layer("bg", "\"name\":\"Bars\",\"origin\":\"8 32 0\",\"size\":\"4 4\",\"visible\":$bars")), [255; 4]))?
+        defer Scene.close(move s, mut g)
+        for time in [0.0f32, 1.0, 3.0] {
+            let p = s.draw(mut g, (64, 64), time)?
+            let half = (2.0 * (1.0 + time)).to_u64()
+            for x in [8u64, 24, 40, 56] {
+                assert p.at(x, 32 - half + 1) == WHITE && p.at(x, 32 + half - 2) == WHITE
+                assert p.at(x, 32 - half - 2) == BLACK && p.at(x + 6, 32) == BLACK
+            }
+        }
+    }
+}
+
+test "scripts sort and destroy the layers they created" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // A green layer over a red one until it goes under it, and then it is gone.
+        let control = scripted("let made; export function init() { made = thisScene.createLayer('models/fg.json'); made.origin = new Vec3(32, 32, 0); } export function update(v) { if (engine.runtime === 1) thisScene.sortLayer(made, 0); if (engine.runtime === 3) { thisScene.sortLayer(made, 9); thisScene.destroyLayer(made); } return v; }", "true")
+        let red = layer("bg", "\"name\":\"Red\",\"origin\":\"24 32 0\",\"size\":\"20 20\",\"visible\":$control")
+        let f = files_with(small_scene(red), [200, 0, 0, 255])
+        f.image("fg", "fallback_test", solid_tex([0, 200, 0, 255]))
+        f.text("models/fg.json", r#"{"material":"materials/fg.json","width":20,"height":20}"#)
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        let (red_color, green): ([i32; 3], [i32; 3]) = ([200, 0, 0], [0, 200, 0])
+        let steps: Vec<(f32, [i32; 3], [i32; 3])> = [(0.0, green, green), (1.0, red_color, green), (3.0, red_color, BLACK)]
+        for (time, overlap, alone) in steps {
+            let p = s.draw(mut g, (64, 64), time)?
+            std.test.assert_eq("overlap at $time", p.at(28, 32), overlap)
+            std.test.assert_eq("alone at $time", p.at(38, 32), alone)
+        }
+    }
+}
+
+test "a still scene needs only one frame" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let still = layer("bg", r#""name":"A","origin":"32 32 0","size":"64 64""#)
+        let moving = layer("bg", r#""name":"B","origin":"32 32 0","size":"64 64","alpha":{"animation":{"c0":[{"frame":0,"value":0}],"options":{"fps":1,"length":1,"mode":"loop"}},"value":1}"#)
+        let written = layer("bg", "\"name\":\"C\",\"size\":\"4 4\",\"alpha\":${scripted("export function update(v) { return v; }", "1")}")
+        let timed = layer("timed", r#""name":"D","size":"4 4""#)
+        let cases: Vec<(str, str, bool)> = [
+            (still.clone(), "", true), (moving, "", false), (written, "", false), (timed, "", false), (still.clone(), ",\"cameraparallax\":true", false)
+            ("$still,{\"name\":\"T\",\"text\":\"a\"}", "", false)
+        ]
+        for (objects, general, is_still) in cases {
+            let f = files_with(scene_of("$FLAT_64$general", objects), [255; 4])
+            f.image("timed", "clock", solid_tex([255; 4]))
+            f.text("shaders/clock.vert", PLACED)
+            f.text("shaders/clock.frag", drawing_with("uniform float g_Time;", "c * sin(g_Time)"))
+            let s = load(mut g, f)?
+            defer Scene.close(move s, mut g)
+            std.test.assert_eq("$objects$general", s.is_strictly_static(), is_still)
+        }
+    }
+}
+
+test "another display draws the same frame without moving anything" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let counts = scripted("shared.count = 0; export function update(v) { shared.count++; return v; }", "true")
+        let s = load(mut g, files_with(small_scene(layer("bg", "\"name\":\"A\",\"origin\":\"32 32 0\",\"size\":\"9 9\",\"visible\":$counts")), [255; 4]))?
+        defer Scene.close(move s, mut g)
+        let first = s.draw(mut g, (64, 64), 1.0)?
+        assert first.pixels == s.render_rgba(mut g, 64, 64, Input { time: 1.0, is_repeat: true })?
+        let shared = s.scripts[0].shared_values()
+        assert shared.get_view("count") is .Some(n) && n.as_f64() == .Some(1.0)
+        // A paused scene keeps its clock and draws nothing.
+        s.set_paused(true)
+        assert Picture { width: 64, pixels: s.render_rgba(mut g, 64, 64, Input { time: 2.0 })? }.lit(0) == 0
+        s.set_paused(false)
+        assert first.pixels == s.render_rgba(mut g, 64, 64, Input { time: 2.0 })?
+    }
+}
+
+test "scripts start, stop and turn down the music" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let control = scripted("export function update(v) { const m = thisScene.getLayer('Music'); if (engine.runtime === 0) m.play(); else m.stop(); return v; }", "true")
+        let volume = scripted("export function update(v) { return engine.runtime > 0 ? 0.25 : v; }", "0.5")
+        let dot = layer("bg", "\"name\":\"A\",\"size\":\"9 9\",\"visible\":$control")
+        let f = files_with(small_scene("$dot,{\"name\":\"Music\",\"sound\":[\"m.mp3\"],\"startsilent\":true,\"volume\":$volume}"), [255; 4])
+        f.text("m.mp3", "sound")
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        let sounds = s.take_sounds()
+        assert sounds.len() == 1 && sounds[0].start_silent && sounds[0].volume == 0.5
+        let _ = s.draw(mut g, (64, 64), 0.0)?
+        assert s.take_sound_ops() == [guion.SoundOp.Play { layer: "Music" }]
+        let _ = s.draw(mut g, (64, 64), 1.0)?
+        let ops = s.take_sound_ops()
+        assert ops.contains(guion.SoundOp.Stop { layer: "Music" }) && ops.contains(guion.SoundOp.Volume { layer: "Music", volume: 0.25 })
+        // A scene that is opened again goes on with the sounds that kept playing.
+        let _ = s.draw(mut g, (64, 64), 0.0)?
+        s.adopt_sounds([SoundState { name: "Music", is_playing: true, volume: 0.5 }])
+        assert s.take_sound_ops().is_empty()
+    }
+}

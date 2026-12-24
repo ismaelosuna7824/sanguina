@@ -1,0 +1,125 @@
+/// What pages hear about sound: the system's spectrum and the track that is playing.
+namespace fondo
+
+priv const PAGE: str = "window.__frameBridge && window.__frameBridge."
+
+/// 128 bands, left then right, with four decimals.
+pub fn spectrum_js(bands: [f32]) -> str {
+    let s = "${PAGE}dispatchAudio(["
+    for i in 0..bands.len() {
+        if i > 0 { s.push(",") }
+        let v = bands[i].to_f64()
+        s.push(std.text.show(std.f64.round(if v > 0.0 { std.num.min(v, 1000.0) * 10000.0 } else { 0.0 }) / 10000.0))
+    }
+    s.push("]);")
+    s
+}
+
+priv fn image_type(b: [u8]) -> str {
+    if b.len() > 3 && b[0] == 0x89 && b[1] == 'P' { return "image/png" }
+    if b.len() > 11 && b[0] == 'R' && b[8] == 'W' { return "image/webp" }
+    if b.len() > 3 && b[0] == 'G' && b[1] == 'I' { return "image/gif" }
+    "image/jpeg"
+}
+
+priv fn base64(b: [u8]) -> str {
+    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(b.len(), .Standard), 0u8)
+    let n = std.enc.base64_encode_into(b, .Standard, mut out)
+    std.text.from_utf8_slice(out[0..n]) ?? ""
+}
+
+pub fn timeline_js(position: f64, duration: f64) -> str {
+    let p = if position > 0.0 { std.f64.round(position * 1000.0) / 1000.0 } else { 0.0 }
+    let d = if duration > 0.0 { std.f64.round(duration * 1000.0) / 1000.0 } else { 0.0 }
+    "${PAGE}dispatchMediaTimeline($p, $d);"
+}
+
+pub fn track_js(t: audio.Track, position: f64) -> str {
+    let s = "${PAGE}dispatchMediaStatus(true);${PAGE}dispatchMediaPlayback(${t.state.code()});"
+    s.push("${PAGE}dispatchMediaProperties({\"title\":${js_string(t.title)},\"artist\":${js_string(t.artist)},\"subTitle\":\"\",\"albumTitle\":${js_string(t.album)},\"albumArtist\":${js_string(t.album_artist)},\"genres\":\"\",\"contentType\":\"music\"});")
+    s.push(timeline_js(position, t.duration))
+    s
+}
+
+/// The cover with its colours; an empty one clears the last.
+pub fn cover_js(t: audio.Track) -> str {
+    let c: [str; 5] = ["#000000", "#000000", "#000000", "#FFFFFF", "#FFFFFF"]
+    let uri = ""
+    if t.cover is .Some(k) && !t.artwork.is_empty() && sonando.web_colors(sonando.Cover { width: k.width, height: k.height, rgba: k.rgba }) is .Some(found) {
+        c = found
+        uri = "data:${image_type(t.artwork)};base64,${base64(t.artwork)}"
+    }
+    "${PAGE}dispatchMediaThumbnail({\"thumbnail\":\"$uri\",\"primaryColor\":\"${c[0]}\",\"secondaryColor\":\"${c[1]}\",\"tertiaryColor\":\"${c[2]}\",\"textColor\":\"${c[3]}\",\"highContrastColor\":\"${c[4]}\"});"
+}
+
+/// Listens only for what a page asked for: opening either one may make macOS ask the user.
+pub struct Feeds {
+    listen: bool = false
+    priv capture: audio.Capture = audio.Capture.new()
+    priv players: Option<audio.Players> = .None
+    /// The page already has the silent spectrum; repeating it would be wasted work.
+    priv silent: bool = false
+    priv track_rev: u64 = 0
+    priv time_rev: u64 = 0
+    priv art_rev: u64 = 0
+}
+
+/// Changes whether the pages may hear anything.
+pub fn Feeds.allow(mut f: Feeds, listen: bool) needs { audio.Taps, audio.Tools } {
+    if f.listen == listen { return }
+    f.listen = listen
+    f.silent = false
+    f.track_rev = 0
+    if !listen { f.close() }
+}
+
+/// Lets go of the sound and of the players.
+pub fn Feeds.close(mut f: Feeds) needs { audio.Taps, audio.Tools } {
+    f.capture.set_listening(false)
+    if move std.mem.replace(mut f.players, .None) is .Some(p) { p.stop() }
+}
+
+/// Advances the monitors and returns the script for the pages, or an empty one.
+pub fn Feeds.step(mut f: Feeds, mut web: WebState, now: f64, running: bool) -> str needs { audio.Taps, audio.Processes, audio.Tools } {
+    let out = ""
+    if !f.listen { return out }
+    if web.wants_audio {
+        f.capture.set_listening(true)
+        f.capture.set_paused(!running)
+        f.capture.tick(now)
+        if running {
+            let sp = f.capture.spectrum()
+            let quiet = sp.is_silent()
+            if !(quiet && f.silent) { out.push(spectrum_js(sp.web())) }
+            f.silent = quiet
+        }
+    }
+    if web.wants_media {
+        let p = std.mem.replace(mut f.players, .None) ?? audio.Players.new(audio.PlayersOptions {})
+        p.set_paused(!running)
+        p.tick(now)
+        if running {
+            let again = web.resync
+            web.resync = false
+            if again || p.revision() != f.track_rev {
+                out.push(track_js(p.track(), p.position(now)))
+                if again || p.track().artwork_rev != f.art_rev { out.push(cover_js(p.track())) }
+                f.track_rev = p.revision()
+                f.art_rev = p.track().artwork_rev
+                f.time_rev = p.timeline_revision()
+            } else if p.timeline_revision() != f.time_rev {
+                out.push(timeline_js(p.position(now), p.track().duration))
+                f.time_rev = p.timeline_revision()
+            }
+        }
+        f.players = .Some(p)
+    }
+    out
+}
+
+/// Seconds until the pages need new data, if they need any.
+pub fn feed_interval(web: WebState, fps: f64) -> Option<f64> {
+    if web.wants_audio { return .Some(1.0 / std.num.clamp(fps, 1.0, 60.0)) }
+    if web.wants_media { return .Some(0.25) }
+    .None
+}

@@ -1,0 +1,146 @@
+/// What the user decides about how a scene is drawn.
+namespace escena
+
+/// How a scene is framed on a display of another shape.
+@derive(Copy, Eq, Show)
+pub enum Alignment {
+    /// Fills the display and crops what does not fit.
+    Cover
+    /// Shows the whole scene, with more of its surroundings at two sides.
+    Contain
+    /// Fills the display with the whole scene, out of shape.
+    Stretch
+    /// One unit of the scene for each pixel.
+    Center
+}
+
+pub fn Alignment.parse(name: str) -> Alignment {
+    match std.text.ascii_lower_str(name.trim()) {
+        "contain" | "fit" => .Contain
+        "stretch" => .Stretch
+        "center" | "unscaled" => .Center
+        _ => .Cover
+    }
+}
+
+/// Changes to the color of the finished frame.
+@derive(Copy, Eq)
+pub struct ColorAdjustments {
+    /// 0 (gray) to 2.
+    pub saturation: f32 = 1.0
+    /// Degrees, -180 to 180.
+    pub hue: f32 = 0.0
+    /// 0 to 2.
+    pub brightness: f32 = 1.0
+    /// 0 to 2.
+    pub contrast: f32 = 1.0
+    /// 0.25 to 2.5.
+    pub gamma: f32 = 1.0
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+}
+
+pub fn ColorAdjustments.from_settings(d: biblioteca.WallpaperDisplayOverride) -> ColorAdjustments {
+    ColorAdjustments {
+        saturation: std.f32.clamp(d.saturation, 0.0, 2.0)
+        hue: std.f32.clamp(d.hue, -180.0, 180.0)
+        brightness: std.f32.clamp(d.brightness, 0.0, 2.0)
+        contrast: std.f32.clamp(d.contrast, 0.0, 2.0)
+        gamma: std.f32.clamp(d.gamma, 0.25, 2.5)
+        flip_x: d.flip_x
+        flip_y: d.flip_y
+    }
+}
+
+/// Whether they change nothing.
+pub fn ColorAdjustments.is_identity(c: ColorAdjustments) -> bool { !c.flip_x && !c.flip_y && c.keeps_colors() }
+
+fn ColorAdjustments.keeps_colors(c: ColorAdjustments) -> bool {
+    std.f32.abs(c.saturation - 1.0) <= 1e-3 && std.f32.abs(c.hue) <= 0.1 && std.f32.abs(c.brightness - 1.0) <= 1e-3
+        && std.f32.abs(c.contrast - 1.0) <= 1e-3 && std.f32.abs(c.gamma - 1.0) <= 1e-3
+}
+
+/// The uniforms of [[BLIT_MSL]].
+fn ColorAdjustments.uniforms(c: ColorAdjustments) -> [f32; 8] {
+    [
+        std.f32.clamp(c.brightness, 0.0, 2.0), std.f32.clamp(c.contrast, 0.0, 2.0), std.f32.clamp(c.saturation, 0.0, 2.0)
+        radians(std.f32.clamp(c.hue, -180.0, 180.0)), std.f32.clamp(c.gamma, 0.25, 2.5), if c.keeps_colors() { 0.0 } else { 1.0 }
+        if c.flip_x { 1.0 } else { 0.0 }, if c.flip_y { 1.0 } else { 0.0 }
+    ]
+}
+
+/// How much work a scene may take.
+@derive(Copy, Eq)
+pub struct Quality {
+    /// Size of the images, 50 to 100.
+    pub render_scale_percent: u8 = 100
+    /// Number of particles, 25 to 100.
+    pub particle_density_percent: u8 = 100
+    pub bloom: bool = true
+    /// Side of the shadow map of a light: 0 for none, 512 or 1024.
+    pub shadow_side: u32 = 1024
+    pub reflections: bool = true
+    /// Ambient occlusion.
+    pub ssao: bool = true
+    pub alignment: Alignment = .Cover
+    /// Leaves the texts out, for stills of the desktop: a clock would show the wrong time.
+    pub skip_text: bool = false
+    pub color: ColorAdjustments = ColorAdjustments {}
+    /// Size of the image of the whole scene relative to the display, 0.25 to 1, for displays with more
+    /// pixels than the scene has detail.
+    pub scene_scale: f32 = 1.0
+}
+
+pub fn Quality.from_settings(s: biblioteca.AppSettings) -> Quality {
+    Quality {
+        render_scale_percent: std.num.clamp(s.render_scale_percent, 50, 100)
+        particle_density_percent: std.num.clamp(s.particle_density_percent, 25, 100)
+        bloom: s.bloom_enabled
+        shadow_side: match std.text.ascii_lower_str(s.shadow_quality) {
+            "off" => 0
+            "medium" => 512
+            _ => 1024
+        }
+        reflections: s.reflections_enabled
+        ssao: s.ssao_enabled
+    }
+}
+
+/// What a scene has, and what could not be loaded.
+pub struct LoadReport {
+    /// Size of the scene in its own units.
+    pub canvas: (u32, u32) = zero_size()
+    /// Layers that are drawn, or that have scripts to run.
+    pub layers: u64 = 0
+    /// Objects left out, and why.
+    pub skipped_layers: Vec<str> = []
+    /// Textures that the GPU keeps compressed.
+    pub bc_textures: u64 = 0
+    pub uncompressed_textures: u64 = 0
+    /// Shaders of Wallpaper Engine or of the scene.
+    pub shaders: u64 = 0
+    /// Passes drawn with the built-in shader, because theirs is missing or does not compile.
+    pub fallback_shaders: u64 = 0
+    pub effects: u64 = 0
+    pub effect_passes: u64 = 0
+    pub particles: u64 = 0
+    pub puppets: u64 = 0
+    pub models: u64 = 0
+    pub texts: u64 = 0
+    pub scripts: u64 = 0
+    pub sounds: u64 = 0
+    pub lights: u64 = 0
+    /// Effects left out, and why.
+    pub skipped_effects: Vec<str> = []
+    /// Everything else that is missing or that failed: textures, shaders, scripts.
+    pub problems: Vec<str> = []
+}
+
+priv fn zero_size() -> (u32, u32) { (0, 0) }
+
+/// Problems that a report can have.
+priv const MAX_PROBLEMS: u64 = 200
+
+fn LoadReport.problem(mut r: LoadReport, move text: str) {
+    if r.problems.len() < MAX_PROBLEMS && !r.problems.contains(text) { r.problems.push(move text) }
+}

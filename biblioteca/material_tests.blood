@@ -1,0 +1,112 @@
+namespace biblioteca
+
+test "reads an effect with several passes, buffers and binds" {
+    let e = EffectDefinition.parse(r#"{
+        "version": 1,
+        "name": "shine",
+        "passes": [
+            {
+                "material": "materials/effects/shine_downsample2.json",
+                "target": "_rt_HalfCompoBuffer1",
+                "bind": [{ "name": "previous", "index": 0 }]
+            },
+            {
+                "material": "materials/effects/shine_combine.json",
+                "bind": [
+                    { "name": "_rt_HalfCompoBuffer1", "index": 0 },
+                    { "name": "previous", "index": 1 }
+                ]
+            }
+        ],
+        "fbos": [
+            { "name": "_rt_HalfCompoBuffer1", "scale": 2, "format": "rgba_backbuffer" }
+        ]
+    }"#)?
+    assert e.passes.len() == 2
+    assert e.passes[0].target == .Some("_rt_HalfCompoBuffer1")
+    assert e.passes[1].bind.len() == 2
+    assert e.passes[1].bind[1].name == "previous"
+    assert e.passes[1].bind[1].index == 1
+    assert e.fbos.len() == 1
+    assert e.fbos[0].scale == .Some(2.0)
+    assert e.fbos[0].format == .Some("rgba_backbuffer")
+}
+
+test "reads a material with line comments" {
+    let m = MaterialDefinition.parse(r#"{
+        "passes": [
+            {
+                "blending": "translucent", // trailing comment
+                "shader": "glass",
+                // full line comment
+                "textures": ["http://example.invalid/keep_url_slashes", null, ""],
+                "combos": null,
+                "usershadervalues": { "tint": "schemecolor", "odd": 4 },
+                "later": 1
+            }
+        ]
+    }"#)?
+    assert m.passes.len() == 1
+    let p = m.passes[0]
+    assert p.shader == .Some("glass")
+    assert p.textures == [.Some("http://example.invalid/keep_url_slashes"), .None, .None]
+    assert p.usershadervalues.keys_cloned() == ["tint"]
+    let unknown: Vec<str> = []
+    m.collect_unknown_fields("mat", mut unknown)
+    assert unknown == ["mat.passes[0].later"]
+}
+
+test "reads a model" {
+    let m = ModelDefinition.parse(r#"{ "material": "materials/a.json", "autosize": "1", "width": "640", "cropoffset": "0 0" }"#)?
+    assert m.material == .Some("materials/a.json")
+    assert m.autosize == .Some(true)
+    assert m.width == .Some(640.0)
+    assert m.height is .None
+}
+
+test "reads particles and what a scene changes in them" {
+    let def = ParticleDefinition.parse(r#"{
+        "material": "materials/presets/rainperspective.json",
+        "maxcount": 512,
+        "starttime": 0,
+        "emitter": [{
+            "name": "sphererandom",
+            "origin": "0 768 0",
+            "directions": "1 0.25 1",
+            "distancemax": 1024,
+            "distancemin": 0,
+            "rate": 400
+        }],
+        "initializer": [
+            { "name": "lifetimerandom", "min": 0.5, "max": 0.5 },
+            { "name": "colorrandom", "min": "128 255 64", "max": "255 255 255" }
+        ],
+        "operator": [{ "name": "movement", "gravity": "0 -100 0", "drag": 0.5 }],
+        "renderer": [{ "name": "spritetrail", "length": 0.005, "maxlength": 100 }],
+        "children": [{ "name": "particles/splash.json", "type": "eventfollow" }]
+    }"#)?
+    assert def.maxcount == .Some(512)
+    assert def.emitter[0].name == "sphererandom"
+    assert def.emitter[0].get_f32("rate") == .Some(400.0)
+    assert def.emitter[0].get_vec3("distancemax") == .Some([1024.0, 1024.0, 1024.0])
+    assert def.operator[0].get_vec3("gravity") == .Some([0.0, -100.0, 0.0])
+    let .Some(low) = def.initializer[1].get_color_rgb("min") else { fail std.NotFound {} }
+    assert std.f32.abs(low[1] - 1.0) < 0.0001
+    assert std.f32.abs(low[0] - 128.0 / 255.0) < 0.001
+    let .Some(children) = def.children else { fail std.NotFound {} }
+    assert children[0].child_type == .Some("eventfollow")
+
+    let props: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    let changed = ParticleInstanceOverride.from_json(.Some(json("{ \"alpha\": 0.25, \"rate\": 2.0, \"speed\": 0.5 }")?), props)
+    assert changed.alpha == 0.25
+    assert changed.rate == 2.0
+    assert changed.speed == 0.5
+    assert changed.size == 1.0
+
+    props.insert("amount", .Str { value: "3" })
+    let bound = ParticleInstanceOverride.from_json(.Some(json(r#"{ "count": { "user": "amount", "value": 9 }, "size": { "user": "gone", "value": -1 }, "color": "255 0 51" }"#)?), props)
+    assert bound.count == 3.0
+    assert bound.size == 0.01
+    assert bound.color_override == .Some([1.0, 0.0, 0.2])
+    assert ParticleInstanceOverride.from_json(.None, props).alpha == 1.0
+}

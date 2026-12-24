@@ -1,0 +1,168 @@
+/// Shaders the translator must refuse, and where it says the fault is.
+namespace traductor
+
+priv fn refusal(text: str) -> Error {
+    let r = try translate_stage(.Fragment, Source { name: "x.frag", text: text.clone() }, std.BTreeMap.new()) { path => include_file(path) }
+    match r {
+        .Ok(_) => Error { shader: "", line: 0, kind: .Syntax, message: "accepted" }
+        .Err(e) => e.clone()
+    }
+}
+
+/// The message for one statement inside `main`.
+priv fn refused(statement: str) -> str {
+    refusal("uniform float g_U;\nuniform sampler2D g_Texture0;\nvarying vec2 v_T;\nvoid main() {\n$statement\n}").message
+}
+
+test "errors name the file and line they come from" {
+    let missing = refusal("\n#include \"nowhere.h\"\nvoid main() {}")
+    assert missing == Error { shader: "x.frag", line: 2, kind: .MissingInclude, message: "missing #include `nowhere.h`" }
+
+    // The third line of the include is the fault, whatever comes before the #include.
+    let r = try translate_stage(.Fragment, Source { name: "x.frag", text: "// a\n\n#include \"bad.h\"\nvoid main() {}" }, std.BTreeMap.new()) { _ =>
+        .Some("float a() { return 1.0; }\n\nfloat b() { return c; }")
+    }
+    let .Err(inner) = r else { assert false; return }
+    assert inner.shader == "bad.h" && inner.line == 3 && inner.message == "`c` is not declared"
+
+    // Lines that `#if` drops still count, and a macro's fault is where it is used.
+    let e = refusal("#if 0\nnothing\n#endif\n#define BAD oops\nvoid main() {\n  gl_FragColor = vec4(1.0);\n  float x = BAD;\n}")
+    assert e.line == 7 && e.kind == .Type && e.message == "`oops` is not declared"
+}
+
+test "a fragment error names the fragment shader" {
+    let r = try translate(Source { name: "a.vert", text: QUAD }, Source { name: "a.frag", text: "void main() { x; }" }, std.BTreeMap.new()) { _ => .None }
+    let .Err(e) = r else { assert false; return }
+    assert e.shader == "a.frag"
+}
+
+test "an error of the include resolver passes through" {
+    let r = try { let _ = translate_stage(.Fragment, Source { name: "x", text: "#include \"a.h\"" }, std.BTreeMap.new()) { _ => fail std.NotFound {} }?; "none" } catch {
+        std.NotFound { .. } => "resolver"
+        Error { .. } => "translator"
+    }
+    assert r == "resolver"
+}
+
+test "types that do not fit are refused" {
+    assert refused("vec4 a = v_T;") == "cannot convert vec2 to vec4"
+    assert refused("vec3 a = vec3(1.0, 2.0);") == "too few values for vec3"
+    assert refused("vec2 a = vec2(1.0, 2.0, 3.0);") == "too many values for vec2"
+    assert refused("mat2 a = mat2(1.0, 2.0, 3.0);") == "mat2 needs 4 values, not 3"
+    assert refused("float a = v_T.z;") == "vec2 has no `.z`"
+    assert refused("v_T.xx = v_T;") == "cannot assign twice to one component"
+    assert refused("g_U = 1.0;") == "cannot assign to `g_U`"
+    assert refused("const float a = 1.0; a = 2.0;") == "cannot assign to `a`"
+    assert refused("1.0 = g_U;") == "cannot assign to this expression"
+    assert refused("float a[2]; a[2] = 1.0;") == "index 2 is outside float[2]"
+    assert refused("float a[g_U];") == "the size of an array must be a constant"
+    assert refused("float a[0];") == "an array needs at least one element"
+    assert refused("float a = g_Texture0;") == "cannot convert sampler2D to float"
+    assert refused("mat3 a = mat3(1.0) * mat2(1.0);") == "`*` does not take mat3 and mat2"
+    assert refused("vec2 a = sin(v_T, v_T);") == "no function `sin` takes (vec2, vec2)"
+    assert refused("vec4 a = texSample2D(v_T, v_T);") == "no function `texSample2D` takes (vec2, vec2)"
+    assert refused("return 1.0;") == "a void function cannot return a value"
+    assert refused("case 1: ;") == "`case` outside a switch"
+    assert refused("float a = 99999999999;") == "`99999999999` does not fit in 32 bits"
+    assert refused("struct S { float a; };") != "accepted"
+    assert refused("float a = 1.0") == "expected `;`, found `}`"
+    assert refused("float a = @;") == "unexpected character"
+    assert refused("{") == "a block has no closing `}`"
+}
+
+test "programs Metal cannot run are refused" {
+    assert refusal("float a() { return 1.0; }").message == "the shader has no `main`"
+    assert refusal("float main() { return 1.0; }").message == "`main` must be `void main()`"
+    assert refusal("void main() {}\nvoid main() {}").message == "the function `main` is declared twice"
+    assert refusal("float a(float x);\nvoid main() { a(1.0); }").message == "the function `a` has no body"
+    assert refusal("float b(float x);\nfloat a(float x) { return b(x); }\nfloat b(float x) { return a(x); }\nvoid main() { a(1.0); }").kind == .Unsupported
+    assert refusal("attribute vec3 a_Position;\nvoid main() {}").message == "a fragment shader has no attributes"
+    assert refusal("uniform Block { float a; };\nvoid main() {}").kind == .Unsupported
+    assert refusal("uniform bvec2 g_B;\nvoid main() {}").kind == .Unsupported
+    assert refusal("varying bool v_B;\nvoid main() {}").kind == .Unsupported
+    let r = try translate_stage(.Vertex, Source { name: "x.vert", text: "void main() { discard; }" }, std.BTreeMap.new()) { _ => .None }
+    let .Err(e) = r else { assert false; return }
+    assert e.message == "`discard` only works in a fragment shader"
+}
+
+test "hostile sizes stop at a limit" {
+    let open = std.text.repeat("(", 100_000)
+    assert refusal("void main() { float a = ${open}1.0; }").kind == .TooLarge
+    assert refusal("#if $open\n#endif\nvoid main() {}").kind == .TooLarge
+    let minus = std.text.repeat("- ", 100_000)
+    assert refusal("void main() { float a = ${minus}1.0; }").kind == .TooLarge
+    let blocks = std.text.repeat("{", 100_000)
+    assert refusal("void main() $blocks").kind == .TooLarge
+    let ifs = std.text.repeat("if (true) ", 100_000)
+    assert refusal("void main() { $ifs ; }").kind == .TooLarge
+    let sum = std.text.repeat(" + g_U", 100_000)
+    assert refusal("uniform float g_U;\nvoid main() { float a = 1.0$sum; }").kind == .TooLarge
+    let calls = "${std.text.repeat("F(", 1000)}1.0${std.text.repeat(")", 1000)}"
+    assert refusal("#define F(x) x\nvoid main() { float a = $calls; }").kind == .TooLarge
+
+    // Each macro doubles the last.
+    let bomb = "#define A0 1.0 +\n"
+    for i in 1..40u64 { bomb.push("#define A$i A${i - 1} A${i - 1}\n") }
+    assert refusal("${bomb}void main() { float a = A39 1.0; }").kind == .TooLarge
+
+    assert refusal("void main() { float a[1000000]; }").kind == .TooLarge
+    assert refusal("struct A { vec4 a[1000]; };\nstruct B { A b[100]; };\nvoid main() {}").kind == .TooLarge
+    assert refusal("uniform vec4 g_A[4000];\nuniform vec4 g_B[4000];\nvoid main() {}").kind == .TooLarge
+    assert refusal("varying vec4 v_A[40];\nvoid main() {}").kind == .TooLarge
+    assert refusal("varying vec4 v_A[1000];\nvarying vec4 v_B[10000];\nvoid main() {}").kind == .TooLarge
+    let textures: str = ""
+    for i in 0..17u64 { textures.push("uniform sampler2D g_Texture$i;\n") }
+    assert refusal("${textures}void main() {}").kind == .TooLarge
+    assert refusal(std.text.repeat("// padding padding padding padding\n", 130_000)).kind == .TooLarge
+}
+
+test "includes that include each other end" {
+    let r = try translate_stage(.Fragment, Source { name: "x", text: "#include \"0\"\nvoid main() {}" }, std.BTreeMap.new()) { path =>
+        .Some("#include \"${(std.num.parse_u64(path) ?? 0) + 1}\"")
+    }
+    let .Err(e) = r else { assert false; return }
+    assert e.kind == .TooLarge
+    // Each file goes in once, so a cycle is no error.
+    let _ = translate_stage(.Fragment, Source { name: "x", text: "#include \"a\"\nvoid main() {}" }, std.BTreeMap.new()) { path =>
+        .Some(if path == "a" { "#include \"b\"" } else { "#include \"a\"" })
+    }?
+}
+
+test "a shader cut anywhere is refused or translated, never a trap" {
+    let done: u64 = 0
+    for s in samples() {
+        let n = s.fragment.len()
+        for k in 0..24u64 {
+            let part = Sample { name: s.name.clone(), vertex: s.vertex.clone(), fragment: s.fragment[0..n * k / 24].clone(), combos: s.combos.clone() }
+            let r = try translate_sample(part)
+            if r.is_err() { done += 1 }
+        }
+    }
+    assert done > 1000
+}
+
+test "odd conditions and directives do not trap" {
+    let text = r#"
+#endif
+#else
+#elif 1
+#if
+#endif
+#if -9223372036854775808 - 1 < 0 && - - -9223372036854775808
+#define
+#endif
+#ifdef
+#endif
+#
+#undef
+#if defined
+#endif
+#if defined(
+#endif
+#if 0x 08 1 (2 ||
+#endif
+#define X( 
+void main() {}"#
+    let e = refusal(text)
+    assert "${e.line} ${e.message}" == "13 #undef needs a name"
+}

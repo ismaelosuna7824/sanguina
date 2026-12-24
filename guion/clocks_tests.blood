@@ -1,0 +1,112 @@
+namespace guion
+
+priv fn moving(name: str, mode: Playback, fps: f32, length: f32, leader: u64) -> Timeline {
+    Timeline { owner: "Cover", layer: "Cover", property: name.clone(), name: name.clone(), fps, length, mode, leader }
+}
+
+/// Whether the frames of this time are known without an exchange. If they are, they have to be the
+/// ones that the scripts see.
+priv fn knows(mut e: Engine) -> bool needs { Js } {
+    let known: Option<Vec<f32>> = if e.clocks is .Some(c) { known_frames(c, e.runtime.to_f64()) } else { .None }
+    let got = e.timeline_frames()
+    if known is .Some(k) { assert k == got }
+    // Without them, it asks.
+    e.clocks = .None
+    assert got == e.timeline_frames()
+    known.is_some()
+}
+
+test "the frames that are worked out are the ones that scripts see" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        e.add_timelines([
+            moving("a", .Loop, 23.976, 17.3, 0), moving("b", .Mirror, 30.1, 11.7, 1), moving("c", .Single, 29.97, 300.0, 2),
+            moving("d", .Loop, 60.0, 0.0, 3), moving("linked", .Loop, 12.0, 9.0, 1),
+        ])
+        let source = "let n = 0; export function update(v) {
+            const t = ['a', 'b', 'c'].map((name) => thisLayer.getAnimation(name));
+            n++;
+            if (n % 7 === 0) t[0].rate = Math.sin(n) * 3;
+            if (n % 11 === 0) t[1].rate = -1 / 3 * n;
+            if (n % 13 === 0) t[2].setFrame(n / 7);
+            if (n % 17 === 0) t[1].pause();
+            if (n % 19 === 0) t.forEach((x) => x.play());
+            if (n % 97 === 0) t[2].stop();
+            return v; }"
+        let script = compile_on(mut e, "Cover", source, .Float(0.0))?.script
+        for i in 0..600 {
+            e.begin_frame(0.016, (i.to_f64() * 0.0167).to_f32(), SILENT, ORIGIN)
+            assert knows(mut e) == (i > 0)
+            let _ = e.run_frame([Step.Property { script, current: .Float(0.0) }])
+        }
+    }
+}
+
+test "the known frames cost no exchange" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        e.add_timelines([moving("a", .Loop, 10.0, 100.0, 0)])
+        frame(mut e, 1.0)
+        let _ = e.run_frame([])
+        frame(mut e, 2.0)
+        assert e.timeline_frames() == [20.0]
+        // The clock still has to be sent.
+        assert e.waiting.len() == 1
+    }
+}
+
+/// Runs frames in which `source` moves the timeline `a` outside of `update`. Returns in how many of
+/// the times the frames were known.
+priv fn known_with(source: str, events: Vec<TimelineEvent>) -> Vec<bool> needs { Js } fails { Error } {
+    let e = start()?
+    defer e.close()
+    let a = moving("a", .Loop, 10.0, 100.0, 0)
+    a.events = events.clone()
+    e.add_timelines([a])
+    let _ = compile_on(mut e, "Cover", source, .Float(0.0))?
+    e.set_puppets([Puppet { layer: "Cover", clips: [Clip { id: 1, name: "Turn", fps: 10.0, length: 10.0, mode: .Single }] }])
+    let out: Vec<bool> = []
+    for i in 0..6 {
+        frame(mut e, i.to_f32() * 0.5)
+        if i == 3 {
+            e.send_cursor_event(.Click, ORIGIN, [CursorHit { layer: "Cover", local: [0.0, 0.0] }])
+        }
+        if i == 4 { e.dispatch_media(Media {}) }
+        out.push(knows(mut e))
+        let _ = e.run_frame([])
+    }
+    out
+}
+
+test "the frames are asked for when a script can move a timeline first" {
+    provide { Js } {
+        let jump = "thisLayer.getAnimation('a').setFrame(50)"
+        assert known_with("export function update() {}", [])? == [false, true, true, false, true, true]
+        assert known_with("export function cursorClick() { $jump; }", [])? == [false, true, true, false, true, true]
+        assert known_with("export function mediaStatusChanged() { $jump; }", [])? == [false, true, true, false, false, true]
+        // The timer fires at 1 s.
+        assert known_with("engine.setTimeout(() => { $jump; }, 1000);", [])? == [false, true, false, false, true, true]
+        let event = TimelineEvent { frame: 5.0, name: "e" }
+        assert known_with("export function animationEvent() { $jump; }", [event])? == [false, false, false, false, false, false]
+        let hidden = "thisLayer.getAnimation('a').getFrame = () => 7;"
+        assert known_with(hidden, [])? == [false, false, false, false, false, false]
+        assert known_with("thisLayer.getAnimation('a').rate = 1 / 0;", [])? == [false, false, false, false, false, false]
+    }
+}
+
+test "the frames start again with a new process" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        e.add_timelines([moving("a", .Loop, 10.0, 100.0, 0)])
+        let evil = compile_on(mut e, "Evil", "export function update(v) { return update(v); }", .Float(0.0))?.script
+        for i in 0..4 {
+            frame(mut e, i.to_f32())
+            let _ = knows(mut e)
+            let _ = e.run_frame([Step.Property { script: evil, current: .Float(0.0) }])
+        }
+        assert e.take_reports().len() == 1
+    }
+}

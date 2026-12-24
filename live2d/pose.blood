@@ -1,0 +1,98 @@
+/// `pose3.json`: groups of parts, such as the versions of an arm, of which one is seen at a time.
+namespace live2d
+
+priv const POSE3: str = "pose3.json"
+priv const DEFAULT_POSE_FADE: f32 = 0.5
+
+@derive(Eq, Show)
+priv struct PosePart { id: str, links: Vec<str> }
+
+priv struct PoseFile { fade: f32, groups: Vec<Vec<PosePart>> }
+
+priv fn read_pose(source: [u8]) -> PoseFile fails { Error } {
+    let doc = parse_json(source, POSE3)?
+    let root = doc.root()
+    let _ = need_str(root, "Type", POSE3)?
+    let groups: Vec<Vec<PosePart>> = []
+    if optional_list(root, "Groups", POSE3)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(group) {
+            if !group.is_array() { fail wrong(POSE3, "a group is not an array") }
+            let parts: Vec<PosePart> = []
+            let each = group.elems()
+            while each.next(group) is .Some(p) {
+                let links: Vec<str> = if optional_list(p, "Link", POSE3)? is .Some(own) { strings(own, "Link", POSE3)? } else { [] }
+                parts.push(PosePart { id: need_str(p, "Id", POSE3)?, links: move links })
+            }
+            groups.push(move parts)
+        }
+    }
+    PoseFile { fade: optional_seconds(root, "FadeInTime", POSE3)? ?? DEFAULT_POSE_FADE, groups: move groups }
+}
+
+/// The groups with two parts or more of the model.
+priv fn bind_pose(file: PoseFile, parts: std.BTreeMap<str, u64>) -> Vec<PoseGroup> {
+    let out: Vec<PoseGroup> = []
+    for group in file.groups {
+        let members: Vec<u64> = []
+        let links: Vec<Vec<u64>> = []
+        for part in group {
+            let .Some(i) = parts.get_cloned(part.id) else { continue }
+            members.push(i)
+            let own: Vec<u64> = []
+            for id in part.links { if parts.get_cloned(id) is .Some(link) { own.push(link) } }
+            links.push(move own)
+        }
+        if members.len() >= 2 { out.push(PoseGroup { members: move members, links: move links }) }
+    }
+    out
+}
+
+/// Every part that a pose names, once.
+priv fn posed_parts(file: PoseFile, parts: std.BTreeMap<str, u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for group in file.groups {
+        for part in group {
+            if parts.get_cloned(part.id) is .Some(i) && !out.contains(i) { out.push(i) }
+            for id in part.links { if parts.get_cloned(id) is .Some(i) && !out.contains(i) { out.push(i) } }
+        }
+    }
+    out
+}
+
+/// Shows the first of the parts that is chosen, and hides the others behind it as it appears.
+priv fn fade_pose(choices: [f32], mut opacities: [f32], seconds: f32, fade: f32) {
+    if choices.len() == 0 { return }
+    let shown: u64 = 0
+    let opacity: f32 = 1.0
+    for i in 0..choices.len() {
+        if choices[i] <= 0.001 { continue }
+        shown = i
+        if fade != 0.0 { opacity = std.f32.min(opacities[i] + std.f32.max(seconds, 0.0) / fade, 1.0) }
+        break
+    }
+    for i in 0..opacities.len() {
+        if i == shown {
+            opacities[i] = opacity
+            continue
+        }
+        let most = if opacity < 0.5 { opacity * -0.5 / 0.5 + 1.0 } else { (1.0 - opacity) * 0.5 / 0.5 }
+        // What is behind must not show through both.
+        if (1.0 - most) * (1.0 - opacity) > 0.15 { most = 1.0 - 0.15 / (1.0 - opacity) }
+        if opacities[i] > most { opacities[i] = most }
+    }
+}
+
+priv fn apply_pose(mut m: Model, seconds: f32) {
+    for g in m.pose_groups {
+        m.pose_choice.clear()
+        m.pose_faded.clear()
+        for part in g.members {
+            m.pose_choice.push(m.choices[part] ?? part_opacity(m.moc.parts, part, m.moc.bands, m.values, mut m.slots))
+            m.pose_faded.push(m.pose_opacities[part])
+        }
+        fade_pose(m.pose_choice, mut m.pose_faded, seconds, m.pose_fade)
+        for k in 0..g.members.len() { m.pose_opacities[g.members[k]] = m.pose_faded[k] }
+        for k in 0..g.members.len() { for link in g.links[k] { m.pose_opacities[link] = m.pose_opacities[g.members[k]] } }
+    }
+}

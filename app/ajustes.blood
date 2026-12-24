@@ -1,0 +1,263 @@
+/// The settings of a running wallpaper: read from the arguments, replaced by the manager's messages
+/// (`gestor/PROTOCOL.md`), and compared so that only what changed is applied. Everything here comes
+/// from another process: a value out of range is limited, and one of another type is ignored.
+namespace fondo
+
+/// The quality of scenes.
+@derive(Copy, Eq, Show)
+pub struct Quality {
+    /// 0.25 to 1.
+    pub particles: f64 = 1.0
+    pub bloom: bool = true
+    /// Side of the shadow maps; 0 for none.
+    pub shadows: u32 = 1024
+    pub reflections: bool = true
+    pub occlusion: bool = true
+}
+
+/// The "now playing" wallpaper.
+@derive(Eq, Show)
+pub struct MusicLook {
+    pub source: str = "all"
+    pub spectrum: bool = true
+    pub style: str = "bars"
+    pub backdrop: str = "blur"
+    pub cover: bool = true
+    pub info: bool = true
+    pub progress: bool = true
+    pub no_browsers: bool = false
+    pub controls: bool = true
+}
+
+@derive(Eq)
+pub struct Settings {
+    pub volume: f64 = 0.0
+    pub muted: bool = false
+    pub paused: bool = false
+    /// The user's choices, by key of `project.json`.
+    pub properties: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    /// The one display to use, or 0 for all of them.
+    pub display: u32 = 0
+    pub layout: Layout = .Each
+    pub fit: Fit = .Fill
+    pub rate: f64 = 1.0
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+    pub colors: Colors = Colors {}
+    pub fps: f64 = 30.0
+    /// Drawing resolution; by default half for shaders and full for everything else.
+    pub scale: Option<f64> = .None
+    pub quality: Quality = Quality {}
+    pub on_fullscreen: bool = true
+    pub on_maximized: bool = true
+    /// Percentage of the work area under windows from which a display pauses.
+    pub hidden_from: f64 = 95.0
+    pub on_low_power: bool = true
+    pub on_battery: bool = false
+    pub rules: Vec<AppRule> = []
+    pub mute_on_other: bool = false
+    /// Gives back the memory of a wallpaper that stays paused, and loads it again afterwards.
+    pub free_on_pause: bool = false
+    /// Minutes without input after which the wallpaper covers the desktop icons; 0 is never.
+    pub hide_icons: f64 = 0.0
+    pub redirects: bool = false
+    pub pointer: bool = true
+    /// Wallpaper Engine's `assets` folder; found by itself when empty.
+    pub assets: str = ""
+    /// A music file that plays instead of the wallpaper's sound.
+    pub music: str = ""
+    pub look: MusicLook = MusicLook {}
+    /// Whether the wallpaper may hear the system's sound and read the current track. Off unless
+    /// asked for: macOS shows a permission dialog the first time.
+    pub listen: bool = false
+    pub language: Language = .English
+    /// Only from the arguments, for measurements.
+    pub never_pause: bool = false
+}
+
+/// Longest text taken for a name or a path, and most rules.
+priv const MAX_TEXT: u64 = 4096
+priv const MAX_RULES: u64 = 256
+
+priv fn number_in(v: std.json.Value, key: str, low: f64, high: f64, usual: f64) -> f64 {
+    let .Some(found) = v.get_view(key) else { return usual }
+    let .Some(n) = found.as_f64() else { return usual }
+    if n.is_finite() { std.f64.clamp(n, low, high) } else { usual }
+}
+
+priv fn flag_in(v: std.json.Value, key: str, usual: bool) -> bool {
+    if v.get_view(key) is .Some(found) { found.as_bool() ?? usual } else { usual }
+}
+
+priv fn text_in(v: std.json.Value, key: str, usual: str) -> str {
+    let .Some(found) = v.get_view(key) else { return usual.clone() }
+    // `null` is a choice too: none.
+    if found.is_null() { return "" }
+    let .Some(s) = found.as_str() else { return usual.clone() }
+    if s.len() > MAX_TEXT { usual.clone() } else { s }
+}
+
+/// The members of an object; the last of two equal keys counts.
+pub fn members_of(v: std.json.Value) -> std.BTreeMap<str, std.json.Value> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].clone()) } }
+    out
+}
+
+priv fn rules_of(v: std.json.Value) -> Vec<AppRule> {
+    let out: Vec<AppRule> = []
+    for i in 0..std.num.min(v.len(), MAX_RULES) {
+        let .Some(r) = v.at_view(i) else { break }
+        let behavior: Behavior = match text_in(r, "accion", "") {
+            "pause" => .Pause
+            "keep_running" => .KeepRunning
+            "mute" => .Mute
+            _ => continue
+        }
+        let id = text_in(r, "app", "")
+        if !id.is_empty() { out.push(AppRule { bundle_id: id, behavior }) }
+    }
+    out
+}
+
+/// Display ids are written in decimal; `todas` is every display.
+priv fn display_of(raw: str, usual: u32) -> u32 {
+    if raw == "todas" { return 0 }
+    let n = std.num.parse_u64(raw) catch { _ => return usual }
+    if n <= 0xffff_ffff { n.to_u32() } else { usual }
+}
+
+/// The settings of one `ajustes` message. What it does not say is as in `base`.
+pub fn read_settings(v: std.json.Value, base: Settings) -> Settings {
+    let s = base.clone()
+    s.volume = number_in(v, "volumen", 0.0, 1.0, s.volume)
+    s.muted = flag_in(v, "silencio", s.muted)
+    s.paused = flag_in(v, "pausado", s.paused)
+    if v.get_view("propiedades") is .Some(p) && p.is_object() { s.properties = members_of(p) }
+    s.display = display_of(text_in(v, "pantalla", ""), s.display)
+    s.layout = match text_in(v, "disposicion", "") { "cada_una" => .Each, "clon" => .Clone, "extendido" => .Span, _ => s.layout }
+    s.fit = Fit.parse(text_in(v, "modo", "")) ?? s.fit
+    s.rate = number_in(v, "velocidad", 0.25, 2.0, s.rate)
+    s.flip_x = flag_in(v, "espejo_x", s.flip_x)
+    s.flip_y = flag_in(v, "espejo_y", s.flip_y)
+    if v.get_view("color") is .Some(c) {
+        s.colors = Colors {
+            saturation: number_in(c, "saturacion", 0.0, 2.0, 1.0), hue: number_in(c, "tono", -180.0, 180.0, 0.0)
+            brightness: number_in(c, "brillo", 0.0, 2.0, 1.0), contrast: number_in(c, "contraste", 0.0, 2.0, 1.0)
+            gamma: number_in(c, "gamma", 0.25, 2.5, 1.0)
+        }
+    }
+    s.fps = number_in(v, "fps", 1.0, 240.0, s.fps)
+    if v.get_view("escala") is .Some(_) { s.scale = .Some(number_in(v, "escala", 0.5, 1.0, s.scale ?? 1.0)) }
+    if v.get_view("calidad") is .Some(q) {
+        let usual = Quality {}
+        s.quality = Quality {
+            particles: number_in(q, "particulas", 0.25, 1.0, usual.particles), bloom: flag_in(q, "bloom", usual.bloom)
+            shadows: match text_in(q, "sombras", "") { "off" => 0, "medium" => 512, _ => usual.shadows }
+            reflections: flag_in(q, "reflejos", usual.reflections), occlusion: flag_in(q, "oclusion", usual.occlusion)
+        }
+    }
+    if v.get_view("pausar") is .Some(p) {
+        s.on_fullscreen = flag_in(p, "pantalla_completa", true)
+        s.on_maximized = flag_in(p, "maximizada", true)
+        s.hidden_from = number_in(p, "tapado", 50.0, 100.0, 95.0)
+        s.on_low_power = flag_in(p, "bajo_consumo", true)
+        s.on_battery = flag_in(p, "bateria", false)
+    }
+    if v.get_view("reglas") is .Some(r) { s.rules = rules_of(r) }
+    s.mute_on_other = flag_in(v, "silenciar_con_otro_audio", s.mute_on_other)
+    s.free_on_pause = flag_in(v, "liberar_en_pausa", s.free_on_pause)
+    s.hide_icons = number_in(v, "ocultar_iconos_min", 0.0, 1440.0, s.hide_icons)
+    if v.get_view("web") is .Some(w) {
+        s.redirects = flag_in(w, "redirecciones", false)
+        s.pointer = flag_in(w, "puntero", true)
+    }
+    s.assets = text_in(v, "recursos_we", s.assets)
+    s.music = text_in(v, "musica", s.music)
+    if v.get_view("reproductor") is .Some(m) {
+        let usual = MusicLook {}
+        s.look = MusicLook {
+            source: text_in(m, "fuente", usual.source), spectrum: flag_in(m, "espectro", usual.spectrum)
+            style: text_in(m, "estilo_espectro", usual.style), backdrop: text_in(m, "fondo", usual.backdrop)
+            cover: flag_in(m, "caratula", usual.cover), info: flag_in(m, "datos", usual.info), progress: flag_in(m, "progreso", usual.progress)
+            no_browsers: flag_in(m, "sin_navegadores", usual.no_browsers), controls: flag_in(m, "controles", usual.controls)
+        }
+    }
+    s.listen = flag_in(v, "escuchar", s.listen)
+    s.language = Language.parse(text_in(v, "idioma", "")) ?? s.language
+    s
+}
+
+/// When displays pause.
+pub fn Settings.policy(s: Settings) -> Policy {
+    let p = if s.never_pause { Policy.never() } else {
+        Policy { on_fullscreen: s.on_fullscreen, on_maximized: s.on_maximized, hidden_from: s.hidden_from, on_low_power: s.on_low_power, on_battery: s.on_battery }
+    }
+    p.by_user = s.paused
+    p.rules = [r.clone() for r in s.rules]
+    p
+}
+
+/// The apps whose sound does not mute the wallpaper: the user wants it to keep running next to them.
+pub fn Settings.quiet_apps(s: Settings) -> Vec<str> {
+    [r.bundle_id.clone() for r in s.rules if r.behavior == .KeepRunning]
+}
+
+/// What changed since the settings that a wallpaper last applied.
+@derive(Copy, Eq, Show)
+pub struct Changes {
+    /// Displays were added, removed or resized.
+    pub displays: bool = false
+    /// Which displays run, and why.
+    pub paused: bool = false
+    /// Which display to use.
+    pub target: bool = false
+    pub layout: bool = false
+    pub policy: bool = false
+    pub fit: bool = false
+    pub flip: bool = false
+    pub colors: bool = false
+    pub rate: bool = false
+    pub fps: bool = false
+    pub scale: bool = false
+    pub quality: bool = false
+    pub properties: bool = false
+    pub assets: bool = false
+    pub web: bool = false
+    /// The music wallpaper, or what may be heard.
+    pub look: bool = false
+    /// The volume that the wallpaper's own sound should have.
+    pub sound: bool = false
+}
+
+pub fn Changes.all() -> Changes {
+    Changes {
+        displays: true, paused: true, target: true, layout: true, policy: true, fit: true, flip: true, colors: true, rate: true
+        fps: true, scale: true, quality: true, properties: true, assets: true, web: true, look: true, sound: true
+    }
+}
+
+/// Whether a paused display has to show something new.
+pub fn Changes.is_visible(c: Changes) -> bool {
+    c.displays || c.layout || c.fit || c.flip || c.colors || c.scale || c.quality || c.properties || c.assets || c.look
+}
+
+pub fn Settings.changes(s: Settings, old: Settings) -> Changes {
+    Changes {
+        target: s.display != old.display
+        layout: s.layout != old.layout
+        policy: s.paused != old.paused || s.on_fullscreen != old.on_fullscreen || s.on_maximized != old.on_maximized
+            || s.hidden_from != old.hidden_from || s.on_low_power != old.on_low_power || s.on_battery != old.on_battery || s.rules != old.rules
+        fit: s.fit != old.fit
+        flip: s.flip_x != old.flip_x || s.flip_y != old.flip_y
+        colors: s.colors != old.colors
+        rate: s.rate != old.rate
+        fps: s.fps != old.fps
+        scale: s.scale != old.scale
+        quality: s.quality != old.quality
+        properties: s.properties != old.properties
+        assets: s.assets != old.assets
+        web: s.redirects != old.redirects || s.pointer != old.pointer
+        look: s.look != old.look || s.listen != old.listen || s.language != old.language
+    }
+}

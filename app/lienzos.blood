@@ -1,0 +1,138 @@
+/// Where wallpapers drawn with `grafica` go: the layer of each display, or one picture that several
+/// displays show parts of, so that it is drawn once.
+namespace fondo
+
+/// A display's layer inside the renderer.
+@derive(Copy)
+priv struct Canvas { id: u32, to: grafica.Texture }
+
+/// Copies a part of a picture. `part`: x, y, width and height, from 0 to 1.
+priv const PART_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Out { float4 at [[position]]; float2 uv; };
+vertex Out part_vs(uint i [[vertex_id]], constant float4 &part [[buffer(0)]]) {
+    float2 p = float2((i << 1) & 2, i & 2);
+    return Out { float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1), part.xy + p * part.zw };
+}
+fragment float4 part_fs(Out in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv).rgb, 1);
+}
+"#
+
+pub struct Stage {
+    canvases: Vec<Canvas> = []
+    picture: Option<Picture> = .None
+    /// What `picture` is drawn into.
+    target: grafica.Texture = grafica.Texture.NONE
+    pipeline: grafica.Pipeline = grafica.Pipeline.NONE
+    frame: grafica.Frame = grafica.Frame.new()
+    /// The bridge mirrors each layer, so the displays also swap their parts.
+    flip_x: bool = false
+    flip_y: bool = false
+}
+
+/// The part of the shared picture that display `i` shows.
+priv fn Stage.part(a: Stage, i: u64) -> Part {
+    let .Some(p) = a.picture else { return Part {} }
+    if i >= p.parts.len() { return Part {} }
+    p.parts[i].mirrored(a.flip_x, a.flip_y)
+}
+
+/// One drawing of a frame.
+@derive(Copy)
+pub struct Shot {
+    pub to: grafica.Texture
+    pub size: (u32, u32)
+    /// The display, unless it is the shared picture.
+    pub display: Option<u64> = .None
+    /// The same moment was drawn before for another display.
+    pub is_repeat: bool = false
+}
+
+priv fn gpu_failure(e: grafica.Error) -> Failure { failure(.GpuFailed, "$e") }
+
+/// The size that the wallpaper is laid out for: that of the shared picture, or of the largest
+/// display.
+pub fn picture_size(panels: [Panel], layout: Layout, is_unscaled: bool) -> (u32, u32) {
+    if shared_picture(panels, layout, is_unscaled) is .Some(p) { p.size } else { largest(panels) }
+}
+
+/// Follows the displays: layers for the new ones, and the shared picture.
+pub fn Stage.sync(mut a: Stage, mut g: grafica.Gpu, x: Session, is_unscaled: bool) needs { Host, grafica.Metal } fails { Failure } {
+    a.sync_layers(mut g, x.w.raw[0..x.w.count]) catch { e => fail gpu_failure(e) }
+    let next = shared_picture(x.w.panels(), x.now.layout, is_unscaled)
+    let size: Option<(u32, u32)> = if next is .Some(p) { .Some(p.size) } else { .None }
+    let old: Option<(u32, u32)> = if a.picture is .Some(p) { .Some(p.size) } else { .None }
+    a.picture = next
+    if size == old { return }
+    if !a.target.is_none() { g.free_texture(a.target) }
+    a.target = grafica.Texture.NONE
+    let .Some((width, height)) = size else { return }
+    a.target = g.target(grafica.TargetDesc { width, height, format: grafica.Gpu.LAYER_FORMAT }) catch { e => fail gpu_failure(e) }
+    if a.pipeline.is_none() {
+        a.pipeline = g.pipeline(grafica.PipelineDesc { msl: PART_MSL, vertex: "part_vs", fragment: "part_fs", format: grafica.Gpu.LAYER_FORMAT })
+        g.wait_pipelines()
+    }
+}
+
+priv fn Stage.sync_layers(mut a: Stage, mut g: grafica.Gpu, ds: [FondoDisplayInfo]) needs { Host, grafica.Metal } fails { grafica.Error } {
+    let next: Vec<Canvas> = []
+    for c in a.canvases {
+        let stays = false
+        for d in ds { if d.id == c.id { stays = true } }
+        if !stays { g.free_texture(c.to) }
+    }
+    for d in ds {
+        let known: Option<Canvas> = .None
+        for c in a.canvases { if c.id == d.id { known = .Some(c) } }
+        if known is .Some(c) {
+            g.resize_layer(c.to, d.px_width, d.px_height)?
+            next.push(c)
+        } else { next.push(Canvas { id: d.id, to: g.attach_layer(Host.layer(d.id), d.px_width, d.px_height)? }) }
+    }
+    a.canvases = next
+    Host.release_layers()
+}
+
+/// What has to be drawn now: the shared picture once, or every display that is due.
+pub fn Stage.shots(a: Stage, x: Session) -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    if a.picture is .Some(p) {
+        if x.w.any_due() { out.push(Shot { to: a.target, size: p.size }) }
+        return out
+    }
+    for i in 0..a.canvases.len() {
+        if !x.w.is_due(i) { continue }
+        out.push(Shot { to: a.canvases[i].to, size: (x.w.raw[i].px_width, x.w.raw[i].px_height), display: .Some(i), is_repeat: !out.is_empty() })
+    }
+    out
+}
+
+/// Ends a frame whose `shots` were drawn: gives the displays their part of the shared picture, and
+/// notes who has the frame.
+pub fn Stage.finish(mut a: Stage, mut g: grafica.Gpu, mut x: Session) needs { Host, grafica.Metal } fails { Failure } {
+    if a.picture is .Some(_) {
+        for i in 0..a.canvases.len() {
+            if !x.w.is_due(i) { continue }
+            let part = a.part(i)
+            let block = std.bytes.Bytes.with_capacity(16)
+            for v in [part.x, part.y, part.w, part.h] { block.push_u32_le(v.to_f32().to_bits()) }
+            a.frame.begin_pass(grafica.Pass { color: a.canvases[i].to, load: .DontCare })
+            a.frame.set_pipeline(a.pipeline)
+            a.frame.set_uniforms(.Vertex, block)
+            a.frame.set_texture(.Fragment, 0, a.target)
+            a.frame.draw(3, 1)
+            a.frame.end_pass()
+        }
+        let _ = g.submit(mut a.frame) catch { e => fail gpu_failure(e) }
+    }
+    for i in 0..a.canvases.len() { if x.w.is_due(i) { x.w.drew(i) } }
+}
+
+/// A point of a display as a point of what is drawn.
+pub fn Stage.map(a: Stage, display: u64, at: [f32; 2]) -> [f32; 2] {
+    let x = if a.flip_x { 1.0 - at[0] } else { at[0] }
+    let y = if a.flip_y { 1.0 - at[1] } else { at[1] }
+    a.part(display).to_picture([x, y])
+}

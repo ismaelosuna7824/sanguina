@@ -1,0 +1,493 @@
+/// The objects of a scene and how they depend on each other.
+namespace escena
+
+/// How many levels of parents a layer can have. It also ends the cycles.
+priv const MAX_PARENTS: u64 = 16
+
+/// The scene file with the user's choices.
+struct Doc {
+    scene: biblioteca.SceneDocument
+    props: std.BTreeMap<str, std.json.Value>
+    /// Copies of layers that other layers sample, by object.
+    sources: std.BTreeMap<u64, CompositeSource> = std.BTreeMap.new()
+    /// Object of each id. The last one wins.
+    by_id: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    canvas: (u32, u32)
+    /// Whether scripts can show any layer.
+    scripts_reach_layers: bool = false
+}
+
+/// A property of a layer that scripts and timelines can drive.
+@derive(Copy, Eq)
+priv enum Property { Visible, Alpha, Color, Origin, Scale, Angles }
+
+priv const PROPERTIES: [Property; 6] = [.Visible, .Alpha, .Color, .Origin, .Scale, .Angles]
+
+priv fn property_name(p: Property) -> str {
+    match p {
+        .Visible => "visible"
+        .Alpha => "alpha"
+        .Color => "color"
+        .Origin => "origin"
+        .Scale => "scale"
+        .Angles => "angles"
+    }
+}
+
+priv fn property_of(o: biblioteca.SceneObject, p: Property) -> view Option<biblioteca.DynamicValue> {
+    match p {
+        .Visible => o.visible
+        .Alpha => o.alpha
+        .Color => o.color
+        .Origin => o.origin
+        .Scale => o.scale
+        .Angles => o.angles
+    }
+}
+
+priv fn animation_of(o: biblioteca.SceneObject, property: str) -> Option<view std.json.Value> {
+    for p in PROPERTIES {
+        if property_name(p) != property { continue }
+        return animation_in(property_of(o, p))
+    }
+    .None
+}
+
+priv fn animation_in(d: Option<biblioteca.DynamicValue>) -> Option<view std.json.Value> {
+    let .Some(v) = held(d) else { return .None }
+    v.animation_json()
+}
+
+priv fn held(d: Option<biblioteca.DynamicValue>) -> Option<view biblioteca.DynamicValue> {
+    match d {
+        .Some(v) => .Some(v)
+        .None => .None
+    }
+}
+
+priv fn has_script(d: Option<biblioteca.DynamicValue>) -> bool { if d is .Some(v) { v.has_script() } else { false } }
+
+priv fn is_driven(d: Option<biblioteca.DynamicValue>) -> bool {
+    if d is .Some(v) { v.has_script() || v.has_animation() } else { false }
+}
+
+/// Whether the visibility of a layer can change later.
+priv fn can_become_visible(o: biblioteca.SceneObject) -> bool { is_driven(o.visible) }
+
+/// Reads a scene, and gives a name of its own to every layer.
+fn Doc.new(text: str, move props: std.BTreeMap<str, std.json.Value>) -> Doc fails { Error } {
+    let scene = try { biblioteca.SceneDocument.parse(text)? } catch {
+        e => fail Error.Asset { message: "parse scene.json: $e" }
+    }
+    let d = Doc { scene: move scene, props: move props, canvas: (1920, 1080) }
+    name_apart(mut d.scene.objects)
+    mark_switched_effects(mut d.scene.objects)
+    insert_composite_sources(mut d)
+    d.scripts_reach_layers = scripts_reach_layers(d.scene.objects)
+    for i in 0..d.scene.objects.len() {
+        if d.scene.objects[i].id is .Some(id) { d.by_id.insert(id, i) }
+    }
+    d
+}
+
+/// Numbers the layers that repeat a name, so that a script changes its own layer and not another.
+/// The first one keeps the plain name, which is the one `thisScene.getLayer` finds.
+priv fn name_apart(mut objects: Vec<biblioteca.SceneObject>) {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..objects.len() {
+        if objects[i].name.is_empty() || !seen.insert(objects[i].name.clone()) {
+            let name = "${objects[i].name}${guion.LAYER_KEY_SEPARATOR}$i"
+            objects[i].name = move name
+        }
+    }
+}
+
+fn Doc.visible(d: Doc, i: u64) -> bool { bool_of(d.scene.objects[i].visible, d.props) ?? true }
+
+/// The objects above `i`, from its parent up.
+fn Doc.parents(d: Doc, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next = d.scene.objects[i].parent
+    while out.len() < MAX_PARENTS {
+        let .Some(id) = next else { break }
+        let .Some(at) = d.by_id.get_cloned(id) else { break }
+        out.push(at)
+        next = d.scene.objects[at].parent
+    }
+    out
+}
+
+/// Whether the layer is drawn when the scene loads.
+fn Doc.starts_shown(d: Doc, i: u64) -> bool {
+    if !d.visible(i) { return false }
+    for p in d.parents(i) { if !d.visible(p) { return false } }
+    true
+}
+
+/// Whether the layer is drawn when the scene loads, or can be later.
+fn Doc.can_be_shown(d: Doc, i: u64) -> bool {
+    if !d.visible(i) && !can_become_visible(d.scene.objects[i]) { return false }
+    for p in d.parents(i) { if !d.visible(p) && !can_become_visible(d.scene.objects[p]) { return false } }
+    true
+}
+
+/// Whether some parent is hidden for good: nothing drives its visibility, and no script names it.
+fn Doc.is_group_hidden(d: Doc, i: u64) -> bool {
+    for p in d.parents(i) {
+        let group: view biblioteca.SceneObject = d.scene.objects[p]
+        if d.visible(p) || can_become_visible(group) { continue }
+        // Scripts do not see the number of a repeated name.
+        let end = group.name.find(guion.LAYER_KEY_SEPARATOR) ?? group.name.len()
+        let name = group.name[..end].clone()
+        let is_named = !name.is_empty()
+            && any_script(d.scene.objects, { source => script_mentions(source, "'$name'") || source.contains("\"$name\"") })
+        if !is_named { return true }
+    }
+    false
+}
+
+/// Transform of the parents of `i` when the scene loads.
+fn Doc.parent_matrix(d: Doc, i: u64) -> Mat4 {
+    let out = IDENTITY
+    for p in d.parents(i) { out = d.own_matrix(p).mul(out) }
+    out
+}
+
+fn Doc.own_matrix(d: Doc, i: u64) -> Mat4 {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    Mat4.place(vec3_of(o.origin, d.props) ?? [0.0; 3], vec3_of(o.angles, d.props) ?? [0.0; 3], vec3_of(o.scale, d.props) ?? [1.0; 3])
+}
+
+/// Where an object is without an `origin`: in the center of the scene, or on its parent.
+fn Doc.default_origin(d: Doc, i: u64) -> [f32; 3] {
+    if d.scene.objects[i].parent is .Some(_) { return [0.0; 3] }
+    [d.canvas.0.to_f32() * 0.5, d.canvas.1.to_f32() * 0.5, 0.0]
+}
+
+/// How much the parallax moves a layer. One that is attached to another only moves with it.
+priv fn parallax_depth(o: biblioteca.SceneObject) -> [f32; 2] {
+    if o.parent is .Some(_) { return [0.0; 2] }
+    if o.parallax_depth_camel is .Some(text) { return biblioteca.parse_vec2_str(text) ?? [0.0; 2] }
+    if o.parallax_depth is .Some(text) { return biblioteca.parse_vec2_str(text) ?? [0.0; 2] }
+    [0.0; 2]
+}
+
+// ---- effects -----------------------------------------------------------------------------------
+
+/// Whether an effect is shown before any script runs.
+priv fn effect_is_shown(e: biblioteca.SceneEffect, props: std.BTreeMap<str, std.json.Value>) -> bool { bool_of(e.visible, props) ?? true }
+
+/// Whether an effect is drawn, now or when a script shows it.
+priv fn effect_is_used(e: biblioteca.SceneEffect, props: std.BTreeMap<str, std.json.Value>) -> bool {
+    !e.file.is_empty() && (has_script(e.visible) || e.switched || effect_is_shown(e, props))
+}
+
+priv fn has_used_effects(o: biblioteca.SceneObject, props: std.BTreeMap<str, std.json.Value>) -> bool {
+    for e in o.effects { if effect_is_used(e, props) { return true } }
+    false
+}
+
+/// Numbers the effects of every layer and marks the ones that scripts may show and hide. A script
+/// that hides the names it uses is expected to call them by theirs.
+priv fn mark_switched_effects(mut objects: Vec<biblioteca.SceneObject>) {
+    let any_effect = any_script(objects, { source => source.contains("getEffect") && !guion.is_obfuscated(source) })
+    let named_effects = any_effect || any_script(objects, { source => guion.is_obfuscated(source) })
+    for i in 0..objects.len() {
+        for k in 0..objects[i].effects.len() {
+            let has_name = if objects[i].effects[k].name is .Some(name) { !name.is_empty() } else { false }
+            objects[i].effects[k].index = k
+            objects[i].effects[k].switched = any_effect || (named_effects && has_name)
+        }
+    }
+}
+
+// ---- kinds of layers ---------------------------------------------------------------------------
+
+/// Whether a layer that could draw something is only there to hold others: a composition layer, or a
+/// `"solid": true` folder without an image or a size, that has no effects to show.
+priv fn is_empty_group(o: biblioteca.SceneObject, props: std.BTreeMap<str, std.json.Value>) -> bool {
+    let is_folder = o.solid == .Some(true) && o.kind() == .ImageOrModel && o.image is .None && o.sprite is .None && o.size is .None
+    (is_folder || is_compose(o)) && !has_used_effects(o, props)
+}
+
+/// Whether it is a layer of the editor that takes its image from the scene below.
+priv fn is_compose(o: biblioteca.SceneObject) -> bool {
+    let .Some(image) = o.image else { return false }
+    let path = std.text.ascii_lower_str(image)
+    path.contains("composelayer") || path.contains("fullscreenlayer") || path.contains("projectlayer")
+}
+
+/// Whether a composition layer starts as a copy of the scene below it. That is the default; older
+/// versions of the editor wrote it in every layer.
+priv fn copies_background(o: biblioteca.SceneObject) -> bool {
+    if o.copybackground == .Some(false) { return false }
+    if o.config is .Some(c) && c.get_view("passthrough") is .Some(p) { return p.as_bool() ?? true }
+    true
+}
+
+/// Whether a composition layer covers the scene and little else. Those are drawn straight over it, so
+/// any other one, such as an audio bar, would lose its size and place.
+priv fn covers_scene(o: biblioteca.SceneObject, canvas: (u32, u32)) -> bool {
+    if !is_compose(o) { return false }
+    if o.fullscreen == .Some(true) { return true }
+    let path = std.text.ascii_lower_str(o.image ?? "")
+    if path.contains("fullscreenlayer") || path.contains("projectlayer") { return true }
+    // Scripts, timelines and user properties can move the layer anywhere.
+    if is_bound(o.origin) || is_bound(o.scale) || is_bound(o.angles) || o.parent is .Some(_) { return false }
+    let none: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    let scene: [f32; 2] = [canvas.0.to_f32(), canvas.1.to_f32()]
+    let size = layer_size_field(o) ?? scene
+    let scale = vec3_of(o.scale, none) ?? [1.0; 3]
+    let center: [f32; 3] = vec3_of(o.origin, none) ?? [scene[0] * 0.5, scene[1] * 0.5, 0.0]
+    for angle in vec3_of(o.angles, none) ?? [0.0; 3] { if std.f32.abs(angle) >= 1e-3 { return false } }
+    for i in 0u64..2 {
+        if !(std.f32.abs(size[i] * std.f32.abs(scale[i]) / scene[i] - 1.0) <= 0.05) { return false }
+        if !(std.f32.abs(center[i] / scene[i] - 0.5) <= 0.02) { return false }
+    }
+    true
+}
+
+priv fn is_bound(d: Option<biblioteca.DynamicValue>) -> bool { if d is .Some(v) { v.is_bound() } else { false } }
+
+/// `size` of an object, if it can be read.
+priv fn layer_size_field(o: biblioteca.SceneObject) -> Option<[f32; 2]> {
+    let .Some(text) = o.size else { return .None }
+    biblioteca.parse_vec2_str(text)
+}
+
+/// `colorBlendMode` of a layer that has to be blended by a shader that reads the scene: the GPU cannot
+/// express the mode, or the layer covers the scene and would replace it.
+priv fn shader_blend_mode(o: biblioteca.SceneObject, canvas: (u32, u32)) -> Option<i32> {
+    let .Some(mode) = o.color_blend_mode else { return .None }
+    let needs_shader = mode == 3 || mode == 4 || (mode >= 11 && mode <= 30) || mode == 32
+    if needs_shader || (mode >= 1 && mode <= 32 && covers_scene(o, canvas)) { .Some(mode) } else { .None }
+}
+
+// ---- what scripts do ---------------------------------------------------------------------------
+
+/// Whether any script of the scene passes the test.
+priv fn any_script(objects: [biblioteca.SceneObject], passes: view str -> bool) -> bool {
+    for o in objects {
+        for p in PROPERTIES {
+            if property_of(o, p) is .Some(v) && v.script_source() is .Some(source) && passes(source) { return true }
+        }
+        if o.text is .Some(v) && v.script_source() is .Some(source) && passes(source) { return true }
+        for e in o.effects {
+            if e.visible is .Some(v) && v.script_source() is .Some(source) && passes(source) { return true }
+            for pass in e.passes {
+                let found = false
+                pass.constantshadervalues.for_each() { _, v =>
+                    if !found && constant_script(v) is .Some(source) && passes(source) { found = true }
+                }
+                if found { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a script may use `name`. If it hides the names it uses, it may.
+priv fn script_mentions(source: str, name: str) -> bool { source.contains(name) || guion.is_obfuscated(source) }
+
+/// Whether a script may assign a value to `property`, written with its dot.
+priv fn script_assigns(source: str, property: str) -> bool {
+    let b: [u8] = source
+    let at: u64 = 0
+    while at < source.len() {
+        let found = source.find_from(property, at) ?? break
+        at = found + property.len()
+        let i = std.json.skip_ws(b, at)
+        if i < b.len() && (b[i] == '+' || b[i] == '-' || b[i] == '*' || b[i] == '/') { i += 1 }
+        if i < b.len() && b[i] == '=' && !(i + 1 < b.len() && b[i + 1] == '=') { return true }
+    }
+    guion.is_obfuscated(source)
+}
+
+/// Whether scripts may show layers that start hidden.
+priv fn scripts_reach_layers(objects: [biblioteca.SceneObject]) -> bool {
+    for o in objects {
+        for p in PROPERTIES { if reaches_layers(property_of(o, p)) { return true } }
+        if reaches_layers(o.text) { return true }
+    }
+    false
+}
+
+priv fn reaches_layers(d: Option<biblioteca.DynamicValue>) -> bool {
+    let .Some(v) = d else { return false }
+    let .Some(source) = v.script_source() else { return false }
+    script_mentions(source, "getLayer") || source.contains("applyUserProperties")
+}
+
+/// Whether the object has a script of any kind, which runs even if the object is hidden.
+priv fn has_any_script(o: biblioteca.SceneObject) -> bool {
+    for p in PROPERTIES { if has_script(property_of(o, p)) { return true } }
+    if has_script(o.text) { return true }
+    for e in o.effects {
+        if has_script(e.visible) { return true }
+        for pass in e.passes {
+            let found = false
+            pass.constantshadervalues.for_each() { _, v => if constant_script(v) is .Some(_) { found = true } }
+            if found { return true }
+        }
+    }
+    false
+}
+
+/// An asset that scripts create layers from.
+@derive(Eq, Show)
+priv struct ScriptAsset {
+    /// As scripts write it.
+    name: str
+    /// The file to load.
+    path: str
+}
+
+/// The assets that scripts name in `engine.registerAsset('...')` or `thisScene.createLayer('...')`.
+///
+/// Scripts from the Workshop declare a `__workshopId`, and their assets are in the folder of that
+/// item: `models/bar.json` is `models/workshop/<id>/bar.json`.
+priv fn script_assets(objects: [biblioteca.SceneObject], exists: str -> bool fails E) -> Vec<ScriptAsset> fails E {
+    let out: Vec<ScriptAsset> = []
+    let sources: Vec<str> = []
+    for o in objects {
+        for p in [Property.Visible, .Origin, .Scale, .Angles, .Alpha, .Color] {
+            if property_of(o, p) is .Some(v) && v.script_source() is .Some(source) { sources.push(source.to_owned()) }
+        }
+        if o.text is .Some(v) && v.script_source() is .Some(source) { sources.push(source.to_owned()) }
+    }
+    for source in sources {
+        let item = workshop_id(source)
+        for call in ["registerAsset", "createLayer"] {
+            let at: u64 = 0
+            while true {
+                let found = source.find_from(call, at) ?? break
+                at = found + call.len()
+                let open = std.json.skip_ws(source, at)
+                if open >= source.len() || source.byte(open) != '(' { continue }
+                let .Some(name) = quoted(source, open + 1) else { continue }
+                if name.is_empty() { continue }
+                let is_known = false
+                for a in out { if std.text.eq_ignore_ascii_case(a.name, name) { is_known = true } }
+                if is_known { continue }
+                let path = name.clone()
+                let slash = name.find("/") ?? name.len()
+                if item is .Some(id) && slash < name.len() {
+                    let inside = "${name[..slash].clone()}/workshop/$id/${name[slash + 1..].clone()}"
+                    if exists(inside)? { path = move inside }
+                }
+                out.push(ScriptAsset { name, path })
+            }
+        }
+    }
+    out
+}
+
+priv fn workshop_id(source: str) -> Option<str> {
+    let word = "__workshopId"
+    let found = source.find(word) ?? return .None
+    let at = std.json.skip_ws(source, found + word.len())
+    if at >= source.len() || source.byte(at) != '=' { return .None }
+    quoted(source, at + 1)
+}
+
+/// The string literal at `at`, after spaces, without its quotes.
+priv fn quoted(source: str, at: u64) -> Option<str> {
+    let open = std.json.skip_ws(source, at)
+    if open >= source.len() { return .None }
+    let quote = source.byte(open)
+    if quote != '\'' && quote != '"' { return .None }
+    let end = std.text.find_byte_in(source, open + 1, source.len(), quote)
+    if end >= source.len() { return .None }
+    .Some(source[open + 1..end].trim())
+}
+
+// ---- layers that sample other layers -----------------------------------------------------------
+
+/// Before the id of a layer, the name of the texture with its finished image.
+priv const COMPOSITE_PREFIX: str = "_rt_we_composite_"
+/// Longest chain of layers that sample each other.
+priv const MAX_COMPOSITE_DEPTH: u64 = 64
+
+/// Hidden copy of a layer whose finished image other layers sample.
+priv struct CompositeSource {
+    /// Name of the texture that gets the image.
+    key: str
+    /// Name of the copied layer.
+    layer: str
+}
+
+/// The layer in `_rt_imageLayerComposite_<id>_a`, unless it is `own`.
+priv fn foreign_composite(texture: str, own: Option<u64>) -> Option<u64> {
+    let rest = std.text.strip_prefix(texture, "_rt_imageLayerComposite_") ?? return .None
+    let end = rest.find("_") ?? rest.len()
+    let id = std.num.parse_u64(rest[..end].clone()) ?? return .None
+    if own == .Some(id) { .None } else { .Some(id) }
+}
+
+priv struct Inserter {
+    originals: Vec<biblioteca.SceneObject>
+    out: Vec<biblioteca.SceneObject> = []
+    /// Whether each layer has its copy; false while it is being prepared, which ends the cycles.
+    ready: std.BTreeMap<u64, bool> = std.BTreeMap.new()
+    next_id: u64
+}
+
+/// Effects can sample the finished image of another layer, often a hidden one. This inserts a hidden
+/// copy of each such layer right before its first user, and points the texture slots at it. The copies
+/// have no name, which keeps them out of the layers that scripts see.
+priv fn insert_composite_sources(mut d: Doc) {
+    let is_used = false
+    let last_id: u64 = 0
+    for o in d.scene.objects {
+        if o.id is .Some(id) { last_id = std.num.max(last_id, id) }
+        for e in o.effects {
+            for p in e.passes {
+                for t in p.textures { if t is .Some(name) && foreign_composite(name, o.id) is .Some(_) { is_used = true } }
+            }
+        }
+    }
+    if !is_used || last_id == std.u64.MAX { return }
+    let any_can_show = scripts_reach_layers(d.scene.objects)
+    let ins = Inserter { originals: std.mem.take(mut d.scene.objects), next_id: last_id + 1 }
+    for i in 0..ins.originals.len() {
+        let o = ins.originals[i].clone()
+        let is_active = has_script(o.visible) || (bool_of(o.visible, d.props) ?? true)
+        if any_can_show || can_become_visible(o) || is_active { link_composites(mut ins, mut d, mut o, 0) }
+        ins.out.push(move o)
+    }
+    d.scene.objects = std.mem.take(mut ins.out)
+}
+
+/// Prepares every layer that `o` samples and rewrites its texture slots.
+priv fn link_composites(mut ins: Inserter, mut d: Doc, mut o: biblioteca.SceneObject, depth: u64) {
+    let own = o.id
+    for e in 0..o.effects.len() {
+        if !effect_is_used(o.effects[e], d.props) { continue }
+        for p in 0..o.effects[e].passes.len() {
+            for t in 0..o.effects[e].passes[p].textures.len() {
+                let id: Option<u64> = if o.effects[e].passes[p].textures[t] is .Some(name) { foreign_composite(name, own) } else { .None }
+                if id is .Some(layer) && insert_composite(mut ins, mut d, layer, depth) {
+                    o.effects[e].passes[p].textures[t] = .Some("$COMPOSITE_PREFIX$layer")
+                }
+            }
+        }
+    }
+}
+
+priv fn insert_composite(mut ins: Inserter, mut d: Doc, id: u64, depth: u64) -> bool {
+    if ins.ready.get_cloned(id) is .Some(known) { return known }
+    if depth >= MAX_COMPOSITE_DEPTH || ins.next_id == std.u64.MAX { return false }
+    let at = ins.originals.find_index({ o => o.id == .Some(id) }) ?? return false
+    if ins.originals[at].image is .None { return false }
+    ins.ready.insert(id, false)
+    let copy = ins.originals[at].clone()
+    link_composites(mut ins, mut d, mut copy, depth + 1)
+    copy.id = .Some(ins.next_id)
+    ins.next_id += 1
+    let layer = std.mem.take(mut copy.name)
+    copy.visible = .None
+    d.sources.insert(ins.out.len(), CompositeSource { key: "$COMPOSITE_PREFIX$id", layer: move layer })
+    ins.out.push(move copy)
+    ins.ready.insert(id, true)
+    true
+}

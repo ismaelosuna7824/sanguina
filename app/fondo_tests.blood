@@ -1,0 +1,247 @@
+namespace fondo
+
+priv const SAFARI: i32 = 10
+priv const OTHER: i32 = 20
+
+/// A laptop panel with a 38 pt camera housing and a Dock at the bottom.
+priv fn laptop() -> Screen { Screen { bounds: Rect.new(0, 0, 1512, 982), work: Rect.new(0, 38, 1512, 906), safe_top: 38 } }
+/// A display to its right, with the menu bar at the top.
+priv fn external() -> Screen { Screen { bounds: Rect.new(1512, 0, 3432, 1080), work: Rect.new(1512, 25, 3432, 1080) } }
+
+priv fn win(pid: i32, l: i32, t: i32, r: i32, b: i32) -> AppWindow { AppWindow { pid, bounds: Rect.new(l, t, r, b) } }
+priv fn app(pid: i32, id: str) -> Option<Front> { .Some(Front { pid, bundle_id: id.clone() }) }
+priv fn ruled(id: str, behavior: Behavior) -> Policy { Policy { rules: [AppRule { bundle_id: id.clone(), behavior }] } }
+priv fn alone(s: Screen, w: AppWindow) -> Reason { decide(s, [w], .None, System {}, Policy {}) }
+
+test "coverage allows a small tolerance" {
+    let m = Rect.new(0, 0, 1920, 1080)
+    assert m.covered_by(m, 2)
+    assert m.covered_by(Rect.new(-1, -1, 1921, 1081), 2)
+    assert !m.covered_by(Rect.new(0, 0, 1920, 1040), 2)
+}
+
+test "fullscreen, zoomed, partial and other-display windows" {
+    assert alone(laptop(), win(1, 0, 38, 1512, 982)) == .Fullscreen
+    assert alone(laptop(), win(1, 0, 38, 1512, 906)) == .Maximized
+    assert alone(laptop(), win(1, 0, 38, 756, 982)) == .Active
+    assert alone(laptop(), win(1, 1512, 0, 3432, 1080)) == .Active
+    let left = Screen { bounds: Rect.new(-1920, -98, 0, 982), work: Rect.new(-1920, -74, 0, 982) }
+    assert alone(left, win(1, -1920, -98, 0, 982)) == .Fullscreen
+}
+
+test "a pause rule pauses every display, ignoring case" {
+    let p = ruled("COM.APPLE.TextEdit", .Pause)
+    assert decide(laptop(), [], app(OTHER, "com.apple.textedit"), System {}, p) == .AppRule
+    assert decide(external(), [], app(OTHER, "com.apple.textedit"), System {}, p) == .AppRule
+    assert decide(laptop(), [], app(OTHER, "com.apple.finder"), System {}, p) == .Active
+    assert decide(laptop(), [], .None, System {}, p) == .Active
+}
+
+test "keep running holds only where the front app covers the display" {
+    let p = ruled("com.apple.safari", .KeepRunning)
+    let ws: Vec<AppWindow> = [win(SAFARI, 0, 38, 1512, 982), win(OTHER, 1512, 0, 3432, 1080)]
+    assert decide(laptop(), ws, app(SAFARI, "com.apple.safari"), System {}, p) == .Active
+    assert decide(external(), ws, app(SAFARI, "com.apple.safari"), System {}, p) == .Fullscreen
+    assert decide(laptop(), [win(SAFARI, 0, 38, 1512, 906)], app(SAFARI, "com.apple.safari"), System {}, p) == .Active
+}
+
+test "a mute rule mutes and keeps drawing" {
+    let p = ruled("com.apple.music", .Mute)
+    assert rule_mutes(app(OTHER, "com.apple.music"), p)
+    assert decide(laptop(), [], app(OTHER, "com.apple.music"), System {}, p) == .Active
+    assert !rule_mutes(app(SAFARI, "com.apple.safari"), p)
+    assert !rule_mutes(.None, p)
+}
+
+test "system signals pause without any window" {
+    let p = Policy { on_battery: true }
+    assert decide(laptop(), [], .None, System { locked: true }, p) == .SessionLocked
+    assert decide(laptop(), [], .None, System { low_power: true }, p) == .LowPower
+    assert decide(laptop(), [], .None, System { battery: true }, p) == .OnBattery
+    assert decide(laptop(), [], .None, System { battery: true }, Policy {}) == .Active
+}
+
+test "a sleeping or hidden display follows its settings" {
+    let asleep = Screen { asleep: true, occluded: true, ..laptop() }
+    let hidden = Screen { occluded: true, ..laptop() }
+    assert decide(asleep, [], .None, System {}, Policy {}) == .SessionLocked
+    assert decide(hidden, [], .None, System {}, Policy {}) == .Fullscreen
+    assert decide(hidden, [], .None, System {}, Policy { on_fullscreen: false }) == .Maximized
+    assert decide(asleep, [], .None, System {}, Policy.never()) == .Active
+    assert decide(hidden, [], .None, System { battery: true }, Policy { on_battery: true }) == .OnBattery
+}
+
+priv fn is_share(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-9 }
+
+test "the hidden share counts every point once" {
+    let area = Rect.new(0, 0, 1000, 1000)
+    assert hidden_share(area, []) == 0.0
+    // Overlapping, one inside another, and the same one twice.
+    assert is_share(hidden_share(area, [win(1, 0, 0, 600, 1000), win(2, 400, 0, 800, 1000)]), 80.0)
+    assert is_share(hidden_share(area, [win(1, 0, 0, 500, 500), win(2, 100, 100, 200, 200), win(3, 0, 0, 500, 500)]), 25.0)
+    // A cross: only the middle is shared.
+    assert is_share(hidden_share(area, [win(1, 0, 400, 1000, 600), win(2, 400, 0, 600, 1000)]), 36.0)
+    // Tiles with gaps of 10 points between them and around them.
+    let tiles: Vec<AppWindow> = [win(1, 10, 10, 495, 495), win(2, 505, 10, 990, 495), win(3, 10, 505, 495, 990), win(4, 505, 505, 990, 990)]
+    assert is_share(hidden_share(area, tiles), 94.09)
+    // Parts outside of the area do not count.
+    assert is_share(hidden_share(area, [win(1, -500, -500, 500, 500), win(2, 1000, 0, 2000, 1000)]), 25.0)
+    assert hidden_share(Rect.new(5, 5, 5, 900), tiles) == 0.0
+}
+
+test "transparent and tiny windows hide nothing" {
+    let area = Rect.new(0, 0, 1000, 1000)
+    let clear = AppWindow { is_opaque: false, ..win(1, 0, 0, 1000, 1000) }
+    assert hidden_share(area, [clear, win(2, 0, 0, 1000, 39), win(3, 0, 0, 39, 1000)]) == 0.0
+    assert is_share(hidden_share(area, [win(1, 0, 0, 1000, 40)]), 4.0)
+    // Coordinates of a hostile or broken window.
+    assert is_share(hidden_share(area, [win(1, -2147483648, -2147483648, 2147483647, 2147483647)]), 100.0)
+    assert hidden_share(area, [win(1, 900, 900, 100, 100)]) == 0.0
+}
+
+test "each display counts its own part" {
+    let left = Rect.new(-1920, -98, 0, 982)
+    let right = Rect.new(0, 0, 1000, 1000)
+    // One window across both, and one more on the left.
+    let ws: Vec<AppWindow> = [win(1, -960, -98, 500, 982), win(2, -1920, -98, -1440, 982)]
+    assert is_share(hidden_share(left, ws), 75.0)
+    assert is_share(hidden_share(right, ws), 49.1)
+}
+
+test "a display pauses after a while and goes on with some slack" {
+    let c = Cover {}
+    c.step(96.0, 95.0, 10.0)
+    c.step(99.0, 95.0, 10.5)
+    assert !c.is_hidden
+    // A window that passes by starts the count again.
+    c.step(94.0, 95.0, 10.8)
+    c.step(95.0, 95.0, 11.0)
+    c.step(95.0, 95.0, 11.9)
+    assert !c.is_hidden
+    c.step(95.0, 95.0, 12.0)
+    assert c.is_hidden
+    c.step(90.0, 95.0, 12.5)
+    assert c.is_hidden
+    c.step(89.9, 95.0, 13.0)
+    assert c == Cover {}
+}
+
+test "a nearly hidden display pauses unless a rule keeps it" {
+    let hidden = Screen { hidden: true, ..laptop() }
+    let half = win(SAFARI, 0, 38, 756, 906)
+    assert decide(hidden, [half], .None, System {}, Policy {}) == .Hidden
+    assert decide(laptop(), [half], .None, System {}, Policy {}) == .Active
+    let keep = ruled("com.apple.safari", .KeepRunning)
+    assert decide(hidden, [half], app(SAFARI, "com.apple.safari"), System {}, keep) == .Active
+    // The app that the rule names has nothing on this display, or is not in front.
+    assert decide(hidden, [win(SAFARI, 1512, 0, 3432, 1080)], app(SAFARI, "com.apple.safari"), System {}, keep) == .Hidden
+    assert decide(hidden, [half], app(OTHER, "com.apple.finder"), System {}, keep) == .Hidden
+    // It is a setting of its own: the other two do not turn it off.
+    let alone = Policy { on_fullscreen: false, on_maximized: false }
+    assert alone.needs_windows() && decide(hidden, [half], .None, System {}, alone) == .Hidden
+    let off = Policy { hidden_from: 100.0, ..alone }
+    assert !off.needs_windows() && decide(hidden, [half], .None, System {}, off) == .Active
+}
+
+test "a 16:9 video on an ultrawide display" {
+    assert Fit.place(.Fill, 1920, 1080, 3440, 1440) == Placement { x: 0, y: -248, w: 3440, h: 1935 }
+    assert Fit.place(.Fit, 1920, 1080, 3440, 1440) == Placement { x: 440, y: 0, w: 2560, h: 1440 }
+    assert Fit.place(.Stretch, 1920, 1080, 3440, 1440) == Placement { x: 0, y: 0, w: 3440, h: 1440 }
+    assert Fit.place(.Center, 1920, 1080, 3440, 1440) == Placement { x: 760, y: 180, w: 1920, h: 1080 }
+}
+
+test "covered time does not advance the animation, and speed does" {
+    let r = Reloj {}
+    r.advance(10.0, true, 1.0)
+    r.advance(10.5, true, 1.0)
+    r.advance(11.0, false, 1.0)
+    r.advance(500.0, true, 1.0)
+    r.advance(500.25, true, 2.0)
+    assert r.t == 1.0
+}
+
+test "arguments" {
+    assert !parse_args(["a.mp4"])?.settings.listen && parse_args(["a.mp4", "escuchar=si"])?.settings.listen
+    let o = parse_args(["a b.mp4", "modo=fit", "tapado=80", "volumen=0.5", "espejo=x", "idioma=es", "pausa=no", "color1=red"])?
+    let s: view Settings = o.settings
+    assert o.path == "a b.mp4" && s.fit == .Fit && s.volume == 0.5 && s.flip_x && !s.flip_y && s.language == .Spanish && s.never_pause
+    assert o.given.len() == 1 && o.given[0].name == "color1"
+    let bad: Vec<str> = ["modo=nada", "tapado=49", "tapado=101", "fps=0", "volumen=2", "volumen=nan", "velocidad=0", "espejo=z", "escuchar=quiza", "idioma=fr", "pausa=", "b.mp4"]
+    for b in bad {
+        let cause = try { let _ = parse_args(["a.mp4", b.clone()])?; "" } catch { e => e.cause.code() }
+        assert cause == "bad_argument"
+    }
+}
+
+test "page messages" {
+    let w = WebState {}
+    assert w.message(std.bytes.of_str("{\"type\":\"domReady\"}"), true, 0.0).contains("setPaused(true)")
+    assert w.loaded
+    let _ = w.message(std.bytes.of_str("{\"type\":\"listenerRegistered\",\"kind\":\"audio\"}"), false, 0.0)
+    assert w.wants_audio && !w.wants_media
+    let js = w.message(std.bytes.of_str("{\"type\":\"requestRandomFile\",\"id\":7,\"propertyName\":\"a\\\"</script>\"}"), false, 0.0)
+    assert js.contains("resolveRandomFile(7, ") && !js.contains("</script>")
+    let bad: Vec<str> = ["", "nope", "[]", "{\"type\":5}"]
+    for b in bad { assert w.message(std.bytes.of_str(b), false, 0.0) == "" }
+}
+
+test "the preload has no mark left and keeps user text as is" {
+    let p = web_preload(WebOptions { user: "{\"t\":{\"value\":\"__SCALE__\"}}", flip_x: true })
+    assert p.contains("\"value\":\"__SCALE__\"") && p.contains("__frameLook('scaleX(-1)', '')")
+    assert !p.contains("__GENERAL__") && !p.contains("__LOW_POWER__") && !p.contains("__USER__")
+}
+
+test "cursor points on a mirrored 2x page" {
+    assert page_point(laptop(), 2.0, 10.5, 20.0, false, false) == (21, 40)
+    assert page_point(laptop(), 2.0, 0.0, 0.0, true, true) == (3023, 1963)
+    let ws: Vec<AppWindow> = [win(1, 100, 100, 200, 200)]
+    assert !on_desktop(150, 150, [laptop()], ws) && on_desktop(300, 300, [laptop()], ws)
+    assert !on_desktop(10, 10, [laptop()], ws)
+}
+
+test "property values reach pages with the types their authors meant" {
+    let p = biblioteca.WallpaperProject.parse(std.bytes.of_str("{\"type\":\"web\",\"file\":\"index.html\",\"general\":{\"properties\":{\"a\":{\"type\":\"bool\",\"value\":\"true\"},\"b\":{\"type\":\"slider\",\"value\":\"150\"},\"c\":{\"type\":\"file\",\"value\":null},\"d\":{\"type\":\"text\",\"text\":\"Title\"},\"e\":{\"type\":\"color\",\"value\":\"1 0 0\"}}}}"))?
+    let chosen: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    let all = page_properties(p, chosen)
+    let v = std.json.Value.parse(properties_object(all, []))?
+    assert v.get("a")?.get("value")?.as_bool() == .Some(true)
+    assert v.get("b")?.get("value")?.as_f64() == .Some(150.0)
+    assert v.get("c")?.get("value")?.as_str() == .Some("")
+    assert v.get_view("d") is .None
+    assert v.get("e")?.get("value")?.as_str() == .Some("1 0 0")
+    // Only what changes is sent, and a choice for a property that is not there is not.
+    chosen.insert("b", std.json.Value.from_u64(7))
+    chosen.insert("unknown", std.json.Value.from_u64(7))
+    assert properties_object(page_properties(p, chosen), all) == "{\"b\":{\"value\":7,\"type\":\"slider\"}}"
+    assert properties_object(all, all) == "{}"
+}
+
+test "file kinds" {
+    assert source_of_file("a/B.MP4")?.kind == .Video && source_of_file("x.wgsl")?.kind == .Shader && source_of_file("x.jpg")?.kind == .Image
+    let w = source_of_file("/tmp/un video.webm")?
+    assert w.kind == .PageVideo && w.root == "/tmp" && w.entry == "un video.webm"
+    assert split_path("solo.webm") == (".", "solo.webm")
+    for name in ["b.AVI", "c.ogv", "d.wmv"] {
+        let cause = try { let _ = source_of_file(name)?; "" } catch { e => e.cause.code() }
+        assert cause == "unsupported_video"
+    }
+}
+
+test "what pages hear about sound" {
+    assert spectrum_js([0.0, 0.12345, -1.0, std.f32.NAN]) == "window.__frameBridge && window.__frameBridge.dispatchAudio([0.0,0.1235,0.0,0.0]);"
+    let t = audio.Track { title: "a\"</script>", state: .Playing, duration: 60.5, artwork: [0x89, 'P', 'N', 'G'] }
+    let js = track_js(t, 1.23456)
+    assert js.contains("dispatchMediaPlayback(1)") && js.contains("dispatchMediaTimeline(1.235, 60.5)") && !js.contains("</script>")
+    // Bytes that are no picture clear the last cover.
+    assert cover_js(t).contains("\"thumbnail\":\"\"")
+    let red = audio.Cover.from_rgba(2, 2, Vec.filled(16, 200u8)) ?? fail NotFound {}
+    let shown = cover_js(audio.Track { artwork: [0x89, 'P', 'N', 'G'], cover: .Some(red) })
+    assert shown.contains("data:image/png;base64,iVBORw==\"") && !shown.contains("#000000\",\"secondary")
+    assert cover_js(audio.Track {}).contains("\"thumbnail\":\"\"") && cover_js(audio.Track {}).contains("#000000")
+}
+
+test "pages that ask for nothing cost nothing" {
+    assert feed_interval(WebState {}, 30.0) is .None
+    assert feed_interval(WebState { wants_media: true }, 30.0) == .Some(0.25)
+    assert feed_interval(WebState { wants_audio: true, wants_media: true }, 25.0) == .Some(0.04)
+}

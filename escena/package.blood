@@ -1,0 +1,17 @@
+/// `escena`: loads a Wallpaper Engine scene and renders its frames.
+Package {
+    name: "escena"
+    version: "0.1.0"
+    entry: "escena.main"
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "formatos" }
+        Dep { name: "biblioteca", caps: [.Fs, .Env] }
+        Dep { name: "traductor" }
+        Dep { name: "guion", allow_ffi: true }
+        Dep { name: "grafica", allow_ffi: true }
+        Dep { name: "simulacion", caps: [.Fs, .Env] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

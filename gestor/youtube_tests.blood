@@ -1,0 +1,97 @@
+namespace gestor
+
+test "the usual addresses of a video" {
+    assert parse_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s")? == YoutubeVideo { id: "dQw4w9WgXcQ", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", folder: youtube_folder("dQw4w9WgXcQ") }
+    assert parse_youtube_url(" https://youtu.be/dQw4w9WgXcQ?si=abc ")?.id == "dQw4w9WgXcQ"
+    assert parse_youtube_url("https://m.youtube.com/shorts/AbC_123-xyZ")?.id == "AbC_123-xyZ"
+    assert parse_youtube_url("https://youtube.com/live/jfKfPfyJRdk#x")?.id == "jfKfPfyJRdk"
+    assert parse_youtube_url("https://music.youtube.com/watch?v=jfKfPfyJRdk")?.id == "jfKfPfyJRdk"
+}
+
+test "anything else is refused" {
+    for bad in [
+        "", "--exec=calc.exe", "http://www.youtube.com/watch?v=dQw4w9WgXcQ", "file:///etc/passwd", "ytsearch:lofi",
+        "https://evil.com/watch?v=dQw4w9WgXcQ", "https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ", "https://user:pass@youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://youtube.com:8443/watch?v=dQw4w9WgXcQ", "https://www.youtube.com\\@evil.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/playlist?list=PL123",
+        "https://www.youtube.com/watch?v=short", "https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=jfKfPfyJRdk", "https://www.youtube.com/watch?v=dQw4w9WgXcQ\r\n",
+        "https://www.youtube.com", "https://youtu.be/", "https://www.youtube.com/watch?v=dQw4w9WgXc ",
+    ] { assert (try parse_youtube_url(bad)) is .Err(_) }
+}
+
+test "ids that differ in letter case have folders of their own" {
+    assert youtube_folder("AbCdEfGhIjK") != youtube_folder("abcdefghijk")
+    assert youtube_folder("AbCdEfGhIjK").starts_with("yt-abcdefghijk-")
+}
+
+test "the formats to ask for" {
+    let (silent, a) = format_selector(1080, false, false)
+    assert silent.contains("bv*[height<=1080]") && !silent.contains("+ba") && !a
+    let (muxed, b) = format_selector(2160, true, true)
+    assert muxed.starts_with("bv*[height<=2160][vcodec!^=av01]+ba[ext=m4a]") && !muxed.contains("avc1") && !b
+    assert format_selector(1080, true, true).0.contains("[vcodec^=avc1]+ba[ext=m4a]")
+    assert !format_selector(2160, false, false).0.contains("avc1")
+    let (one, c) = format_selector(1080, true, false)
+    assert one.starts_with("b[height<=1080]") && c
+    assert quality_height("4K") == 2160 && quality_height("720p") == 720 && quality_height("; rm") == 1080
+}
+
+test "progress lines" {
+    let .Some(p) = parse_ytdlp_progress("gestor-yt:5242880|10485760|NA| 50.0%| 2.45MiB/s|00:02\n", "x") else { assert false; return }
+    assert p.percent == 50 && p.downloaded_bytes == 5_242_880 && p.total_bytes == 10_485_760 && p.speed == "2.45MiB/s" && p.eta == "00:02"
+    let .Some(q) = parse_ytdlp_progress("gestor-yt:50|NA|200.7|NA|NA|Unknown", "x") else { assert false; return }
+    assert q.percent == 25 && q.total_bytes == 200 && q.speed == "" && q.eta == ""
+    assert parse_ytdlp_progress("random log line", "x") is .None
+    assert parse_ytdlp_progress("gestor-yt:1|2", "x") is .None
+    assert parse_ytdlp_progress("gestor-yt:-5|1e300|x|nan%|a|b", "x") is .Some(r) && r.percent == 0 && r.total_bytes == 0
+}
+
+test "what the tool says about a video" {
+    let video = parse_youtube_url("https://youtu.be/dQw4w9WgXcQ")?
+    let p = parse_ytdlp_metadata("{\"title\":\"Rainy Night\\nLoop\\t4K\",\"channel\":\"Ambient Studio\",\"duration\":180.4,\"is_live\":false,\"formats\":[{\"height\":720},{\"height\":2160},{}]}", video, true)?
+    assert p.title == "Rainy Night Loop 4K" && p.channel == "Ambient Studio" && p.duration_secs == .Some(180) && !p.is_live && p.max_height == 2160 && p.has_existing
+    assert p.thumbnail_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+    assert parse_ytdlp_metadata("{}", video, false)?.title == "YouTube (dQw4w9WgXcQ)"
+    assert (try parse_ytdlp_metadata("nope", video, false)) is .Err(_)
+}
+
+test "errors in words" {
+    assert explain_ytdlp_error("ERROR: Private video").contains("private")
+    assert explain_ytdlp_error("ERROR: Sign in to confirm you're not a bot").contains("bot verification")
+    assert explain_ytdlp_error("x\nERROR: Video unavailable\nmore").contains("unavailable")
+    assert explain_ytdlp_error("ERROR: [youtube] x: Sign in to confirm your age. This video").contains("Age-restricted")
+    assert explain_ytdlp_error("").contains("failed")
+    assert one_line("a\u{1}b  ", 10) == "a b" && one_line("ыыыы", 3) == "ыы…"
+}
+
+test "an import with a stand-in for the tool" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-yt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let tool = "$root/yt-dlp"
+        write_file(tool, """
+        #!/bin/sh
+        case "$$*" in
+          *--version*) echo 2026.01.01 ;;
+          *--dump-single-json*) echo '{"title":"T","is_live":false}' ;;
+          *) echo 'gestor-yt:1|2|NA|50%|1MiB/s|00:01'; printf video > media.mp4 ;;
+        esac
+        """)?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", tool.clone()]
+        let _ = std.sys.Process.run_status(chmod)?
+        let tools = Tools { ytdlp: .Some(tool.clone()), ffmpeg: .None }
+        assert youtube_tools(tools, root).ytdlp_version == .Some("2026.01.01")
+        let seen: Vec<str> = []
+        let media = "$root/downloads/${youtube_folder("dQw4w9WgXcQ")}/wallpaper.mp4"
+        // Cancelled only once the picture, which would come from the network, is asked for.
+        let got = youtube_import("https://youtu.be/dQw4w9WgXcQ", 1080, false, tools, "$root/downloads", root, || exists(media), { p => seen.push(p.stage.clone()) })?
+        assert seen == ["probing", "downloading", "downloading", "saving"]
+        assert got.title == "T" && !got.audio_fallback
+        assert is_file("${got.dir}/wallpaper.mp4") && !exists("${got.dir}/.partial")
+        assert biblioteca.WallpaperProject.load_from_dir(got.dir)?.wallpaper_type() is .Video
+        assert youtube_preview("https://youtu.be/dQw4w9WgXcQ", tools, "$root/downloads", root, || false)?.has_existing
+        assert (try youtube_preview("https://youtu.be/dQw4w9WgXcQ", tools, "$root/downloads", root, || true)) is .Err(_)
+        assert (try youtube_preview("https://youtu.be/dQw4w9WgXcQ", Tools { ytdlp: .None, ffmpeg: .None }, root, root, || false)) is .Err(_)
+    }
+}

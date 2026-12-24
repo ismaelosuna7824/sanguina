@@ -1,0 +1,491 @@
+/// The whole application with stand-ins for macOS and for every program that it runs.
+namespace gestor
+
+priv bundle Stage = { System, ChildrenControl, DesktopControl, PlatformControl, std.sys.Clock.TestControl }
+
+/// The application on a data folder with three wallpapers, its page loaded.
+priv fn staged(root: str) -> App needs { Stage } fails { std.sys.IoError, biblioteca.SettingsError } {
+    for name in ["a", "b", "c"] { write_file("$root/downloads/$name.png", "x")? }
+    let app = App.start(launch_in(root))?
+    app.request("{\"cmd\":\"bootstrap\"}")
+    let _ = DesktopControl.take_scripts()
+    app
+}
+
+priv fn launch_in(root: str) -> Launch {
+    Launch { root: root.clone(), assets: "gestor/assets", player: "/x/fondo", program: "/x/gestor", home: "$root/home", isolated: true }
+}
+
+fn App.request(mut a: App, json: str) needs { Stage } { a.happened(.Message { text: json.clone() }) }
+
+/// What the page would show as a message.
+priv fn told(app: App, words: str) -> bool needs { Stage } {
+    let _ = app
+    DesktopControl.take_scripts().contains(words)
+}
+
+/// The last process that plays a wallpaper draws.
+priv fn play(mut app: App, child: u64) needs { Stage } {
+    draw(child)
+    app.tick()
+}
+
+priv fn saved(root: str) -> biblioteca.AppSettings needs { std.sys.Fs } fails { biblioteca.SettingsError } { biblioteca.AppSettings.load_or_default("$root/settings.json")? }
+
+/// The wallpaper saved for all displays.
+priv fn shown_by_default(root: str) -> str needs { std.sys.Fs } fails { biblioteca.SettingsError } {
+    let s = saved(root)?
+    if s.monitors.get_view("default") is .Some(m) { m.wallpaper_path.clone() } else { "" }
+}
+
+test "the page gets the state only once it asks" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = App.start(launch_in(root))?
+        assert DesktopControl.take_scripts() == ""
+        app.request("{\"cmd\":\"bootstrap\"}")
+        let said = DesktopControl.take_scripts()
+        assert said.contains("__frameReceiveState") && said.contains("\"catalog\":[{")
+        // Nonsense is dropped.
+        app.request("{\"cmd\":\"nope\"}")
+        app.request("")
+        assert DesktopControl.take_scripts() == "" && app.running
+        assert DesktopControl.menu() == ["open", "", "next", "pause", "mute", "reload", "", "quit", "Sanguina"]
+    }
+}
+
+test "a new folder starts in English and the choice holds" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        assert app.settings.language == "en" && DesktopControl.language() == "en"
+        app.request("{\"cmd\":\"setLanguage\",\"language\":\"es\"}")
+        // At once, in the menu, the page's state and what macOS writes; and after a restart.
+        assert DesktopControl.menu()[0] == "open" && told(app, "\"language\":\"es\"") && DesktopControl.language() == "es"
+        assert app.texts.get("tray.exit") == "Salir de Sanguina"
+        // A message on the page follows, one that is gone does not come back.
+        app.request("{\"cmd\":\"stopWallpaper\"}")
+        assert told(app, "Fondo detenido")
+        app.request("{\"cmd\":\"setLanguage\",\"language\":\"en\"}")
+        assert told(app, "Wallpaper stopped")
+        pass_ms(5000)
+        app.request("{\"cmd\":\"setLanguage\",\"language\":\"es\"}")
+        assert told(app, "\"toast\":null")
+        assert App.start(launch_in(root))?.texts.language == "es"
+        // A language that is no longer offered.
+        write_file("$root/settings.json", "{\"version\":1,\"language\":\"tr\"}")?
+        assert App.start(launch_in(root))?.settings.language == "en"
+    }
+}
+
+test "a wallpaper is saved, shown and there after a restart" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        assert told(app, "Starting a…")
+        play(mut app, 1)
+        assert told(app, "Applied a")
+        assert saved(root)?.monitors.keys_cloned() == ["default"]
+        app.shut_down()
+        assert ChildrenControl.stopped(1)
+        let again = App.start(launch_in(root))?
+        assert ChildrenControl.started() == 2 && ChildrenControl.argv(2)[1] == "$root/downloads/a.png"
+        // Stopped by the user, it stays away.
+        again.request("{\"cmd\":\"stopWallpaper\"}")
+        again.shut_down()
+        let _ = App.start(launch_in(root))?
+        assert ChildrenControl.started() == 2
+    }
+}
+
+test "a tried wallpaper goes back by itself and is not saved" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        play(mut app, 1)
+        app.request("{\"cmd\":\"tryWallpaper\",\"path\":\"$root/downloads/b.png\"}")
+        play(mut app, 2)
+        assert told(app, "\"secondsLeft\":60")
+        assert app.sup.has_live("$root/downloads/b.png")
+        pass_ms(61_000)
+        app.tick()
+        assert told(app, "Went back from b")
+        assert app.sup.has_live("$root/downloads/a.png") && !app.sup.has_live("$root/downloads/b.png")
+        assert shown_by_default(root)? == "$root/downloads/a.png"
+    }
+}
+
+test "keeping a tried wallpaper saves it, and only with its own number" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"tryCatalogItem\",\"id\":\"bokeh-drift\"}")
+        let tried = ChildrenControl.argv(1)[1].clone()
+        assert tried.starts_with("$root/cache/trial/1/")
+        play(mut app, 1)
+        app.request("{\"cmd\":\"tryKeep\",\"id\":7}")
+        assert app.trial.is_some()
+        app.request("{\"cmd\":\"tryKeep\",\"id\":1}")
+        assert app.trial is .None
+        assert shown_by_default(root)? == "$root/catalog/bokeh-drift"
+        play(mut app, 2)
+        app.tick()
+        assert ChildrenControl.argv(2)[1] == "$root/catalog/bokeh-drift"
+        assert !exists("$root/cache/trial/1")
+    }
+}
+
+test "a tried wallpaper that fails is told and undone" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"tryWallpaper\",\"path\":\"$root/downloads/b.png\"}")
+        ChildrenControl.finish(1, false, "no puedo leer b")
+        app.tick()
+        assert told(app, "Could not try b: no puedo leer b")
+        assert app.trial is .None && app.sup.keys().is_empty()
+    }
+}
+
+priv const ITEM: str = "{\"id\":\"wh-1\",\"source\":\"wallhaven\",\"title\":\"One\",\"wallpaperType\":\"Image\"}"
+
+test "searches run in a helper and answer with their number" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"fetchExternalSource\",\"query\":{\"source\":\"wallhaven\",\"search\":\"x\",\"request\":5}}")
+        assert ChildrenControl.argv(1) == ["/x/gestor", "--tarea"]
+        assert ChildrenControl.sent(1)[0].contains("search_external")
+        ChildrenControl.say(1, "{\"event\":\"external_page\",\"page\":{\"source\":\"wallhaven\",\"page\":2,\"totalPages\":3,\"totalCount\":70,\"items\":[$ITEM]}}")
+        app.tick()
+        let said = DesktopControl.take_scripts()
+        assert said.contains("__frameReceiveExternal") && said.contains("\"request\":5") && said.contains("\"totalPages\":3") && !said.contains("\"error\":\"")
+        assert app.tasks.is_empty()
+        app.request("{\"cmd\":\"fetchWorkshop\",\"query\":{\"request\":6}}")
+        ChildrenControl.finish(2, false, "boom")
+        app.tick()
+        let failed = DesktopControl.take_scripts()
+        assert failed.contains("__frameReceiveWorkshop") && failed.contains("\"error\":\"boom\"") && failed.contains("\"request\":6")
+    }
+}
+
+test "an item is downloaded once and applied when asked meanwhile" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"downloadExternalWallpaper\",\"item\":$ITEM,\"apply\":false}")
+        app.request("{\"cmd\":\"downloadExternalWallpaper\",\"item\":$ITEM,\"apply\":true}")
+        assert ChildrenControl.started() == 1
+        ChildrenControl.say(1, "{\"event\":\"progress\",\"stage\":\"downloading\",\"percent\":40,\"downloaded\":4,\"total\":10}")
+        app.tick()
+        assert told(app, "\"percent\":40")
+        write_file("$root/downloads/wh-1/project.json", "{\"title\":\"One\",\"type\":\"video\",\"file\":\"w.jpg\"}")?
+        ChildrenControl.say(1, "{\"event\":\"saved\",\"dir\":\"$root/downloads/wh-1\"}")
+        app.tick()
+        let said = DesktopControl.take_scripts()
+        assert said.contains("__frameExternalDownloadDone(\"wh-1\",true)") && said.contains("Downloaded & applied One")
+        assert ChildrenControl.argv(2)[1] == "$root/downloads/wh-1"
+    }
+}
+
+test "leaving a trial stops its download" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = staged(tmp.path())?
+        app.request("{\"cmd\":\"tryExternalWallpaper\",\"item\":$ITEM}")
+        assert told(app, "\"downloading\":\"wh-1\"")
+        app.request("{\"cmd\":\"tryGoBack\",\"id\":1}")
+        assert ChildrenControl.stopped(1) && app.trial is .None && app.tasks.is_empty()
+    }
+}
+
+test "playlists rotate after their interval, but not once stopped" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.settings.playlist_shuffle = false
+        app.settings.playlist_interval_minutes = 1
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        play(mut app, 1)
+        pass_ms(50_000)
+        app.tick()
+        assert ChildrenControl.started() == 1
+        pass_ms(11_000)
+        app.tick()
+        assert ChildrenControl.started() == 2 && ChildrenControl.argv(2)[1] == "$root/downloads/b.png"
+        app.request("{\"cmd\":\"stopWallpaper\"}")
+        pass_ms(200_000)
+        app.tick()
+        assert ChildrenControl.started() == 2
+    }
+}
+
+test "the menu pauses, mutes and offers playlists that have something" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        play(mut app, 1)
+        app.happened(.Menu { id: "pause" })
+        assert has_line(1, "{\"op\":\"pausa\",\"activa\":true}")
+        assert DesktopControl.menu().contains("Sanguina — a (Paused)")
+        app.happened(.Hotkey { index: 1 })
+        assert has_line(1, "{\"op\":\"silencio\",\"activo\":true}") && saved(root)?.muted
+        app.request("{\"cmd\":\"savePlaylists\",\"playlists\":[{\"id\":\"p\",\"name\":\"P\",\"items\":[\"$root/downloads/c.png\"]}]}")
+        assert DesktopControl.menu().contains("playlist")
+        app.happened(.Menu { id: "playlist" })
+        assert ChildrenControl.argv(2)[1] == "$root/downloads/c.png"
+        app.happened(.Menu { id: "quit" })
+        assert !app.running
+    }
+}
+
+test "closing the window ends the page, and the application only when asked" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = staged(tmp.path())?
+        app.happened(.WindowClosed)
+        app.happened(.Menu { id: "mute" })
+        assert app.running && DesktopControl.take_scripts() == ""
+        app.request("{\"cmd\":\"setToggle\",\"setting\":\"closeToTray\",\"value\":false}")
+        app.happened(.WindowClosed)
+        assert !app.running
+    }
+}
+
+test "starting with the session is written only when asked, and hotkeys stay out of a test run" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        let agent = launch_agent_path("$root/home")
+        assert !exists(agent) && DesktopControl.hotkeys() == 0
+        app.request("{\"cmd\":\"setAutostart\",\"enabled\":true}")
+        assert exists(agent) && saved(root)?.start_with_windows
+        app.request("{\"cmd\":\"setAutostart\",\"enabled\":false}")
+        assert !exists(agent)
+        // A real run registers them; when that fails the switch goes back.
+        app.launch.isolated = false
+        app.request("{\"cmd\":\"setToggle\",\"setting\":\"globalHotkeys\",\"value\":false}")
+        DesktopControl.refuse_hotkeys()
+        let _ = DesktopControl.take_scripts()
+        app.request("{\"cmd\":\"setToggle\",\"setting\":\"globalHotkeys\",\"value\":true}")
+        assert told(app, "__frameToggleFailed(\"globalHotkeys\",false")
+        assert !saved(root)?.global_hotkeys_enabled
+    }
+}
+
+test "wallpapers listen only once the user allows it" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        let form = "\"cmd\":\"saveSettings\",\"target_fps\":30,\"master_volume\":100,\"muted\":false,\"pause_on_fullscreen\":true,\"pause_on_maximized\":true,\"pause_on_battery_saver\":true,\"extra_library_dirs\":[]"
+        app.request("{$form}")
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        play(mut app, 1)
+        assert ChildrenControl.argv(1).contains("escuchar=no")
+        app.request("{$form,\"listen\":true}")
+        let lines = ChildrenControl.sent(1)
+        assert lines[lines.len() - 1].contains("\"escuchar\":true")
+        // Kept by the file, and by a form that does not mention it.
+        assert may_listen(saved(root)?)
+        app.request("{$form}")
+        assert may_listen(app.settings)
+    }
+}
+
+test "span and freeing memory reach the player" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        play(mut app, 1)
+        assert ChildrenControl.sent(1)[0].contains("\"liberar_en_pausa\":false")
+        app.request("{\"cmd\":\"setDisplayMode\",\"mode\":\"span\"}")
+        let span = ChildrenControl.sent(1)
+        assert span[span.len() - 1].contains("\"disposicion\":\"extendido\"")
+        app.request("{\"cmd\":\"saveSettings\",\"target_fps\":30,\"master_volume\":100,\"muted\":false,\"pause_on_fullscreen\":true,\"pause_on_maximized\":true,\"pause_on_battery_saver\":true,\"extra_library_dirs\":[],\"pause_free_memory\":true}")
+        let freed = ChildrenControl.sent(1)
+        assert freed[freed.len() - 1].contains("\"liberar_en_pausa\":true")
+        assert saved(root)?.pause_free_memory && saved(root)?.display_mode == "span"
+        assert ChildrenControl.started() == 1
+    }
+}
+
+test "how much of the desktop has to be hidden is saved and reaches the player" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        play(mut app, 1)
+        assert ChildrenControl.sent(1)[0].contains("\"tapado\":95")
+        let choices: Vec<(u64, u64)> = [(80, 80), (100, 100), (7, 95)]
+        for (sent, used) in choices {
+            app.request("{\"cmd\":\"saveSettings\",\"target_fps\":30,\"master_volume\":100,\"muted\":false,\"pause_on_fullscreen\":true,\"pause_on_maximized\":true,\"pause_on_battery_saver\":true,\"extra_library_dirs\":[],\"pause_hidden_percent\":$sent}")
+            let all = ChildrenControl.sent(1)
+            assert all[all.len() - 1].contains("\"tapado\":$used}") && pause_hidden(saved(root)?) == used
+        }
+        assert ChildrenControl.started() == 1
+    }
+}
+
+test "dropped files are imported and folders are looked through" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        write_file("$root/mine/x.mp4", "x")?
+        write_file("$root/mine/notes.txt", "x")?
+        app.happened(.Dropped { paths: ["$root/mine/x.mp4"] })
+        assert told(app, "Imported x.mp4") && app.library.len() == 4
+        app.happened(.Dropped { paths: ["$root/mine/notes.txt"] })
+        assert told(app, "No new supported wallpaper files")
+        app.happened(.Dropped { paths: ["$root/mine"] })
+        assert told(app, "\"state\":\"scanning\"") && ChildrenControl.sent(1)[0].contains("\"scan\"")
+        let report = scan(["$root/mine"], ScanLimits {}, { _ => {} })
+        ChildrenControl.say(1, std.json.encode(TaskEvent.Scanned { report }))
+        app.tick()
+        assert told(app, "\"state\":\"ready\"")
+        app.request("{\"cmd\":\"picker\",\"action\":{\"op\":\"add\",\"session\":1,\"ids\":[0,9]}}")
+        assert told(app, "Added 0 wallpapers")
+        app.happened(.Dropped { paths: ["$root/pack.zip"] })
+        assert !exists("$root/pack.zip")
+    }
+}
+
+test "panels answer the question that opened them" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        write_file("$root/song.mp3", "x")?
+        write_file("$root/more/z.png", "x")?
+        app.request("{\"cmd\":\"pickWallpaperMusic\",\"path\":\"$root/downloads/a.png\"}")
+        app.happened(.Picked { tag: DesktopControl.last_pick() + 1, paths: ["$root/song.mp3"] })
+        assert app.settings.wallpaper_audio.is_empty()
+        app.happened(.Picked { tag: DesktopControl.last_pick(), paths: ["$root/song.mp3"] })
+        assert saved(root)?.audio_override_for_path("$root/downloads/a.png").music_path == .Some("$root/song.mp3")
+        app.request("{\"cmd\":\"browseFolder\",\"target\":\"extraDir\"}")
+        app.happened(.Picked { tag: DesktopControl.last_pick(), paths: [] })
+        assert app.library.len() == 3
+        app.request("{\"cmd\":\"browseFolder\",\"target\":\"extraDir\"}")
+        app.happened(.Picked { tag: DesktopControl.last_pick(), paths: ["$root/more"] })
+        assert app.library.len() == 4
+    }
+}
+
+test "displays that come and go" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        DesktopControl.plug(["1", "2"])
+        let app = staged(root)?
+        for (display, name) in [("1", "a"), ("2", "b")] { app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/$name.png\",\"monitor_key\":\"$display\"}") }
+        assert app.sup.keys() == ["1", "2"]
+        DesktopControl.plug(["1"])
+        app.happened(.DisplaysChanged)
+        assert app.sup.keys() == ["1"] && saved(root)?.monitors.len() == 2
+        DesktopControl.plug(["1", "2"])
+        app.happened(.DisplaysChanged)
+        assert app.sup.keys() == ["1", "2"] && app.sup.path_of("2") == .Some("$root/downloads/b.png")
+        app.request("{\"cmd\":\"setDisplayMode\",\"mode\":\"clone\"}")
+        assert app.sup.keys() == ["default"]
+    }
+}
+
+test "only what the application downloaded is deleted" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        write_file("$root/mine/x.mp4", "x")?
+        app.request("{\"cmd\":\"deleteDownloadedWallpaper\",\"path\":\"$root/mine\"}")
+        assert told(app, "Only downloaded") && exists("$root/mine/x.mp4")
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        app.request("{\"cmd\":\"deleteDownloadedWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        assert !exists("$root/downloads/a.png") && app.sup.keys().is_empty() && saved(root)?.monitors.is_empty()
+    }
+}
+
+test "Steam jobs show their code, end once and can be stopped" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        // Without an account a download starts with the sign-in.
+        app.request("{\"cmd\":\"workshopDownload\",\"id_or_link\":\"123456\"}")
+        assert ChildrenControl.sent(1)[0].contains("signIn")
+        ChildrenControl.say(1, "{\"event\":\"steam_qr_start\"}")
+        ChildrenControl.say(1, "{\"event\":\"steam_qr_line\",\"row\":\"##  ##\"}")
+        app.tick()
+        assert told(app, "\"qr\":[\"##  ##\"]")
+        app.request("{\"cmd\":\"steamSignIn\"}")
+        assert ChildrenControl.started() == 1
+        ChildrenControl.say(1, "{\"event\":\"steam_account\",\"name\":\"ana\"}")
+        ChildrenControl.say(1, "{\"event\":\"steam_end\",\"outcome\":\"done\",\"line\":\"\"}")
+        app.tick()
+        assert told(app, "Signed in to Steam as ana") && saved(root)?.steam_user == .Some("ana")
+        app.request("{\"cmd\":\"workshopDownload\",\"id_or_link\":\"123456\"}")
+        assert ChildrenControl.sent(2)[0].contains("123456")
+        app.request("{\"cmd\":\"steamCancel\"}")
+        assert ChildrenControl.stopped(2) && told(app, "Cancelled")
+        app.request("{\"cmd\":\"workshopDownload\",\"id_or_link\":\"../../etc\"}")
+        assert ChildrenControl.started() == 2
+    }
+}
+
+test "damaged settings are kept aside and told" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/settings.json", "{nope")?
+        let app = App.start(launch_in(root))?
+        app.request("{\"cmd\":\"bootstrap\"}")
+        assert told(app, "Settings were damaged") && exists("$root/settings.json.bad")
+    }
+}
+
+test "the command line" {
+    assert parse_options(["--raiz", "/r", "--minimizado", "--segundos", "5"]) is .Some(o) && o.root == .Some("/r") && o.minimized && o.resume && o.seconds == .Some(5)
+    for bad in ["--raiz", "--nope x", "x y", "--segundos -1", "--raiz "] {
+        let args: Vec<str> = [w.to_owned() for w in std.text.split_views(bad, " ")]
+        assert parse_options(args) is .None
+    }
+}

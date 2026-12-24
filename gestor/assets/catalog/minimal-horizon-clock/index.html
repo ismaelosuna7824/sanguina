@@ -1,0 +1,31 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;display:grid;place-items:center;font-family:-apple-system,"Segoe UI Variable","Segoe UI",sans-serif;background:#090d14;color:#f8fafc;user-select:none}
+.wrap{text-align:center;position:relative;z-index:2}
+#time{font-size:clamp(64px,11vw,148px);font-weight:250;letter-spacing:0.06em;line-height:1;font-variant-numeric:tabular-nums;text-shadow:0 12px 48px rgba(0,0,0,.45)}
+#date{margin-top:16px;font-size:clamp(14px,1.6vw,22px);letter-spacing:0.24em;text-transform:uppercase;color:rgba(226,232,240,.68)}
+#glow{position:fixed;width:54vmax;height:54vmax;border-radius:50%;filter:blur(90px);opacity:.22;pointer-events:none;transition:background .4s ease}
+</style></head><body><div id="glow"></div><div class="wrap"><div id="time">00:00</div><div id="date"></div></div><script>
+let cfg={accent:"rgb(59,130,246)",use24h:true,showSeconds:false},paused=false;
+const timeEl=document.getElementById("time"),dateEl=document.getElementById("date"),glowEl=document.getElementById("glow");
+function parseCol(s){const p=String(s).split(" ").map(Number);return p.length>=3?`rgb(${p.slice(0,3).map(v=>Math.round(Math.max(0,Math.min(1,v))*255)).join(",")})`:"rgb(59,130,246)";}
+function tick(){
+  if(paused)return;
+  const d=new Date();
+  let h=d.getHours(),ampm="";
+  if(!cfg.use24h){ampm=h>=12?" PM":" AM";h=h%12||12;}
+  const pad=n=>String(n).padStart(2,"0");
+  timeEl.textContent=`${pad(h)}:${pad(d.getMinutes())}${cfg.showSeconds?":"+pad(d.getSeconds()):""}${ampm}`;
+  dateEl.textContent=d.toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric"});
+  glowEl.style.background=`radial-gradient(circle, ${cfg.accent}, transparent 70%)`;
+}
+window.wallpaperPropertyListener={
+  applyUserProperties(p){
+    if(p.schemecolor)cfg.accent=parseCol(p.schemecolor.value);
+    if(p.use24h!==undefined)cfg.use24h=Boolean(p.use24h.value);
+    if(p.showseconds!==undefined)cfg.showSeconds=Boolean(p.showseconds.value);
+    tick();
+  },
+  setPaused(v){paused=!!v;if(!paused)tick();}
+};
+tick();setInterval(tick,1000);
+</script></body></html>

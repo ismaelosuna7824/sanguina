@@ -1,0 +1,87 @@
+namespace gestor
+
+priv fn is_bad(raw: str) -> bool { (try UiRequest.parse(raw)) is .Err(_) }
+
+test "the page's commands are understood" {
+    assert UiRequest.parse("{\"cmd\":\"applyWallpaper\",\"path\":\"/w\",\"saveDefault\":true}")? is .ApplyWallpaper { path, monitor_key, .. } && path == "/w" && monitor_key is .None
+    assert UiRequest.parse("{\"cmd\":\"setDefaultMonitor\",\"monitor_key\":\"1\"}")? is .SetDefaultMonitor { .. }
+    assert UiRequest.parse("{\"cmd\":\"openDisplaySettings\"}")? is .OpenDisplaySettings
+    assert UiRequest.parse("{\"cmd\":\"togglePause\"}")? is .TogglePause
+    assert UiRequest.parse("{\"cmd\":\"setAutostart\",\"enabled\":true}")? is .SetAutostart { enabled } && enabled
+    assert UiRequest.parse("{\"cmd\":\"setLanguage\",\"language\":\"zh-CN\"}")? is .SetLanguage { language } && language == "zh-CN"
+    assert UiRequest.parse("{\"cmd\":\"tryKeep\",\"id\":4}")? is .TryKeep { id } && id == 4
+}
+
+test "searches carry their number" {
+    let r = UiRequest.parse("{\"cmd\":\"fetchExternalSource\",\"query\":{\"source\":\"wallhaven\",\"search\":\"cyberpunk\",\"sort\":\"toplist\",\"hideAnime\":true,\"page\":2,\"request\":9}}")?
+    assert r is .FetchExternalSource { query } && query.request == 9 && query.query.search == "cyberpunk" && query.query.hide_anime && query.query.page == 2
+    let w = UiRequest.parse("{\"cmd\":\"fetchWorkshop\",\"query\":{\"sort\":\"trend\",\"search\":\"\",\"requiredTags\":[\"Anime\"],\"page\":1,\"request\":3}}")?
+    assert w is .FetchWorkshop { query } && query.request == 3 && query.query.required_tags == ["Anime"]
+}
+
+test "both spellings of a display key pass" {
+    for name in ["monitorKey", "monitor_key"] {
+        assert UiRequest.parse("{\"cmd\":\"applyMusicWallpaper\",\"$name\":\"2\"}")? is .ApplyMusicWallpaper { monitor_key, music } && monitor_key == .Some("2") && music is .None
+        assert UiRequest.parse("{\"cmd\":\"nextWallpaperForMonitor\",\"$name\":\"2\"}")? is .NextWallpaperForMonitor { monitor_key } && monitor_key == "2"
+    }
+    let r = UiRequest.parse("{\"cmd\":\"setMonitorPlaylist\",\"monitorKey\":\"1\",\"playlistId\":null,\"intervalMinutes\":5}")?
+    assert r is .SetMonitorPlaylist { playlist_id, interval_minutes, .. } && playlist_id is .None && interval_minutes == .Some(5)
+}
+
+test "music settings" {
+    let r = UiRequest.parse("{\"cmd\":\"saveMusicSettings\",\"music\":{\"sourceFilter\":\"spotify\",\"visualizerEnabled\":false,\"visualizerStyle\":\"wave\"},\"applyIfActive\":false}")?
+    assert r is .SaveMusicSettings { music, apply_if_active } && !apply_if_active && music.source_filter == "spotify" && !music.visualizer_enabled && music.show_progress
+}
+
+test "only known switches, folders and picker commands" {
+    assert UiRequest.parse("{\"cmd\":\"setToggle\",\"setting\":\"closeToTray\",\"value\":true}")? is .SetToggle { setting, value } && setting == .CloseToTray && value
+    assert is_bad("{\"cmd\":\"setToggle\",\"setting\":\"highPerfGpu\",\"value\":true}")
+    assert UiRequest.parse("{\"cmd\":\"picker\",\"action\":{\"op\":\"add\",\"session\":2,\"ids\":[0,3]}}")? is .Picker { action } && action == PickerAction.Add { session: 2, ids: [0, 3] }
+    assert is_bad("{\"cmd\":\"picker\",\"action\":{\"op\":\"add\",\"session\":2,\"ids\":[-1]}}")
+    // Dropped files come from the window, never from the page.
+    assert is_bad("{\"cmd\":\"pickerDrop\",\"paths\":[\"/etc\"]}")
+    assert is_bad("{\"cmd\":\"importDroppedPaths\",\"paths\":[\"/etc\"]}")
+}
+
+test "malformed messages are refused" {
+    for bad in ["", "null", "[]", "{}", "{\"cmd\":1}", "{\"cmd\":\"nope\"}", "{\"cmd\":\"applyWallpaper\"}", "{\"cmd\":\"applyWallpaper\",\"path\":7}", "{\"cmd\":\"togglePause\"", "x"] { assert is_bad(bad) }
+    assert is_bad("{\"cmd\":\"saveWallpaperAudio\",\"path\":\"/w\",\"muted\":false,\"volume\":900}")
+    assert is_bad("{\"cmd\":\"setLanguage\",\"language\":\"${"x".repeat(MAX_REQUEST_BYTES)}\"}")
+}
+
+priv const FORM: str = "\"target_fps\":500,\"master_volume\":200,\"muted\":false,\"pause_on_fullscreen\":true,\"pause_on_maximized\":false,\"pause_on_battery_saver\":true,\"extra_library_dirs\":[\" /a \",\"\",\"rel\"]"
+
+test "the settings page is brought into range" {
+    let r = UiRequest.parse("{\"cmd\":\"saveSettings\",$FORM,\"display_mode\":\"nope\",\"hide_desktop_icons_minutes\":99999,\"we_assets_override\":\"  \",\"allow_web_pointer_input\":true,\"language\":\"es\"}")?
+    let s = biblioteca.AppSettings { we_assets_override: .Some("/old") }
+    let auto = true
+    if r is .SaveSettings { form } {
+        auto = form.auto
+        form.apply(mut s)
+    }
+    assert !auto
+    assert s.target_fps == 240
+    assert s.master_volume == 100
+    assert s.display_mode == "per_monitor"
+    assert s.hide_desktop_icons_minutes == 1440
+    assert s.we_assets_override is .None
+    assert s.extra_library_dirs == ["/a"]
+    assert s.allow_web_pointer_input
+    // The page does not know that the language is the system's.
+    assert s.language == "auto"
+    assert UiRequest.parse("{\"cmd\":\"saveSettings\",$FORM,\"auto\":true}")? is .SaveSettings { form } && form.auto
+}
+
+test "first-run answers" {
+    let r = UiRequest.parse("{\"cmd\":\"completeOnboarding\",\"quality_preset\":\"medium\",\"target_fps\":24,\"render_scale_percent\":75,\"shadow_quality\":\"medium\",\"pause_on_fullscreen\":false}")?
+    let s = biblioteca.AppSettings {}
+    if r is .CompleteOnboarding { form } { form.apply(mut s) }
+    assert s.onboarding_completed && s.quality_preset == "medium" && s.target_fps == 24 && s.render_scale_percent == 75 && !s.pause_on_fullscreen
+}
+
+test "rules with an unknown action are refused" {
+    assert app_rules([RuleForm { exe_name: "com.x", action: "mute" }]) is .Some(r) && r[0].action == .Mute
+    assert app_rules([RuleForm { exe_name: "com.x", action: "kill" }]) is .None
+    assert object_members(std.json.Value.parse("[1]")?) is .None
+    assert object_members(std.json.Value.parse("{\"a\":1}")?) is .Some(m) && m.len() == 1
+}

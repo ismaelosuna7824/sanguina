@@ -1,0 +1,205 @@
+/// Parts: the folders that meshes are in, which hide and order what they have. A part of version 5.3
+/// may be drawn aside first, as one picture: an offscreen.
+namespace live2d
+
+@derive(Copy)
+priv struct Part {
+    parent: Option<u64>,
+    band: i32,
+    /// `.None` if they are outside of their section: the part does not change.
+    keyforms: Option<Span>,
+    offscreen: Option<u64>,
+}
+
+priv struct Parts {
+    items: Vec<Part>,
+    /// Parents before children.
+    order: Vec<u64>,
+    draw_orders: Vec<f32>,
+    opacities: Vec<f32>,
+}
+
+@derive(Copy)
+priv struct OffscreenKeyform { opacity: f32, multiply: [f32; 3], screen: [f32; 3] }
+
+/// A part that is drawn aside, as it is now.
+@derive(Copy, Eq, Show)
+priv struct Offscreen {
+    /// Index of its part.
+    owner: u64,
+    /// The offscreen that has this one in it.
+    parent: Option<u64>,
+    opacity: f32 = 1.0,
+    render_order: i32,
+    multiply: [f32; 3] = WHITE,
+    screen: [f32; 3] = BLACK,
+}
+
+priv struct Offscreens {
+    nodes: Vec<Offscreen>,
+    /// The part that each mesh is in, and the innermost offscreen around it.
+    mesh_parts: Vec<Option<u64>>,
+    mesh_offscreens: Vec<Option<u64>>,
+    /// Form of the offscreen for each form of a part.
+    part_keyforms: Vec<i32>,
+    keyforms: Vec<OffscreenKeyform>,
+}
+
+priv fn read_parts(s: Sections) -> Parts fails { Error } {
+    let count = count_of(s, N_PARTS)
+    let n = count_of(s, N_PART_KEYFORMS)
+    let parents = ints(s, 9, count)?
+    let bands = ints(s, 4, count)?
+    let begins = ints(s, 5, count)?
+    let counts = ints(s, 6, count)?
+    let draw_orders = floats(s, 58, n)?
+    let opacities = floats(s, 59, n)?
+    let offscreens: Vec<i32> = if s.version == .V5_3 { ints(s, 149, count)? } else { Vec.filled(count, -1) }
+    let .Some(order) = hierarchy_order(parents) else { fail damaged("invalid part hierarchy") }
+    let items: Vec<Part> = Vec.with_capacity(count)
+    for i in 0..count {
+        let good = begins[i] >= 0 && counts[i] >= 0 && begins[i].to_u64() + counts[i].to_u64() <= n
+        items.push(Part {
+            parent: if parents[i] < 0 { .None } else { .Some(parents[i].to_u64()) }
+            band: bands[i]
+            keyforms: if good { .Some(Span { from: begins[i].to_u64(), count: counts[i].to_u64() }) } else { .None }
+            offscreen: if offscreens[i] < 0 { .None } else { .Some(offscreens[i].to_u64()) }
+        })
+    }
+    Parts { items: move items, order: move order, draw_orders: move draw_orders, opacities: move opacities }
+}
+
+priv fn read_offscreens(s: Sections, parts: Parts) -> Offscreens fails { Error } {
+    let mesh_count = count_of(s, N_MESHES)
+    let count = count_of(s, N_OFFSCREENS)
+    let modern = s.version == .V5_3
+    let owners: Vec<i32> = if modern { ints(s, 155, count)? } else { [] }
+    let around: Vec<Option<u64>> = Vec.filled(parts.items.len(), .None)
+    let parents: Vec<Option<u64>> = Vec.filled(owners.len(), .None)
+    for i in parts.order {
+        let part = parts.items[i]
+        let outer: Option<u64> = if part.parent is .Some(p) { around[p] } else { .None }
+        around[i] = outer
+        if part.offscreen is .Some(own) {
+            if own >= owners.len() || owners[own] < 0 || owners[own].to_u64() != i { fail damaged("offscreen owner mismatch") }
+            parents[own] = outer
+            around[i] = .Some(own)
+        }
+    }
+    let mesh_parts: Vec<Option<u64>> = Vec.with_capacity(mesh_count)
+    let mesh_offscreens: Vec<Option<u64>> = Vec.with_capacity(mesh_count)
+    for part in ints(s, 39, mesh_count)? {
+        if part >= 0 && part.to_u64() >= around.len() { fail damaged("an art mesh is in a part that does not exist") }
+        mesh_parts.push(if part < 0 { .None } else { .Some(part.to_u64()) })
+        mesh_offscreens.push(if part < 0 { .None } else { around[part.to_u64()] })
+    }
+    let out = Offscreens { nodes: [], mesh_parts: move mesh_parts, mesh_offscreens: move mesh_offscreens, part_keyforms: [], keyforms: [] }
+    if !modern { return out }
+
+    // The renderer blends by the flags of a mesh, but a mode that does not exist is a damaged file.
+    for mode in ints(s, 153, mesh_count)? { check_blend_mode(mode)? }
+    for mode in ints(s, 157, count)? { check_blend_mode(mode)? }
+    let _ = octets(s, 156, count)?
+    let mask_begins = ints(s, 158, count)?
+    let mask_counts = ints(s, 159, count)?
+    let masks = ints(s, 80, count_of(s, N_MASKS))?
+    for i in 0..count {
+        if owners[i] < 0 || owners[i].to_u64() >= parts.items.len() { fail damaged("invalid offscreen owner") }
+        let owner = owners[i].to_u64()
+        if parts.items[owner].offscreen != .Some(i) { fail damaged("unreferenced offscreen owner") }
+        let own = span_in(mask_begins[i], mask_counts[i], masks.len(), "offscreen mask")?
+        for m in masks.view_of()[own.from..span_end(own)] {
+            if m < 0 || m.to_u64() >= mesh_count { fail damaged("invalid offscreen mask drawable") }
+        }
+        out.nodes.push(Offscreen { owner, parent: parents[i], render_order: i.to_i32() })
+    }
+    out.part_keyforms = ints(s, 160, count_of(s, N_PART_KEYFORMS))?
+    let n = count_of(s, N_OFFSCREEN_KEYFORMS)
+    let opacities = floats(s, 161, n)?
+    let multiply_at = ints(s, 162, n)?
+    let screen_at = ints(s, 163, n)?
+    let multiply = colors(s, 108, count_of(s, N_MULTIPLY), 1.0)?
+    let screen = colors(s, 111, count_of(s, N_SCREEN), 0.0)?
+    for i in 0..n {
+        let k = OffscreenKeyform { opacity: opacities[i], multiply: color_of(multiply, multiply_at[i], WHITE)?, screen: color_of(screen, screen_at[i], BLACK)? }
+        let finite = k.opacity.is_finite()
+        for c in 0u64..3 { finite = finite && k.multiply[c].is_finite() && k.screen[c].is_finite() }
+        if !finite { fail damaged("non-finite offscreen keyform") }
+        out.keyforms.push(k)
+    }
+    out
+}
+
+priv fn color_of(table: [[f32; 3]], at: i32, missing: [f32; 3]) -> [f32; 3] fails { Error } {
+    if at < 0 { return missing }
+    if at.to_u64() >= table.len() { fail damaged("offscreen color is outside of its section") }
+    table[at.to_u64()]
+}
+
+/// A mode has a color operation, of 18, and an alpha operation, of 5.
+priv fn check_blend_mode(mode: i32) fails { Error } {
+    if mode < 0 || mode >> 16 != 0 || mode & 255 > 17 || mode >> 8 > 4 { fail damaged("unsupported composite blend mode") }
+}
+
+/// Puts in `out` the forms of a part. False if the part is damaged.
+priv fn part_slots(part: Part, bands: Bands, values: [f32], mut out: Vec<Slot>) -> bool {
+    let .Some(own) = part.keyforms else { return false }
+    if own.count > 0 { return band_slots(bands, part.band, own.count, values, mut out) }
+    out.clear()
+    true
+}
+
+/// `.None` for a part without forms, or a damaged one: its group decides the order.
+priv fn part_draw_order(p: Parts, i: u64, bands: Bands, values: [f32], mut slots: Vec<Slot>) -> Option<f32> {
+    if !part_slots(p.items[i], bands, values, mut slots) { return .None }
+    let own = p.items[i].keyforms ?? Span {}
+    if own.count == 0 { return .None }
+    let sum: f32 = 0.0
+    for s in slots { sum += p.draw_orders[own.from + s.index] * s.weight }
+    .Some(sum)
+}
+
+/// What the forms of a part say of its opacity, which chooses the part that a pose shows.
+priv fn part_opacity(p: Parts, i: u64, bands: Bands, values: [f32], mut slots: Vec<Slot>) -> f32 {
+    if !part_slots(p.items[i], bands, values, mut slots) { return 1.0 }
+    let own = p.items[i].keyforms ?? Span {}
+    if own.count == 0 { return 1.0 }
+    let sum: f32 = 0.0
+    for s in slots { sum += p.opacities[own.from + s.index] * s.weight }
+    sum
+}
+
+/// Works out the opacity and the colors of the offscreens. False if the model is damaged.
+priv fn update_offscreens(
+    o: Offscreens, parts: Parts, bands: Bands, shapes: Shapes, w: ShapeWeights, values: [f32],
+    mut nodes: Vec<Offscreen>, mut slots: Vec<Slot>,
+) -> bool {
+    for i in 0..nodes.len() {
+        let part = parts.items[nodes[i].owner]
+        if !part_slots(part, bands, values, mut slots) { return false }
+        let first = (part.keyforms ?? Span {}).from
+        let n = Offscreen { opacity: 0.0, multiply: BLACK, screen: BLACK, ..nodes[i] }
+        for s in slots {
+            let k = o.part_keyforms[first + s.index]
+            if k < 0 || k.to_u64() >= o.keyforms.len() { return false }
+            add_offscreen(mut n, o.keyforms[k.to_u64()], s.weight)
+        }
+        shape_slots(shapes.offscreens, i, w, mut slots)
+        for s in slots { add_offscreen(mut n, o.keyforms[s.index], s.weight) }
+        n.opacity = unit(n.opacity)
+        for c in 0u64..3 {
+            n.multiply[c] = unit(n.multiply[c])
+            n.screen[c] = unit(n.screen[c])
+        }
+        nodes[i] = n
+    }
+    true
+}
+
+priv fn add_offscreen(mut n: Offscreen, k: OffscreenKeyform, weight: f32) {
+    n.opacity = n.opacity + k.opacity * weight
+    for c in 0u64..3 {
+        n.multiply[c] = n.multiply[c] + k.multiply[c] * weight
+        n.screen[c] = n.screen[c] + k.screen[c] * weight
+    }
+}

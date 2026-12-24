@@ -1,0 +1,262 @@
+/// A flat canvas for a picture of 1920x1080: boxes, stamps, hatching, pictures and text. It is recorded as numbers, so
+/// that the same moment gives the same bytes, and drawn at any size.
+namespace trailer
+
+pub const WIDTH: f32 = 1920.0
+pub const HEIGHT: f32 = 1080.0
+
+// The colors of the site and of the application.
+pub const GROUND: [f32; 4] = [0.0392, 0.0392, 0.0392, 1.0]
+pub const INK: [f32; 4] = [0.949, 0.949, 0.949, 1.0]
+pub const QUIET: [f32; 4] = [0.635, 0.635, 0.635, 1.0]
+pub const RULE: [f32; 4] = [0.271, 0.271, 0.271, 1.0]
+pub const VOID: [f32; 4] = [0.173, 0.173, 0.173, 1.0]
+pub const RED: [f32; 4] = [0.8627, 0.1216, 0.2275, 1.0]
+
+@derive(Copy, Eq, Show)
+pub enum Face { Kinky, Bold, Cond, Anton }
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+/// How a text looks. `tracking` is in ems, and `ink` how many pixels its edges are worn.
+@derive(Copy)
+pub struct Type { pub face: Face, pub px: f32, pub tracking: f32 = 0.0, pub align: Align = .Left, pub ink: f32 = 0.0 }
+
+/// From the pixels of the design to those of the picture: larger or smaller, then moved.
+@derive(Copy)
+pub struct View { pub scale: f32 = 1.0, pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+/// The view that makes everything `scale` times larger around a point.
+pub fn View.around(v: View, scale: f32, x: f32, y: f32) -> View {
+    View { scale: v.scale * scale, x: v.x + v.scale * x * (1.0 - scale), y: v.y + v.scale * y * (1.0 - scale) }
+}
+
+pub fn View.moved(v: View, x: f32, y: f32) -> View { View { scale: v.scale, x: v.x + v.scale * x, y: v.y + v.scale * y } }
+
+/// A text drawn once, white on nothing, that is then shown as a picture.
+priv struct Sheet { face: Face, px: f32, tracking: f32, text: str, texture: grafica.Texture, advance: f32, width: f32, height: f32, base: f32, pad: f32, ink: Ink }
+
+/// What the glyphs of a text really cover, from its origin, y up.
+@derive(Copy)
+priv struct Ink { left: f32 = 1e6, right: f32 = -1e6, top: f32 = -1e6, bottom: f32 = 1e6 }
+
+/// Instances in a row that read the same texture.
+@derive(Copy)
+priv struct Run { texture: grafica.Texture, first: u32, count: u32 }
+
+/// Where a text went, in pixels of the design.
+pub struct Placed { pub text: str, pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32, pub alpha: f32 }
+
+pub struct Canvas {
+    priv fonts: [grafica.Font; 4]
+    priv plain: grafica.Texture
+    priv smooth: grafica.Sampler
+    priv pipeline: grafica.Pipeline
+    priv scale: f32
+    priv sheets: Vec<Sheet> = []
+    priv shapes: std.bytes.Bytes
+    priv runs: Vec<Run> = []
+    /// Applies to what is drawn from now on, like the clip, which is in pixels of the design.
+    pub view: View = View {}
+    pub clip: [f32; 4] = NO_CLIP
+    pub alpha: f32 = 1.0
+    /// Notes down every text, for the tests.
+    pub keeps_texts: bool = false
+    pub texts: Vec<Placed> = []
+    /// Characters that their font does not have.
+    pub missing: str = ""
+}
+
+pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6]
+/// Bytes of an instance: four groups of four numbers.
+priv const STRIDE: u32 = 64
+priv const FONT_FILES: [str; 4] = ["openmono-kinky-400.woff2", "openmono-brand-700.woff2", "openmono-cond-500.woff2", "anton.woff2"]
+
+/// `fonts` is the folder of the fonts and `scale` the size of the picture, 1 for 1920x1080.
+pub fn Canvas.open(mut g: grafica.Gpu, fonts: str, scale: f32) -> Canvas needs { grafica.Metal, std.sys.Fs } fails { grafica.Error, std.sys.IoError } {
+    let opened: [grafica.Font; 4] = [grafica.Font.NONE; 4]
+    for i in 0u64..4 { opened[i] = g.font(std.sys.Fs.read("$fonts/${FONT_FILES[i]}")?)? }
+    let attributes: Vec<grafica.Attribute> = []
+    for i in 0u32..4 { attributes.push(grafica.Attribute { location: i, format: .Float4, offset: i * 16, stream: .Instance }) }
+    Canvas {
+        fonts: opened, plain: g.solid([255, 255, 255, 255])?, smooth: g.sampler(grafica.SamplerDesc.CLAMP), scale
+        pipeline: g.pipeline(grafica.PipelineDesc {
+            msl: SHAPE_MSL, vertex: "shape_vertex", fragment: "shape_fragment", blend: grafica.Blend.ALPHA
+            layout: grafica.VertexLayout { attributes: move attributes, instance_stride: STRIDE }
+        })
+        shapes: std.bytes.Bytes.new()
+    }
+}
+
+pub fn Canvas.clear(mut c: Canvas) {
+    c.shapes.clear()
+    c.runs.clear()
+    c.texts.clear()
+    c.view = View {}
+    c.clip = NO_CLIP
+    c.alpha = 1.0
+}
+
+/// Records everything drawn so far as one pass over the ground color.
+pub fn Canvas.record(c: Canvas, mut f: grafica.Frame, target: grafica.Texture) {
+    f.begin_pass(grafica.Pass { color: target, load: .Clear { r: GROUND[0], g: GROUND[1], b: GROUND[2], a: 1.0 } })
+    if !c.runs.is_empty() {
+        f.set_pipeline(c.pipeline)
+        let size = std.bytes.Bytes.new()
+        put(mut size, [WIDTH * c.scale, HEIGHT * c.scale, 0.0, 0.0])
+        f.set_uniforms(.Vertex, size)
+        f.set_instances(c.shapes)
+        for r in c.runs {
+            f.set_texture(.Fragment, 0, r.texture)
+            f.set_sampler(.Fragment, 0, c.smooth)
+            f.draw_range(0, 6, r.first, r.count)
+        }
+    }
+    f.end_pass()
+}
+
+priv fn put(mut out: std.bytes.Bytes, xs: [f32]) { for x in xs { out.push_u32_le(std.f32.to_bits(x)) } }
+
+/// Adds an instance. `r` and the lengths of `how` are already in pixels of the picture.
+priv fn Canvas.add(mut c: Canvas, texture: grafica.Texture, r: [f32; 4], color: [f32; 4], how: [f32; 4]) {
+    put(mut c.shapes, r)
+    put(mut c.shapes, [color[0], color[1], color[2], color[3] * c.alpha])
+    put(mut c.shapes, how)
+    put(mut c.shapes, [c.clip[0] * c.scale, c.clip[1] * c.scale, c.clip[2] * c.scale, c.clip[3] * c.scale])
+    let n = c.runs.len()
+    if n > 0 && c.runs[n - 1].texture == texture {
+        c.runs[n - 1].count += 1
+        return
+    }
+    c.runs.push(Run { texture, first: (c.shapes.len() / STRIDE.to_u64()).to_u32() - 1, count: 1 })
+}
+
+priv fn Canvas.placed(c: Canvas, r: [f32; 4]) -> [f32; 4] {
+    let k = c.view.scale * c.scale
+    [(c.view.x + r[0] * c.view.scale) * c.scale, (c.view.y + r[1] * c.view.scale) * c.scale, r[2] * k, r[3] * k]
+}
+
+priv fn Canvas.unit(c: Canvas) -> f32 { c.view.scale * c.scale }
+
+// ---- shapes. A rectangle is x, y, width and height ----------------------------------------------
+
+pub fn Canvas.fill(mut c: Canvas, r: [f32; 4], color: [f32; 4], radius: f32 = 0.0) {
+    c.add(c.plain, c.placed(r), color, [0.0, radius * c.unit(), 0.0, 0.0])
+}
+
+/// Only the edge, `thick` pixels inwards.
+pub fn Canvas.outline(mut c: Canvas, r: [f32; 4], color: [f32; 4], thick: f32, radius: f32 = 0.0) {
+    c.add(c.plain, c.placed(r), color, [6.0, thick * c.unit(), radius * c.unit(), 0.0])
+}
+
+/// A block of red ink with worn edges. `wear` is how far they move, and each `seed` wears its own way.
+pub fn Canvas.ink_block(mut c: Canvas, r: [f32; 4], color: [f32; 4], wear: f32, seed: u32) {
+    let k = c.unit()
+    c.add(c.plain, c.placed(r), color, [5.0, wear * k, 0.075 / (wear * k), seed.to_f32()])
+}
+
+/// The full part of a bar: ink under dark diagonal lines. `line` is their thickness.
+pub fn Canvas.full_bar(mut c: Canvas, r: [f32; 4], color: [f32; 4], line: f32) {
+    c.add(c.plain, c.placed(r), color, [3.0, line * c.unit(), 0.0, 0.0])
+}
+
+/// The empty part of a bar: only the lines.
+pub fn Canvas.void_bar(mut c: Canvas, r: [f32; 4], line: f32) {
+    c.add(c.plain, c.placed(r), VOID, [4.0, line * c.unit(), 0.0, 0.0])
+}
+
+/// A picture that fills the rectangle.
+pub fn Canvas.picture(mut c: Canvas, t: grafica.Texture, r: [f32; 4], radius: f32) {
+    c.add(t, c.placed(r), [1.0; 4], [2.0, radius * c.unit(), 0.0, 0.0])
+}
+
+/// The arrow of the system, its tip at a point.
+pub fn Canvas.pointer(mut c: Canvas, x: f32, y: f32, size: f32) {
+    let k = size / 14.0
+    c.add(c.plain, c.placed([x - 1.2 * k, y - 1.2 * k, size, size * 1.6]), INK, [7.0, 0.0, 0.0, 0.0])
+}
+
+// ---- text --------------------------------------------------------------------------------------
+
+priv fn face_index(f: Face) -> u64 { match f { .Kinky => 0, .Bold => 1, .Cond => 2, .Anton => 3 } }
+
+/// The sheet of a text, drawn the first time.
+priv fn sheet_of(mut c: Canvas, mut g: grafica.Gpu, y: Type, text: str) -> u64 needs { grafica.Metal } fails { grafica.Error } {
+    let px = y.px * c.scale
+    let known = c.sheets.view_of().find_index { s => s.px == px && s.face == y.face && s.tracking == y.tracking && s.text == text }
+    if known is .Some(i) { return i }
+    let font = c.fonts[face_index(y.face)]
+    let chars: Vec<u32> = []
+    for ch in text.chars() {
+        let scalar: u32 = ch
+        chars.push(scalar)
+    }
+    let glyphs = g.glyphs(font, px, chars)
+    let line = g.line_metrics(font, px)
+    let pad = std.f32.ceil(4.0 + px * 0.05)
+    let base = pad + std.f32.ceil(std.f32.max(line.ascent, px))
+    let height = base + std.f32.ceil(std.f32.max(-line.descent, px * 0.3)) + pad
+    let placed: Vec<grafica.GlyphAt> = []
+    let pen: f32 = 0.0
+    let ink = Ink {}
+    for i in 0..glyphs.len() {
+        let gl = glyphs[i]
+        if gl.font != font || (gl.id == 0 && chars[i] != 32) { c.missing.push("${chars[i]} in $text; ") }
+        placed.push(grafica.GlyphAt { font: gl.font, id: gl.id, x: pad + pen, y: base })
+        if gl.width > 0.0 {
+            ink.left = std.f32.min(ink.left, pen + gl.x)
+            ink.right = std.f32.max(ink.right, pen + gl.x + gl.width)
+            ink.top = std.f32.max(ink.top, gl.y + gl.height)
+            ink.bottom = std.f32.min(ink.bottom, gl.y)
+        }
+        pen += gl.advance + y.tracking * px
+    }
+    let advance = std.f32.max(pen - y.tracking * px, 1.0)
+    let width = std.f32.ceil(advance) + 2.0 * pad
+    let cover = g.draw_glyphs(px, placed, width.to_u32(), height.to_u32())?
+    let rgba = Vec.with_capacity_u8(cover.len() * 4)
+    for a in cover { rgba.push_bytes([255, 255, 255, a]) }
+    let texture = g.load_rgba_mipmapped(width.to_u32(), height.to_u32(), rgba, 0)?
+    c.sheets.push(Sheet { face: y.face, px, tracking: y.tracking, text: text.clone(), texture, advance, width, height, base, pad, ink })
+    c.sheets.len() - 1
+}
+
+/// Width of a text, in pixels of the design.
+pub fn Canvas.measure(mut c: Canvas, mut g: grafica.Gpu, y: Type, text: str) -> f32 needs { grafica.Metal } fails { grafica.Error } {
+    let i = sheet_of(mut c, mut g, y, text)?
+    c.sheets[i].advance / c.scale
+}
+
+/// Writes a line whose base is at `y`, from, around or up to `x`.
+pub fn Canvas.write(mut c: Canvas, mut g: grafica.Gpu, how: Type, text: str, x: f32, y: f32, color: [f32; 4]) needs { grafica.Metal } fails { grafica.Error } {
+    if text.is_empty() { return }
+    let i = sheet_of(mut c, mut g, how, text)?
+    let s: view Sheet = c.sheets[i]
+    let k = c.view.scale
+    let left = match how.align { .Left => 0.0, .Center => std.f32.round(s.advance * 0.5), .Right => std.f32.round(s.advance) }
+    let ox = (c.view.x + x * k) * c.scale - (left + s.pad) * k
+    let oy = (c.view.y + y * k) * c.scale - s.base * k
+    let r: [f32; 4] = [ox, oy, s.width * k, s.height * k]
+    if c.keeps_texts {
+        let start = ox + s.pad * k
+        let base = oy + s.base * k
+        c.texts.push(Placed {
+            text: text.clone(), alpha: c.alpha * color[3], x0: (start + s.ink.left * k) / c.scale, x1: (start + s.ink.right * k) / c.scale
+            y0: (base - s.ink.top * k) / c.scale, y1: (base - s.ink.bottom * k) / c.scale
+        })
+    }
+    let t = s.texture
+    let wear = how.ink * c.unit()
+    c.add(t, r, color, [1.0, wear, if wear > 0.0 { 0.03 / wear } else { 0.0 }, 3.0])
+}
+
+/// Black capitals on a block of red ink. Its middle is at `x`, `y`; returns its width.
+pub fn Canvas.stamp(mut c: Canvas, mut g: grafica.Gpu, text: str, px: f32, x: f32, y: f32, seed: u32) -> f32 needs { grafica.Metal } fails { grafica.Error } {
+    let how = Type { face: .Bold, px, tracking: 0.04, align: .Center }
+    let w = c.measure(mut g, how, text)? + px * 0.76
+    let h = px * 1.3
+    c.ink_block([x - w * 0.5, y - h * 0.5, w, h], RED, px * 0.06, seed)
+    c.write(mut g, how, text, x, y + px * 0.355, GROUND)?
+    w
+}

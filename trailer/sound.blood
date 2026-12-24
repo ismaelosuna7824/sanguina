@@ -1,0 +1,399 @@
+/// The sound, made here from nothing: a beat in D minor at 120 a minute, and a noise for whatever lands, turns or is
+/// pressed on the picture. It reads the same times as the shots.
+namespace trailer
+
+pub const SOUND_RATE: u32 = 48_000
+priv const RATE: f64 = 48_000.0
+/// Loudness of the whole film, in LUFS, and the highest peak.
+priv const LOUDNESS: f64 = -14.0
+priv const CEILING: f32 = 0.79
+
+/// Left and right in turns.
+priv struct Tape { samples: Vec<f32>, seed: u32 }
+
+priv fn Tape.new() -> Tape { Tape { samples: Vec.filled((DURATION * RATE).to_u64() * 2, 0.0), seed: 0x2545_F491 } }
+
+priv fn Tape.frames(t: Tape) -> u64 { t.samples.len() / 2 }
+
+/// Adds a sample at a frame; `pan` goes from -1, left, to 1.
+@inline
+priv fn Tape.add(mut t: Tape, frame: u64, x: f64, pan: f64) {
+    let i = frame * 2
+    if i + 1 >= t.samples.len() { return }
+    t.samples[i] += (x * std.f64.min(1.0 - pan, 1.0)).to_f32()
+    t.samples[i + 1] += (x * std.f64.min(1.0 + pan, 1.0)).to_f32()
+}
+
+/// White noise from -1 to 1, the same in every film.
+@inline
+@overflow(wrap)
+priv fn Tape.noise(mut t: Tape) -> f64 {
+    let x = t.seed
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    t.seed = x
+    x.to_f64() / 2147483648.0 - 1.0
+}
+
+priv fn frame_of(at: f64) -> u64 { std.f64.round(std.f64.max(at, 0.0) * RATE).to_u64() }
+
+priv fn wave(phase: f64) -> f64 { std.f64.sin(6.283185307179586 * phase) }
+
+// ---- things that land ----------------------------------------------------------------------------
+
+/// A drum whose pitch falls from `high` to `low`.
+priv fn drum(mut t: Tape, at: f64, high: f64, low: f64, fall: f64, length: f64, gain: f64) {
+    let from = frame_of(at)
+    let phase: f64 = 0.0
+    for i in 0..(length * 5.0 * RATE).to_u64() {
+        let s = i.to_f64() / RATE
+        phase += (low + (high - low) * std.f64.exp(-s / fall)) / RATE
+        let body = wave(phase) * std.f64.exp(-s / length) * std.f64.min(s * 1500.0, 1.0)
+        // A little of its own harmonics, or a telephone would not play it at all.
+        t.add(from + i, gain * std.f64.tanh(1.8 * body), 0.0)
+    }
+}
+
+/// Noise that a filter lets through around `hz`, dying in `length`.
+priv fn slap(mut t: Tape, at: f64, hz: f64, width: f64, length: f64, gain: f64, pan: f64) {
+    let from = frame_of(at)
+    let f = Band {}
+    for i in 0..(length * 7.0 * RATE).to_u64() {
+        let s = i.to_f64() / RATE
+        let x = t.noise()
+        t.add(from + i, gain * f.step(x, hz, width) * std.f64.exp(-s / length) * std.f64.min(s * 4000.0, 1.0), pan)
+    }
+}
+
+/// A resonant filter that passes a band (Simper's state variable filter).
+priv struct Band { a: f64 = 0.0, b: f64 = 0.0 }
+@inline
+priv fn Band.step(mut f: Band, x: f64, hz: f64, width: f64) -> f64 {
+    let g = std.f64.tan(3.141592653589793 * std.f64.min(hz, 20_000.0) / RATE)
+    let a1 = 1.0 / (1.0 + g * (g + width))
+    let v3 = x - f.b
+    let v1 = a1 * f.a + g * a1 * v3
+    let v2 = f.b + g * v1
+    f.a = 2.0 * v1 - f.a
+    f.b = 2.0 * v2 - f.b
+    v1 * width
+}
+
+/// The stamp: a fist on a table with paper on it.
+priv fn stamp(mut t: Tape, at: f64, gain: f64) {
+    drum(mut t, at, 190.0, 47.0, 0.022, 0.15, 0.95 * gain)
+    slap(mut t, at, 420.0, 1.2, 0.035, 2.6 * gain, 0.0)
+    slap(mut t, at, 2300.0, 0.9, 0.012, 1.6 * gain, 0.12)
+    slap(mut t, at + 0.012, 5200.0, 0.8, 0.02, 0.5 * gain, -0.15)
+}
+
+priv fn kick(mut t: Tape, at: f64, gain: f64) {
+    drum(mut t, at, 210.0, 49.0, 0.018, 0.085, gain)
+    slap(mut t, at, 3200.0, 1.0, 0.003, 0.5 * gain, 0.0)
+}
+
+priv fn hat(mut t: Tape, at: f64, gain: f64, pan: f64) { slap(mut t, at, 9200.0, 0.7, 0.011, gain, pan) }
+
+/// The button of a mouse: down, and up.
+priv fn click(mut t: Tape, at: f64, gain: f64) {
+    slap(mut t, at, 2900.0, 0.35, 0.0035, 2.6 * gain, 0.1)
+    slap(mut t, at + 0.075, 4100.0, 0.35, 0.0025, 1.5 * gain, 0.1)
+}
+
+/// A short dry note.
+priv fn tick(mut t: Tape, at: f64, hz: f64, gain: f64, pan: f64) {
+    let from = frame_of(at)
+    for i in 0u64..9600 {
+        let s = i.to_f64() / RATE
+        let x = wave(hz * s) * std.f64.exp(-s / 0.030) + 0.35 * wave(hz * 2.76 * s) * std.f64.exp(-s / 0.010)
+        t.add(from + i, gain * x * std.f64.min(s * 2500.0, 1.0), pan)
+    }
+}
+
+/// Air moved by something that ends its way at `at`.
+priv fn swish(mut t: Tape, at: f64, length: f64, low: f64, high: f64, gain: f64) {
+    let from = frame_of(at - length)
+    let n = (length * RATE).to_u64()
+    let f = Band {}
+    for i in 0..n {
+        let k = i.to_f64() / n.to_f64()
+        let x = t.noise()
+        let swell = k * k * std.f64.min((1.0 - k) * 14.0, 1.0)
+        t.add(from + i, gain * f.step(x, low * std.f64.pow(high / low, k), 0.7) * swell, 0.5 * (k - 0.5))
+    }
+}
+
+// ---- notes ---------------------------------------------------------------------------------------
+
+/// Frequency of a note, counted in semitones from the D of 73.4 Hz.
+priv fn note(steps: f64) -> f64 { 73.416 * std.f64.pow(2.0, steps / 12.0) }
+
+/// A saw without the harshest of its corners.
+@inline
+priv fn saw(phase: f64, step: f64) -> f64 {
+    let p = phase - std.f64.floor(phase)
+    let x = 2.0 * p - 1.0
+    if p < step { let u = p / step; return x - (2.0 * u - u * u - 1.0) }
+    if p > 1.0 - step { let u = (p - 1.0) / step; return x - (u * u + 2.0 * u + 1.0) }
+    x
+}
+
+/// A plucked bass: its filter opens and closes at once.
+priv fn bass(mut t: Tape, at: f64, steps: f64, length: f64, gain: f64) {
+    let from = frame_of(at)
+    let hz = note(steps)
+    let step = hz / RATE
+    let low: f64 = 0.0
+    let lower: f64 = 0.0
+    for i in 0..((length + 0.06) * RATE).to_u64() {
+        let s = i.to_f64() / RATE
+        let x = 0.6 * saw(s * hz, step) + 0.4 * saw(s * hz * 1.006 + 0.3, step) + 0.25 * wave(s * hz)
+        let open = 1.0 - std.f64.exp(-6.2832 * (300.0 + 2600.0 * std.f64.exp(-s / 0.07)) / RATE)
+        low += open * (x - low)
+        lower += open * (low - lower)
+        let edge = std.f64.min(s * 400.0, 1.0) * std.f64.clamp((length + 0.06 - s) / 0.06, 0.0, 1.0)
+        t.add(from + i, gain * lower * edge * (0.55 + 0.45 * std.f64.exp(-s / 0.15)), 0.0)
+    }
+}
+
+/// A pluck, for the melody.
+priv fn pluck(mut t: Tape, at: f64, steps: f64, gain: f64, pan: f64) {
+    let from = frame_of(at)
+    let hz = note(steps)
+    for i in 0u64..19_200 {
+        let s = i.to_f64() / RATE
+        let bright = std.f64.exp(-s / 0.07)
+        let x = wave(hz * s) + 0.5 * bright * wave(2.0 * hz * s) + 0.3 * bright * bright * wave(3.0 * hz * s)
+        t.add(from + i, gain * x * std.f64.exp(-s / 0.11) * std.f64.min(s * 1200.0, 1.0), pan)
+        // Its echo, on the other side.
+        t.add(from + i + 18_000, 0.28 * gain * x * std.f64.exp(-s / 0.11) * std.f64.min(s * 1200.0, 1.0), -pan)
+    }
+}
+
+/// Notes held from `from` to `to`, dark, that come in and go in `attack` and `release` seconds.
+priv fn hold(mut t: Tape, from: f64, to: f64, chord: [f64], attack: f64, release: f64, cut: f64, gain: f64) {
+    let first = frame_of(from)
+    let k = 1.0 - std.f64.exp(-6.2832 * cut / RATE)
+    for n in 0..chord.len() {
+        for side in 0u64..2 {
+            let hz = note(chord[n]) * (if side == 0 { 0.9972 } else { 1.0028 })
+            let step = hz / RATE
+            let low: f64 = 0.0
+            let lower: f64 = 0.0
+            for i in 0..((to - from + release) * RATE).to_u64() {
+                let s = i.to_f64() / RATE
+                low += k * (saw(s * hz + 0.37 * n.to_f64(), step) - low)
+                lower += k * (low - lower)
+                let edge = std.f64.min(s / attack, 1.0) * (if s > to - from { std.f64.exp(-4.5 * (s - to + from) / release) } else { 1.0 })
+                t.add(first + i, gain * lower * edge, if side == 0 { -0.7 } else { 0.7 })
+            }
+        }
+    }
+}
+
+// ---- the piece -----------------------------------------------------------------------------------
+
+/// Steps of the bass for the eight halves of the four beats; 99 is a rest.
+priv const BASS_LINE: [f64; 8] = [0.0, 99.0, 0.0, 12.0, 99.0, 0.0, 3.0, -2.0]
+priv const MELODY: [f64; 8] = [24.0, 31.0, 36.0, 34.0, 24.0, 31.0, 27.0, 29.0]
+
+priv fn plays(at: f64) -> bool { (at >= WHAT && at < APPLIED - BEAT) || (at >= APPLIED && at < COVERED) || (at >= RESULTS[0] && at < END) }
+
+/// Samples of the whole film, left and right in turns.
+pub fn make_sound() -> Vec<f32> {
+    let hits = Tape.new()
+    let bed = Tape.new()
+    let kicks: Vec<f64> = []
+
+    let steps = (DURATION / BEAT * 2.0).to_u64()
+    for i in 0..steps {
+        let at = i.to_f64() * BEAT * 0.5
+        if !plays(at) { continue }
+        // The bar begins where the beat does.
+        let in_bar = (i + 8 - (WHAT / BEAT * 2.0).to_u64() % 8) % 8
+        if i % 2 == 0 {
+            kick(mut hits, at, 0.40)
+            kicks.push(at)
+        } else if at >= WHAT + 2.0 * KIND_LENGTH { hat(mut hits, at, 0.55, 0.25) }
+        if BASS_LINE[in_bar] < 90.0 { bass(mut bed, at, BASS_LINE[in_bar], 0.17, 0.56) }
+        if at >= USE { pluck(mut bed, at, MELODY[in_bar], if at >= RESULTS[0] { 0.24 } else { 0.19 }, if i % 2 == 0 { -0.4 } else { 0.4 }) }
+    }
+    hold(mut bed, HOOK_STAMP, USE, [0.0, 7.0, 15.0], 0.08, 0.6, 756.0, 0.174)
+    hold(mut bed, USE, APPLIED, [0.0, 7.0, 12.0], 0.4, 0.3, 684.0, 0.145)
+    hold(mut bed, APPLIED, COVERED, [-4.0, 8.0, 15.0], 0.02, 0.05, 1116.0, 0.189)
+    hold(mut bed, COVERED + 0.3, RESULTS[0], [0.0, 7.0], 0.5, 0.2, 432.0, 0.116)
+    hold(mut bed, RESULTS[0], RESULTS[2], [0.0, 7.0, 15.0], 0.02, 0.3, 864.0, 0.16)
+    hold(mut bed, RESULTS[2], END, [-4.0, 8.0, 15.0], 0.02, 0.2, 1008.0, 0.16)
+    hold(mut bed, END, END + 1.6, [-12.0, 0.0, 7.0, 15.0, 22.0], 0.01, 2.3, 1260.0, 0.217)
+    duck(mut bed, kicks)
+
+    swish(mut hits, HOOK_STAMP, 0.42, 300.0, 2600.0, 0.55)
+    stamp(mut hits, HOOK_STAMP, 1.0)
+    swish(mut hits, WHAT, 0.35, 500.0, 5000.0, 0.45)
+    for i in 0u64..4 { tick(mut hits, WHAT + KIND_LENGTH * i.to_f64(), note(36.0 + 3.0 * i.to_f64()), 0.20, -0.3 + 0.2 * i.to_f64()) }
+    swish(mut hits, USE + 0.3, 0.5, 260.0, 1800.0, 0.5)
+    for at in [PRESS_DISCOVER, PRESS_RESULT, PRESS_APPLY] { click(mut hits, at - 0.02, 0.5) }
+    for i in 0u64..12 { tick(mut hits, PRESS_APPLY + 0.125 * (i + 1).to_f64() - 0.0625, note(24.0 + i.to_f64()), 0.07 + 0.006 * i.to_f64(), 0.2) }
+    swish(mut hits, APPLIED, 0.5, 300.0, 6000.0, 0.6)
+    stamp(mut hits, APPLIED, 0.75)
+    swish(mut hits, WINDOW_LEAVES + 0.4, 0.45, 1500.0, 300.0, 0.35)
+    swish(mut hits, COVERED, 0.5, 300.0, 2200.0, 0.5)
+    stamp(mut hits, COVERED, 0.95)
+    power_down(mut hits, COVERED, 0.16)
+    swish(mut hits, RESULTS[0], 0.8, 240.0, 6500.0, 0.6)
+    for r in 0u64..4 {
+        stamp(mut hits, RESULTS[r] + RATIO_LANDS, 0.62)
+        for i in 0u64..6 { tick(mut hits, RESULTS[r] + 0.045 * i.to_f64(), note(31.0 + 2.0 * i.to_f64()), 0.05, 0.3) }
+    }
+    swish(mut hits, END, 0.5, 300.0, 5000.0, 0.55)
+    stamp(mut hits, END, 0.8)
+    stamp(mut hits, END_STAMP, 1.0)
+
+    let out = move hits.samples
+    for i in 0..out.len() { out[i] += bed.samples[i] }
+    // Nothing plays what is under 40 Hz, and it would only take room.
+    for side in 0u64..2 {
+        let f = Biquad { b: [0.99630, -1.99260, 0.99630], a: [-1.99259, 0.99262] }
+        for i in 0..out.len() / 2 { out[i * 2 + side] = f.step(out[i * 2 + side].to_f64()).to_f32() }
+    }
+    master(mut out)
+    out
+}
+
+/// The notes give way to every kick.
+priv fn duck(mut t: Tape, kicks: [f64]) {
+    for at in kicks {
+        let from = frame_of(at)
+        for i in 0u64..12_000 {
+            let k = (1.0 - 0.62 * std.f64.exp(-i.to_f64() / 3400.0)).to_f32()
+            let j = (from + i) * 2
+            if j + 1 >= t.samples.len() { break }
+            t.samples[j] *= k
+            t.samples[j + 1] *= k
+        }
+    }
+}
+
+/// A motor that loses its current.
+priv fn power_down(mut t: Tape, at: f64, gain: f64) {
+    let from = frame_of(at)
+    let phase: f64 = 0.0
+    let low: f64 = 0.0
+    for i in 0u64..33_600 {
+        let s = i.to_f64() / RATE
+        let step = (28.0 + 192.0 * std.f64.exp(-s / 0.16)) / RATE
+        phase += step
+        low += 0.12 * (saw(phase, step) - low)
+        t.add(from + i, gain * low * std.f64.exp(-s / 0.26), 0.0)
+    }
+}
+
+// ---- how loud it is ------------------------------------------------------------------------------
+
+/// A filter of the second order.
+priv struct Biquad { b: [f64; 3], a: [f64; 2], x: [f64; 2] = [0.0; 2], y: [f64; 2] = [0.0; 2] }
+@inline
+priv fn Biquad.step(mut f: Biquad, x: f64) -> f64 {
+    let y = f.b[0] * x + f.b[1] * f.x[0] + f.b[2] * f.x[1] - f.a[0] * f.y[0] - f.a[1] * f.y[1]
+    f.x = [x, f.x[0]]
+    f.y = [y, f.y[0]]
+    y
+}
+
+priv fn loudness_of(power: f64) -> f64 { -0.691 + 10.0 * std.f64.log10(std.f64.max(power, 1e-12)) }
+
+/// Integrated loudness in LUFS, as in ITU-R BS.1770-4, of a stereo sound at 48 kHz.
+pub fn loudness(samples: [f32]) -> f64 {
+    // A block is 400 ms and there is one every 100.
+    let hop: u64 = 4800
+    let frames = samples.len() / 2
+    let parts: Vec<f64> = Vec.filled(frames / hop, 0.0)
+    for side in 0u64..2 {
+        let shelf = Biquad { b: [1.53512485958697, -2.69169618940638, 1.19839281085285], a: [-1.69065929318241, 0.73248077421585] }
+        let high = Biquad { b: [1.0, -2.0, 1.0], a: [-1.99004745483398, 0.99007225036621] }
+        for i in 0..parts.len() * hop {
+            let y = high.step(shelf.step(samples[i * 2 + side].to_f64()))
+            parts[i / hop] += y * y / hop.to_f64()
+        }
+    }
+    if parts.len() < 4 { return -70.0 }
+    let blocks = [(parts[i] + parts[i + 1] + parts[i + 2] + parts[i + 3]) * 0.25 for i in 0..parts.len() - 3]
+    let all = mean_over(blocks, -70.0)
+    loudness_of(mean_over(blocks, std.f64.max(loudness_of(all) - 10.0, -70.0)))
+}
+
+/// Mean power of the blocks louder than `gate`.
+priv fn mean_over(blocks: [f64], gate: f64) -> f64 {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for b in blocks {
+        if loudness_of(b) > gate {
+            sum += b
+            n += 1.0
+        }
+    }
+    if n > 0.0 { sum / n } else { 0.0 }
+}
+
+/// Brings the sound to its loudness. What goes over the ceiling is turned down a moment before and after.
+priv fn master(mut samples: Vec<f32>) {
+    let gain = std.f64.pow(10.0, (LOUDNESS - loudness(samples)) / 20.0)
+    // The limiter takes a little of it away, so that it is measured again.
+    for _ in 0u64..3 {
+        for x in mut samples { x = (x.to_f64() * gain).to_f32() }
+        limit(mut samples)
+        gain = std.f64.pow(10.0, (LOUDNESS - loudness(samples)) / 20.0)
+    }
+}
+
+/// Frames that share a gain, and how many of these the limiter looks around.
+priv const LIMIT_STEP: u64 = 16
+priv const LIMIT_REACH: u64 = 18
+
+priv fn limit(mut samples: Vec<f32>) {
+    let n = samples.len() / 2 / LIMIT_STEP + 1
+    let need: Vec<f32> = Vec.filled(n, 1.0)
+    for i in 0..samples.len() {
+        let k = i / 2 / LIMIT_STEP
+        need[k] = std.f32.min(need[k], CEILING / std.f32.max(samples[i].abs(), CEILING))
+    }
+    let least: Vec<f32> = Vec.filled(n, 1.0)
+    for i in 0..n { for j in std.num.max(i, LIMIT_REACH) - LIMIT_REACH..std.num.min(i + LIMIT_REACH + 1, n) { least[i] = std.f32.min(least[i], need[j]) } }
+    // The mean of the least is never over what any of its middle needs.
+    let half = LIMIT_REACH / 2
+    let smooth: Vec<f32> = Vec.filled(n, 1.0)
+    for i in 0..n {
+        let from = std.num.max(i, half) - half
+        let to = std.num.min(i + half + 1, n)
+        let sum: f32 = 0.0
+        for j in from..to { sum += least[j] }
+        smooth[i] = sum / (to - from).to_f32()
+    }
+    for i in 0..samples.len() {
+        let frame = i / 2
+        let k = frame / LIMIT_STEP
+        let part = (frame % LIMIT_STEP).to_f32() / LIMIT_STEP.to_f32()
+        samples[i] *= mix(smooth[k], smooth[std.num.min(k + 1, n - 1)], part)
+    }
+}
+
+/// A WAV of 32-bit numbers, to listen to the sound alone.
+pub fn wave_file(samples: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 4 + 44)
+    let size = (samples.len() * 4).to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(size + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(3)
+    out.push_u16_le(2)
+    out.push_u32_le(SOUND_RATE)
+    out.push_u32_le(SOUND_RATE * 8)
+    out.push_u16_le(8)
+    out.push_u16_le(32)
+    out.push_str("data")
+    out.push_u32_le(size)
+    for x in samples { out.push_u32_le(std.f32.to_bits(x)) }
+    out.into_vec()
+}

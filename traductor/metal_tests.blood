@@ -1,0 +1,373 @@
+/// Compiles every sample with Metal and looks at what it draws.
+namespace traductor
+
+/// Objective-C, built with clang into a temporary folder: the offline `metal` tool needs Xcode.
+priv const RUNNER: str = r#"
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+// Reads one job per line and prints "NAME ok <rgba of every pixel>" or "NAME error <why>":
+//   case NAME SIZE | vertex PATH ENTRY | fragment PATH ENTRY | attribute LOCATION COUNT f|i|u
+//   vu FLOATS... | fu FLOATS... | cube INDEX | volume INDEX | draw | compile
+static NSString *oneLine(NSError *e) { return [e.localizedDescription stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]; }
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
+        if (!gpu) { puts("- error no Metal device"); return 1; }
+        id<MTLCommandQueue> queue = [gpu newCommandQueue];
+        NSMutableDictionary *made = [NSMutableDictionary new];
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion3_0;
+        NSString *text = [NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil];
+        NSString *name = @"", *bad = nil;
+        NSUInteger size = 8;
+        id<MTLFunction> vf = nil, ff = nil;
+        MTLVertexDescriptor *layout = nil;
+        NSMutableData *vu = nil, *fu = nil;
+        NSMutableIndexSet *cubes = nil, *volumes = nil;
+        for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+            NSArray<NSString *> *w = [line componentsSeparatedByString:@" "];
+            NSString *op = w[0];
+            if ([op isEqual:@"case"]) {
+                name = w[1]; size = w[2].integerValue; bad = nil; vf = ff = nil;
+                layout = [MTLVertexDescriptor new]; vu = [NSMutableData dataWithLength:16]; fu = [NSMutableData dataWithLength:16];
+                cubes = [NSMutableIndexSet new]; volumes = [NSMutableIndexSet new];
+            } else if (([op isEqual:@"vertex"] || [op isEqual:@"fragment"]) && !bad) {
+                id<MTLLibrary> lib = made[w[1]];
+                if (!lib) {
+                    NSError *e = nil;
+                    NSString *src = [NSString stringWithContentsOfFile:w[1] encoding:NSUTF8StringEncoding error:&e];
+                    lib = src ? [gpu newLibraryWithSource:src options:options error:&e] : nil;
+                    if (!lib) { bad = oneLine(e); continue; }
+                    made[w[1]] = lib;
+                }
+                id<MTLFunction> f = [lib newFunctionWithName:w[2]];
+                if (!f) bad = [NSString stringWithFormat:@"no function %@", w[2]];
+                if ([op isEqual:@"vertex"]) vf = f; else ff = f;
+            } else if ([op isEqual:@"attribute"]) {
+                NSUInteger at = w[1].integerValue, n = w[2].integerValue;
+                MTLVertexFormat first = [w[3] isEqual:@"f"] ? MTLVertexFormatFloat : [w[3] isEqual:@"i"] ? MTLVertexFormatInt : MTLVertexFormatUInt;
+                layout.attributes[at].format = first + n - 1;
+                layout.attributes[at].offset = at * 16;
+                layout.attributes[at].bufferIndex = 30;
+                layout.layouts[30].stride = 31 * 16;
+            } else if ([op isEqual:@"vu"] || [op isEqual:@"fu"]) {
+                NSMutableData *d = [NSMutableData new];
+                for (NSUInteger i = 1; i < w.count; i++) {
+                    // `iN` is a whole number, the rest are floats.
+                    if ([w[i] hasPrefix:@"i"]) { int v = [w[i] substringFromIndex:1].intValue; [d appendBytes:&v length:4]; }
+                    else { float v = w[i].floatValue; [d appendBytes:&v length:4]; }
+                }
+                if (d.length < 16) d.length = 16;
+                if ([op isEqual:@"vu"]) vu = d; else fu = d;
+            } else if ([op isEqual:@"cube"]) {
+                [cubes addIndex:w[1].integerValue];
+            } else if ([op isEqual:@"volume"]) {
+                [volumes addIndex:w[1].integerValue];
+            } else if ([op isEqual:@"compile"]) {
+                printf("%s %s %s\n", name.UTF8String, bad ? "error" : "ok", bad ? bad.UTF8String : "");
+            } else if ([op isEqual:@"draw"]) {
+                if (bad) { printf("%s error %s\n", name.UTF8String, bad.UTF8String); continue; }
+                MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+                p.vertexFunction = vf; p.fragmentFunction = ff; p.vertexDescriptor = layout;
+                p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+                p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                NSError *e = nil;
+                id<MTLRenderPipelineState> state = [gpu newRenderPipelineStateWithDescriptor:p error:&e];
+                if (!state) { printf("%s error pipeline: %s\n", name.UTF8String, oneLine(e).UTF8String); continue; }
+                MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:size height:size mipmapped:NO];
+                t.usage = MTLTextureUsageRenderTarget; t.storageMode = MTLStorageModeShared;
+                id<MTLTexture> target = [gpu newTextureWithDescriptor:t];
+                t.pixelFormat = MTLPixelFormatDepth32Float; t.storageMode = MTLStorageModePrivate;
+                id<MTLTexture> depth = [gpu newTextureWithDescriptor:t];
+                MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                pass.colorAttachments[0].texture = target; pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+                pass.colorAttachments[0].clearColor = MTLClearColorMake(-9, -9, -9, -9);
+                pass.depthAttachment.texture = depth; pass.depthAttachment.loadAction = MTLLoadActionClear;
+                // Four corners: attribute 0 is the position, 1 and 5 the coordinates, the rest fixed values.
+                float verts[4][31][4];
+                for (int v = 0; v < 4; v++) for (int a = 0; a < 31; a++) for (int c = 0; c < 4; c++) {
+                    float x = v & 1 ? 1 : -1, y = v & 2 ? 1 : -1;
+                    float xy[4] = {x, y, 0, 1}, uv[4] = {x * 0.5f + 0.5f, 0.5f - y * 0.5f, 0.5f, 0.25f};
+                    verts[v][a][c] = a == 0 ? xy[c] : (a == 1 || a == 5) ? uv[c] : a * 0.07f + (c + 1) * 0.1f;
+                    MTLVertexFormat format = layout.attributes[a].format;
+                    if (format >= MTLVertexFormatInt && format <= MTLVertexFormatUInt4) memcpy(&verts[v][a][c], &c, 4);
+                }
+                id<MTLCommandBuffer> work = [queue commandBuffer];
+                id<MTLRenderCommandEncoder> r = [work renderCommandEncoderWithDescriptor:pass];
+                [r setRenderPipelineState:state];
+                [r setVertexBuffer:[gpu newBufferWithBytes:verts length:sizeof verts options:0] offset:0 atIndex:30];
+                [r setVertexBuffer:[gpu newBufferWithBytes:vu.bytes length:vu.length options:0] offset:0 atIndex:0];
+                [r setFragmentBuffer:[gpu newBufferWithBytes:fu.bytes length:fu.length options:0] offset:0 atIndex:0];
+                MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+                sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+                id<MTLSamplerState> sampler = [gpu newSamplerStateWithDescriptor:sd];
+                for (NSUInteger i = 0; i < 16; i++) {
+                    BOOL cube = [cubes containsIndex:i], volume = [volumes containsIndex:i];
+                    MTLTextureDescriptor *d = cube ? [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float size:8 mipmapped:NO]
+                                                   : [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:8 height:8 mipmapped:NO];
+                    if (volume) { d.textureType = MTLTextureType3D; d.depth = 8; }
+                    id<MTLTexture> tex = [gpu newTextureWithDescriptor:d];
+                    __fp16 px[8][8][4];
+                    for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) { px[y][x][0] = x / 7.0; px[y][x][1] = y / 7.0; px[y][x][2] = (i + 1) * 0.1 + x * y / 98.0; px[y][x][3] = 1 - x * 0.05; }
+                    // A volume holds its own coordinates, so a neutral lookup table.
+                    if (volume) for (int z = 0; z < 8; z++) {
+                        for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) px[y][x][2] = z / 7.0;
+                        [tex replaceRegion:MTLRegionMake3D(0, 0, z, 8, 8, 1) mipmapLevel:0 slice:0 withBytes:px bytesPerRow:64 bytesPerImage:512];
+                    } else for (int f = 0; f < (cube ? 6 : 1); f++) [tex replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 slice:f withBytes:px bytesPerRow:64 bytesPerImage:512];
+                    [r setFragmentTexture:tex atIndex:i]; [r setVertexTexture:tex atIndex:i];
+                    [r setFragmentSamplerState:sampler atIndex:i]; [r setVertexSamplerState:sampler atIndex:i];
+                }
+                [r drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                [r endEncoding]; [work commit]; [work waitUntilCompleted];
+                if (work.error) { printf("%s error gpu: %s\n", name.UTF8String, oneLine(work.error).UTF8String); continue; }
+                float *out = malloc(size * size * 16);
+                [target getBytes:out bytesPerRow:size * 16 fromRegion:MTLRegionMake2D(0, 0, size, size) mipmapLevel:0];
+                printf("%s ok", name.UTF8String);
+                for (NSUInteger i = 0; i < size * size * 4; i++) printf(" %.7g", out[i]);
+                printf("\n");
+                free(out);
+            }
+        }
+    }
+}
+"#
+
+/// Side of the target the samples draw to, and the pixel the tests look at.
+priv const SIDE: u64 = 8
+priv const LOOK: u64 = 2 * SIDE + 3
+
+priv fn number(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    s
+}
+
+/// Fills a block by its reflection: projections are the identity, other matrices are lopsided so
+/// a transposed one shows, whole numbers are 1 and the rest differ by component and element.
+priv fn uniform_words(info: StageInfo) -> str {
+    let words: Vec<str> = Vec.filled((std.num.max(info.uniform_size, 16) / 4).to_u64(), "0")
+    for u in info.uniforms {
+        let count = std.num.max(u.array_len, 1).to_u64()
+        let stride = (u.size.to_u64() / count) / 4
+        let last: u8 = u.ty.byte(u.ty.len() - 1)
+        let rows: u64 = if last >= '2' && last <= '4' { (last - '0').to_u64() } else { 1 }
+        let matrix = u.ty.starts_with("mat")
+        let columns: u64 = if matrix { (u.ty.byte(3) - '0').to_u64() } else { 1 }
+        let whole = u.ty.starts_with("i") || u.ty.starts_with("u") || u.ty == "bool"
+        for i in 0..count { for c in 0..columns { for r in 0..rows {
+            let at = u.offset.to_u64() / 4 + i * stride + c * 4 + r
+            words[at] = if matrix {
+                let one: f64 = if c == r { 1.0 } else { 0.0 }
+                number(if u.name.contains("Projection") { one } else { one + 0.0625 * (c * 4 + r).to_f64() })
+            } else if whole {
+                "i1"
+            } else {
+                number(0.25 + 0.125 * r.to_f64() + 0.0625 * (i % 8).to_f64())
+            }
+        } } }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn draw_job(name: str, s: Shader, path: str) -> str {
+    let out = "case $name $SIDE\nvertex $path ${s.vertex.entry}\nfragment $path ${s.fragment.entry}\n"
+    for a in s.vertex.attributes {
+        let last: u8 = a.ty.byte(a.ty.len() - 1)
+        let count: u8 = if last >= '2' && last <= '4' { last - '0' } else { 1 }
+        let kind = if a.ty.starts_with("i") { "i" } else if a.ty.starts_with("u") { "u" } else { "f" }
+        out.push("attribute ${a.location} $count $kind\n")
+    }
+    out.push("vu ${uniform_words(s.vertex)}\nfu ${uniform_words(s.fragment)}\n")
+    for t in s.fragment.textures { if t.dimension == .Cube { out.push("cube ${t.index}\n") }; if t.dimension == .Volume { out.push("volume ${t.index}\n") } }
+    out.push("draw\n")
+    out
+}
+
+/// Builds the runner in `dir` and answers one line per job.
+priv fn run_jobs(dir: str, jobs: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text("$dir/runner.m", RUNNER)?
+    let build = std.sys.command("/usr/bin/clang")
+    build.args = ["-fobjc-arc", "-framework", "Metal", "-framework", "Foundation", "$dir/runner.m", "-o", "$dir/runner"]
+    let _ = std.sys.Process.run(build)?
+    std.sys.write_text("$dir/jobs.txt", jobs)?
+    let run = std.sys.command("$dir/runner")
+    run.args = ["$dir/jobs.txt"]
+    std.sys.Process.run(run)?.stdout.lines()
+}
+
+test "every sample compiles with Metal and draws what it should" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("traductor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let jobs: str = ""
+        let all = samples()
+        for s in all {
+            let shader = translate_sample(s)?
+            std.sys.write_text("$dir/${s.name}.metal", shader.msl)?
+            jobs.push(draw_job(s.name, shader, "$dir/${s.name}.metal"))
+        }
+        let lines = run_jobs(dir, jobs)?
+        assert lines.len() == all.len()
+        let wrong: Vec<str> = []
+        for i in 0..lines.len() {
+            let words = lines[i].split(" ")
+            assert words[0] == all[i].name
+            if words[1] != "ok" { wrong.push(lines[i].clone()); continue }
+            let want: Option<[f64; 4]> = .None
+            for w in WANT { if w.0 == all[i].name { want = .Some(w.1) } }
+            let .Some(want) = want else { wrong.push("${all[i].name} has no expected colour"); continue }
+            let near = true
+            for k in 0..4u64 {
+                let got = std.num.parse_f64(words[2 + LOOK * 4 + k])?
+                if (got - want[k]).abs() > 0.0005 * std.f64.max(1.0, want[k].abs()) { near = false }
+            }
+            if !near { wrong.push("${all[i].name} drew ${std.text.join(words.slice(2 + LOOK * 4, 6 + LOOK * 4), " ")}") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "every stage compiles with Metal on its own" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("traductor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let jobs: str = ""
+        let all = samples()
+        for s in all {
+            let combos = combo_map(s.combos)
+            let vs = translate_stage(.Vertex, Source { name: s.name.clone(), text: s.vertex.clone() }, combos) { path => include_file(path) }?
+            let fs = translate_stage(.Fragment, Source { name: s.name.clone(), text: s.fragment.clone() }, combos) { path => include_file(path) }?
+            std.sys.write_text("$dir/${s.name}.v.metal", vs.msl)?
+            std.sys.write_text("$dir/${s.name}.f.metal", fs.msl)?
+            jobs.push("case ${s.name} 1\nvertex $dir/${s.name}.v.metal ${vs.info.entry}\nfragment $dir/${s.name}.f.metal ${fs.info.entry}\ncompile\n")
+        }
+        let lines = run_jobs(dir, jobs)?
+        assert lines.len() == all.len()
+        let wrong = [l.clone() for l in lines if !l.contains(" ok")]
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+/// Colour of the pixel at (3, 2). Where the reference translator accepts the shader, both agree.
+priv const WANT: [(str, [f64; 4]); 116] = [
+    ("volume", [0.5, 0.5, 9.0, 0.85]),
+    ("late-uniform", [0.419643, 0.383929, 0.352806, 0.525]),
+    ("loop-limit", [210.0, 210.0, 210.0, 210.0]),
+    ("alpha-output", [0.428467, 0.285645, 0.161255, 0.850098]),
+    ("alpha-output-darken", [0.514141, 0.392728, 0.286985, 0.850098]),
+    ("alpha-output-screen", [0.364239, 0.242826, 0.137082, 0.850098]),
+    ("arrays", [8.5, 1.375, 63.0, 11.75]),
+    ("audio-argument", [1.0, 1.0, 1.0, 1.0]),
+    ("audio-arrays", [0.865967, 0.723144, 0.598755, 1.0]),
+    ("bars", [0.428467, 0.285645, 0.161255, 0.850098]),
+    ("blend-0", [0.299941, 0.414171, 0.171262, 0.850098]),
+    ("blend-1", [0.299941, 0.285645, 0.171262, 0.850098]),
+    ("blend-10", [0.428467, 0.428467, 0.26123, 0.850098]),
+    ("blend-11", [0.263165, 0.248869, 0.101965, 0.850098]),
+    ("blend-12", [0.333991, 0.259374, 0.14357, 0.850098]),
+    ("blend-13", [0.263165, 0.248869, 0.101965, 0.850098]),
+    ("blend-14", [0.0428885, 0.17832, 0.0261486, 0.850098]),
+    ("blend-17", [0.0428885, 0.0285923, 0.0261486, 0.850098]),
+    ("blend-18", [0.171415, 0.157118, 0.116117, 0.850098]),
+    ("blend-19", [0.465242, 0.450946, 0.330528, 0.850098]),
+    ("blend-2", [0.153027, 0.138731, 0.0640567, 0.850098]),
+    ("blend-20", [0.171415, 0.0285923, 0.116117, 0.850098]),
+    ("blend-26", [0.348028, 0.414171, 0.26123, 0.850098]),
+    ("blend-29", [0.372575, 0.248383, 0.227154, 0.850098]),
+    ("blend-3", [0.0428885, 0.0285923, 0.0261486, 0.850098]),
+    ("blend-31", [0.685519, 0.671223, 0.406344, 0.850098]),
+    ("blend-4", [0.0428885, 0.0285923, 0.0261486, 0.850098]),
+    ("blend-5", [0.285645, 0.285645, 0.161255, 0.850098]),
+    ("blend-6", [0.428467, 0.414171, 0.26123, 0.850098]),
+    ("blend-7", [0.575381, 0.561084, 0.368436, 0.850098]),
+    ("blend-8", [0.582645, 0.478351, 0.306427, 0.850098]),
+    ("blend-9", [0.685519, 0.671223, 0.406344, 0.850098]),
+    ("blur", [0.428467, 0.285645, 0.161255, 0.850091]),
+    ("blur-mask", [0.428467, 0.285645, 0.161255, 0.850098]),
+    ("blur-vertical-3", [0.428467, 0.285645, 0.161255, 0.850098]),
+    ("custom-particle", [0.0, 0.0, 0.0, 0.0]),
+    ("discard", [0.3125, 0.3125, 0.3125, 0.3125]),
+    ("early-return-darken", [1.0, 0.9, 0.5, 0.5]),
+    ("early-return-screen", [0.5, 0.4, 0.0, 0.5]),
+    ("endless-loop", [1.0, 0.0, 0.0, 1.0]),
+    ("engine-compose", [0.428467, 0.285645, 0.161255, 1.0]),
+    ("engine-constants", [2.0, 3.0, 1.0, 0.0]),
+    ("engine-model-skinned", [-9.0, -9.0, -9.0, -9.0]),
+    ("engine-sprite-skinned", [-9.0, -9.0, -9.0, -9.0]),
+    ("engine-text", [0.428467, 0.285645, 0.161255, 0.531311]),
+    ("flat-integers", [-3.0, 4.0, 5.0, 1.0]),
+    ("float-index", [0.625, 0.625, 0.625, 1.0]),
+    ("fragment-builtins", [3.5, 2.5, 2.0, 12.75]),
+    ("functions", [3421.0, 7.5, 53.0, 16.0]),
+    ("fxaa", [0.107117, 0.107117, 0.107117, 1.0]),
+    ("generic-image", [0.0, 0.0512237, 0.0124969, 0.625]),
+    ("generic-image-lit", [0.00877413, 0.0351988, 0.0173497, 0.625]),
+    ("generic-image-shadows", [0.0813015, 0.0755078, 0.100313, 0.625]),
+    ("generic-image-skinned", [-9.0, -9.0, -9.0, -9.0]),
+    ("globals", [1.5, 1.4, 33.0, 1.33333]),
+    ("hlsl-aliases", [0.535583, 0.32135, 0.161255, 0.850098]),
+    ("hlsl-types", [13.0, 9.0, 32.0, -1.0]),
+    ("implicit-arguments", [0.4375, 0.3125, 0.25, 1.0]),
+    ("implicit-array-alias", [0.0, 0.0, 0.0, 0.0]),
+    ("implicit-splat", [1.0, 1.0, 0.4375, 0.0]),
+    ("implicit-truncation", [0.235474, 0.107117, 0.11261, 1.0]),
+    ("index-out-of-range", [11.0, 6.0, 4.0, 0.3125]),
+    ("int-division", [3.0, 6.0, 3.5, 2.5]),
+    ("int-from-step", [1.0, 1.0, 1.0, 1.0]),
+    ("lighting", [0.0260631, 0.0338965, 0.04173, 1.0]),
+    ("lighting-shadows", [0.0260631, 0.0338965, 0.04173, 1.0]),
+    ("loops", [26.0, 17.0, 9.0, 6.5]),
+    ("macros", [1125.0, 7.0, 2.0, 1.0]),
+    ("matrix-build", [5.0, 46.0, 3.0, 44.0]),
+    ("matrix-inverse", [51.0, 62.0, 873.0, 904.0]),
+    ("metal-names", [17.0, 10.0, 53.0, 72.0]),
+    ("missing-varying", [1.0, 0.0, 0.0, 0.0]),
+    ("mod-negative", [1.75, 1.5, 2.0, -1.5]),
+    ("mul-order", [32015.0, 36007.0, 40016.0, 44018.0]),
+    ("mul-truncates", [15.0, 18.0, 21.0, 8.0]),
+    ("mutated-varying", [0.428467, 0.399902, 0.185791, 0.850098]),
+    ("narrow-local", [1.0, 1.0, 1.0, 1.0]),
+    ("narrow-varying", [1.0, 1.0, 1.0, 1.0]),
+    ("opacity", [0.428467, 0.285645, 0.161255, 0.212524]),
+    ("opacity-darken", [0.878535, 0.848182, 0.821746, 0.212524]),
+    ("opacity-mask", [0.428467, 0.285645, 0.161255, 0.0455298]),
+    ("opacity-screen", [0.0910597, 0.0607064, 0.0342706, 0.212524]),
+    ("out-nested", [12.0, 23.0, 1.0, 234.0]),
+    ("out-parameters", [83.0, 11.0, 24.0, 3.0]),
+    ("packed-varyings", [1177.36, 1203.02, 0.0, 1.0]),
+    ("particle", [0.0631989, 0.0493579, 0.031872, 0.756587]),
+    ("particle-sheet", [0.0120472, 0.000879672, 0.00725714, 0.830725]),
+    ("puppet-channels", [0.107117, 0.107117, 0.0806274, 0.850098]),
+    ("reserved-sample", [0.809057, 0.731066, 0.633692, 0.850098]),
+    ("ripple", [0.479248, 0.234863, 0.156372, 0.832031]),
+    ("ripple-mask", [0.509871, 0.290563, 0.225919, 0.833496]),
+    ("runtime-const", [0.0535583, 0.0357056, 0.0201569, 0.850098]),
+    ("sampler-alias", [0.183584, 0.0815928, 0.0421247, 1.0]),
+    ("sampler-parameter", [0.999756, 0.571289, 0.442932, 1.6499]),
+    ("scalar-ternary", [0.0, 0.0, 0.0, 1.0]),
+    ("scroll", [0.915039, 0.926269, 0.523926, 0.679688]),
+    ("shadowing", [14.0, 6.0, 5.0, 32.0]),
+    ("shake", [0.489746, 0.289551, 0.17102, 0.828613]),
+    ("shake-audio", [0.405518, 0.284424, 0.157715, 0.85791]),
+    ("shine", [0.0200849, 0.0226398, 0.0165563, 0.00189211]),
+    ("skybox", [0.464111, 0.392822, 0.191284, 1.0]),
+    ("structs", [17.5, 9.5, 0.0, 1.0]),
+    ("switch", [10.0, 106.0, 7100.0, -1.0]),
+    ("textures", [1.2854, 0.571289, 808.0, 2.22266]),
+    ("typical", [0.428467, 0.285645, 0.161255, 0.212524]),
+    ("typical-vertex", [1.0, 1.0, 1.0, 1.0]),
+    ("uint-modulo", [0.46875, 0.46875, 0.46875, 1.0]),
+    ("uniform-layout", [1.15625, 1.88281, 3.29688, 5.54688]),
+    ("varying-arrays", [57.0, 14.0, 17.0, 3.0]),
+    ("varying-widths", [1.5, 2.0, 6.0, 17.0]),
+    ("vector-compare", [30.0, 10.0, 1.0, 2.0]),
+    ("vertex-ids", [1.0, 0.0, 2.0, 0.0]),
+    ("vertex-texture", [0.9375, 0.8125, 0.481239, 1.67203]),
+    ("whole-numbers", [1511.0, 27.0, 51.0, 514.0]),
+    ("widened-varying", [0.375, 0.375, 0.0, 0.0]),
+    ("workshop-idioms", [0.0912343, 0.0736378, 0.0463727, 1.0]),
+]

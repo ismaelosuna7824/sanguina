@@ -1,0 +1,206 @@
+/// Sizes and places: quads, images of effects, blending rules.
+namespace escena
+
+/// Bytes of a vertex: position 0, uv 12, normal 20, color 32, bone indices 48, bone weights 64,
+/// tangent 80, uv4 96.
+priv const VERTEX_STRIDE: u32 = 112
+/// Largest side of an image that effects draw.
+priv const MAX_TARGET_SIDE: u32 = 4096
+
+priv fn put_f32(mut out: std.bytes.Bytes, x: f32) { out.push_u32_le(x.to_bits()) }
+
+priv fn put_f32s(mut out: std.bytes.Bytes, xs: [f32]) { for x in xs { put_f32(mut out, x) } }
+
+/// Left, right, bottom and top.
+@derive(Copy, Eq, Show)
+priv struct Bounds { x0: f32, x1: f32, y0: f32, y1: f32 }
+
+/// Where a quad of a size is around its origin, which `alignment` puts on a side of it.
+priv fn aligned_bounds(size: [f32; 2], alignment: Option<str>) -> Bounds {
+    let align = std.text.ascii_lower_str(alignment ?? "center")
+    let (w, h) = (size[0], size[1])
+    let (x0, x1) = if align.contains("left") { (0.0f32, w) } else if align.contains("right") { (-w, 0.0f32) } else { (-w * 0.5, w * 0.5) }
+    let (y0, y1) = if align.contains("bottom") { (0.0f32, h) } else if align.contains("top") { (-h, 0.0f32) } else { (-h * 0.5, h * 0.5) }
+    Bounds { x0, x1, y0, y1 }
+}
+
+/// Center of a quad placed by `alignment`, as a fraction of its size.
+priv fn alignment_pivot(alignment: Option<str>) -> [f32; 2] {
+    let b = aligned_bounds([1.0, 1.0], alignment)
+    [(b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5]
+}
+
+/// The six vertices of a quad whose image takes the part `uv` of its texture.
+priv fn quad_vertices(b: Bounds, uv: [f32; 2]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(6 * VERTEX_STRIDE.to_u64())
+    let (u, v) = (uv[0], uv[1])
+    let corners: [[f32; 4]; 6] = [
+        [b.x0, b.y1, 0.0, 0.0], [b.x0, b.y0, 0.0, v], [b.x1, b.y0, u, v],
+        [b.x0, b.y1, 0.0, 0.0], [b.x1, b.y0, u, v], [b.x1, b.y1, u, 0.0],
+    ]
+    for c in corners {
+        put_f32s(mut out, [c[0], c[1], 0.0, c[2], c[3], 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+        for _ in 0..4 { out.push_u32_le(0) }
+        put_f32s(mut out, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, c[2], c[3], c[2], c[3]])
+    }
+    out
+}
+
+/// The vertices of a mesh whose image takes the part `uv` of its texture.
+priv fn mesh_vertices(mesh: formatos.MdlSubmesh, uv: [f32; 2]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(mesh.vertices.len() * VERTEX_STRIDE.to_u64())
+    for v in mesh.vertices {
+        let (s, t) = (v.tex_coord[0] * uv[0], v.tex_coord[1] * uv[1])
+        put_f32s(mut out, v.position)
+        put_f32s(mut out, [s, t])
+        put_f32s(mut out, v.normal)
+        put_f32s(mut out, [1.0, 1.0, 1.0, 1.0])
+        for i in v.blend_indices { out.push_u32_le(i) }
+        put_f32s(mut out, v.blend_weights)
+        put_f32s(mut out, v.tangent)
+        put_f32s(mut out, [s, t, v.tex_coord_extra[0], v.tex_coord_extra[1]])
+    }
+    out
+}
+
+/// The indices of the triangles whose vertices all exist.
+priv fn mesh_indices(mesh: formatos.MdlSubmesh) -> Vec<u16> {
+    let count = mesh.vertices.len()
+    let out: Vec<u16> = Vec.with_capacity(mesh.indices.len())
+    for t in 0..mesh.indices.len() / 3 {
+        let (a, b, c) = (mesh.indices[t * 3], mesh.indices[t * 3 + 1], mesh.indices[t * 3 + 2])
+        if a.to_u64() >= count || b.to_u64() >= count || c.to_u64() >= count { continue }
+        out.push(a)
+        out.push(b)
+        out.push(c)
+    }
+    out
+}
+
+/// How much a mesh enlarges the most stretched part of its image, whose size in units is `size`.
+priv fn mesh_stretch(mesh: formatos.MdlSubmesh, size: [f32; 2]) -> f32 {
+    let largest: f32 = 1.0
+    let all = mesh_indices(mesh)
+    for t in 0..all.len() / 3 {
+        let p: [[f32; 2]; 3] = [[0.0; 2]; 3]
+        let q: [[f32; 2]; 3] = [[0.0; 2]; 3]
+        for k in 0u64..3 {
+            let v: view formatos.MdlVertex = mesh.vertices[all[t * 3 + k].to_u64()]
+            p[k] = [v.position[0], v.position[1]]
+            q[k] = [v.tex_coord[0] * size[0], v.tex_coord[1] * size[1]]
+        }
+        let shown = doubled_area(p)
+        // Slivers say nothing about the detail that the image needs.
+        if shown > 8.0 { largest = std.f32.max(largest, std.f32.sqrt(shown / doubled_area(q))) }
+    }
+    largest
+}
+
+priv fn doubled_area(t: [[f32; 2]; 3]) -> f32 {
+    std.f32.abs((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]))
+}
+
+/// Reduces a size, with its shape, until no side is longer than `max_side`.
+priv fn capped(size: (u32, u32), max_side: u32) -> (u32, u32) {
+    let (w, h) = (std.num.max(size.0, 1), std.num.max(size.1, 1))
+    let cap = std.num.clamp(max_side, 64, MAX_TARGET_SIDE)
+    let side = std.num.max(w, h)
+    if side <= cap { return (w, h) }
+    let k = cap.to_f32() / side.to_f32()
+    (at_least_one(w.to_f32() * k), at_least_one(h.to_f32() * k))
+}
+
+priv fn at_least_one(x: f32) -> u32 { std.num.max(std.f32.round(x).to_u32(), 1) }
+
+/// Size of an image that effects draw.
+@derive(Copy, Eq, Ord)
+struct TargetSize {
+    drawn: (u32, u32)
+    /// Size that shaders take it to have, if it is drawn at the size its layer has on screen. An
+    /// effect that measures in pixels then looks the same at any size.
+    nominal: Option<(u32, u32)> = .None
+}
+
+fn TargetSize.of(size: (u32, u32)) -> TargetSize { TargetSize { drawn: (std.num.max(size.0, 1), std.num.max(size.1, 1)) } }
+
+/// Pixels that the images of a layer get for each one that it takes on screen. Every effect samples
+/// the image of the one before, so a long chain would blur a layer drawn at its exact size.
+priv const EFFECT_DETAIL: f32 = 2.0
+
+/// Keeps the images that the effects of a layer draw at the size that the layer has on screen, which
+/// changes with the zoom of the scene and the scale of the layer.
+@derive(Copy)
+struct FittedSize {
+    /// Longest side of the images when a unit of the layer takes a pixel on screen.
+    side: f32
+    nominal: (u32, u32)
+    /// Shortest and longest that the longest side can be.
+    limits: (u32, u32)
+    drawn_side: u32 = 0
+    /// Longest side that was needed since `checked_at`.
+    peak: u32 = 0
+    checked_at: f32 = 0.0
+    /// Seconds that images larger than needed are kept.
+    patience: f32 = 1.0
+}
+
+/// `pixels` is what a unit of the layer takes on screen.
+fn FittedSize.new(side: f32, nominal: (u32, u32), limits: (u32, u32), pixels: f32) -> FittedSize {
+    let f = FittedSize { side, nominal, limits }
+    f.drawn_side = f.needed_side(pixels)
+    f
+}
+
+fn FittedSize.needed_side(f: FittedSize, pixels: f32) -> u32 {
+    let side = f.side * pixels
+    if side <= f.limits.0.to_f32() * 1.01 { return f.limits.0 }
+    // In steps, so that layers of about the same size share their images.
+    std.num.clamp((std.f32.ceil(side / 32.0) * 32.0).to_u32(), f.limits.0, std.num.max(f.limits.0, f.limits.1))
+}
+
+fn FittedSize.size(f: FittedSize) -> TargetSize {
+    let (w, h) = f.nominal
+    let k = f.drawn_side.to_f32() / std.num.max(w, h).to_f32()
+    TargetSize { drawn: (at_least_one(w.to_f32() * k), at_least_one(h.to_f32() * k)), nominal: .Some(f.nominal) }
+}
+
+/// Follows the layer to its size on screen. Returns whether the images have to change.
+fn FittedSize.follow(mut f: FittedSize, pixels: f32, time: f32) -> bool {
+    let needed = f.needed_side(pixels)
+    f.peak = std.num.max(f.peak, needed)
+    if needed.to_f32() > f.drawn_side.to_f32() * 1.15 {
+        f.drawn_side = std.num.min(needed + needed / 8, f.limits.1)
+        // A layer that grows after it shrank may keep doing so.
+        f.patience = std.f32.min(f.patience * 2.0, 60.0)
+        return true
+    }
+    if std.f32.abs(time - f.checked_at) < f.patience { return false }
+    f.checked_at = time
+    let peak = f.peak
+    f.peak = needed
+    let shrinks = peak.to_f32() * 1.1 < f.drawn_side.to_f32() || (peak == f.limits.0 && peak < f.drawn_side)
+    if shrinks { f.drawn_side = peak }
+    shrinks
+}
+
+// ---- blending ----------------------------------------------------------------------------------
+
+/// The blending of a layer: its `colorBlendMode`, if the GPU can do it, or that of its material.
+priv fn layer_blending(mode: Option<i32>, material: Option<str>) -> str {
+    let own = if material is .Some(name) { name.clone() } else { "translucent" }
+    let .Some(m) = mode else { return own }
+    if m == 1 || m == 5 { return "darken" }
+    if m == 2 { return "multiply" }
+    if m == 6 || m == 10 { return "lighten" }
+    if m == 7 { return "screen" }
+    if m == 8 || m == 9 || m == 31 { return "additive" }
+    own
+}
+
+/// How a shader has to weigh its color with its alpha, for blend states that do not: 1 multiplies it,
+/// and 2 mixes it with white.
+priv fn alpha_output_mode(blending: str) -> i64 {
+    let name = std.text.ascii_lower_str(blending)
+    if name == "screen" || name == "multiply" || name == "lighten" { return 1 }
+    if name == "darken" { 2 } else { 0 }
+}

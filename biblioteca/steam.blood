@@ -1,0 +1,141 @@
+/// Finds Wallpaper Engine (Steam app 431960) and its Workshop items in Steam libraries, only to
+/// read them where they are.
+namespace biblioteca
+
+/// Steam's number for Wallpaper Engine.
+pub const WALLPAPER_ENGINE_APP_ID: str = "431960"
+
+/// Where one Steam library keeps Wallpaper Engine.
+@derive(Eq)
+pub struct WallpaperEnginePaths {
+    pub library_root: str,
+    /// `<library>/steamapps/common/wallpaper_engine`
+    pub install_dir: str,
+    /// `<install_dir>/assets`
+    pub assets_dir: str,
+    /// `<library>/steamapps/workshop/content/431960`
+    pub workshop_dir: str,
+}
+
+pub fn WallpaperEnginePaths.from_library_root(library_root: str) -> WallpaperEnginePaths {
+    let install_dir = std.path.join(library_root, "steamapps/common/wallpaper_engine")
+    WallpaperEnginePaths {
+        library_root: library_root.clone(),
+        assets_dir: std.path.join(install_dir, "assets"),
+        install_dir,
+        workshop_dir: std.path.join(library_root, "steamapps/workshop/content/$WALLPAPER_ENGINE_APP_ID"),
+    }
+}
+
+/// The library folders listed in Valve's `libraryfolders.vdf`.
+pub fn parse_steam_library_paths(vdf: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines_views(vdf) {
+        let tokens = quoted_tokens(line)
+        if tokens.len() >= 2 && std.text.eq_ignore_ascii_case(tokens[0], "path") && !tokens[1].is_empty() {
+            out.push(tokens[1].clone())
+        }
+    }
+    out
+}
+
+/// The `"..."` tokens of a line, with `\"` and `\\` unescaped.
+priv fn quoted_tokens(line: str) -> Vec<str> {
+    let b: [u8] = line
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '"' {
+            i += 1
+            continue
+        }
+        i += 1
+        let token = ""
+        let from = i
+        while i < b.len() && b[i] != '"' {
+            if b[i] == '\\' && i + 1 < b.len() && (b[i + 1] == '"' || b[i + 1] == '\\') {
+                token.push(line[from..i])
+                // The escaped byte starts the next run.
+                from = i + 1
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        token.push(line[from..i])
+        out.push(token)
+        i += 1
+    }
+    out
+}
+
+/// The Steam folders to look in: `STEAM_PATH`, our own library, then Steam for Mac.
+pub fn steam_roots() -> Vec<str> needs { std.sys.Env } {
+    let own: Option<str> = if DataPaths.for_user() is .Some(d) { .Some(d.steam()) } else { .None }
+    steam_roots_in(own)
+}
+
+/// [[steam_roots]] with `own_library` in place of the library under the user's data root.
+pub fn steam_roots_in(own_library: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var_non_empty("STEAM_PATH") is .Some(root) { push_path(mut out, root) }
+    if own_library is .Some(root) { push_path(mut out, root) }
+    if in_user_library("Application Support/Steam") is .Some(root) { push_path(mut out, root) }
+    out
+}
+
+/// Adds `path` unless it is there already; the default macOS file system ignores case.
+priv fn push_path(mut paths: Vec<str>, path: str) {
+    for known in paths { if std.text.eq_ignore_ascii_case(known, path) { return } }
+    paths.push(path.clone())
+}
+
+/// Every library that the Steam folders `roots` name, themselves included.
+priv fn library_roots(roots: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for root in roots {
+        if !is_dir(root) { continue }
+        for list in ["steamapps/libraryfolders.vdf", "config/libraryfolders.vdf"] {
+            let vdf = try { read_text_file(std.path.join(root, list), MAX_MANIFEST_BYTES)? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => continue
+            }
+            for library in parse_steam_library_paths(vdf) { push_path(mut out, library) }
+        }
+        push_path(mut out, root)
+    }
+    out
+}
+
+/// Finds Wallpaper Engine in the Steam folders `roots` and the libraries they list. `.None` without
+/// its `assets/`. The Workshop items may be in another library than the program.
+pub fn find_wallpaper_engine(roots: [str]) -> Option<WallpaperEnginePaths> needs { std.sys.Fs } {
+    let all = [WallpaperEnginePaths.from_library_root(library) for library in library_roots(roots)]
+    for found in all {
+        if !is_dir(found.assets_dir) { continue }
+        let out = found.clone()
+        if !is_dir(out.workshop_dir) {
+            for other in all {
+                if is_dir(other.workshop_dir) {
+                    out.workshop_dir = other.workshop_dir.clone()
+                    break
+                }
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// [[find_wallpaper_engine]] in the user's [[steam_roots]].
+pub fn auto_detect_wallpaper_engine_paths() -> Option<WallpaperEnginePaths> needs { std.sys.Env, std.sys.Fs } {
+    find_wallpaper_engine(steam_roots())
+}
+
+/// Wallpaper Engine's `assets/`: the folder the user chose, `FRAME_WE_ASSETS`, or the one found in
+/// the Steam folders `roots` ([[steam_roots]] for the user's own).
+pub fn resolve_we_assets_dir(chosen: Option<str>, roots: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if chosen is .Some(dir) && is_dir(dir) { return .Some(dir.clone()) }
+    if std.sys.Env.var("FRAME_WE_ASSETS") is .Some(dir) && is_dir(dir) { return .Some(dir.clone()) }
+    let .Some(found) = find_wallpaper_engine(roots) else { return .None }
+    .Some(found.assets_dir)
+}

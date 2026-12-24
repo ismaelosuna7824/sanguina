@@ -1,0 +1,461 @@
+/// From files to active lines: includes, combos, `#if` blocks and annotations.
+namespace traductor
+
+/// Expanded source, includes and all.
+priv const MAX_SOURCE_BYTES: u64 = 4_194_304
+priv const MAX_INCLUDE_DEPTH: u64 = 16
+priv const MAX_CONDITION_DEPTH: u64 = 64
+
+/// Where an expanded line comes from, for errors.
+@derive(Copy)
+priv struct Origin { file: u32, line: u32 }
+
+priv struct Text {
+    files: Vec<str>
+    lines: Vec<str> = []
+    /// Parallel to `lines`.
+    origins: Vec<Origin> = []
+    bytes: u64 = 0
+}
+
+priv fn text_error(t: Text, at: Origin, kind: Error.Kind, message: str) -> Error {
+    Error { shader: t.files[at.file.to_u64()].clone(), line: at.line, kind, message: message.clone() }
+}
+
+priv fn push_line(mut t: Text, line: view str, at: Origin) fails { Error } {
+    t.bytes += line.len() + 1
+    if t.bytes > MAX_SOURCE_BYTES { fail text_error(t, at, .TooLarge, "the shader and its includes exceed 4 MiB") }
+    t.lines.push(line.to_owned())
+    t.origins.push(at)
+}
+
+priv fn expand_source(source: Source, resolve: str -> Option<str> fails E) -> Text fails { E, Error } {
+    let t = Text { files: [source.name.clone()] }
+    include_into(mut t, source.text, 0, 0, resolve)?
+    t
+}
+
+priv fn include_into(
+    mut t: Text,
+    text: str,
+    file: u32,
+    depth: u64,
+    resolve: str -> Option<str> fails E,
+) fails { E, Error } {
+    let n: u32 = 0
+    for line in text.lines() {
+        n += 1
+        let at = Origin { file, line: n }
+        let .Some(d) = directive(line) else {
+            push_line(mut t, line, at)?
+            continue
+        }
+        if d.name != "include" {
+            push_line(mut t, line, at)?
+            continue
+        }
+        let path = include_path(d.rest)
+        // Each file goes in once; `files[0]` is the shader itself, not an include.
+        let seen = false
+        for i in 1..t.files.len() { if t.files[i] == path { seen = true } }
+        if path.is_empty() || seen { continue }
+        if depth >= MAX_INCLUDE_DEPTH { fail text_error(t, at, .TooLarge, "includes nest too deeply") }
+        let .Some(body) = resolve(path)? else {
+            fail text_error(t, at, .MissingInclude, "missing #include `$path`")
+        }
+        let id = t.files.len().to_u32()
+        t.files.push(path)
+        include_into(mut t, body, id, depth + 1, resolve)?
+    }
+}
+
+priv fn include_path(rest: str) -> str {
+    let s = rest.trim()
+    if s.is_empty() { return "" }
+    let open: u8 = s.byte(0)
+    if open != '"' && open != '<' { return s }
+    let close = if open == '"' { "\"" } else { ">" }
+    let end = s.find_from(close, 1) ?? s.len()
+    s[1..end].trim()
+}
+
+priv struct Directive { name: str, rest: str }
+
+/// Splits `#name rest`, also written `# name` or `#if(expr)`.
+priv fn directive(line: str) -> Option<Directive> {
+    let s: view str = line.trim_view()
+    if !s.starts_with("#") { return .None }
+    let from: u64 = 1
+    while from < s.len() && std.text.is_ascii_space(s.byte(from)) { from += 1 }
+    let to = from
+    while to < s.len() && is_name_byte(s.byte(to)) { to += 1 }
+    let name: view str = s[from..to]
+    let rest: view str = s[to..]
+    .Some(Directive { name: name.to_owned(), rest: rest.to_owned() })
+}
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn before_comment(line: str) -> view str {
+    let end = line.find("//") ?? line.len()
+    line[0..end]
+}
+
+/// The JSON object that follows `//` on a declaration's line.
+priv fn annotation(line: str) -> Option<std.json.Value> {
+    let from = line.find("//") ?? return .None
+    json_from(line, from)
+}
+
+/// The JSON object starting at the first `{` after `from`. Broken JSON counts as no annotation.
+priv fn json_from(line: str, from: u64) -> Option<std.json.Value> {
+    let open = line.find_from("{", from) ?? return .None
+    let v = (try std.json.Value.parse(line[open..].trim())).ok()
+    v
+}
+
+priv fn json_text(v: Option<std.json.Value>, key: str) -> Option<str> {
+    let .Some(object) = v else { return .None }
+    let .Some(field) = object.get_view(key) else { return .None }
+    field.as_str()
+}
+
+priv fn combo_defaults(lines: Vec<str>) -> std.BTreeMap<str, i64> {
+    let out = std.BTreeMap.new<str, i64>()
+    for line in lines {
+        let at = line.find("[COMBO]") ?? continue
+        let v = json_from(line, at)
+        let .Some(name) = json_text(v, "combo") else { continue }
+        if out.contains(name) { continue }
+        let value: i64 = 0
+        if v is .Some(object) && object.get_view("default") is .Some(d) { value = d.as_i64() ?? 0 }
+        out.insert(name, value)
+    }
+    out
+}
+
+/// What the annotation of a `g_TextureN` declaration says, read before translating so the caller
+/// can pick textures and combos.
+@derive(Eq)
+pub struct SamplerAnnotation {
+    /// `N` of `g_TextureN`.
+    pub slot: u64
+    /// Combo to turn on when the slot has a texture.
+    pub combo: Option<str>
+    /// Path of the texture to bind when the wallpaper sets none.
+    pub default: Option<str>
+    /// Combo of each channel of a packed mask (metallic, roughness...).
+    pub component_combos: Vec<Option<str>>
+    /// Combos that must have these values for the slot to count.
+    pub require: Vec<(str, i64)>
+    /// One match in `require` is enough.
+    pub require_any: bool
+}
+
+/// Whether the slot applies with these combos. A combo that is not set counts as 0.
+pub fn SamplerAnnotation.is_enabled(a: SamplerAnnotation, combos: std.BTreeMap<str, i64>) -> bool {
+    if a.require.is_empty() { return true }
+    for want in a.require {
+        let hit = (combos.get_cloned(want.0) ?? 0) == want.1
+        if hit == a.require_any { return hit }
+    }
+    !a.require_any
+}
+
+/// Annotations of both stages' texture slots, by slot. The first text found for a slot wins.
+pub fn sampler_annotations(vertex: str, fragment: str) -> Vec<SamplerAnnotation> {
+    let out: Vec<SamplerAnnotation> = []
+    for line in vertex.lines() { annotate_line(line, mut out) }
+    for line in fragment.lines() { annotate_line(line, mut out) }
+    out.sort_by_key { a => a.slot }
+    out
+}
+
+priv fn annotate_line(line: str, mut out: Vec<SamplerAnnotation>) {
+    let words = std.text.split_whitespace(before_comment(line).to_owned().replace(";", " "))
+    let at: u64 = 1
+    while at < words.len() && is_precision(words[at]) { at += 1 }
+    if at + 1 >= words.len() || words[0] != "uniform" || !words[at].starts_with("sampler") { return }
+    let digits = std.text.strip_prefix(words[at + 1], "g_Texture") ?? return
+    let slot = std.num.parse_u64(digits) ?? return
+    let v = annotation(line)
+    let i = out.find_index { a => a.slot == slot } ?? out.len()
+    if i == out.len() {
+        out.push(SamplerAnnotation { slot, combo: .None, default: .None, component_combos: [], require: [], require_any: false })
+    }
+    if out[i].combo.is_none() { out[i].combo = json_text(v, "combo") }
+    if out[i].default.is_none() { out[i].default = json_text(v, "default") }
+    let .Some(object) = v else { return }
+    if object.get_view("components") is .Some(list) && list.is_array() {
+        let names: Vec<Option<str>> = []
+        for k in 0..list.len() {
+            let name: Option<str> = .None
+            if list.at_view(k) is .Some(c) && c.get_view("combo") is .Some(n) { name = n.as_str() }
+            names.push(name)
+        }
+        out[i].component_combos = names
+    }
+    if object.get_view("require") is .Some(map) && map is .Object { keys, values } {
+        let pairs: Vec<(str, i64)> = []
+        for k in 0..keys.len() {
+            if values.get(k).as_i64() is .Some(want) { pairs.push((keys.get(k).clone(), want)) }
+        }
+        out[i].require = pairs
+    }
+    if object.get_view("requireany") is .Some(any) && any.as_bool() is .Some(b) { out[i].require_any = b }
+}
+
+priv fn is_precision(word: str) -> bool {
+    word == "highp" || word == "mediump" || word == "lowp" || word == "flat" || word == "centroid"
+        || word == "noperspective"
+}
+
+// ---- conditionals
+
+@derive(Copy)
+priv struct Branch { parent: bool, taken: bool, active: bool }
+
+/// Keeps the lines `#if` blocks leave active. `defines` holds what conditions can see.
+priv fn active_text(move t: Text, mut defines: std.BTreeMap<str, i64>) -> Text fails { Error } {
+    let out = Text { files: t.files.clone() }
+    let stack: Vec<Branch> = []
+    let in_comment = false
+    for i in 0..t.lines.len() {
+        let line: view str = t.lines[i]
+        let at = t.origins[i]
+        let was_comment = in_comment
+        in_comment = ends_in_comment(line, in_comment)
+        let active = stack.is_empty() || stack[stack.len() - 1].active
+        let d = if was_comment { Option<Directive>.None } else { directive(line) }
+        let .Some(d) = d else {
+            if active { push_line(mut out, line, at)? }
+            continue
+        }
+        let words = std.text.split_whitespace(before_comment(d.rest))
+        let word = if words.is_empty() { "" } else { words[0].clone() }
+        match d.name {
+            "ifdef" | "ifndef" => {
+                let hit = active && defines.contains(word) == (d.name == "ifdef")
+                stack.push(Branch { parent: active, taken: hit, active: hit })
+            }
+            "if" => {
+                let hit = active && condition(out, d.rest, at, defines)? != 0
+                stack.push(Branch { parent: active, taken: hit, active: hit })
+            }
+            "elif" => {
+                if stack.is_empty() { continue }
+                let b = stack[stack.len() - 1]
+                let hit = b.parent && !b.taken && condition(out, d.rest, at, defines)? != 0
+                stack[stack.len() - 1] = Branch { parent: b.parent, taken: b.taken || hit, active: hit }
+            }
+            "else" => {
+                if stack.is_empty() { continue }
+                let b = stack[stack.len() - 1]
+                stack[stack.len() - 1] = Branch { parent: b.parent, taken: true, active: b.parent && !b.taken }
+            }
+            "endif" => { let _ = stack.try_pop() }
+            _ if !active => {}
+            "define" => {
+                // A value that is not a plain integer still counts as defined.
+                if !word.contains("(") && !word.is_empty() {
+                    let value: i64 = if words.len() > 1 { std.num.parse_i64(words[1]) ?? 1 } else { 1 }
+                    defines.insert(word, value)
+                }
+                push_line(mut out, line, at)?
+            }
+            "undef" => {
+                let _ = defines.remove(word)
+                push_line(mut out, line, at)?
+            }
+            "require" => {
+                if word == "LightingV1" && (defines.get_cloned("LIGHTING") ?? 0) != 0 {
+                    let lit = Text { files: ["LightingV1"] }
+                    include_text(mut lit, LIGHTING_V1)?
+                    let lit = active_text(move lit, mut defines)?
+                    let file = out.files.len().to_u32()
+                    out.files.push("LightingV1")
+                    for k in 0..lit.lines.len() { push_line(mut out, lit.lines[k], Origin { file, line: lit.origins[k].line })? }
+                }
+            }
+            // `#version`, `#extension`, `#pragma`, `#region`... mean nothing to Metal.
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn include_text(mut t: Text, text: str) fails { Error } {
+    let n: u32 = 0
+    for line in text.lines() {
+        n += 1
+        push_line(mut t, line, Origin { file: 0, line: n })?
+    }
+}
+
+/// Whether a `/*` comment is still open after `line`.
+priv fn ends_in_comment(line: str, inside: bool) -> bool {
+    let open = inside
+    let i: u64 = 0
+    while i + 1 < line.len() {
+        let a = line.byte(i)
+        let b = line.byte(i + 1)
+        if open {
+            if a == '*' && b == '/' { open = false; i += 1 }
+        } else if a == '/' && b == '/' {
+            return false
+        } else if a == '/' && b == '*' {
+            open = true
+            i += 1
+        }
+        i += 1
+    }
+    open
+}
+
+@derive(Copy, Eq)
+priv enum CondOp { Open, Close, Or, And, Eq, Ne, Lt, Le, Gt, Ge, Not, Plus, Minus }
+priv enum CondTok { Name(str), Num(i64), Op(CondOp) }
+
+priv struct Cond { toks: Vec<CondTok>, at: u64 = 0, depth: u64 = 0, too_deep: bool = false }
+
+/// Value of an `#if` expression. Unknown names count as 0, and `|` and `&` as `||` and `&&`.
+priv fn condition(t: Text, expr: str, at: Origin, defines: std.BTreeMap<str, i64>) -> i64 fails { Error } {
+    let c = Cond { toks: condition_tokens(before_comment(expr)) }
+    let v = cond_or(mut c, defines)
+    if c.too_deep { fail text_error(t, at, .TooLarge, "the condition nests too deeply") }
+    v
+}
+
+priv fn condition_tokens(s: str) -> Vec<CondTok> {
+    let out: Vec<CondTok> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let from = i
+        if is_name_byte(b) {
+            while i < s.len() && is_name_byte(s.byte(i)) { i += 1 }
+            let word: view str = s[from..i]
+            if !std.text.is_ascii_digit(b) {
+                out.push(.Name(word.to_owned()))
+            } else if word.starts_with("0x") {
+                out.push(.Num(std.num.parse_i64_radix(word[2..], 16) ?? 0))
+            } else {
+                out.push(.Num(std.num.parse_i64(word) ?? 0))
+            }
+            continue
+        }
+        let next: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        i += 1
+        let pair = next == '=' || (next == b && (b == '|' || b == '&'))
+        let op: Option<CondOp> = match b {
+            '|' => .Some(.Or)
+            '&' => .Some(.And)
+            '=' if next == '=' => .Some(.Eq)
+            '!' if next == '=' => .Some(.Ne)
+            '<' => .Some(if next == '=' { .Le } else { .Lt })
+            '>' => .Some(if next == '=' { .Ge } else { .Gt })
+            '!' => .Some(.Not)
+            '(' => .Some(.Open)
+            ')' => .Some(.Close)
+            '+' => .Some(.Plus)
+            '-' => .Some(.Minus)
+            _ => .None
+        }
+        let .Some(op) = op else { continue }
+        if pair && op != .Open && op != .Close && op != .Plus && op != .Minus { i += 1 }
+        out.push(.Op(op))
+    }
+    out
+}
+
+priv fn cond_op(c: Cond) -> Option<CondOp> {
+    if c.at < c.toks.len() && c.toks[c.at] is .Op(op) { .Some(op) } else { .None }
+}
+
+priv fn cond_or(mut c: Cond, d: std.BTreeMap<str, i64>) -> i64 {
+    let v = cond_and(mut c, d)
+    while cond_op(c) is .Some(.Or) {
+        c.at += 1
+        let r = cond_and(mut c, d)
+        v = if v != 0 || r != 0 { 1 } else { 0 }
+    }
+    v
+}
+
+priv fn cond_and(mut c: Cond, d: std.BTreeMap<str, i64>) -> i64 {
+    let v = cond_compare(mut c, d)
+    while cond_op(c) is .Some(.And) {
+        c.at += 1
+        let r = cond_compare(mut c, d)
+        v = if v != 0 && r != 0 { 1 } else { 0 }
+    }
+    v
+}
+
+priv fn cond_compare(mut c: Cond, d: std.BTreeMap<str, i64>) -> i64 {
+    let v = cond_sum(mut c, d)
+    loop {
+        let op = cond_op(c)
+        let .Some(op) = op else { return v }
+        if !(op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) { return v }
+        c.at += 1
+        let r = cond_sum(mut c, d)
+        let hit = match op {
+            .Eq => v == r
+            .Ne => v != r
+            .Lt => v < r
+            .Le => v <= r
+            .Gt => v > r
+            _ => v >= r
+        }
+        v = if hit { 1 } else { 0 }
+    }
+}
+
+priv fn cond_sum(mut c: Cond, d: std.BTreeMap<str, i64>) -> i64 {
+    let v = cond_unary(mut c, d)
+    loop {
+        match cond_op(c) {
+            .Some(.Plus) => { c.at += 1; v = v.saturating_add(cond_unary(mut c, d)) }
+            .Some(.Minus) => { c.at += 1; v = v.saturating_sub(cond_unary(mut c, d)) }
+            _ => return v
+        }
+    }
+}
+
+priv fn cond_unary(mut c: Cond, d: std.BTreeMap<str, i64>) -> i64 {
+    if c.at >= c.toks.len() || c.too_deep { return 0 }
+    if c.depth >= MAX_CONDITION_DEPTH { c.too_deep = true; return 0 }
+    c.depth += 1
+    let v = cond_operand(mut c, d)
+    c.depth -= 1
+    v
+}
+
+priv fn cond_operand(mut c: Cond, d: std.BTreeMap<str, i64>) -> i64 {
+    let tok = c.toks[c.at].clone()
+    c.at += 1
+    match tok {
+        .Num(n) => n
+        .Name(name) if name == "defined" => {
+            let paren = cond_op(c) is .Some(.Open)
+            if paren { c.at += 1 }
+            let hit = false
+            if c.at < c.toks.len() && c.toks[c.at] is .Name(wanted) {
+                hit = d.contains(wanted)
+                c.at += 1
+            }
+            if paren && cond_op(c) is .Some(.Close) { c.at += 1 }
+            if hit { 1 } else { 0 }
+        }
+        .Name(name) => d.get_cloned(name) ?? 0
+        .Op(.Not) => if cond_unary(mut c, d) == 0 { 1 } else { 0 }
+        .Op(.Minus) => (0i64).saturating_sub(cond_unary(mut c, d))
+        .Op(.Open) => {
+            let v = cond_or(mut c, d)
+            if cond_op(c) is .Some(.Close) { c.at += 1 }
+            v
+        }
+        .Op(_) => 0
+    }
+}

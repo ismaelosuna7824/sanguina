@@ -1,0 +1,392 @@
+/// A model in motion: the values of its parameters, the opacities of its parts, and the meshes that
+/// come out of them.
+namespace live2d
+
+/// A mesh as it is now. Its vertices are in [[Model.vertices]].
+@derive(Copy, Eq, Show)
+priv struct MeshState {
+    opacity: f32 = 0.0,
+    draw_order: f32 = 0.0,
+    render_order: i32 = 0,
+    multiply: [f32; 3] = WHITE,
+    screen: [f32; 3] = BLACK,
+}
+
+/// Parts of which a pose shows one at a time.
+priv struct PoseGroup {
+    members: Vec<u64>,
+    /// Parts that do as each member does.
+    links: Vec<Vec<u64>>,
+}
+
+priv struct ModelHitArea { name: str, mesh: u64 }
+
+priv struct Model {
+    moc: Moc,
+    parameter_index: std.BTreeMap<str, u64>,
+    part_index: std.BTreeMap<str, u64>,
+    /// Parameters that the manifest puts together.
+    parameter_groups: std.BTreeMap<str, Vec<u64>>,
+    /// Those whose mesh exists.
+    hit_areas: Vec<ModelHitArea>,
+    has_hit_areas: bool,
+    pose_groups: Vec<PoseGroup>,
+    pose_fade: f32,
+    /// Without strands if the model has no physics.
+    physics: Physics = Physics { strands: [], fps: 0.0 },
+
+    values: Vec<f32>,
+    opacity: f32 = 1.0,
+    /// Opacity of each part that something has set.
+    choices: Vec<Option<f32>>,
+    pose_opacities: Vec<f32>,
+
+    meshes: Vec<MeshState>,
+    /// First vertex of each mesh.
+    firsts: Vec<u64>,
+    vertices: Vec<[f32; 2]>,
+    /// Meshes that have changed since the renderer took them.
+    fresh: Vec<bool>,
+    offscreens: Vec<Offscreen>,
+
+    // What the meshes were last made from.
+    made: bool = false,
+    made_values: Vec<f32> = [],
+    made_choices: Vec<Option<f32>> = [],
+    made_pose: Vec<f32> = [],
+    made_opacity: f32 = 0.0,
+    /// The same for what the last attempt changed, which may have ended half way.
+    mesh_values: Vec<f32> = [],
+    mesh_opacities: Vec<f32> = [],
+
+    /// Parameters that move each mesh, those glued to it included, and its set of glued meshes.
+    causes: Vec<Vec<u64>>,
+    sets: Vec<u64>,
+
+    weights: ShapeWeights = ShapeWeights {},
+    pose: Pose = Pose {},
+    orders: DrawOrders = DrawOrders {},
+    slots: Vec<Slot> = [],
+    part_opacities: Vec<f32> = [],
+    next_opacities: Vec<f32> = [],
+    changed: Vec<bool> = [],
+    set_changed: Vec<bool> = [],
+    pose_choice: Vec<f32> = [],
+    pose_faded: Vec<f32> = [],
+}
+
+/// The last of two equal ids counts.
+priv fn index_of_ids(ids: [str]) -> std.BTreeMap<str, u64> {
+    let out: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..ids.len() { out.insert(ids[i].clone(), i) }
+    out
+}
+
+/// Puts the model in its default pose. Fails if its forms do not fit its parameters.
+priv fn new_model(move moc: Moc, manifest: Manifest, pose: Option<PoseFile>) -> Model fails { Error } {
+    let parameter_index = index_of_ids(moc.parameter_ids)
+    let part_index = index_of_ids(moc.part_ids)
+    let mesh_index = index_of_ids(moc.mesh_ids)
+    let parameter_groups: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+    for g in manifest.groups {
+        if g.target != "Parameter" { continue }
+        let own: Vec<u64> = []
+        for id in g.ids { if parameter_index.get_cloned(id) is .Some(i) { own.push(i) } }
+        parameter_groups.insert(g.name.clone(), move own)
+    }
+    let hit_areas: Vec<ModelHitArea> = []
+    for h in manifest.hit_areas { if mesh_index.get_cloned(h.id) is .Some(mesh) { hit_areas.push(ModelHitArea { name: h.name.clone(), mesh }) } }
+
+    let part_count = moc.parts.items.len()
+    let pose_groups: Vec<PoseGroup> = []
+    let pose_opacities: Vec<f32> = Vec.filled(part_count, 1.0)
+    let pose_fade: f32 = 0.0
+    if pose is .Some(file) {
+        pose_fade = file.fade
+        pose_groups = bind_pose(file, part_index)
+        for g in pose_groups {
+            for k in 0..g.members.len() {
+                let opacity: f32 = if k == 0 { 1.0 } else { 0.0 }
+                pose_opacities[g.members[k]] = opacity
+                for link in g.links[k] { pose_opacities[link] = opacity }
+            }
+        }
+    }
+
+    let count = moc.meshes.items.len()
+    let firsts: Vec<u64> = Vec.with_capacity(count)
+    let total: u64 = 0
+    for mesh in moc.meshes.items {
+        firsts.push(total)
+        total += mesh.vertices
+    }
+    let (causes, sets) = causes_of_meshes(moc)
+    let m = Model {
+        values: [p.default for p in moc.parameters], choices: Vec.filled(part_count, .None), pose_opacities: move pose_opacities
+        parameter_index: move parameter_index, part_index: move part_index, parameter_groups: move parameter_groups
+        hit_areas: move hit_areas, has_hit_areas: !manifest.hit_areas.is_empty(), pose_groups: move pose_groups, pose_fade
+        meshes: [MeshState { render_order: i.to_i32() } for i in 0..count], firsts: move firsts, vertices: Vec.filled(total, [0.0, 0.0])
+        fresh: Vec.filled(count, true), offscreens: moc.offscreens.nodes.clone(), causes: move causes, sets: move sets, moc: move moc
+    }
+    if !make_meshes(mut m) { fail damaged("the forms of the model do not fit its parameters") }
+    m
+}
+
+/// The parameters that move each mesh, and the set of glued meshes that it is in, by one of them.
+priv fn causes_of_meshes(moc: Moc) -> (Vec<Vec<u64>>, Vec<u64>) {
+    let count = moc.meshes.items.len()
+    let sets: Vec<u64> = [i for i in 0..count]
+    for g in moc.glues.items {
+        let a = set_of(mut sets, g.a)
+        let b = set_of(mut sets, g.b)
+        sets[std.num.max(a, b)] = std.num.min(a, b)
+    }
+    for i in 0..count { sets[i] = set_of(mut sets, i) }
+
+    let shape_causes: Vec<u64> = []
+    for b in moc.shapes.bindings { shape_causes.push(b.parameter) }
+    for l in moc.shapes.limits { if l.parameter is .Some(p) { shape_causes.push(p) } }
+    let causes: Vec<Vec<u64>> = [[] for _ in 0..count]
+    let own: Vec<u64> = []
+    for i in 0..count {
+        own.clear()
+        push_band_parameters(moc.bands, moc.meshes.bands[i], mut own)
+        push_deformer_parameters(moc.deformers, moc.meshes.deformers[i], moc.bands, mut own)
+        own.append_copy(shape_causes)
+        // A set keeps its causes in its first mesh.
+        causes[sets[i]].append_copy(own)
+    }
+    for g in moc.glues.items { push_band_parameters(moc.bands, g.band, mut causes[sets[g.a]]) }
+    for c in mut causes {
+        c.sort()
+        c.dedup()
+    }
+    (move causes, move sets)
+}
+
+priv fn set_of(mut sets: Vec<u64>, i: u64) -> u64 {
+    let at = i
+    while sets[at] != at {
+        sets[at] = sets[sets[at]]
+        at = sets[at]
+    }
+    at
+}
+
+// ---- parameters and parts ----------------------------------------------------------------------
+
+/// Goes around from one end of the range to the other. The ends themselves stay.
+priv fn repeat_value(value: f32, min: f32, max: f32) -> f32 {
+    let span = max - min
+    if span <= 0.0 || !span.is_finite() || !value.is_finite() { return limit(value, min, max) }
+    if value > max { return min + (value - max) % span }
+    if value < min { return max - (min - value) % span }
+    value
+}
+
+/// `value` within the range of parameter `i`.
+priv fn fit_value(m: Model, i: u64, value: f32) -> f32 {
+    let p = m.moc.parameters[i]
+    if p.repeats { repeat_value(value, p.min, p.max) } else { limit(value, p.min, p.max) }
+}
+
+priv fn set_value(mut m: Model, i: u64, value: f32) { if value.is_finite() { m.values[i] = fit_value(m, i, value) } }
+
+/// Back to the values that the model starts with.
+priv fn reset_values(mut m: Model) {
+    for i in 0..m.values.len() { m.values[i] = m.moc.parameters[i].default }
+    for i in 0..m.choices.len() { m.choices[i] = .None }
+    m.opacity = 1.0
+}
+
+priv fn parameter_group(m: Model, name: str) -> Vec<u64> { m.parameter_groups.get_cloned(name) ?? [] }
+
+priv fn choose_part(mut m: Model, i: u64, opacity: f32) { m.choices[i] = .Some(unit(opacity)) }
+
+// ---- meshes --------------------------------------------------------------------------------------
+
+/// Makes the meshes for the values and opacities as they are now, unless nothing has changed. False
+/// if some form does not fit its parameters: the meshes may be half way.
+priv fn make_meshes(mut m: Model) -> bool {
+    if m.made && m.made_opacity == m.opacity && same_floats(m.made_values, m.values) && same_floats(m.made_pose, m.pose_opacities) && m.made_choices == m.choices {
+        return true
+    }
+    weigh_shapes(m.moc.shapes, m.moc.bands.keys, m.values, mut m.weights)
+    if !update_offscreens(m.moc.offscreens, m.moc.parts, m.moc.bands, m.moc.shapes, m.weights, m.values, mut m.offscreens, mut m.slots) { return false }
+    spread_opacities(mut m)
+    if !change_meshes(mut m) { return false }
+    if !apply_glues(m.moc.glues, m.moc.bands, m.values, m.changed, m.firsts, mut m.vertices, mut m.slots) { return false }
+    rank_meshes(mut m)
+    m.made = true
+    m.made_opacity = m.opacity
+    copy_into(mut m.made_values, m.values)
+    copy_into(mut m.made_pose, m.pose_opacities)
+    copy_into(mut m.made_choices, m.choices)
+    true
+}
+
+priv fn same_floats(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn copy_into<T: std.Copy>(mut to: Vec<T>, from: Vec<T>) {
+    to.clear()
+    to.append_copy(from)
+}
+
+/// Works out the opacity that the parts give to each mesh, into `next_opacities`.
+priv fn spread_opacities(mut m: Model) {
+    refill(mut m.part_opacities, m.choices.len(), 1.0)
+    for i in 0..m.choices.len() { m.part_opacities[i] = (m.choices[i] ?? 1.0) * m.pose_opacities[i] }
+    for i in m.moc.parts.order {
+        let part = m.moc.parts.items[i]
+        if part.parent is .Some(p) { m.part_opacities[i] = m.part_opacities[i] * m.part_opacities[p] }
+        // An offscreen takes the opacity of its part, so what is in it does not.
+        if part.offscreen is .Some(o) {
+            m.offscreens[o].opacity = m.offscreens[o].opacity * m.part_opacities[i]
+            m.part_opacities[i] = 1.0
+        }
+    }
+    for n in mut m.offscreens { if n.parent.is_none() { n.opacity = n.opacity * m.opacity } }
+    m.next_opacities.clear()
+    for i in 0..m.meshes.len() {
+        let own: f32 = if m.moc.offscreens.mesh_parts[i] is .Some(p) { m.part_opacities[p] } else { 1.0 }
+        m.next_opacities.push(own * (if m.moc.offscreens.mesh_offscreens[i].is_none() { m.opacity } else { 1.0 }))
+    }
+}
+
+/// Makes the meshes whose parameters or opacity have changed.
+priv fn change_meshes(mut m: Model) -> bool {
+    let count = m.meshes.len()
+    let first_time = m.mesh_values.len() != m.values.len() || m.mesh_opacities.len() != count
+    refill(mut m.changed, count, first_time)
+    if !first_time {
+        refill(mut m.set_changed, count, false)
+        for i in 0..count {
+            let moved = m.mesh_opacities[i] != m.next_opacities[i]
+            if m.sets[i] == i { for p in m.causes[i] { if m.mesh_values[p] != m.values[p] { moved = true } } }
+            if moved { m.set_changed[m.sets[i]] = true }
+        }
+        for i in 0..count { m.changed[i] = m.set_changed[m.sets[i]] }
+    }
+    let any = false
+    for c in m.changed { if c { any = true } }
+    if any {
+        if !pose_deformers(m.moc.deformers, m.moc.bands, m.moc.positions, m.moc.shapes, m.weights, m.values, mut m.pose) { return false }
+        for i in 0..count { if m.changed[i] && !make_mesh(mut m, i) { return false } }
+    }
+    copy_into(mut m.mesh_values, m.values)
+    copy_into(mut m.mesh_opacities, m.next_opacities)
+    true
+}
+
+priv fn make_mesh(mut m: Model, i: u64) -> bool {
+    let mesh = m.moc.meshes.items[i]
+    let forms = m.moc.keyforms.spans[i]
+    m.fresh[i] = true
+    if !band_slots(m.moc.bands, m.moc.meshes.bands[i], forms.count, m.values, mut m.slots) { return false }
+    let hidden = m.slots.is_empty()
+    let effect: Effect = .Hidden
+    let opacity_above: f32 = 1.0
+    let multiply_above = WHITE
+    let screen_above = BLACK
+    if m.moc.meshes.deformers[i] is .Some(d) {
+        effect = m.pose.placed[d].effect
+        if effect is .Hidden { hidden = true }
+        opacity_above = m.pose.placed[d].opacity
+        multiply_above = m.pose.placed[d].multiply
+        screen_above = m.pose.placed[d].screen
+    }
+    // A hidden mesh keeps its last vertices, which glued ones may still follow.
+    if hidden {
+        m.meshes[i].opacity = 0.0 * m.next_opacities[i]
+        return true
+    }
+    shape_slots(m.moc.shapes.meshes, i, m.weights, mut m.pose.added)
+    let opacity: f32 = 0.0
+    let draw_order: f32 = 0.0
+    let multiply = BLACK
+    let screen = BLACK
+    let own = m.vertices.slice_mut(m.firsts[i], m.firsts[i] + mesh.vertices)
+    own.fill([0.0, 0.0])
+    for s in m.slots {
+        let k = m.moc.keyforms.items[forms.from + s.index]
+        opacity += k.opacity * s.weight
+        draw_order += k.draw_order * s.weight
+        for c in 0u64..3 {
+            multiply[c] = multiply[c] + k.multiply[c] * s.weight
+            screen[c] = screen[c] + k.screen[c] * s.weight
+        }
+        add_positions(mut own, m.moc.positions.view_of()[k.positions..k.positions + mesh.vertices * 2], s.weight)
+    }
+    for s in m.pose.added {
+        let from = m.moc.keyforms.items[s.index].positions
+        add_positions(mut own, m.moc.positions.view_of()[from..from + mesh.vertices * 2], s.weight)
+    }
+    if m.moc.meshes.deformers[i].is_some() {
+        if mesh.vertices > 0 && !is_sound(effect) { return false }
+        move_points(effect, m.pose.points, mut own)
+    }
+    // The Y axis of a model goes down, and the one of the picture goes up.
+    for k in 0..own.len() { own[k] = [own[k][0], -own[k][1]] }
+    for c in 0u64..3 {
+        multiply[c] = unit(multiply[c] * multiply_above[c])
+        screen[c] = unit(screen[c] + screen_above[c] - screen[c] * screen_above[c])
+    }
+    m.meshes[i] = MeshState { opacity: opacity * opacity_above * m.next_opacities[i], draw_order, multiply, screen, ..m.meshes[i] }
+    true
+}
+
+/// Ranks the meshes and offscreens again if some draw order has changed.
+priv fn rank_meshes(mut m: Model) {
+    let .Some(groups) = m.moc.groups else { return }
+    let changed = m.orders.ranks.is_empty()
+    let count = m.meshes.len()
+    if changed {
+        refill(mut m.orders.meshes, count, 0)
+        refill(mut m.orders.parts, m.moc.parts.items.len(), .None)
+    }
+    for i in 0..count {
+        let order = whole_draw_order(m.meshes[i].draw_order)
+        if m.orders.meshes[i] != order {
+            m.orders.meshes[i] = order
+            changed = true
+        }
+    }
+    for i in 0..m.orders.parts.len() {
+        let order: Option<i32> = if part_draw_order(m.moc.parts, i, m.moc.bands, m.values, mut m.slots) is .Some(raw) { .Some(whole_draw_order(raw)) } else { .None }
+        if m.orders.parts[i] != order {
+            m.orders.parts[i] = order
+            changed = true
+        }
+    }
+    if !changed { return }
+    render_orders(groups, m.moc.parts.items, count + m.offscreens.len(), mut m.orders)
+    for i in 0..count { m.meshes[i].render_order = m.orders.ranks[i] }
+    for i in 0..m.offscreens.len() { m.offscreens[i].render_order = m.orders.ranks[count + i] }
+}
+
+/// Left, bottom, right and top of a mesh. `.None` without vertices.
+priv fn mesh_bounds(m: Model, i: u64) -> Option<[f32; 4]> {
+    let own = m.vertices.view_of()[m.firsts[i]..m.firsts[i] + m.moc.meshes.items[i].vertices]
+    if own.len() == 0 { return .None }
+    let b: [f32; 4] = [own[0][0], own[0][1], own[0][0], own[0][1]]
+    for v in own {
+        b = [std.f32.min(b[0], v[0]), std.f32.min(b[1], v[1]), std.f32.max(b[2], v[0]), std.f32.max(b[3], v[1])]
+    }
+    .Some(b)
+}
+
+/// Whether a point, in the space of the model, is in the box around a mesh.
+priv fn mesh_contains(m: Model, i: u64, p: [f32; 2]) -> bool {
+    let .Some(b) = mesh_bounds(m, i) else { return false }
+    p[0] >= b[0] && p[0] <= b[2] && p[1] >= b[1] && p[1] <= b[3]
+}
+
+/// The first hit area at a point.
+priv fn hit_test(m: Model, p: [f32; 2]) -> Option<view str> {
+    for h in m.hit_areas { if mesh_contains(m, h.mesh, p) { return .Some(h.name) } }
+    .None
+}

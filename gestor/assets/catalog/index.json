@@ -1,0 +1,63 @@
+[
+  {
+    "id": "aurora-borealis",
+    "title": "Northern Lights Aurora",
+    "tags": [
+      "Nature",
+      "Relaxing",
+      "Landscape",
+      "Abstract"
+    ],
+    "audioReactive": false
+  },
+  {
+    "id": "synthwave-horizon",
+    "title": "Synthwave Sunset Grid",
+    "tags": [
+      "Retro",
+      "Cyberpunk",
+      "Sci-Fi",
+      "Music"
+    ],
+    "audioReactive": true
+  },
+  {
+    "id": "bokeh-drift",
+    "title": "Golden Bokeh Drift",
+    "tags": [
+      "Abstract",
+      "Relaxing"
+    ],
+    "audioReactive": false
+  },
+  {
+    "id": "audio-eclipse",
+    "title": "Audio Eclipse Visualizer",
+    "tags": [
+      "Music",
+      "Abstract",
+      "Technology"
+    ],
+    "audioReactive": true
+  },
+  {
+    "id": "orbital-constellation",
+    "title": "Constellation Mesh",
+    "tags": [
+      "Technology",
+      "Abstract",
+      "Sci-Fi"
+    ],
+    "audioReactive": false
+  },
+  {
+    "id": "minimal-horizon-clock",
+    "title": "Minimalist Glass Clock",
+    "tags": [
+      "Relaxing",
+      "Abstract",
+      "Technology"
+    ],
+    "audioReactive": false
+  }
+]

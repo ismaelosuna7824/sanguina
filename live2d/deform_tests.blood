@@ -1,0 +1,174 @@
+/// Keyforms, deformers, glue and draw order: the numbers of Mocari's own tests.
+namespace live2d
+
+fn is_near(a: f32, b: f32) -> bool { (a - b).abs() < 0.000_01 }
+fn is_near2(a: [f32; 2], b: [f32; 2]) -> bool { is_near(a[0], b[0]) && is_near(a[1], b[1]) }
+
+test "a value among the keys" {
+    let keys: [f32; 3] = [0.0, 10.0, 20.0]
+    assert key_interval(keys, -1.0) == .Some(Interval { left: 0, t: 0.0 })
+    assert key_interval(keys, 12.5) == .Some(Interval { left: 1, t: 0.25 })
+    assert key_interval(keys, 25.0) == .Some(Interval { left: 2, t: 0.0 })
+    assert key_interval([], 1.0) == .None
+}
+
+test "near a key is on it, and outside of them all is nowhere" {
+    let keys: [f32; 3] = [0.0, 10.0, 20.0]
+    assert active_interval(keys, 10.0005) == .Some(Interval { left: 1, t: 0.0 })
+    assert active_interval(keys, 5.0) == .Some(Interval { left: 0, t: 0.5 })
+    assert active_interval(keys, 20.0005) == .Some(Interval { left: 2, t: 0.0 })
+    assert active_interval(keys, -0.0005) == .Some(Interval { left: 0, t: 0.0 })
+    assert active_interval(keys, 20.1) == .None && active_interval(keys, -0.1) == .None && active_interval([], 0.0) == .None
+    // Two keys at the same place.
+    assert active_interval([0.0, 0.001, 1.0], 0.0012) is .Some(at) && at.t == 0.0
+}
+
+test "axes combine into forms and weights" {
+    let out = [Slot { index: 0, weight: 1.0 }]
+    let slots: Vec<Slot> = []
+    for s in out { slots.push(s) }
+    expand_slots(mut slots, Interval { left: 1, t: 0.25 }, 1)
+    expand_slots(mut slots, Interval { left: 2, t: 0.0 }, 4)
+    expand_slots(mut slots, Interval { left: 0, t: 0.5 }, 12)
+    assert slots == [Slot { index: 9, weight: 0.375 }, Slot { index: 10, weight: 0.125 }, Slot { index: 21, weight: 0.375 }, Slot { index: 22, weight: 0.125 }]
+}
+
+test "a band whose forms do not exist is told" {
+    let b = Bands { bands: [.Good { axes: Span { from: 0, count: 1 } }, .Missing, .Broken], axes: [Axis { parameter: 0, keys: Span { from: 0, count: 2 } }], keys: [0.0, 1.0] }
+    let out: Vec<Slot> = []
+    assert band_slots(b, 0, 2, [0.25], mut out) && out == [Slot { index: 0, weight: 0.75 }, Slot { index: 1, weight: 0.25 }]
+    assert !band_slots(b, 0, 1, [0.25], mut out)
+    assert band_slots(b, 0, 1, [0.0], mut out) && out.len() == 1
+    assert band_slots(b, 0, 2, [3.0], mut out) && out.is_empty()
+    // Objects with a single form do not need a band.
+    for band in [-1i32, 1, 9] { assert band_slots(b, band, 1, [0.0], mut out) && out == [Slot { index: 0, weight: 1.0 }] }
+    assert !band_slots(b, 1, 2, [0.0], mut out) && !band_slots(b, 9, 2, [0.0], mut out) && !band_slots(b, 2, 1, [0.0], mut out)
+    assert !band_slots(b, -1, 0, [0.0], mut out)
+}
+
+test "a rotation turns, scales, moves and flips" {
+    let turn = rotation_effect(90.0, 2.0, [10.0, 20.0], false, false)
+    assert is_near2(move_point(turn, [], [1.0, 2.0]), [6.0, 22.0])
+    let flipped = rotation_effect(90.0, 2.0, [10.0, 20.0], true, true)
+    assert is_near2(move_point(flipped, [], [1.0, 2.0]), [14.0, 18.0])
+}
+
+test "a warp bends what is in a cell, and goes on outside of the grid" {
+    let bent: [[f32; 2]; 4] = [[0.0, 0.0], [10.0, 0.0], [0.0, 20.0], [20.0, 20.0]]
+    assert is_near2(warp_point(bent, 1, 1, [0.75, 0.75]), [13.125, 15.0])
+    let plain: [[f32; 2]; 4] = [[0.0, 0.0], [10.0, 0.0], [0.0, 20.0], [10.0, 20.0]]
+    assert is_near2(warp_point(plain, 1, 1, [1.25, 0.5]), [12.5, 10.0])
+    // Here the corners do not make a parallelogram, and going on along the edge would be wrong.
+    let skewed: [[f32; 2]; 4] = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [20.0, 30.0]]
+    assert is_near2(warp_point(skewed, 1, 1, [1.25, 0.5]), [19.0625, 18.125])
+}
+
+test "around a grid there are no steps" {
+    let d = Dice { state: 5 }
+    let grid: Vec<[f32; 2]> = []
+    for r in 0u64..4 { for c in 0u64..5 { grid.push([c.to_f32() + between(mut d, -0.3, 0.3), r.to_f32() + between(mut d, -0.3, 0.3)]) } }
+    // Both sides of every border between cells, inside and out, up to where the ring ends.
+    for k in 0u64..200 {
+        let along = -2.4 + 5.8 * k.to_f32() / 199.0
+        for border in [0.0f32, 1.0, -2.0, 3.0] {
+            for flip in [false, true] {
+                let near: [f32; 2] = if flip { [along, border - 0.000_01] } else { [border - 0.000_01, along] }
+                let far: [f32; 2] = if flip { [along, border + 0.000_01] } else { [border + 0.000_01, along] }
+                let a = warp_point(grid, 4, 3, near)
+                let b = warp_point(grid, 4, 3, far)
+                assert (a[0] - b[0]).abs() < 0.002 && (a[1] - b[1]).abs() < 0.002
+            }
+        }
+    }
+}
+
+test "a grid without cells, or without all of its corners, cannot move points" {
+    assert is_sound(Effect.Warp { grid: Span { from: 0, count: 4 }, cols: 1, rows: 1 })
+    assert !is_sound(Effect.Warp { grid: Span { from: 0, count: 3 }, cols: 1, rows: 1 })
+    assert !is_sound(Effect.Warp { grid: Span { from: 0, count: 4 }, cols: 0, rows: 1 })
+    assert !is_sound(Effect.Hidden)
+}
+
+test "deformers apply one after the other" {
+    let turn = rotation_effect(90.0, 1.0, [0.25, 0.25], false, false)
+    let grid: [[f32; 2]; 4] = [[10.0, 20.0], [12.0, 20.0], [10.0, 22.0], [12.0, 22.0]]
+    let warp = Effect.Warp { grid: Span { from: 0, count: 4 }, cols: 1, rows: 1 }
+    assert is_near2(move_point(warp, grid, move_point(turn, [], [0.25, 0.0])), [10.5, 21.0])
+    assert is_near2(move_point(warp, grid, move_point(turn, [], [0.0, -0.25])), [11.0, 20.5])
+}
+
+test "glue pulls each vertex by its own weight" {
+    let (a, b) = attract([0.0, 0.0], [10.0, 20.0], 0.25, 0.5, 0.8)
+    assert is_near2(a, [2.0, 4.0]) && is_near2(b, [6.0, 12.0])
+    assert is_near2(mix([1.0, 2.0], [5.0, 2.0], 0.25), [2.0, 2.0])
+}
+
+test "parameters repeat, and keep their ends" {
+    for c in [(0.0f32, 0.0f32), (360.0, 360.0), (370.0, 10.0), (-10.0, 350.0), (-360.0, 360.0), (720.0, 0.0)] { assert repeat_value(c.0, 0.0, 360.0) == c.1 }
+    assert repeat_value(4.0, 2.0, 2.0) == 2.0
+}
+
+test "a draw order is a whole number, and bad ones stay in range" {
+    assert whole_draw_order(12.999) == 13 && whole_draw_order(-1.0) == 0 && whole_draw_order(1001.0) == 1000 && whole_draw_order(std.f32.NAN) == 0
+}
+
+fn sorted(draw_orders: [f32], ranks: [i32]) -> Vec<u64> {
+    let seen: Vec<bool> = []
+    let keys: Vec<(i32, i32, u64)> = []
+    let out: Vec<u64> = []
+    sort_meshes(draw_orders, ranks, mut seen, mut keys, mut out)
+    out
+}
+
+test "meshes go by rank, or by draw order when the ranks say nothing" {
+    assert sorted([30.0, 10.0, 10.0], [30, 10, 10]) == [1, 2, 0]
+    assert sorted([650.0, 650.0, 600.0], [70, 49, 90]) == [2, 1, 0]
+    // Tiny changes do not make them flicker.
+    assert sorted([499.9998, 500.0001], [70, 49]) == [1, 0]
+    assert sorted([1.0, 2.0, 3.0], [2, 0, 1]) == [1, 2, 0]
+    // Ranks in the order of the file are what a model without groups has.
+    assert sorted([3.0, 2.0, 1.0], [0, 1, 2]) == [2, 1, 0]
+    assert sorted([], []).is_empty()
+}
+
+priv fn group(from: u64, count: u64, total: i64, min: i32, max: i32) -> DrawGroup { DrawGroup { objects: Span { from, count }, total, min, max } }
+
+test "groups rank what is in them together" {
+    // Mesh 0, a part with meshes 1 and 2, and mesh 3.
+    let g = DrawGroups {
+        groups: [group(0, 3, 4, 0, 1000), group(3, 2, 2, 0, 1000)]
+        objects: [
+            GroupObject { kind: .Mesh, index: 0, group: 0 }, GroupObject { kind: .Part, index: 0, group: 1 }, GroupObject { kind: .Mesh, index: 3, group: 0 }
+            GroupObject { kind: .Mesh, index: 1, group: 0 }, GroupObject { kind: .Mesh, index: 2, group: 0 }
+        ]
+    }
+    check_groups(g, 4, 4)?
+    let o = DrawOrders { meshes: [500, 900, 100, 400], parts: [.Some(450)] }
+    render_orders(g, [], 4, mut o)
+    assert o.ranks == [3, 2, 1, 0]
+    // A part that does not say takes the lowest order.
+    o.parts = [.None]
+    render_orders(g, [], 4, mut o)
+    assert o.ranks == [3, 1, 0, 2]
+    // With an offscreen, the part itself has a place too, before what is in it.
+    let part = Part { parent: .None, band: 0, keyforms: .None, offscreen: .Some(0) }
+    render_orders(g, [part], 5, mut o)
+    assert o.ranks == [4, 2, 1, 3, 0]
+}
+
+test "an empty group whose range is upside down" {
+    let g = DrawGroups { groups: [group(0, 1, 0, 0, 0), group(1, 0, 0, std.i32.MAX, -std.i32.MAX)], objects: [GroupObject { kind: .Part, index: 0, group: 1 }] }
+    check_groups(g, 0, 0)?
+    let o = DrawOrders { parts: [.None] }
+    render_orders(g, [], 0, mut o)
+    assert o.ranks.is_empty()
+}
+
+test "groups in a circle, or with things that do not exist, are refused" {
+    let circle = DrawGroups { groups: [group(0, 1, 0, 0, 9), group(1, 1, 0, 0, 9)], objects: [GroupObject { kind: .Part, index: 0, group: 1 }, GroupObject { kind: .Part, index: 0, group: 0 }] }
+    assert (try check_groups(circle, 0, 0)).is_err()
+    let absent = DrawGroups { groups: [group(0, 1, 0, 0, 9)], objects: [GroupObject { kind: .Mesh, index: 3, group: 0 }] }
+    assert (try check_groups(absent, 3, 9)).is_err()
+    let long = DrawGroups { groups: [group(0, 2, 0, 0, 9)], objects: [GroupObject { kind: .Mesh, index: 0, group: 0 }] }
+    assert (try check_groups(long, 3, 3)).is_err()
+}

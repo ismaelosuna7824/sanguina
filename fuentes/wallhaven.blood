@@ -1,0 +1,98 @@
+namespace fuentes.wallhaven
+
+/// `purity=100` keeps the listing to wallpapers rated safe for work.
+pub fn search_url(query: fuentes.Query, page: u64) -> str {
+    let sorting: view str = "toplist"
+    for s in ["views", "favorites", "date_added", "random", "relevance"] {
+        if query.sort == s { sorting = s }
+    }
+    let categories = if query.hide_anime { "101" } else { "111" }
+    let url = "https://wallhaven.cc/api/v1/search?categories=$categories&purity=100&sorting=$sorting&page=$page"
+    if sorting == "toplist" { url.push("&topRange=1M") }
+    let text = fuentes.text.trim(query.search)
+    if !text.is_empty() { url.push("&q=${fuentes.text.url_encode(text)}") }
+    let size = query.resolution.replace(" ", "")
+    if !size.is_empty() { url.push("&atleast=${fuentes.text.url_encode(size)}") }
+    url
+}
+
+pub fn search(query: fuentes.Query, page: u64, installed: Set<str>) -> fuentes.Page needs { std.sys.Process } fails { fuentes.Error } {
+    let doc = fuentes.fetch_json(search_url(query, page), "Wallhaven JSON response", || false)?
+    parse(doc.root(), page, installed)?
+}
+
+/// `id` is a Wallhaven ID, with or without the `wh-` of our listings.
+pub fn find_item(id: str) -> fuentes.Item needs { std.sys.Process } fails { fuentes.Error } {
+    let name = (fuentes.text.strip_prefix(id, "wh-") ?? id).to_owned()
+    let clean = !name.is_empty() && name.len() <= 16
+    for i in 0..name.len() { clean = clean && std.text.is_ascii_alnum(name.byte(i)) }
+    if !clean { fail .Refused { why: "`$id` is not a Wallhaven ID" } }
+    let doc = fuentes.fetch_json("https://wallhaven.cc/api/v1/w/$name", "Wallhaven JSON response", || false)?
+    parse_one(doc.root(), name)?
+}
+
+/// Reads the answer to a lookup by ID. The API also answers for `sketchy` wallpapers, which the
+/// listing never shows.
+pub fn parse_one(root: std.json.DocNode, name: str) -> fuentes.Item fails { fuentes.Error } {
+    let .Some(data) = root.get("data") else { fail .Malformed { why: "Wallhaven response missing `data`" } }
+    if (fuentes.text.json_str(data, "purity") ?? "") != "sfw" {
+        fail .Refused { why: "Wallhaven wallpaper `$name` is not rated safe for work" }
+    }
+    let .Some(item) = parse_item(data, Set.new()) else { fail .Malformed { why: "Wallhaven wallpaper `$name` has no file" } }
+    item
+}
+
+pub fn parse(root: std.json.DocNode, asked: u64, installed: Set<str>) -> fuentes.Page fails { fuentes.Error } {
+    let found = root.get("data")
+    let .Some(data) = found else { fail missing() }
+    if !data.is_array() { fail missing() }
+    let page = asked
+    let total_pages: u64 = 1
+    let total_count = data.len()
+    if root.get("meta") is .Some(meta) {
+        page = fuentes.text.json_u64(meta, "current_page") ?? asked
+        total_pages = std.num.max(fuentes.text.json_u64(meta, "last_page") ?? 1, 1u64)
+        total_count = fuentes.text.json_u64(meta, "total") ?? total_count
+    }
+    let items: Vec<fuentes.Item> = []
+    let it = data.elems()
+    while it.next(data) is .Some(entry) {
+        if move parse_item(entry, installed) is .Some(item) { items.push(item) }
+    }
+    fuentes.Page { source: "wallhaven", page, total_pages, total_count, items }
+}
+
+priv fn missing() -> fuentes.Error {
+    .Malformed { why: "Wallhaven response missing `data` array" }
+}
+
+priv fn parse_item(entry: std.json.DocNode, installed: Set<str>) -> Option<fuentes.Item> {
+    let name = fuentes.text.json_str(entry, "id")?
+    let download_url = fuentes.text.json_str(entry, "path")?
+    let preview_url = download_url.clone()
+    if entry.get("thumbs") is .Some(thumbs) {
+        preview_url = fuentes.text.json_str(thumbs, "large") ?? fuentes.text.json_str(thumbs, "original") ?? preview_url
+    }
+    let resolution: Option<str> = .None
+    if fuentes.text.json_str(entry, "resolution") is .Some(r) { resolution = .Some(r.replace("x", " x ")) }
+    let category = fuentes.text.capitalize(fuentes.text.json_str(entry, "category") ?? "general")
+    let views = fuentes.text.json_u64(entry, "views") ?? 0
+    let favorites = fuentes.text.json_u64(entry, "favorites") ?? 0
+    let id = "wh-$name"
+    .Some(fuentes.Item {
+        installed: installed.contains(id)
+        id
+        source: "wallhaven"
+        title: "Wallhaven $name (${resolution.clone() ?? "HD"})"
+        description: "$category wallpaper on Wallhaven · $views views · $favorites favorites."
+        preview_url
+        download_url
+        source_url: fuentes.text.json_str(entry, "url") ?? "https://wallhaven.cc/w/$name"
+        author: "Wallhaven Community"
+        license: "Personal Use (Wallhaven)"
+        wallpaper_type: "Image"
+        resolution
+        file_size_bytes: fuentes.text.json_u64(entry, "file_size") ?? 0
+        tags: ["Wallhaven", category]
+    })
+}

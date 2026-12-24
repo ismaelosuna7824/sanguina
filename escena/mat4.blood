@@ -1,0 +1,225 @@
+/// Column-major 4x4 matrices, as shaders take them.
+namespace escena
+
+@derive(Copy, Eq)
+pub struct Mat4 { pub m: [f32; 16] }
+
+pub const IDENTITY: Mat4 = Mat4 { m: [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+] }
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f32; 16] = [0.0; 16]
+    for col in 0u64..4 {
+        for row in 0u64..4 {
+            let sum: f32 = 0.0
+            for k in 0u64..4 { sum += a.m[k * 4 + row] * b.m[col * 4 + k] }
+            out[col * 4 + row] = sum
+        }
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.translate(x: f32, y: f32, z: f32) -> Mat4 {
+    Mat4 { m: [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        x, y, z, 1.0,
+    ] }
+}
+
+pub fn Mat4.scale(x: f32, y: f32, z: f32) -> Mat4 {
+    Mat4 { m: [
+        x, 0.0, 0.0, 0.0,
+        0.0, y, 0.0, 0.0,
+        0.0, 0.0, z, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+/// Rotates around X, then Y, then Z. Radians.
+pub fn Mat4.rotate(a: [f32; 3]) -> Mat4 {
+    let (sx, cx) = std.f32.sin_cos(a[0])
+    let (sy, cy) = std.f32.sin_cos(a[1])
+    let (sz, cz) = std.f32.sin_cos(a[2])
+    let x = Mat4 { m: [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, cx, sx, 0.0,
+        0.0, -sx, cx, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+    let y = Mat4 { m: [
+        cy, 0.0, -sy, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        sy, 0.0, cy, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+    let z = Mat4 { m: [
+        cz, sz, 0.0, 0.0,
+        -sz, cz, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+    z.mul(y).mul(x)
+}
+
+/// Scales, then rotates, then moves.
+pub fn Mat4.place(origin: [f32; 3], angles: [f32; 3], scale: [f32; 3]) -> Mat4 {
+    Mat4.translate(origin[0], origin[1], origin[2])
+        .mul(Mat4.rotate(angles).mul(Mat4.scale(scale[0], scale[1], scale[2])))
+}
+
+/// Where a point ends up, if the matrix has no perspective.
+pub fn Mat4.transform(a: Mat4, p: [f32; 3]) -> [f32; 3] {
+    let out: [f32; 3] = [0.0; 3]
+    for row in 0u64..3 { out[row] = a.m[row] * p[0] + a.m[4 + row] * p[1] + a.m[8 + row] * p[2] + a.m[12 + row] }
+    out
+}
+
+/// `.None` for a matrix that flattens space.
+pub fn Mat4.invert(a: Mat4) -> Option<Mat4> {
+    let m = a.m
+    // Minors of the two lower and the two upper rows.
+    let s0 = m[0] * m[5] - m[4] * m[1]
+    let s1 = m[0] * m[6] - m[4] * m[2]
+    let s2 = m[0] * m[7] - m[4] * m[3]
+    let s3 = m[1] * m[6] - m[5] * m[2]
+    let s4 = m[1] * m[7] - m[5] * m[3]
+    let s5 = m[2] * m[7] - m[6] * m[3]
+    let c5 = m[10] * m[15] - m[14] * m[11]
+    let c4 = m[9] * m[15] - m[13] * m[11]
+    let c3 = m[9] * m[14] - m[13] * m[10]
+    let c2 = m[8] * m[15] - m[12] * m[11]
+    let c1 = m[8] * m[14] - m[12] * m[10]
+    let c0 = m[8] * m[13] - m[12] * m[9]
+    let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+    if std.f32.abs(det) <= 1e-12 || !std.f32.is_finite(det) { return .None }
+    let k = 1.0 / det
+    .Some(Mat4 { m: [
+        (m[5] * c5 - m[6] * c4 + m[7] * c3) * k,
+        (-m[1] * c5 + m[2] * c4 - m[3] * c3) * k,
+        (m[13] * s5 - m[14] * s4 + m[15] * s3) * k,
+        (-m[9] * s5 + m[10] * s4 - m[11] * s3) * k,
+        (-m[4] * c5 + m[6] * c2 - m[7] * c1) * k,
+        (m[0] * c5 - m[2] * c2 + m[3] * c1) * k,
+        (-m[12] * s5 + m[14] * s2 - m[15] * s1) * k,
+        (m[8] * s5 - m[10] * s2 + m[11] * s1) * k,
+        (m[4] * c4 - m[5] * c2 + m[7] * c0) * k,
+        (-m[0] * c4 + m[1] * c2 - m[3] * c0) * k,
+        (m[12] * s4 - m[13] * s2 + m[15] * s0) * k,
+        (-m[8] * s4 + m[9] * s2 - m[11] * s0) * k,
+        (-m[4] * c3 + m[5] * c1 - m[6] * c0) * k,
+        (m[0] * c3 - m[1] * c1 + m[2] * c0) * k,
+        (-m[12] * s3 + m[13] * s1 - m[14] * s0) * k,
+        (m[8] * s3 - m[9] * s1 + m[10] * s0) * k,
+    ] })
+}
+
+pub fn Mat4.invert_or_identity(a: Mat4) -> Mat4 { a.invert() ?? IDENTITY }
+
+/// Maps a box to clip space, whose depth goes from 0 to 1.
+pub fn Mat4.ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let w = std.f32.max(right - left, 1e-5)
+    let h = std.f32.max(top - bottom, 1e-5)
+    let d = std.f32.max(far - near, 1e-5)
+    Mat4 { m: [
+        2.0 / w, 0.0, 0.0, 0.0,
+        0.0, 2.0 / h, 0.0, 0.0,
+        0.0, 0.0, -1.0 / d, 0.0,
+        -(right + left) / w, -(top + bottom) / h, -near / d, 1.0,
+    ] }
+}
+
+/// Right-handed perspective. `fov_y` in radians.
+pub fn Mat4.perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let half = std.f32.clamp(fov_y * 0.5, 0.02, std.f32.HALF_PI - 0.02)
+    let f = 1.0 / std.f32.tan(half)
+    let n = std.f32.max(near, 1e-4)
+    let z = std.f32.max(far, n + 1.0)
+    let k = 1.0 / (n - z)
+    Mat4 { m: [
+        f / std.f32.max(aspect, 1e-4), 0.0, 0.0, 0.0,
+        0.0, f, 0.0, 0.0,
+        0.0, 0.0, z * k, -1.0,
+        0.0, 0.0, n * z * k, 0.0,
+    ] }
+}
+
+/// The axes of a camera: right, up and forward.
+@derive(Copy)
+pub struct Axes { pub right: [f32; 3], pub up: [f32; 3], pub forward: [f32; 3] }
+
+pub fn Axes.of(v: View) -> Axes {
+    let forward = unit_or(sub3(v.center, v.eye), [0.0, 0.0, -1.0])
+    let right = unit_or(cross3(forward, v.up), [1.0, 0.0, 0.0])
+    Axes { right, up: cross3(right, forward), forward }
+}
+
+/// A point of view.
+@derive(Copy, Eq)
+pub struct View { pub eye: [f32; 3], pub center: [f32; 3], pub up: [f32; 3] }
+
+/// Right-handed view matrix.
+pub fn Mat4.look_at(v: View) -> Mat4 {
+    let a = Axes.of(v)
+    let (s, u, f) = (a.right, a.up, a.forward)
+    Mat4 { m: [
+        s[0], u[0], -f[0], 0.0,
+        s[1], u[1], -f[1], 0.0,
+        s[2], u[2], -f[2], 0.0,
+        -dot3(s, v.eye), -dot3(u, v.eye), dot3(f, v.eye), 1.0,
+    ] }
+}
+
+/// The inverse transpose of the rotation and scale, as the three columns of a `std140` `mat3`.
+pub fn Mat4.normal_columns(a: Mat4) -> [f32; 12] {
+    let m = a.m
+    let c0: [f32; 3] = [m[5] * m[10] - m[9] * m[6], -(m[4] * m[10] - m[8] * m[6]), m[4] * m[9] - m[8] * m[5]]
+    let det = m[0] * c0[0] + m[1] * c0[1] + m[2] * c0[2]
+    if std.f32.abs(det) < 1e-8 {
+        return [m[0], m[1], m[2], 0.0, m[4], m[5], m[6], 0.0, m[8], m[9], m[10], 0.0]
+    }
+    let k = 1.0 / det
+    [
+        c0[0] * k, c0[1] * k, c0[2] * k, 0.0,
+        -(m[1] * m[10] - m[9] * m[2]) * k, (m[0] * m[10] - m[8] * m[2]) * k, -(m[0] * m[9] - m[8] * m[1]) * k, 0.0,
+        (m[1] * m[6] - m[5] * m[2]) * k, -(m[0] * m[6] - m[4] * m[2]) * k, (m[0] * m[5] - m[4] * m[1]) * k, 0.0,
+    ]
+}
+
+/// Length in the scene of a unit of a layer, along the axis that is enlarged the most.
+priv fn unit_length(parent: Mat4, scale: [f32; 3]) -> f32 {
+    let m = parent.m
+    let x = std.f32.sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]) * std.f32.abs(scale[0])
+    let y = std.f32.sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]) * std.f32.abs(scale[1])
+    std.f32.max(x, y)
+}
+
+priv fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+priv fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+priv fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+priv fn unit_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = std.f32.sqrt(dot3(v, v))
+    if len > 1e-6 { [v[0] / len, v[1] / len, v[2] / len] } else { fallback }
+}
+
+priv fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+priv fn to_degrees3(a: [f32; 3]) -> [f32; 3] { [degrees(a[0]), degrees(a[1]), degrees(a[2])] }
+
+priv fn to_radians3(a: [f32; 3]) -> [f32; 3] { [radians(a[0]), radians(a[1]), radians(a[2])] }
+
+priv fn degrees(x: f32) -> f32 { x * (180.0 / std.f32.PI) }
+
+priv fn radians(x: f32) -> f32 { x * (std.f32.PI / 180.0) }

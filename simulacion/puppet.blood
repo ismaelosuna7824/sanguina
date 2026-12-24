@@ -1,0 +1,796 @@
+/// The skeleton of a `.mdl`, moved by its clips as the `animationlayers` of a scene say.
+namespace simulacion
+
+/// Bytes per bone that [[Rig.write_bones]] writes: a std140 `mat4x3`.
+pub const BONE_BYTES: u64 = 64
+
+/// How much an animation layer counts over time: `value`, or a curve if there are keyframes.
+priv struct Blend {
+    value: f32 = 1.0,
+    fps: f32 = 0.0,
+    length: f32 = 0.0,
+    mode: formatos.MdlAnimationMode = .Loop,
+    /// Frame and value, by frame.
+    keys: Vec<[f32; 2]> = [],
+}
+
+priv fn Blend.eval(b: Blend, seconds: f32) -> f32 {
+    let n = b.keys.len()
+    if n == 0 { return b.value }
+    if n == 1 || b.length <= 0.0 || b.fps <= 0.0 { return b.keys[0][1] }
+    let frame = wrap_frame(seconds * b.fps, b.length, b.mode)
+    if frame <= b.keys[0][0] { return b.keys[0][1] }
+    if frame >= b.keys[n - 1][0] { return b.keys[n - 1][1] }
+    for i in 1..n {
+        let from = b.keys[i - 1]
+        let to = b.keys[i]
+        if frame >= from[0] && frame <= to[0] {
+            let t = limit((frame - from[0]) / std.f32.max(to[0] - from[0], 1e-6), 0.0, 1.0)
+            return from[1] + (to[1] - from[1]) * t
+        }
+    }
+    b.keys[0][1]
+}
+
+/// An entry of `animationlayers`.
+priv struct RigLayer {
+    source: u64,
+    name: str,
+    animation: u32,
+    /// Index of the clip, if the puppet has it.
+    clip: Option<u64>,
+    additive: bool,
+    /// Scripts can show it later if it is not.
+    visible: bool,
+    rate: f32,
+    blend: Blend,
+    /// Playback position in seconds, if a script controls the speed.
+    time: Option<f32>,
+}
+
+/// Three bones, such as thigh, shin and foot, that inverse kinematics bends to keep the last one on
+/// a target.
+@derive(Copy)
+priv struct Limb {
+    bones: [u64; 3],
+    /// Controller that the last bone stays on.
+    target: u64,
+    /// Controller on the side towards which the limb bends.
+    orientation: Option<u64>,
+    /// How far past its reach a target has to be for the last bone to point at it.
+    stretch: Option<f32>,
+}
+
+/// What a bone moves with.
+@derive(Copy)
+priv enum Follows {
+    Nothing,
+    Bone(u32),
+    /// The bone closes a cycle: only the local transform of the other one counts.
+    Cycle(u32),
+}
+
+@derive(Copy)
+priv struct Joint {
+    bone: u32,
+    follows: Follows,
+}
+
+/// A clip that moves the puppet at some moment.
+@derive(Copy)
+priv struct Active {
+    clip: u64,
+    additive: bool,
+    /// How much it counts, up to 1.
+    weight: f32,
+    frame: f32,
+}
+
+/// How an animation layer plays, once a script has changed any of them. The fields are those of
+/// `guion.Animation`.
+@derive(Copy, Eq, Show)
+pub struct Animation {
+    /// Entry of `animationlayers`, unless a script added it.
+    pub source: Option<u64> = .None,
+    /// Id of the clip that it plays.
+    pub clip: u32,
+    pub additive: bool = false,
+    /// Whether a script controls it. If not, it goes on as the scene says.
+    pub controlled: bool = true,
+    pub visible: bool = true,
+    /// How much it counts, if a script decides it.
+    pub blend: Option<f32> = .None,
+    /// Frame where it was at `since`, before wrapping it to the length.
+    pub frame: f32 = 0.0,
+    /// Frames that it advances in a second.
+    pub speed: f32 = 0.0,
+    /// Time of the scene in seconds.
+    pub since: f32 = 0.0,
+    /// Whether it ends at the last frame, whatever its clip says.
+    pub once: bool = false,
+    /// Seconds that it takes to appear and to vanish.
+    pub fades: [f32; 2] = [0.0, 0.0],
+}
+
+priv struct ScriptedLayer {
+    animation: Animation,
+    clip: Option<u64>,
+    layer: Option<u64>,
+}
+
+/// What scripts can do with a puppet.
+pub struct Puppet {
+    pub bones: Vec<PuppetBone>,
+    pub clips: Vec<PuppetClip>,
+    /// Entries of `animationlayers` whose clip exists.
+    pub animations: Vec<PuppetLayer>,
+}
+
+pub struct PuppetBone { pub name: str, pub parent: i32 }
+
+pub struct PuppetClip {
+    pub id: u32,
+    pub name: str,
+    pub fps: f32,
+    /// Frames until it ends or repeats.
+    pub length: f32,
+    pub mode: formatos.MdlAnimationMode,
+}
+
+pub struct PuppetLayer {
+    /// Entry of `animationlayers`.
+    pub source: u64,
+    /// Id of the clip.
+    pub clip: u32,
+    pub name: str,
+    pub rate: f32,
+    pub blend: f32,
+    pub visible: bool,
+    pub additive: bool,
+}
+
+@derive(Eq, Show)
+pub struct ActiveClip {
+    pub name: str,
+    pub frame: f32,
+    pub weight: f32,
+}
+
+/// The skeleton of a puppet, and where it is.
+pub struct Rig {
+    priv names: Vec<str>,
+    priv parents: Vec<i32>,
+    /// Every bone once, after the one it follows.
+    priv joints: Vec<Joint>,
+    priv inverse_bind: Vec<[f32; 16]>,
+    priv rest: Vec<BoneTrs>,
+    priv limbs: Vec<Limb>,
+    /// In model space.
+    priv rest_controllers: Vec<BoneTrs>,
+    priv attachments: Vec<formatos.MdlAttachment>,
+    priv clips: Vec<formatos.MdlAnimation>,
+    priv layers: Vec<RigLayer>,
+    priv sources: Vec<u64>,
+    /// The animation layers, once a script has changed any of them.
+    priv scripted: Option<Vec<ScriptedLayer>>,
+    priv morphs: Option<formatos.MdlMorphs>,
+    priv fades_bones: bool,
+    /// Numbers that [[Rig.blend_weights]] gives.
+    priv blend_channels: u64,
+    // The pose at `posed_at`.
+    priv trs: Vec<BoneTrs>,
+    priv controllers: Vec<BoneTrs>,
+    priv locals: Vec<[f32; 16]>,
+    priv world: Vec<[f32; 16]>,
+    /// Bits of the time of the pose, unless it had weights of its own.
+    priv posed_at: Option<u32>,
+}
+
+/// Takes the skeleton, clips, attachments and morph targets out of `mdl`, whose meshes stay.
+/// `.None` without bones. `animationlayers` are those of the scene object.
+pub fn Rig.take_from(
+    mut mdl: formatos.MdlFile,
+    animationlayers: [std.json.Value],
+    user_props: std.BTreeMap<str, std.json.Value>,
+) -> Option<Rig> {
+    let .Some(skeleton) = std.mem.replace(mut mdl.skeleton, .None) else { return .None }
+    let count = skeleton.bones.len()
+    if count == 0 { return .None }
+    let clips = std.mem.replace(mut mdl.animations, [])
+    let attachments = std.mem.replace(mut mdl.attachments, [])
+    let morphs = std.mem.replace(mut mdl.morphs, .None)
+
+    let names: Vec<str> = Vec.with_capacity(count)
+    let parents: Vec<i32> = Vec.with_capacity(count)
+    let bind: Vec<[f32; 16]> = Vec.with_capacity(count)
+    for bone in skeleton.bones {
+        names.push(bone.name.clone())
+        parents.push(bone.parent)
+        bind.push(bone.bind_local_matrix)
+    }
+    let joints = joints_of(parents)
+    let world: Vec<[f32; 16]> = Vec.filled(count, IDENTITY)
+    place_bones(joints, bind, mut world)
+    let inverse_bind: Vec<[f32; 16]> = Vec.with_capacity(count)
+    for m in world { inverse_bind.push(invert(m)) }
+
+    // The pose that puts the parts of the puppet together, or the one they were drawn in.
+    let locals = move bind
+    if skeleton.default_local_poses is .Some(poses) && poses.len() == count { locals = poses.clone() }
+    let rest: Vec<BoneTrs> = Vec.with_capacity(count)
+    for m in locals { rest.push(BoneTrs.from_matrix(m)) }
+    place_bones(joints, locals, mut world)
+    let rest_controllers: Vec<BoneTrs> = Vec.with_capacity(skeleton.controllers.len())
+    for i in 0..skeleton.controllers.len() { rest_controllers.push(resting_controller(i, skeleton.controllers[i], clips, world)) }
+
+    let fades_bones = false
+    let blend_channels: u64 = 1
+    for i in 0..clips.len() {
+        if find_clip(clips, clips[i].id) != .Some(i) { continue }
+        blend_channels = std.num.max(blend_channels, clips[i].extra_tracks.len())
+        for track in clips[i].bone_alpha_tracks {
+            for v in track { if (v - 1.0).abs() > 1e-3 { fades_bones = true } }
+        }
+    }
+
+    let layers: Vec<RigLayer> = []
+    let sources: Vec<u64> = []
+    for i in 0..animationlayers.len() {
+        if read_layer(animationlayers[i], i, clips, user_props) is .Some(layer) {
+            layers.push(move layer)
+            sources.push(i)
+        }
+    }
+
+    .Some(Rig {
+        names: move names,
+        parents: move parents,
+        joints: move joints,
+        inverse_bind: move inverse_bind,
+        trs: rest.clone(),
+        rest: move rest,
+        limbs: find_limbs(skeleton),
+        controllers: rest_controllers.clone(),
+        rest_controllers: move rest_controllers,
+        attachments: move attachments,
+        clips: move clips,
+        layers: move layers,
+        sources: move sources,
+        scripted: .None,
+        morphs: move morphs,
+        fades_bones,
+        blend_channels: (blend_channels + 3) / 4 * 4,
+        locals: move locals,
+        world: move world,
+        posed_at: .None,
+    })
+}
+
+/// The clip that `id` names: the last one if several do.
+priv fn find_clip(clips: Vec<formatos.MdlAnimation>, id: u32) -> Option<u64> {
+    let i = clips.len()
+    while i > 0 {
+        i -= 1
+        if clips[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Where a controller is while no clip moves it.
+priv fn resting_controller(
+    index: u64,
+    controller: formatos.MdlController,
+    clips: Vec<formatos.MdlAnimation>,
+    world: Vec<[f32; 16]>,
+) -> BoneTrs {
+    // A clip that leaves it alone holds its place in the assembled pose.
+    for clip in clips {
+        if index < clip.controller_tracks.len() && clip.controller_tracks[index].excluded {
+            let track = clip.controller_tracks[index].keyframes.view_of()
+            if track.len() > 0 { return BoneTrs { pos: track[0].position, rot: track[0].rotation, scale: track[0].scale } }
+            break
+        }
+    }
+    let bone = controller.bone.to_u64()
+    if controller.kind == .Target && bone < world.len() { BoneTrs.from_matrix(world[bone]) } else { BoneTrs.from_matrix(controller.bind_matrix) }
+}
+
+/// `.None` if the entry names no clip.
+priv fn read_layer(
+    entry: std.json.Value,
+    source: u64,
+    clips: Vec<formatos.MdlAnimation>,
+    user_props: std.BTreeMap<str, std.json.Value>,
+) -> Option<RigLayer> {
+    if !entry.is_object() { return .None }
+    let .Some(named) = entry.get_view("animation") else { return .None }
+    let .Some(id) = named.as_u64() else { return .None }
+    let animation = id.to_u32()
+    let visible = true
+    if entry.get_view("visible") is .Some(v) { visible = chosen_bool(v, user_props) ?? true }
+    let rate: f32 = 1.0
+    if entry.get_view("rate") is .Some(v) { rate = chosen_f32(v, user_props) ?? 1.0 }
+    .Some(RigLayer {
+        source,
+        name: json_str(entry, "name") ?? "",
+        animation,
+        clip: find_clip(clips, animation),
+        additive: json_bool(entry, "additive"),
+        visible,
+        rate,
+        blend: read_blend(entry.get_view("blend"), user_props),
+        time: .None,
+    })
+}
+
+priv fn read_blend(v: Option<view std.json.Value>, user_props: std.BTreeMap<str, std.json.Value>) -> Blend {
+    let .Some(blend) = v else { return Blend {} }
+    if blend.get_view("animation") is .Some(animation) && animation.get_view("c0") is .Some(items) && items.is_array() {
+        let keys: Vec<[f32; 2]> = []
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) && json_f32(item, "frame") is .Some(frame) && json_f32(item, "value") is .Some(value) {
+                keys.push([frame, value])
+            }
+        }
+        if !keys.is_empty() {
+            keys.sort_by { a, b => by_number(a[0], b[0]) }
+            let out = Blend { fps: 30.0, length: 60.0, keys: move keys }
+            if animation.get_view("options") is .Some(options) {
+                out.fps = json_f32(options, "fps") ?? 30.0
+                out.length = json_f32(options, "length") ?? 60.0
+                out.mode = formatos.MdlAnimationMode.from_name(json_str(options, "mode") ?? "")
+            }
+            return out
+        }
+    }
+    Blend { value: chosen_f32(blend, user_props) ?? 1.0 }
+}
+
+/// A plain number, the user's choice for a bound one, or the value that it falls back to.
+priv fn chosen_f32(v: std.json.Value, user_props: std.BTreeMap<str, std.json.Value>) -> Option<f32> {
+    if v.as_f64() is .Some(x) { return .Some(x.to_f32()) }
+    if json_str(v, "user") is .Some(name) && user_props.get_view(name) is .Some(chosen) && chosen.as_f64() is .Some(x) {
+        return .Some(x.to_f32())
+    }
+    json_f32(v, "value")
+}
+
+/// See [[chosen_f32]].
+priv fn chosen_bool(v: std.json.Value, user_props: std.BTreeMap<str, std.json.Value>) -> Option<bool> {
+    if v.as_bool() is .Some(x) { return .Some(x) }
+    if json_str(v, "user") is .Some(name) && user_props.get_view(name) is .Some(chosen) && chosen.as_bool() is .Some(x) {
+        return .Some(x)
+    }
+    if v.get_view("value") is .Some(base) { base.as_bool() } else { .None }
+}
+
+/// The limbs that inverse kinematics moves. Only the depth that the editor gives to arms and legs is
+/// known: a limb of any other moves as its clips say.
+priv fn find_limbs(skeleton: formatos.MdlSkeleton) -> Vec<Limb> {
+    let limbs: Vec<Limb> = []
+    let bones = skeleton.bones.view_of()
+    for target in 0..skeleton.controllers.len() {
+        let end = skeleton.controllers[target].bone.to_u64()
+        if skeleton.controllers[target].kind != .Target || end >= bones.len() { continue }
+        let settings = try { std.json.Value.parse(bones[end].constraints_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+        if !json_bool(settings, "ik") || !is_depth_2(settings) { continue }
+        let .Some(joint) = parent_index(bones[end].parent, bones.len()) else { continue }
+        let .Some(start) = parent_index(bones[joint].parent, bones.len()) else { continue }
+        let orientation: Option<u64> = .None
+        for i in 0..skeleton.controllers.len() {
+            let other = skeleton.controllers[i]
+            if orientation.is_none() && other.kind == .Orientation && other.bone.to_u64() == end { orientation = .Some(i) }
+        }
+        let stretch: Option<f32> = if json_bool(settings, "ikr") { .Some(std.f32.max(json_f32(settings, "ikrd") ?? 0.0, 1e-3)) } else { .None }
+        limbs.push(Limb { bones: [start, joint, end], target, orientation, stretch })
+    }
+    limbs
+}
+
+priv fn is_depth_2(settings: std.json.Value) -> bool {
+    if settings.get_view("ikd") is .Some(depth) { depth.as_u64() == .Some(2) } else { false }
+}
+
+/// `.None` for a root, or a parent that does not exist.
+priv fn parent_index(parent: i32, count: u64) -> Option<u64> {
+    if parent < 0 { return .None }
+    let p = parent.to_u64()
+    if p < count { .Some(p) } else { .None }
+}
+
+/// The order in which to place the bones: parents come first, wherever they are in the file.
+priv fn joints_of(parents: Vec<i32>) -> Vec<Joint> {
+    let count = parents.len()
+    let joints: Vec<Joint> = Vec.with_capacity(count)
+    // 0 for a bone not seen yet, 1 for one in `chain`, 2 for one in `joints`.
+    let state: Vec<u8> = Vec.filled(count, 0)
+    let chain: Vec<Joint> = []
+    for first in 0..count {
+        let bone = first
+        while state[bone] == 0 {
+            state[bone] = 1
+            let follows: Follows = .Nothing
+            let next = bone
+            if parent_index(parents[bone], count) is .Some(p) && p != bone {
+                follows = if state[p] == 1 { .Cycle(p.to_u32()) } else { .Bone(p.to_u32()) }
+                next = p
+            }
+            chain.push(Joint { bone: bone.to_u32(), follows })
+            bone = next
+        }
+        while !chain.is_empty() {
+            let joint = chain[chain.len() - 1]
+            chain.truncate(chain.len() - 1)
+            state[joint.bone.to_u64()] = 2
+            joints.push(joint)
+        }
+    }
+    joints
+}
+
+/// The transform of every bone in model space, from the ones from their parents.
+priv fn place_bones(joints: Vec<Joint>, locals: Vec<[f32; 16]>, mut world: Vec<[f32; 16]>) {
+    for joint in joints {
+        let bone = joint.bone.to_u64()
+        world[bone] = match joint.follows {
+            .Nothing => locals[bone],
+            .Bone(p) => multiply(world[p.to_u64()], locals[bone]),
+            .Cycle(p) => multiply(locals[p.to_u64()], locals[bone]),
+        }
+    }
+}
+
+priv fn wrap_frame(raw: f32, length: f32, mode: formatos.MdlAnimationMode) -> f32 {
+    if length <= 0.0 || !raw.is_finite() { return 0.0 }
+    match mode {
+        .Loop => raw.rem_euclid(length),
+        .Mirror => {
+            let m = raw.rem_euclid(length * 2.0)
+            if m <= length { m } else { length * 2.0 - m }
+        }
+        .Single => limit(raw, 0.0, length),
+    }
+}
+
+pub fn Rig.bone_count(r: Rig) -> u64 { r.parents.len() }
+
+/// The entry of `animationlayers` that each layer of the rig comes from. `blends` go by these layers.
+pub fn Rig.layer_sources(r: Rig) -> [u64] { r.sources }
+
+/// Keeps every bone index of a mesh inside the skeleton, for GPUs that do not check them.
+pub fn Rig.clamp_bones(r: Rig, mut mesh: formatos.MdlSubmesh) {
+    let last = (r.parents.len() - 1).to_u32()
+    for i in 0..mesh.vertices.len() {
+        for k in 0u64..4 {
+            if mesh.vertices[i].blend_indices[k] > last { mesh.vertices[i].blend_indices[k] = last }
+        }
+    }
+}
+
+/// Plays a layer at `seconds` from now on, instead of at the time of the scene multiplied by its rate.
+pub fn Rig.set_layer_time(mut r: Rig, layer: u64, seconds: f32) {
+    if layer >= r.layers.len() { return }
+    r.layers[layer].time = .Some(seconds)
+    r.posed_at = .None
+}
+
+/// Plays the animation layers as scripts say from now on.
+pub fn Rig.set_animations(mut r: Rig, move animations: Vec<Animation>) {
+    let scripted: Vec<ScriptedLayer> = Vec.with_capacity(animations.len())
+    for animation in animations {
+        let layer: Option<u64> = .None
+        if animation.source is .Some(source) { layer = r.sources.find_index { s => s == source } }
+        scripted.push(ScriptedLayer { animation, clip: find_clip(r.clips, animation.clip), layer })
+    }
+    r.scripted = .Some(move scripted)
+    r.posed_at = .None
+}
+
+pub fn Rig.describe(r: Rig) -> Puppet {
+    let bones: Vec<PuppetBone> = Vec.with_capacity(r.names.len())
+    for i in 0..r.names.len() { bones.push(PuppetBone { name: r.names[i].clone(), parent: r.parents[i] }) }
+    let clips: Vec<PuppetClip> = []
+    for i in 0..r.clips.len() {
+        let clip = r.clips[i]
+        if find_clip(r.clips, clip.id) == .Some(i) {
+            clips.push(PuppetClip { id: clip.id, name: clip.name.clone(), fps: clip.fps, length: clip.frame_count.to_f32(), mode: clip.mode })
+        }
+    }
+    let animations: Vec<PuppetLayer> = []
+    for layer in r.layers {
+        if layer.clip.is_some() {
+            animations.push(PuppetLayer {
+                source: layer.source,
+                clip: layer.animation,
+                name: layer.name.clone(),
+                rate: layer.rate,
+                blend: layer.blend.eval(0.0),
+                visible: layer.visible,
+                additive: layer.additive,
+            })
+        }
+    }
+    Puppet { bones: move bones, clips: move clips, animations: move animations }
+}
+
+/// The clips that move the puppet at `seconds`, in the order they are applied.
+pub fn Rig.active_clips(r: Rig, seconds: f32) -> Vec<ActiveClip> {
+    let out: Vec<ActiveClip> = []
+    for i in 0..r.playing() {
+        if r.active(i, seconds, []) is .Some(a) {
+            out.push(ActiveClip { name: r.clips[a.clip].name.clone(), frame: a.frame, weight: a.weight })
+        }
+    }
+    out
+}
+
+/// How many layers there are to ask [[Rig.active]] about.
+priv fn Rig.playing(r: Rig) -> u64 {
+    if r.scripted is .Some(list) { list.len() } else { r.layers.len() }
+}
+
+/// What a layer does at `seconds`, if it counts.
+priv fn Rig.active(r: Rig, index: u64, seconds: f32, blends: [Option<f32>]) -> Option<Active> {
+    let found = if r.scripted is .Some(list) { r.scripted_layer(list[index], seconds, blends) } else { r.scene_layer(index, seconds, blends) }
+    if found is .Some(a) && a.weight > 1e-5 { found } else { .None }
+}
+
+/// A layer that plays as the scene says.
+priv fn Rig.scene_layer(r: Rig, index: u64, seconds: f32, blends: [Option<f32>]) -> Option<Active> {
+    let layer = r.layers[index]
+    let .Some(clip) = layer.clip else { return .None }
+    if !layer.visible { return .None }
+    let played = (layer.time ?? seconds * layer.rate) * std.f32.max(r.clips[clip].fps, 0.0)
+    .Some(Active {
+        clip,
+        additive: layer.additive,
+        weight: r.layer_weight(index, seconds, blends),
+        frame: wrap_frame(played, r.clips[clip].frame_count.to_f32(), r.clips[clip].mode),
+    })
+}
+
+priv fn Rig.layer_weight(r: Rig, index: u64, seconds: f32, blends: [Option<f32>]) -> f32 {
+    if index < blends.len() && blends[index] is .Some(blend) { return limit(blend, 0.0, 1.0) }
+    limit(r.layers[index].blend.eval(seconds), 0.0, 1.0)
+}
+
+/// A layer that a script controls or has added.
+priv fn Rig.scripted_layer(r: Rig, s: ScriptedLayer, seconds: f32, blends: [Option<f32>]) -> Option<Active> {
+    let a = s.animation
+    if !a.controlled { return if s.layer is .Some(layer) { r.scene_layer(layer, seconds, blends) } else { .None } }
+    let .Some(clip) = s.clip else { return .None }
+    if !a.visible { return .None }
+    let length = r.clips[clip].frame_count.to_f32()
+    let fps = r.clips[clip].fps
+    let played = a.frame + std.f32.max(seconds - a.since, 0.0) * a.speed
+    let mode: formatos.MdlAnimationMode = if a.once { .Single } else { r.clips[clip].mode }
+    let shown = faded(played, a.fades[0], fps)
+    if mode == .Single { shown = std.f32.min(shown, faded(length - played, a.fades[1], fps)) }
+    let weight: f32 = 1.0
+    if a.blend is .Some(blend) { weight = limit(blend, 0.0, 1.0) }
+        else if s.layer is .Some(layer) { weight = r.layer_weight(layer, seconds, blends) }
+    .Some(Active { clip, additive: a.additive, weight: weight * shown, frame: wrap_frame(played, length, mode) })
+}
+
+/// How much shows `frames` after the start of a fade, or before the end of one.
+priv fn faded(frames: f32, seconds: f32, fps: f32) -> f32 {
+    if seconds > 0.0 { limit(frames / (seconds * std.f32.max(fps, 1e-3)), 0.0, 1.0) } else { 1.0 }
+}
+
+/// Moves `t` towards where the clip has it, or adds what the clip changes from `rest`.
+priv fn follow(mut t: BoneTrs, track: [formatos.MdlBoneKeyframe], rest: BoneTrs, a: Active) {
+    if track.len() == 0 { return }
+    let last = track.len() - 1
+    let f = limit(a.frame, 0.0, last.to_f32())
+    let i = std.num.min(f.to_u64(), last)
+    let from = track[i]
+    let to = track[std.num.min(i + 1, last)]
+    let u = limit(f - i.to_f32(), 0.0, 1.0)
+    for k in 0u64..3 {
+        let pos = from.position[k] + (to.position[k] - from.position[k]) * u
+        let rot = from.rotation[k] + (to.rotation[k] - from.rotation[k]) * u
+        let scale = from.scale[k] + (to.scale[k] - from.scale[k]) * u
+        t.pos[k] = t.pos[k] + (pos - (if a.additive { rest.pos[k] } else { t.pos[k] })) * a.weight
+        t.rot[k] = t.rot[k] + (rot - (if a.additive { rest.rot[k] } else { t.rot[k] })) * a.weight
+        t.scale[k] = t.scale[k] + (scale - (if a.additive { rest.scale[k] } else { t.scale[k] })) * a.weight
+    }
+}
+
+/// Puts `locals` and `world` where they are at `seconds`.
+priv fn Rig.pose(mut r: Rig, seconds: f32, blends: [Option<f32>]) {
+    let own_weights = blends.any { b => b.is_some() }
+    if !own_weights && r.posed_at == .Some(seconds.to_bits()) { return }
+
+    let count = r.rest.len()
+    for i in 0..count { r.trs[i] = r.rest[i] }
+    for i in 0..r.rest_controllers.len() { r.controllers[i] = r.rest_controllers[i] }
+    for i in 0..r.playing() {
+        let .Some(a) = r.active(i, seconds, blends) else { continue }
+        let clip = r.clips[a.clip]
+        for bone in 0..std.num.min(count, clip.bone_tracks.len()) {
+            if bone < clip.excluded_bones.len() && clip.excluded_bones[bone] { continue }
+            follow(mut r.trs[bone], clip.bone_tracks[bone], r.rest[bone], a)
+        }
+        for c in 0..std.num.min(r.controllers.len(), clip.controller_tracks.len()) {
+            if clip.controller_tracks[c].excluded { continue }
+            follow(mut r.controllers[c], clip.controller_tracks[c].keyframes, r.rest_controllers[c], a)
+        }
+    }
+    for i in 0..count { r.locals[i] = r.trs[i].to_matrix() }
+    place_bones(r.joints, r.locals, mut r.world)
+    for i in 0..r.limbs.len() { r.bend(r.limbs[i]) }
+    r.posed_at = if own_weights { .None } else { .Some(seconds.to_bits()) }
+}
+
+priv fn angle(v: [f32; 2]) -> f32 { std.f32.atan2(v[1], v[0]) }
+
+priv fn between(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [b[0] - a[0], b[1] - a[1]] }
+
+/// Turns the bones of a limb so that the last one is on its target, as far as the limb reaches.
+priv fn Rig.bend(mut r: Rig, limb: Limb) {
+    let start = [r.world[limb.bones[0]][12], r.world[limb.bones[0]][13]]
+    let joint = [r.world[limb.bones[1]][12], r.world[limb.bones[1]][13]]
+    let end = [r.world[limb.bones[2]][12], r.world[limb.bones[2]][13]]
+    let target = r.controllers[limb.target]
+    let line = between(start, [target.pos[0], target.pos[1]])
+    let thigh = between(start, joint)
+    let shin = between(joint, end)
+    let upper = std.f32.hypot(thigh[0], thigh[1])
+    let lower = std.f32.hypot(shin[0], shin[1])
+    let distance = std.f32.hypot(line[0], line[1])
+    if !(upper >= 1e-3 && lower >= 1e-3 && distance >= 1e-3) { return }
+
+    // The start, the joint and the end make a triangle whose three sides are known.
+    let reached = limit(distance, (upper - lower).abs(), upper + lower)
+    let along = (upper * upper - lower * lower + reached * reached) / (2.0 * reached)
+    let aside = std.f32.max(upper * upper - along * along, 0.0).sqrt()
+    let x = line[0] / distance
+    let y = line[1] / distance
+    let side = thigh
+    if limb.orientation is .Some(o) { side = between(start, [r.controllers[o].pos[0], r.controllers[o].pos[1]]) }
+    aside = std.f32.copysign(aside, x * side[1] - y * side[0])
+    let new_joint = [start[0] + x * along - y * aside, start[1] + y * along + x * aside]
+    let new_end = [start[0] + x * reached, start[1] + y * reached]
+
+    let end_angle = target.rot[2]
+    if limb.stretch is .Some(stretch) {
+        let pulled = limit((distance - reached) / stretch, 0.0, 1.0)
+        let turn = angle(line) - end_angle
+        end_angle += std.f32.atan2(turn.sin(), turn.cos()) * pulled
+    }
+    let turns = [
+        angle(between(start, new_joint)) - angle(thigh),
+        angle(between(new_joint, new_end)) - angle(shin),
+        end_angle - angle([r.world[limb.bones[2]][0], r.world[limb.bones[2]][1]]),
+    ]
+    let places = [start, new_joint, new_end]
+    for i in 0u64..3 {
+        let bone = limb.bones[i]
+        let (sin, cos) = std.f32.sin_cos(turns[i])
+        let m = r.world[bone]
+        for column in 0u64..3 {
+            let mx = m[column * 4]
+            let my = m[column * 4 + 1]
+            m[column * 4] = cos * mx - sin * my
+            m[column * 4 + 1] = sin * mx + cos * my
+        }
+        m[12] = places[i][0]
+        m[13] = places[i][1]
+        r.world[bone] = m
+        r.locals[bone] = if parent_index(r.parents[bone], r.world.len()) is .Some(p) { multiply(invert(r.world[p]), m) } else { m }
+    }
+    // What hangs from the limb moves with it.
+    place_bones(r.joints, r.locals, mut r.world)
+}
+
+/// Writes how far each bone has moved from its bind pose, as `uniform mat4x3 g_Bones[BONECOUNT]` in
+/// std140, and returns the bytes written. Bones that do not fit in `out` are left out.
+pub fn Rig.write_bones(mut r: Rig, seconds: f32, blends: [Option<f32>], mut out: [u8]) -> u64 {
+    r.pose(seconds, blends)
+    let count = std.num.min(r.world.len(), out.len() / BONE_BYTES)
+    for i in 0..count {
+        let m = multiply(r.world[i], r.inverse_bind[i])
+        for column in 0u64..4 {
+            put_vec4(mut out, i * BONE_BYTES + column * 16, [m[column * 4], m[column * 4 + 1], m[column * 4 + 2], 0.0])
+        }
+    }
+    count * BONE_BYTES
+}
+
+/// The transform of each bone from its parent.
+pub fn Rig.bone_transforms(mut r: Rig, seconds: f32, blends: [Option<f32>]) -> [[f32; 16]] from { r } {
+    r.pose(seconds, blends)
+    r.locals
+}
+
+/// Whether other objects can follow points of the puppet.
+pub fn Rig.has_attachments(r: Rig) -> bool { !r.attachments.is_empty() }
+
+/// The transform in model space of the attachment `name`, whatever its case if none is equal.
+pub fn Rig.attachment(mut r: Rig, name: str, seconds: f32, blends: [Option<f32>]) -> Option<[f32; 16]> {
+    let found = r.attachments.find_index { a => a.name == name }
+    if found.is_none() { found = r.attachments.find_index { a => std.text.eq_ignore_ascii_case(a.name, name) } }
+    let .Some(i) = found else { return .None }
+    r.pose(seconds, blends)
+    let bone = r.attachments[i].bone_index.to_u64()
+    let local = r.attachments[i].local_matrix
+    .Some(if bone < r.world.len() { multiply(r.world[bone], local) } else { local })
+}
+
+/// Whether any clip fades a bone.
+pub fn Rig.has_bone_alpha(r: Rig) -> bool { r.fades_bones }
+
+/// The value of `track` at `frame`, between two of its frames. `track` is not empty.
+priv fn sample(track: [f32], frame: f32) -> f32 {
+    let last = track.len() - 1
+    let floor = std.f32.floor(frame)
+    let i = std.num.min(floor.to_u64(), last)
+    let from = track[i]
+    from + (track[std.num.min(i + 1, last)] - from) * limit(frame - floor, 0.0, 1.0)
+}
+
+/// Makes `out` have `count` numbers, all `x`.
+priv fn refill(mut out: Vec<f32>, count: u64, x: f32) {
+    out.clear()
+    out.reserve(count)
+    for _ in 0..count { out.push(x) }
+}
+
+/// The opacity of every bone (`g_BonesAlpha[BONECOUNT]`), from 0 to 1.
+pub fn Rig.bone_alphas(r: Rig, seconds: f32, blends: [Option<f32>], mut out: Vec<f32>) {
+    refill(mut out, r.parents.len(), 1.0)
+    if !r.fades_bones { return }
+    for i in 0..r.playing() {
+        let .Some(a) = r.active(i, seconds, blends) else { continue }
+        let clip = r.clips[a.clip]
+        for bone in 0..std.num.min(out.len(), clip.bone_alpha_tracks.len()) {
+            if clip.bone_alpha_tracks[bone].is_empty() { continue }
+            let alpha = limit(sample(clip.bone_alpha_tracks[bone], a.frame), 0.0, 1.0)
+            // An additive clip only counts for the bones that it fades.
+            out[bone] = limit(out[bone] + (alpha - (if a.additive { 1.0 } else { out[bone] })) * a.weight, 0.0, 1.0)
+        }
+    }
+}
+
+/// The weights of the channel map (`uniform vec4 g_BlendMap[BLENDROWCOUNT]`): a multiple of 4.
+pub fn Rig.blend_weights(r: Rig, seconds: f32, blends: [Option<f32>], mut out: Vec<f32>) {
+    refill(mut out, r.blend_channels, 0.0)
+    for i in 0..r.playing() {
+        let .Some(a) = r.active(i, seconds, blends) else { continue }
+        let clip = r.clips[a.clip]
+        for channel in 0..std.num.min(out.len(), clip.extra_tracks.len()) {
+            if clip.extra_tracks[channel].is_empty() { continue }
+            let weight = sample(clip.extra_tracks[channel], a.frame)
+            out[channel] = out[channel] + (weight - (if a.additive { 0.0 } else { out[channel] })) * a.weight
+        }
+    }
+}
+
+/// The weight of every morph target. `out` stays empty without targets.
+pub fn Rig.morph_weights(r: Rig, seconds: f32, blends: [Option<f32>], mut out: Vec<f32>) {
+    out.clear()
+    let .Some(morphs) = r.morphs else { return }
+    refill(mut out, morphs.targets.len(), 0.0)
+    for i in 0..r.playing() {
+        let .Some(a) = r.active(i, seconds, blends) else { continue }
+        for track in r.clips[a.clip].morph_tracks {
+            let target = track.target.to_u64()
+            if track.hash != morphs.hash || target >= out.len() || track.weights.is_empty() { continue }
+            let weight = sample(track.weights, a.frame)
+            out[target] = out[target] + (weight - (if a.additive { 0.0 } else { out[target] })) * a.weight
+        }
+    }
+}
+
+/// How far `weights` move the vertices of `slot`, in model units.
+pub fn Rig.morph_offset(r: Rig, weights: [f32], slot: u32) -> [f32; 3] {
+    let sum: [f32; 3] = [0.0; 3]
+    let .Some(morphs) = r.morphs else { return sum }
+    let at = slot.to_u64()
+    for i in 0..std.num.min(morphs.targets.len(), weights.len()) {
+        if at >= morphs.targets[i].offsets.len() { continue }
+        let offset = morphs.targets[i].offsets[at]
+        for k in 0u64..3 { sum[k] = sum[k] + offset[k] * weights[i] }
+    }
+    sum
+}

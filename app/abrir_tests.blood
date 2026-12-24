@@ -1,0 +1,62 @@
+namespace fondo
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn cause(path: str) -> str needs { std.sys.Fs } { try { let _ = open_source(path, ["/steam"])?; "" } catch { e => e.cause.code() } }
+
+test "wallpaper folders" {
+    provide { std.sys.MemFs } {
+        put("/w/web/project.json", "{\"type\":\"web\",\"file\":\"a/index.html\"}")?
+        put("/w/web/a/index.html", "x")?
+        put("/w/plain/index.html", "x")?
+        put("/w/clip/project.json", "{\"type\":\"video\",\"file\":\"a.mp4\"}")?
+        put("/w/clip/a.mp4", "x")?
+        put("/w/model/doll.model3.json", "{}")?
+        put("/w/old/project.json", "{\"type\":\"video\",\"file\":\"a.avi\"}")?
+        put("/w/old/a.avi", "x")?
+        let web = open_source("/w/web", [])?
+        assert web.kind == .Page && web.root == "/w/web" && web.entry == "a/index.html"
+        assert open_source("/w/plain", [])?.entry == "index.html" && open_source("/w/clip", [])?.path == "/w/clip/a.mp4"
+        assert open_source("/w/model", [])?.kind == .Model
+        assert cause("/w/old") == "unsupported_video"
+    }
+}
+
+test "what cannot be opened says why" {
+    provide { std.sys.MemFs } {
+        put("/w/bad/project.json", "not json")?
+        put("/w/app/project.json", "{\"type\":\"application\",\"file\":\"a.exe\"}")?
+        put("/w/gone/project.json", "{\"type\":\"web\",\"file\":\"index.html\"}")?
+        put("/w/out/project.json", "{\"type\":\"video\",\"file\":\"../../etc/passwd\"}")?
+        put("/w/empty/readme.txt", "x")?
+        put("/w/preset/project.json", "{\"type\":\"preset\",\"dependency\":\"42\"}")?
+        assert cause("/w/none") == "missing_file" && cause("/w/bad") == "bad_project" && cause("/w/app") == "windows_application"
+        assert cause("/w/gone") == "missing_entry" && cause("/w/out") == "missing_entry" && cause("/w/empty") == "missing_entry"
+        assert cause("/w/preset") == "missing_preset_target"
+    }
+}
+
+test "a preset opens its wallpaper with its own values, and the user's over them" {
+    provide { std.sys.MemFs } {
+        put("/w/42/project.json", "{\"type\":\"web\",\"file\":\"index.html\",\"general\":{\"properties\":{\"a\":{\"type\":\"slider\",\"value\":1},\"b\":{\"type\":\"slider\",\"value\":1}}}}")?
+        put("/w/42/index.html", "x")?
+        put("/w/7/project.json", "{\"type\":\"preset\",\"dependency\":\"42\",\"preset\":{\"a\":5,\"b\":6}}")?
+        put("/steam/steamapps/workshop/content/431960/8/project.json", "{\"type\":\"preset\",\"preset\":\"99\"}")?
+        put("/steam/steamapps/workshop/content/431960/99/project.json", "{\"type\":\"video\",\"file\":\"a.mp4\"}")?
+        put("/steam/steamapps/workshop/content/431960/99/a.mp4", "x")?
+        // Presets that point to each other end.
+        put("/loop/1/project.json", "{\"type\":\"preset\",\"dependency\":\"2\"}")?
+        put("/loop/2/project.json", "{\"type\":\"preset\",\"dependency\":\"1\"}")?
+        let s = open_source("/w/7", [])?
+        assert s.kind == .Page && s.root == "/w/42"
+        let user: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+        user.insert("b", std.json.Value.from_u64(9))
+        let all = page_properties(s.project ?? fail NotFound {}, s.choices(user))
+        assert all[0].1.contains("\"value\":5") && all[1].1.contains("\"value\":9")
+        assert open_source("/steam/steamapps/workshop/content/431960/8", ["/steam"])?.path.ends_with("/99/a.mp4")
+        assert cause("/loop/1") == "missing_preset_target"
+    }
+}

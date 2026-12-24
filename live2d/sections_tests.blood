@@ -1,0 +1,239 @@
+/// The `.moc3` container and its tables, with the files that Mocari's own tests build by hand.
+namespace live2d
+
+fn u32_at(mut out: Vec<u8>, at: u64, x: u32) { out.put_u32_le(at, x) }
+fn ints_at(mut out: Vec<u8>, at: u64, xs: [i32]) { for i in 0..xs.len() { out.put_u32_le(at + i * 4, xs[i].to_u32()) } }
+fn floats_at(mut out: Vec<u8>, at: u64, xs: [f32]) { for i in 0..xs.len() { out.put_u32_le(at + i * 4, xs[i].to_bits()) } }
+fn slot_at(mut out: Vec<u8>, slot: u64, offset: u32) { out.put_u32_le(HEADER_BYTES + slot * 4, offset) }
+fn text_at(mut out: Vec<u8>, at: u64, s: str) { for i in 0..s.len() { out[at + i] = s.byte(i) } }
+
+fn header_bytes(version: u8, big: u8) -> Vec<u8> {
+    let out = Vec.zeroed_u8(64)
+    text_at(mut out, 0, "MOC3")
+    out[4] = version
+    out[5] = big
+    out
+}
+
+/// A file with its two required tables and nothing in them.
+fn bare_moc(counts: u32, canvas: u32, len: u64) -> Vec<u8> {
+    let out = header_bytes(1, 0)
+    out.resize_u8(len, 0)
+    slot_at(mut out, 0, counts)
+    slot_at(mut out, 1, canvas)
+    out
+}
+
+/// Why something fails, or nothing.
+fn why_not(bytes: [u8]) -> str { try { let _ = open_sections(bytes)?; "" } catch { Error.Moc { why } => why.clone(), e => "$e" } }
+
+test "the header tells the version and the byte order" {
+    assert read_header(header_bytes(1, 0))? == (MocVersion.V3_0, false)
+    assert read_header(header_bytes(5, 1))? == (MocVersion.V5_0, true)
+    assert read_header(header_bytes(6, 0))? == (MocVersion.V5_3, false)
+    assert (try read_header(b"MOC3")).is_err()
+    assert (try read_header(header_bytes(1, 2))).is_err()
+    let wrong = header_bytes(1, 0)
+    text_at(mut wrong, 0, "NOPE")
+    assert (try read_header(wrong)).is_err()
+    assert (try read_header(header_bytes(99, 0))) is .Err(e) && e == Error.Version { format: "moc3", version: 99 }
+}
+
+test "the offset table is read whole, and unused sections may point to the end" {
+    let bytes = bare_moc(0x7c0, 0x840, 0x900)
+    slot_at(mut bytes, 2, 0x880)
+    slot_at(mut bytes, 89, 0x900)
+    let s = open_sections(bytes)?
+    assert s.offsets.len() == 160
+    assert s.offsets[0] == 0x7c0 && s.offsets[1] == 0x840 && s.offsets[2] == 0x880 && s.offsets[89] == 0x900
+    assert !has_section(s, 160) && !has_section(s, 3)
+}
+
+test "offsets out of the file, into its header or not aligned are refused" {
+    assert why_not(header_bytes(1, 0)) == "section offset table is incomplete"
+    assert why_not(bare_moc(0x7c0, 0x940, 0x900)) == "section 1 is outside of the file"
+    assert why_not(bare_moc(0, 0x840, 0x900)) == "section 0 points into the header or the offset table"
+    let bytes = bare_moc(0x7c0, 0x840, 0x900)
+    slot_at(mut bytes, 2, 0x100)
+    assert why_not(bytes) == "section 2 points into the header or the offset table"
+    slot_at(mut bytes, 2, 0x881)
+    assert why_not(bytes) == "section 2 is not 4-byte aligned"
+    // Version 5.3 has a longer table, which nothing may point into.
+    bytes[4] = 6
+    slot_at(mut bytes, 2, 0x2c4)
+    assert why_not(bytes) == "section 2 points into the header or the offset table"
+}
+
+test "the counts are those of the version" {
+    let bytes = bare_moc(0x7c0, 0x840, 0x880)
+    ints_at(mut bytes, 0x7c0, [15, 49, 41, 8, 83, 29, 15, 242, 24, 414, 41472, 35, 29, 29, 85, 4006, 7624, 63, 21, 23, 0, 0, 0, 77])
+    let s = open_sections(bytes)?
+    assert count_of(s, N_PARTS) == 15 && count_of(s, N_DEFORMERS) == 49 && count_of(s, N_MESHES) == 83 && count_of(s, N_PARAMETERS) == 29
+    assert count_of(s, N_UVS) == 4006 && count_of(s, N_INDICES) == 7624
+    // What follows is not a count in version 3.
+    assert count_of(s, N_MULTIPLY) == 0
+    assert why_not(bare_moc(0x880, 0x840, 0x890)) == "count table is incomplete"
+}
+
+test "the canvas" {
+    let bytes = bare_moc(0x7c0, 0x840, 0x880)
+    floats_at(mut bytes, 0x840, [2976.0, 1488.0, 2087.5, 2976.0, 4175.0])
+    bytes[0x854] = 1
+    assert read_canvas(open_sections(bytes)?)? == Canvas { pixels_per_unit: 2976.0, origin: [1488.0, 2087.5], width: 2976.0, height: 4175.0, flipped: true }
+    assert (try read_canvas(open_sections(bare_moc(0x7c0, 0x860, 0x880))?)).is_err()
+}
+
+test "ids end at their first zero" {
+    let bytes = bare_moc(0x7c0, 0x840, 0xa00)
+    for s in [(3u64, 0x880u32), (33, 0x900), (50, 0x980)] { slot_at(mut bytes, s.0, s.1) }
+    ints_at(mut bytes, 0x7c0, [2, 0, 0, 0, 2, 2])
+    for t in [(0x880u64, "PartSegmentA"), (0x8c0, "PartSegmentB"), (0x900, "ArtMesh00"), (0x940, "ArtMesh01"), (0x980, "ParamAngleX"), (0x9c0, "ParamInputA")] {
+        text_at(mut bytes, t.0, t.1)
+    }
+    let s = open_sections(bytes)?
+    assert ids(s, 3, 2)? == ["PartSegmentA", "PartSegmentB"]
+    assert ids(s, 33, 2)? == ["ArtMesh00", "ArtMesh01"]
+    assert ids(s, 50, 2)? == ["ParamAngleX", "ParamInputA"]
+    assert (try ids(s, 50, 3)).is_err()
+}
+
+fn moc_with_meshes() -> Vec<u8> {
+    let bytes = bare_moc(0x7c0, 0x840, 0xc00)
+    let offsets: [u32; 11] = [0x880, 0x8c0, 0x900, 0x940, 0x980, 0x9c0, 0xa00, 0xa40, 0xa80, 0xb40, 0xb80]
+    let slots: [u64; 11] = [41, 42, 43, 44, 45, 46, 47, 48, 78, 79, 80]
+    for i in 0u64..11 { slot_at(mut bytes, slots[i], offsets[i]) }
+    u32_at(mut bytes, 0x7d0, 2)
+    u32_at(mut bytes, 0x7fc, 12)
+    u32_at(mut bytes, 0x800, 9)
+    u32_at(mut bytes, 0x804, 2)
+    ints_at(mut bytes, 0x880, [1, 0])
+    bytes[0x8c0] = 3
+    bytes[0x8c1] = 4
+    ints_at(mut bytes, 0x900, [4, 2])
+    ints_at(mut bytes, 0x940, [0, 8])
+    ints_at(mut bytes, 0x980, [0, 6])
+    ints_at(mut bytes, 0x9c0, [6, 3])
+    ints_at(mut bytes, 0xa00, [0, 1])
+    ints_at(mut bytes, 0xa40, [1, 1])
+    floats_at(mut bytes, 0xa80, [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.25, 0.25, 0.75, 0.75])
+    let indices: [u16; 9] = [0, 1, 2, 0, 2, 3, 0, 1, 0]
+    for i in 0u64..9 { bytes.put_u16_le(0xb40 + i * 2, indices[i]) }
+    ints_at(mut bytes, 0xb80, [1, 0])
+    bytes
+}
+
+test "art meshes, with what their numbers name" {
+    let m = read_meshes(open_sections(moc_with_meshes())?)?
+    assert m.items == [
+        Mesh { texture: 1, flags: 3, uvs: 0, vertices: 4, indices: Span { from: 0, count: 6 }, masks: Span { from: 0, count: 1 } }
+        Mesh { texture: 0, flags: 4, uvs: 8, vertices: 2, indices: Span { from: 6, count: 3 }, masks: Span { from: 1, count: 1 } }
+    ]
+    assert m.indices == [0, 1, 2, 0, 2, 3, 0, 1, 0]
+    assert m.uvs.view_of()[8..12] == [0.25, 0.25, 0.75, 0.75]
+    assert m.masks == [1, 0]
+    // Without those sections, the first band and no deformer.
+    assert m.bands == [0, 0] && m.deformers == [.None, .None]
+}
+
+test "art meshes whose data is cut, or whose triangles leave them, are refused" {
+    let bytes = moc_with_meshes()
+    assert why_not(bytes.view_of()[0..0xa90]) == "section 79 is outside of the file"
+    slot_at(mut bytes, 78, 0xbe0)
+    assert (try read_meshes(open_sections(bytes)?)).is_err()
+    slot_at(mut bytes, 78, 0xa80)
+    bytes.put_u16_le(0xb40, 4)
+    assert (try read_meshes(open_sections(bytes)?)) is .Err(e) && e == damaged("art mesh 0 has an index past its last vertex")
+    ints_at(mut bytes, 0x940, [0, 9])
+    bytes.put_u16_le(0xb40, 0)
+    assert (try read_meshes(open_sections(bytes)?)).is_err()
+    ints_at(mut bytes, 0x940, [0, -8])
+    assert (try read_meshes(open_sections(bytes)?)).is_err()
+}
+
+fn moc_with_keyforms() -> Vec<u8> {
+    let bytes = bare_moc(0x7c0, 0x840, 0xb00)
+    let offsets: [u32; 7] = [0x880, 0x8c0, 0x900, 0x940, 0x980, 0x9c0, 0xa00]
+    let slots: [u64; 7] = [35, 36, 43, 68, 69, 70, 71]
+    for i in 0u64..7 { slot_at(mut bytes, slots[i], offsets[i]) }
+    u32_at(mut bytes, 0x7d0, 2)
+    u32_at(mut bytes, 0x7e4, 3)
+    u32_at(mut bytes, 0x7e8, 20)
+    ints_at(mut bytes, 0x880, [0, 2])
+    ints_at(mut bytes, 0x8c0, [2, 1])
+    ints_at(mut bytes, 0x900, [3, 2])
+    floats_at(mut bytes, 0x940, [0.5, 1.0, 0.75])
+    floats_at(mut bytes, 0x980, [100.0, 200.0, 50.0])
+    ints_at(mut bytes, 0x9c0, [0, 8, 14])
+    bytes
+}
+
+test "keyforms of the art meshes" {
+    let k = read_mesh_keyforms(open_sections(moc_with_keyforms())?, 20)?
+    assert k.spans == [Span { from: 0, count: 2 }, Span { from: 2, count: 1 }]
+    assert k.items == [
+        MeshKeyform { opacity: 0.5, draw_order: 100.0, positions: 0, multiply: WHITE, screen: BLACK }
+        MeshKeyform { opacity: 1.0, draw_order: 200.0, positions: 8, multiply: WHITE, screen: BLACK }
+        MeshKeyform { opacity: 0.75, draw_order: 50.0, positions: 14, multiply: WHITE, screen: BLACK }
+    ]
+    let bytes = moc_with_keyforms()
+    ints_at(mut bytes, 0x9c0, [0, 8, 18])
+    assert (try read_mesh_keyforms(open_sections(bytes)?, 20)).is_err()
+    ints_at(mut bytes, 0x9c0, [0, -2, 14])
+    assert (try read_mesh_keyforms(open_sections(bytes)?, 20)).is_err()
+}
+
+test "each binding belongs to the parameter that claims it first" {
+    assert binding_owners([0, 1, 3], 4) == .Some([0, 1, 1, 2])
+    // Parameters 2 and 3 have none, and repeat an earlier number.
+    assert binding_owners([0, 1, 0, 0, 2], 3) == .Some([0, 1, 4])
+    // More bindings than parameters, as in models where some have two.
+    assert binding_owners([0, 2, 4, 5], 6) == .Some([0, 0, 1, 1, 2, 3])
+    assert binding_owners([1], 2) == .None
+    assert binding_owners([0, 5], 3) == .None
+}
+
+/// Only what a table of bands needs.
+fn moc_with_bands(axes: [i32], cut: bool) -> Vec<u8> {
+    let bytes = bare_moc(0x7c0, 0x840, 0x900)
+    ints_at(mut bytes, 0x7c0 + N_BANDS * 4, [axes.len().to_i32()])
+    slot_at(mut bytes, 73, 0x880)
+    slot_at(mut bytes, 74, if cut { 0x8fc } else { 0x8c0 })
+    ints_at(mut bytes, 0x8c0, axes)
+    bytes
+}
+
+test "bands of too many parameters are refused before their forms take the memory" {
+    for good in [[1i32, 3], [1, 16]] { let _ = read_bands(open_sections(moc_with_bands(good, false))?)? }
+    for wrong in [[1i32, 17], [64, 1], [-1, 1]] {
+        assert (try read_bands(open_sections(moc_with_bands(wrong, false))?)) is .Err(e) && e == damaged("too many keyform parameters")
+    }
+    assert (try read_bands(open_sections(moc_with_bands([2, 2], true))?)).is_err()
+    let _ = read_bands(open_sections(moc_with_bands([], false))?)?
+}
+
+test "a count without its section does not take memory" {
+    let bytes = bare_moc(0x7c0, 0x840, 0x900)
+    let s = open_sections(bytes)?
+    assert floats_or(s, 108, 3, 1.0)? == [1.0, 1.0, 1.0]
+    assert (try floats_or(s, 108, 0xffff_ffff, 1.0)).is_err()
+    assert (try ints(s, 108, 1)).is_err()
+}
+
+test "both byte orders give the same model" {
+    for version in 1u8..=6 {
+        let little = read_moc(random_moc(version.to_u64(), version, false, 8, 1))?
+        let big = read_moc(random_moc(version.to_u64(), version, true, 8, 1))?
+        assert little.positions == big.positions && little.meshes.items == big.meshes.items && little.meshes.indices == big.meshes.indices
+        assert little.keyforms.items == big.keyforms.items && little.parameters == big.parameters && little.canvas == big.canvas
+        assert little.mesh_ids == big.mesh_ids && little.offscreens.nodes == big.offscreens.nodes
+        assert little.offscreens.nodes.len() == (if version == 6 { 3 } else { 0 })
+    }
+}
+
+test "a hierarchy puts parents first, and refuses cycles" {
+    assert hierarchy_order([-1, 0, 1]) == .Some([0, 1, 2])
+    assert hierarchy_order([1, 2, -1]) == .Some([2, 1, 0])
+    assert hierarchy_order([1, 0]) == .None
+    assert hierarchy_order([0]) == .None
+    assert hierarchy_order([2, -1]) == .None
+}

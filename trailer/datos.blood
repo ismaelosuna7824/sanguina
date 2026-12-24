@@ -1,0 +1,52 @@
+/// Every number that the video shows, and where it comes from. To change one, change it here: the ratios, the bars and
+/// the texts are worked out from these.
+///
+/// Source of the readings: `out/eficiencia.md`, table "Playing" of 24 December 2026. Medians of three to five clean
+/// rounds of 12 seconds at 30 frames per second, muted, on one MacBook Pro with M4 Pro and macOS 27.2.1, the two programs
+/// in turns. `cpu` is the percentage of one core, `memory` the footprint in MB and `power` the energy that macOS charges
+/// to the processes, in milliwatts; each covers the program and its helpers (WebKit, video decoder, scripts). As far as
+/// we know the energy does not include the GPU.
+namespace trailer
+
+/// What one program needs to play one wallpaper.
+@derive(Copy, Eq, Show)
+pub struct Reading { pub cpu: f64, pub memory: f64, pub power: f64 }
+
+pub struct Case { pub name: str, pub sanguina: Reading, pub frame_rust: Reading }
+
+/// All the wallpapers that were compared: the large ratios are of the means of the whole list.
+pub fn cases() -> Vec<Case> {
+    [
+        Case { name: "PICTURE", sanguina: Reading { cpu: 0.01, memory: 33.0, power: 0.0 }, frame_rust: Reading { cpu: 0.02, memory: 159.0, power: 0.01 } }
+        Case { name: "GIF", sanguina: Reading { cpu: 3.53, memory: 11.0, power: 3.33 }, frame_rust: Reading { cpu: 7.97, memory: 334.0, power: 7.0 } }
+        Case { name: "4K VIDEO", sanguina: Reading { cpu: 5.80, memory: 201.0, power: 5.15 }, frame_rust: Reading { cpu: 23.42, memory: 713.0, power: 16.37 } }
+        Case { name: "NASA VIDEO", sanguina: Reading { cpu: 5.64, memory: 44.0, power: 3.79 }, frame_rust: Reading { cpu: 16.73, memory: 305.0, power: 13.21 } }
+        Case { name: "WEBM VIDEO", sanguina: Reading { cpu: 8.04, memory: 147.0, power: 7.28 }, frame_rust: Reading { cpu: 17.33, memory: 369.0, power: 12.81 } }
+        Case { name: "WEB PAGE", sanguina: Reading { cpu: 15.77, memory: 220.0, power: 14.12 }, frame_rust: Reading { cpu: 15.03, memory: 224.0, power: 13.72 } }
+        // Workshop scenes 1959836574, 3477054430, 2447397404 and 3085606089.
+        Case { name: "SCENE", sanguina: Reading { cpu: 4.80, memory: 232.0, power: 3.19 }, frame_rust: Reading { cpu: 8.57, memory: 398.0, power: 6.34 } }
+        Case { name: "WORKSHOP SCENE B", sanguina: Reading { cpu: 8.10, memory: 375.0, power: 5.48 }, frame_rust: Reading { cpu: 13.38, memory: 411.0, power: 9.67 } }
+        Case { name: "WORKSHOP SCENE A", sanguina: Reading { cpu: 10.66, memory: 270.0, power: 9.82 }, frame_rust: Reading { cpu: 30.54, memory: 486.0, power: 33.14 } }
+        Case { name: "SCENE", sanguina: Reading { cpu: 11.25, memory: 408.0, power: 10.43 }, frame_rust: Reading { cpu: 26.75, memory: 596.0, power: 29.59 } }
+        Case { name: "2D MODEL", sanguina: Reading { cpu: 4.73, memory: 192.0, power: 3.97 }, frame_rust: Reading { cpu: 8.50, memory: 289.0, power: 7.15 } }
+    ]
+}
+
+/// The cases that have a bar, for memory, CPU and energy. A picture that does not move needs neither of the last two, so
+/// that a model takes its place. The page is there because it does not win.
+pub const SHOWN: [[u64; 6]; 3] = [[0, 1, 2, 8, 7, 5], [10, 1, 2, 8, 7, 5], [10, 1, 2, 8, 7, 5]]
+
+/// Ratios closer to 1 than this are called a tie.
+pub const TIE: f64 = 0.06
+
+/// Under every result, after the name of the machine.
+pub const NOTE: str = "Medians of 3 or more alternated rounds, same Mac, against frame-rust for Mac 3.2.0."
+
+/// The installed application on disk, in MB: `du` of `Sanguina.app` and of `Frame Rust.app` 3.2.0.
+pub const SANGUINA_SIZE: f64 = 8.9
+pub const FRAME_RUST_SIZE: f64 = 43.9
+
+/// CPU of Sanguina with a 720p video from NASA, playing and with a window that covers the desktop: the row `video-nasa`
+/// of the tables "Playing" and "Covered by a window".
+pub const PLAYING_CPU: f64 = 5.6
+pub const COVERED_CPU: f64 = 0.2

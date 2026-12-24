@@ -1,0 +1,139 @@
+/// BC1 (DXT1), BC2 (DXT3) and BC3 (DXT5) decoders to tightly packed RGBA8.
+namespace formatos
+
+@derive(Copy, Eq)
+priv enum BlockCodec { Bc1, Bc2, Bc3 }
+
+priv fn BlockCodec.block_bytes(c: BlockCodec) -> u64 {
+    match c {
+        .Bc1 => 8,
+        .Bc2 | .Bc3 => 16,
+    }
+}
+
+/// Decodes BC1 blocks of a `width`x`height` picture into RGBA8.
+pub fn decode_dxt1(data: [u8], width: u32, height: u32) -> Vec<u8> fails { Error } {
+    decode_blocks(data, width, height, width, height, .Bc1)?
+}
+
+/// Decodes BC2 blocks of a `width`x`height` picture into RGBA8.
+pub fn decode_dxt3(data: [u8], width: u32, height: u32) -> Vec<u8> fails { Error } {
+    decode_blocks(data, width, height, width, height, .Bc2)?
+}
+
+/// Decodes BC3 blocks of a `width`x`height` picture into RGBA8.
+pub fn decode_dxt5(data: [u8], width: u32, height: u32) -> Vec<u8> fails { Error } {
+    decode_blocks(data, width, height, width, height, .Bc3)?
+}
+
+/// Decodes the top left `out_w`x`out_h` pixels of a `width`x`height` picture.
+priv fn decode_blocks(data: [u8], width: u32, height: u32, out_w: u32, out_h: u32, codec: BlockCodec) -> Vec<u8> fails { Error }
+    requires out_w <= width && out_h <= height
+{
+    let block_bytes = codec.block_bytes()
+    let across = (width.to_u64() + 3) / 4
+    let blocks = across * ((height.to_u64() + 3) / 4)
+    if blocks > data.len() / block_bytes {
+        fail out_of_bounds("DXT buffer too small: have ${data.len()} bytes, need $blocks blocks of $block_bytes bytes for ${width}x${height}")
+    }
+
+    let w = out_w.to_u64()
+    let h = out_h.to_u64()
+    let out = Vec.zeroed_u8(w * h * 4)
+    let dst: [u8] = out.view_of_mut()
+    let y: u64 = 0
+    while y < h {
+        let rows = std.num.min(h - y, 4)
+        let at = y / 4 * across * block_bytes
+        let x: u64 = 0
+        while x < w {
+            let pixels = match codec {
+                .Bc1 => color_block(data, at, true),
+                .Bc2 => bc2_block(data, at),
+                .Bc3 => bc3_block(data, at),
+            }
+            let columns = std.num.min(w - x, 4)
+            for row in 0..rows {
+                let to = ((y + row) * w + x) * 4
+                for column in 0..columns {
+                    std.bytes.store_u32_le_slice(mut dst, to + column * 4, pixels[row * 4 + column])
+                }
+            }
+            at += block_bytes
+            x += 4
+        }
+        y += 4
+    }
+    out
+}
+
+/// The three channels of an RGB565 color as 8-bit values.
+priv fn rgb565(c: u32) -> [u32; 3] {
+    let r = c >> 11
+    let g = (c >> 5) & 0x3f
+    let b = c & 0x1f
+    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
+}
+
+/// Decodes the 8 color bytes at `at` into 16 pixels, red in the low byte. Only BC1 may use the
+/// mode with three colors and transparent black.
+priv fn color_block(data: [u8], at: u64, allow_transparent: bool) -> [u32; 16] {
+    let ends = std.bytes.load_u32_le(data, at)
+    let c0 = ends & 0xffff
+    let c1 = ends >> 16
+    let a = rgb565(c0)
+    let b = rgb565(c1)
+    let palette: [u32; 4] = [0xff00_0000; 4]
+    palette[0] = palette[0] | a[0] | (a[1] << 8) | (a[2] << 16)
+    palette[1] = palette[1] | b[0] | (b[1] << 8) | (b[2] << 16)
+    if c0 > c1 || !allow_transparent {
+        for i in 0u64..3 {
+            let shift = (i * 8).to_u32()
+            palette[2] = palette[2] | (((2 * a[i] + b[i] + 1) / 3) << shift)
+            palette[3] = palette[3] | (((a[i] + 2 * b[i] + 1) / 3) << shift)
+        }
+    } else {
+        for i in 0u64..3 {
+            palette[2] = palette[2] | (((a[i] + b[i]) / 2) << (i * 8).to_u32())
+        }
+        palette[3] = 0
+    }
+    let codes = std.bytes.load_u32_le(data, at + 4)
+    let out: [u32; 16] = [0; 16]
+    for i in 0u64..16 {
+        out[i] = palette[((codes >> (i * 2).to_u32()) & 3).to_u64()]
+    }
+    out
+}
+
+priv fn bc2_block(data: [u8], at: u64) -> [u32; 16] {
+    let out = color_block(data, at + 8, false)
+    let alphas = std.bytes.load_u64_le(data, at)
+    for i in 0u64..16 {
+        let a = ((alphas >> (i * 4)) & 15).to_u32()
+        out[i] = (out[i] & 0x00ff_ffff) | ((a * 17) << 24)
+    }
+    out
+}
+
+priv fn bc3_block(data: [u8], at: u64) -> [u32; 16] {
+    let out = color_block(data, at + 8, false)
+    let bits = std.bytes.load_u64_le(data, at)
+    let a0 = (bits & 0xff).to_u32()
+    let a1 = ((bits >> 8) & 0xff).to_u32()
+    let table: [u32; 8] = [0; 8]
+    table[0] = a0
+    table[1] = a1
+    if a0 > a1 {
+        for k in 1u32..7 { table[k.to_u64() + 1] = ((7 - k) * a0 + k * a1 + 3) / 7 }
+    } else {
+        for k in 1u32..5 { table[k.to_u64() + 1] = ((5 - k) * a0 + k * a1 + 2) / 5 }
+        table[7] = 255
+    }
+    let codes = bits >> 16
+    for i in 0u64..16 {
+        let a = table[(codes >> (i * 3)) & 7]
+        out[i] = (out[i] & 0x00ff_ffff) | (a << 24)
+    }
+    out
+}

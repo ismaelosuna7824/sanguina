@@ -1,0 +1,367 @@
+namespace fuentes
+
+priv fn doc(text: str) -> std.json.Doc fails { std.json.Bad } {
+    let d = std.json.Doc.new()
+    d.parse_into(text)?
+    d
+}
+
+priv fn sample(id: str, source: str, download_url: str) -> Item {
+    Item { id: id.clone(), source: source.clone(), title: "", download_url: download_url.clone(), wallpaper_type: "Image" }
+}
+
+test "only https on the sources' hosts is downloaded" {
+    for good in [
+        "https://w.wallhaven.cc/full/9d/wallhaven-9dp318.jpg",
+        "https://images-assets.nasa.gov/video/demo/demo~medium.mp4",
+        "https://upload.wikimedia.org/wikipedia/commons/a/ab/Loop.webm",
+        "https://motionbgs.com/dl/4k/128",
+        "https://cloud.wallsflow.com/posts/thumb.webp",
+    ] {
+        assert is_media_url(good)
+    }
+    for bad in [
+        "http://w.wallhaven.cc/full/9d/a.jpg",
+        "https://evil.example.com/payload.exe",
+        "https://w.wallhaven.cc@evil.example/a.jpg",
+        "https://{w.wallhaven.cc,evil.example}/a.jpg",
+        "https://w.wallhaven.cc.evil.example/a.jpg",
+        "https://w.wallhaven.cc:8443/a.jpg",
+        "https://",
+        "",
+    ] {
+        assert !is_media_url(bad)
+    }
+}
+
+test "a cancelled download saves nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let item = sample("wh-test", "wallhaven", "https://w.wallhaven.cc/full/te/wallhaven-test.jpg")
+        let got = try { download("/root", item, || true, { _p => () })? } catch { e => e.message() }
+        assert got == "cancelled"
+        assert !std.sys.Fs.exists("/root/wh-test")?
+    }
+}
+
+test "a hostile item stays in the root and on the sources' hosts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let item = sample("../../etc/passwd", "wallhaven", "https://evil.example/a.jpg")
+        let got = try { download("/root", item, || false, { _p => () })? } catch { e => e.message() }
+        assert got == "Untrusted download host `evil.example` blocked"
+        assert std.sys.Fs.list("/root")?.is_empty()
+        assert !std.sys.Fs.exists("/etc")?
+        for id in ["", "../..", "///"] {
+            let got = try { download("/root", sample(id, "wallhaven", "https://w.wallhaven.cc/a.jpg"), || false, { _p => () })? } catch { e => e.message() }
+            assert got == "Invalid external wallpaper identifier"
+        }
+    }
+}
+
+test "a finished download writes the library's project file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        // The media is already there, so nothing is fetched.
+        std.sys.Fs.make_dir_all("/root/wh-ab")?
+        std.sys.write_text("/root/wh-ab/wallpaper.jpg", "\u{fffd}")?
+        let item = sample("wh-ab", "wallhaven", "https://w.wallhaven.cc/a.jpeg")
+        item.title = "A \"title\""
+        item.description = " Text "
+        item.author = "Ann"
+        item.license = "CC0"
+        item.source_url = "https://wallhaven.cc/w/ab"
+        item.tags = ["One"]
+        let stages: Vec<Stage> = []
+        assert download("/root", item, || false, { p => stages.push(p.stage) })? == "/root/wh-ab"
+        assert stages == [.Connecting, .Saving]
+        assert std.sys.Fs.read_text("/root/wh-ab/project.json")? == """
+            {
+              "contentrating": "Everyone",
+              "description": "Text · Credit: Ann · License: CC0 · Source: https://wallhaven.cc/w/ab",
+              "file": "wallpaper.jpg",
+              "preview": "wallpaper.jpg",
+              "tags": [
+                "One"
+              ],
+              "title": "A \\\"title\\\"",
+              "type": "video",
+              "workshopid": "wh-ab"
+            }
+            """
+    }
+}
+
+test "an unknown source is refused" {
+    provide { std.sys.Process.Test } {
+        let got = try { search(Query { source: "nowhere" }, Set.new())?.source } catch { e => e.message() }
+        assert got == "Unsupported external source `nowhere`"
+    }
+}
+
+test "an item survives its JSON form" {
+    let item = sample("wh-1", "wallhaven", "https://w.wallhaven.cc/a.jpg")
+    let text = std.json.encode(item)
+    assert text.contains("\"downloadUrl\":\"https://w.wallhaven.cc/a.jpg\"")
+    assert text.contains("\"wallpaperType\":\"Image\"")
+    assert std.json.decode<Item>(text)? == item
+}
+
+test "parses MotionBGs cards" {
+    let html = """
+        <div class=tmb>
+        <a title="Demo live wallpaper" href=/demo-wallpaper>
+          <figure><picture>
+            <source srcset=/i/c/546x308/media/42/demo.3840x2160.jpg.webp type=image/webp>
+            <img height=205 src=/i/c/364x205/media/42/demo.3840x2160.jpg width=364>
+          </picture></figure>
+          <span class=ttl>Demo Wallpaper</span> <span class=frm> 4K </span>
+        </a></div>
+        """
+    let page = fuentes.motionbgs.parse(html, Set.new(), 1, 1)
+    assert page.items.len() == 1
+    assert page.total_pages == 1
+    let item = page.items[0]
+    assert item.id == "mb-42"
+    assert item.title == "Demo Wallpaper"
+    assert item.source == "motionbgs"
+    assert item.preview_url == "https://motionbgs.com/i/c/364x205/media/42/demo.3840x2160.jpg"
+    assert item.download_url == "https://motionbgs.com/demo-wallpaper"
+    assert item.resolution == .Some("4K")
+    assert item.wallpaper_type == "Video"
+    assert !item.installed
+}
+
+test "reads a MotionBGs wallpaper page" {
+    let html = """
+        <meta content="Demo Rain Live Wallpaper" property=og:title>
+        <meta content=https://motionbgs.com/media/9034/demo.3840x2160.jpg property=og:image>
+        <section class=dl><h2 id=download>Live Wallpaper</h2>
+        <div class=download><div><a href=/dl/4k/9034 rel=nofollow target=_blank>4K</a> <a href=/dl/hd/9034>HD</a></div></div></section>
+        """
+    assert fuentes.motionbgs.download_link(html)? == "https://motionbgs.com/dl/4k/9034"
+    let item = fuentes.motionbgs.parse_detail(html, "demo-rain")?
+    assert item.id == "mb-9034"
+    assert item.title == "Demo Rain"
+    assert item.preview_url == "https://motionbgs.com/media/9034/demo.3840x2160.jpg"
+    assert item.source_url == "https://motionbgs.com/demo-rain"
+    let got = try { fuentes.motionbgs.download_link("<a href=/other>")? } catch { e => e.message() }
+    assert got == "MotionBGs download link was not found on the wallpaper page"
+}
+
+test "parses Wallsflow cards, which are browse only" {
+    let html = """
+        <article class="story relative group" data-video-src="https://play.wallsflow.com/files/2026-11/demo.mp4">
+          <div class="relative overflow-hidden">
+            <img src="https://cloud.wallsflow.com/posts/2026-11/thumbs/demo.webp" width="800" height="450">
+            <a href="https://wallsflow.com/live-wallpapers/space/1825-demo-wallpaper.html" class="absolute inset-0"></a>
+          </div>
+          <div><h2><a href="https://wallsflow.com/live-wallpapers/space/1825-demo-wallpaper.html">Demo Wallpaper</a></h2></div>
+          <div class="wf-card-foot"><a class="wf-card-author"><img src="https://cloud.wallsflow.com/fotos/user.webp"></a></div>
+        </article>
+        """
+    let installed: Set<str> = Set.new()
+    let _ = installed.insert("wf-1825")
+    let page = fuentes.wallsflow.parse(html, installed, 1, 1)
+    assert page.items.len() == 1
+    let item = page.items[0]
+    assert item.id == "wf-1825"
+    assert item.title == "Demo Wallpaper"
+    assert item.source == "wallsflow"
+    assert item.preview_url == "https://cloud.wallsflow.com/posts/2026-11/thumbs/demo.webp"
+    // The card's `data-video-src` is a preview clip and must not become the download.
+    assert item.download_url.is_empty()
+    assert item.source_url == "https://wallsflow.com/live-wallpapers/space/1825-demo-wallpaper.html"
+    assert item.installed
+    assert item.wallpaper_type == "Video"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let got = try { download("/root", item, || false, { _p => () })? } catch { e => e.message() }
+        assert got == "Wallsflow wallpapers are downloaded on wallsflow.com"
+    }
+}
+
+test "a Wallsflow page is one request that knows the page count" {
+    assert fuentes.wallsflow.listing_path(1) == "/live-wallpapers/"
+    assert fuentes.wallsflow.listing_path(3) == "/live-wallpapers/page/3/"
+    // As on page 3: the links to the pages around it, and to the last one.
+    let html = """
+        <a href="https://wallsflow.com/live-wallpapers/page/2/">2</a>
+        <a href="https://wallsflow.com/live-wallpapers/page/4/">4</a>
+        <a href="https://wallsflow.com/live-wallpapers/page/147/">147</a>
+        """
+    assert fuentes.html.last_page(html, fuentes.wallsflow.PAGES) == 147
+}
+
+test "reads the page links" {
+    let html = """
+        <div class=pager>
+        <a href=/tag:naruto-art/2/>2</a>
+        <a href=/tag:naruto-art/7/>7</a>
+        <a href=/tag:naruto-art/99999999999999999999/>x</a>
+        <a href="https://wallsflow.com/live-wallpapers/page/147/">147</a>
+        </div>
+        """
+    assert fuentes.html.page_base(html) == .Some("/tag:naruto-art/")
+    assert fuentes.html.last_page(html, "/tag:naruto-art/") == 7
+    assert fuentes.html.last_page(html, "/live-wallpapers/page/") == 147
+
+    let next = "<section class=pag><a href=/search?q=ocean&page=2> Next </a></section>"
+    assert fuentes.html.page_base(next) == .Some("/search?q=ocean&page=")
+    assert fuentes.html.last_page(next, "/search?q=ocean&page=") == 2
+    assert fuentes.html.page_path("/search?q=ocean&page=", 3) == "/search?q=ocean&page=3"
+    assert fuentes.html.page_path("/tag:anime/", 3) == "/tag:anime/3/"
+}
+
+test "a web page or an empty answer is not a wallpaper" {
+    assert !is_media("")
+    assert !is_media("  \r\n<!DOCTYPE html><html>")
+    assert !is_media("{\"error\":1}")
+    assert is_media([0xFFu8, 0xD8, 0xFF, 0xE0])
+    assert is_media("OggS\0")
+    assert is_media("\0\0\0\u{18}ftypmp42")
+}
+
+test "tells a video from an error page" {
+    assert is_video("\0\0\0\u{18}ftypmp42\0\0")
+    assert is_video([0x1Au8, 0x45, 0xDF, 0xA3, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert !is_video("<!DOCTYPE html><html>")
+    assert !is_video("ftyp")
+}
+
+test "attributes keep their quotes and names apart" {
+    assert fuentes.html.attr("<a href=/demo>", "href") == .Some("/demo")
+    assert fuentes.html.attr("<a href=\"/demo\" title='x y'>", "href") == .Some("/demo")
+    assert fuentes.html.attr("<a href=\"/demo\" title='x y'>", "title") == .Some("x y")
+    assert fuentes.html.attr("<source data-src=\"/v.mp4\">", "src") == .None
+    assert fuentes.html.attr("<img srcset=/a.jpg>", "src") == .None
+    assert fuentes.html.attr("<span class=\"ttl extra\">Hi</span>", "class") == .Some("ttl extra")
+    // Broken markup ends the value, never the program.
+    assert fuentes.html.attr("<a href=", "href") == .Some("")
+    assert fuentes.html.attr("<a href=\"/é", "href") == .Some("/é")
+    assert fuentes.html.class_text("<b class=ttl", "ttl") == .None
+}
+
+test "parses Wallhaven" {
+    let d = doc("""
+        {"data": [{
+            "id": "ab12cd",
+            "url": "https://wallhaven.cc/w/ab12cd",
+            "path": "https://w.wallhaven.cc/full/ab/wallhaven-ab12cd.png",
+            "resolution": "3840x2160",
+            "category": "general",
+            "views": 1200,
+            "favorites": 340,
+            "file_size": 4200000,
+            "thumbs": { "large": "https://th.wallhaven.cc/lg/ab/ab12cd.jpg" }
+        }, {"id": 7}, null],
+        "meta": { "current_page": 1, "last_page": 5, "total": 120 }}
+        """)?
+    let page = fuentes.wallhaven.parse(d.root(), 1, Set.new())?
+    assert page.items.len() == 1
+    assert page.total_pages == 5
+    assert page.total_count == 120
+    let item = page.items[0]
+    assert item.id == "wh-ab12cd"
+    assert item.title == "Wallhaven ab12cd (3840 x 2160)"
+    assert item.description == "General wallpaper on Wallhaven · 1200 views · 340 favorites."
+    assert item.preview_url == "https://th.wallhaven.cc/lg/ab/ab12cd.jpg"
+    assert item.resolution == .Some("3840 x 2160")
+    assert item.file_size_bytes == 4200000
+    let broken = doc("{\"data\": 3}")?
+    let got = try { fuentes.wallhaven.parse(broken.root(), 1, Set.new())?.source } catch { e => e.message() }
+    assert got == "Wallhaven response missing `data` array"
+}
+
+test "Wallhaven stays safe for work" {
+    let query = Query { source: "wallhaven", search: "blue sky", sort: "nsfw&purity=111", hide_anime: true, resolution: "2560 x 1440" }
+    assert fuentes.wallhaven.search_url(query, 2) == "https://wallhaven.cc/api/v1/search?categories=101&purity=100&sorting=toplist&page=2&topRange=1M&q=blue%20sky&atleast=2560x1440"
+    let d = doc("{\"data\":{\"id\":\"ab\",\"path\":\"https://w.wallhaven.cc/a.jpg\",\"purity\":\"sketchy\"}}")?
+    let got = try { fuentes.wallhaven.parse_one(d.root(), "ab")?.id } catch { e => e.message() }
+    assert got == "Wallhaven wallpaper `ab` is not rated safe for work"
+}
+
+test "parses NASA" {
+    let d = doc("""
+        {"collection": {
+            "metadata": { "total_hits": 48 },
+            "items": [{
+                "data": [{
+                    "nasa_id": "GSFC_Earth_01",
+                    "title": "Earth Horizon Orbit",
+                    "description": "<p>HD Earth orbital loop.</p>",
+                    "center": "GSFC",
+                    "keywords": ["Earth", "Orbit"]
+                }],
+                "links": [{ "rel": "preview", "href": "http://images-assets.nasa.gov/video/GSFC Earth_01~thumb.jpg" }]
+            }, {"data": []}]
+        }}
+        """)?
+    let page = fuentes.nasa.parse(d.root(), 1, Set.new())?
+    assert page.items.len() == 1
+    assert page.total_pages == 2
+    let item = page.items[0]
+    assert item.id == "nasa-gsfc_earth_01"
+    assert item.description == "HD Earth orbital loop."
+    assert item.author == "NASA (GSFC)"
+    assert item.wallpaper_type == "Video"
+    assert item.license == "Public Domain (NASA)"
+    assert item.tags == ["Space", "Earth", "Orbit"]
+    assert item.preview_url == "https://images-assets.nasa.gov/video/GSFC%20Earth_01~thumb.jpg"
+}
+
+test "prefers a balanced NASA file" {
+    let d = doc("""
+        {"collection":{"items":[
+            {"href":"http://images-assets.nasa.gov/video/A B/A B~orig.mp4"},
+            {"href":"http://images-assets.nasa.gov/video/A B/A B~medium.MP4"},
+            {"href":"http://images-assets.nasa.gov/video/A B/metadata.json"}]}}
+        """)?
+    assert fuentes.nasa.pick_mp4(d.root()) == .Some("https://images-assets.nasa.gov/video/A%20B/A%20B~medium.MP4")
+    let none = doc("{\"collection\":{\"items\":[]}}")?
+    assert fuentes.nasa.pick_mp4(none.root()) == .None
+}
+
+test "parses Wikimedia Commons and keeps open licenses only" {
+    let d = doc("""
+        {"query": {"pages": {"10": {
+            "title": "File:Ocean_Wave_Loop.webm",
+            "imageinfo": [{
+                "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Ocean_Wave_Loop.webm",
+                "thumburl": "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Ocean_Wave_Loop.webm/480px.jpg",
+                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Ocean_Wave_Loop.webm",
+                "mime": "video/webm", "width": 1920, "height": 1080, "size": 5000000,
+                "extmetadata": {
+                    "LicenseShortName": { "value": "CC0" },
+                    "Artist": { "value": "<a href='#'>Jane Doe</a>" },
+                    "ImageDescription": { "value": "Seamless ocean wave" }
+                }
+            }]
+        }, "11": {"title": "File:Closed.webm", "imageinfo": [{
+            "url": "https://upload.wikimedia.org/b.webm", "mime": "video/webm",
+            "extmetadata": {"LicenseShortName": {"value": "All rights reserved"}}}]
+        }, "12": {"title": "File:Huge.webm", "imageinfo": [{
+            "url": "https://upload.wikimedia.org/c.webm", "mime": "video/webm", "size": 157286401,
+            "extmetadata": {"LicenseShortName": {"value": "CC BY 4.0"}}}]
+        }}}}
+        """)?
+    let page = fuentes.wikimedia.parse(d.root(), 1, Set.new())?
+    assert page.items.len() == 1
+    let item = page.items[0]
+    assert item.title == "Ocean Wave Loop"
+    assert item.author == "Jane Doe"
+    assert item.license == "CC0"
+    assert item.resolution == .Some("1920 x 1080")
+    let error = doc("{\"error\":{\"info\":\"slow down\"}}")?
+    let got = try { fuentes.wikimedia.parse(error.root(), 1, Set.new())?.source } catch { e => e.message() }
+    assert got == "Wikimedia Commons: slow down"
+}
+
+test "text helpers" {
+    assert fuentes.text.slug("GSFC 2017/../Ü_x-") == "gsfc-2017-----_x"
+    assert fuentes.text.trim("\u{a0} a b\u{3000}\n") == "a b"
+    assert fuentes.text.trim(" \n") == ""
+    assert fuentes.text.strip_html("<b>a</b> &amp;\n&nbsp; &quot;b&quot;") == "a & \"b\""
+    assert fuentes.text.truncate("ñandú", 5) == "ñandú"
+    assert fuentes.text.truncate("ñandú", 4) == "ñan…"
+    assert fuentes.text.url_encode("a b/ñ~") == "a%20b%2F%C3%B1~"
+    assert media_extension("https://a/b.JPEG?x=.mp4", "Video") == "jpg"
+    assert media_extension("https://a/dl/4k/1", "Video") == "mp4"
+    assert media_extension("https://a/b", "Image") == "jpg"
+}

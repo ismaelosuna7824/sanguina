@@ -1,0 +1,106 @@
+/// "Try on desktop": plays a wallpaper without saving it and goes back after a minute, unless the
+/// user keeps it. What has to be downloaded for that lives in a folder of its own.
+namespace gestor
+
+/// How long a wallpaper stays without an answer.
+pub const TRY_NS: u64 = 60_000_000_000
+
+@derive(Eq, Show)
+pub struct TrialError { pub why: str }
+
+/// What the page shows while a wallpaper is tried.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UiTrial {
+    /// Identifies it in the answers of the page.
+    pub id: u64
+    pub title: str
+    /// The item of Discover while it downloads.
+    pub downloading: Option<str>
+    pub seconds_left: u64
+}
+
+/// How trying another wallpaper follows the current one.
+@derive(Eq, Show, Copy)
+pub enum TrialStart {
+    /// Nothing is being tried.
+    Fresh
+    /// A second click on the same one.
+    Ignore
+    /// It covers the current one: it plays over it and goes back to the same.
+    Replace
+    /// The current one is on another display.
+    GoBackFirst
+}
+
+/// `current` and `next` are what is tried and on which display.
+pub fn plan_trial(current: Option<(str, str)>, next: (str, str)) -> TrialStart {
+    let .Some(now) = current else { return .Fresh }
+    if now.0 == next.0 && now.1 == next.1 { return .Ignore }
+    if next.1 == ALL_DISPLAYS || next.1 == now.1 { .Replace } else { .GoBackFirst }
+}
+
+/// Whether `before` already shows `path` everywhere that `display` means.
+pub fn already_shows(before: Snapshot, path: str, display: str, connected: [str]) -> bool {
+    if before.paused || before.slots.is_empty() { return false }
+    if display != ALL_DISPLAYS { return shows_on(before, path, display) }
+    for (_, p, _) in before.slots { if p != path { return false } }
+    if shows_on(before, path, ALL_DISPLAYS) { return true }
+    for c in connected { if !shows_on(before, path, c) { return false } }
+    true
+}
+
+priv fn shows_on(before: Snapshot, path: str, display: str) -> bool {
+    for (key, p, _) in before.slots { if (key == display || key == ALL_DISPLAYS) && p == path { return true } }
+    false
+}
+
+/// Whole seconds until `deadline`, rounded up.
+pub fn seconds_left(deadline: u64, now: u64) -> u64 { if now >= deadline { 0 } else { (deadline - now + 999_999_999) / 1_000_000_000 } }
+
+/// Whether `path` is a folder and not a link to one.
+priv fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// Creates the folder for downloads being tried; refuses a link.
+pub fn prepare_trial_root(root: str) needs { std.sys.Fs } fails { TrialError } {
+    try { std.sys.Fs.make_dir_all(root)? } catch { e => fail TrialError { why: "$e" } }
+    if !is_real_dir(root) { fail TrialError { why: "`$root` is not a folder" } }
+}
+
+/// Deletes `target`, an entry inside `root`. A link goes itself, never what it points to.
+pub fn remove_in_root(root: str, target: str) needs { std.sys.Fs } fails { TrialError } {
+    let outside = TrialError { why: "`$target` is not inside the trial folder" }
+    if !is_real_dir(root) { fail TrialError { why: "`$root` is not a folder" } }
+    for part in std.text.split_views(target, "/") { if part == ".." { fail outside } }
+    let .Some(parent) = parent_dir(target) else { fail outside }
+    let .Some(real_parent) = real_path(parent) else { return }
+    let .Some(real_root) = real_path(root) else { return }
+    if !is_within(real_parent, real_root) { fail outside }
+    let kind = try { std.sys.Fs.stat(target)?.kind } catch { std.sys.IoError { .. } => return }
+    try { if kind is .Dir { std.sys.Fs.remove_tree(target)? } else { std.sys.Fs.remove(target)? } } catch { e => fail TrialError { why: "$e" } }
+}
+
+/// Deletes what a crash left in `root`.
+pub fn clear_trial_root(root: str) needs { std.sys.Fs } {
+    if !is_real_dir(root) { return }
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return }
+    for e in entries { let _ = try remove_in_root(root, std.path.join(root, e.name)) }
+}
+
+/// Moves the downloaded folder `from` into `library` under its own name; a complete one that is
+/// there already is used instead.
+pub fn move_into_library(from: str, library: str) -> str needs { std.sys.Fs } fails { TrialError } {
+    let name = file_name(from)
+    if name.is_empty() { fail TrialError { why: "`$from` has no name" } }
+    let dest = std.path.join(library, name)
+    if is_file(std.path.join(dest, "project.json")) { return dest }
+    try {
+        std.sys.Fs.make_dir_all(library)?
+        // What is there without a `project.json` is half a download.
+        if exists(dest) { std.sys.Fs.remove_tree(dest)? }
+        std.sys.Fs.rename(from, dest)?
+    } catch { e => fail TrialError { why: "$e" } }
+    dest
+}

@@ -1,0 +1,366 @@
+namespace biblioteca
+
+priv fn reload(s: AppSettings) -> AppSettings fails { JsonError } { AppSettings.parse(s.to_pretty_json())? }
+
+test "web options are off by default and round trip" {
+    let s = AppSettings {}
+    let off = s.to_pretty_json()
+    assert !off.contains("allow_web_redirects")
+    assert !off.contains("allow_web_pointer_input")
+    assert !AppSettings.parse(off)?.allow_web_redirects
+    s.allow_web_redirects = true
+    s.allow_web_pointer_input = true
+    assert reload(s)? == s
+}
+
+test "defaults round trip" {
+    let s = AppSettings {}
+    assert reload(s)? == s
+    assert s.to_pretty_json().starts_with("{\n  \"version\": 1,\n  \"language\": \"auto\",\n")
+}
+
+test "unknown fields survive at every level" {
+    let raw = r#"{
+        "future": {"b": [1, 2.50], "a": null},
+        "app_rules": [{"exe_name": "a.b", "action": "mute", "x1": 1}],
+        "playlists": [{"id": "p", "name": "P", "x2": 2}],
+        "monitors": {"default": {"wallpaper_path": "/a", "x3": 3}},
+        "wallpaper_audio": {"/a": {"x4": 4}},
+        "wallpaper_display": {"/a": {"x5": 5}},
+        "monitor_playlists": {"D1": {"playlist_id": "p", "interval_minutes": 5, "x6": 6}},
+        "music": {"x7": 7}
+    }"#
+    let s = AppSettings.parse(raw)?
+    let text = s.to_pretty_json()
+    let compact = std.json.Value.parse(text)?.encode()
+    assert compact.contains("\"future\":{\"b\":[1,2.50],\"a\":null}")
+    for i in 1..=7 { assert compact.contains("\"x$i\":$i") }
+    assert compact.contains("\"playlistId\":\"p\",\"intervalMinutes\":5")
+    assert AppSettings.parse(text)? == s
+}
+
+test "saves atomically and loads what it saved" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("settings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}/new/folder"
+        let path = "$dir/settings.json"
+        assert AppSettings.load_or_default(path)? == (AppSettings {})
+
+        let s = AppSettings { target_fps: 60, master_volume: 45, default_monitor: "\\\\.\\DISPLAY1" }
+        s.set_monitor_wallpaper("\\\\.\\DISPLAY1", "C:\\Wallpapers\\cat")
+        let choices: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+        choices.insert("rain", .Bool { value: false })
+        s.set_property_overrides_for_path("C:\\Wallpapers\\cat", choices)
+        s.save(path)?
+        s.save(path)?
+        let loaded = AppSettings.load_or_default(path)?
+        assert loaded == s
+        let .Some(shown) = loaded.assignment_for_monitor("\\\\.\\DISPLAY1") else { fail std.NotFound {} }
+        assert shown.property_overrides.get_cloned("rain") == .Some(.Bool { value: false })
+        // No temporary file is left, also when the save fails.
+        assert std.sys.Fs.list(dir)?.len() == 1
+        std.sys.Fs.make_dir_all("$dir/taken")?
+        assert (try s.save("$dir/taken")) is .Err(.Write { .. })
+        assert std.sys.Fs.list(dir)?.len() == 2
+        assert AppSettings.load_or_default(path)? == s
+    }
+}
+
+test "the sound of a wallpaper merges with the common settings" {
+    let s = AppSettings { master_volume: 80 }
+    let wp = "C:\\Wallpapers\\music_cat"
+    assert s.effective_audio_for_path(wp) == (80, false)
+    s.set_audio_override_for_path(wp, true, .Some(35))
+    assert s.effective_audio_for_path(wp) == (35, true)
+    s.set_audio_override_for_path(wp, false, .Some(35))
+    assert s.effective_audio_for_path(wp) == (35, false)
+    s.muted = true
+    assert s.effective_audio_for_path(wp) == (35, true)
+
+    s.set_audio_override_for_path(wp, false, .None)
+    assert s.wallpaper_audio.is_empty()
+    // Added music survives a volume change, and an entry with only music is kept.
+    s.set_wallpaper_music(wp, .Some("song.mp3"))
+    s.set_audio_override_for_path(wp, false, .Some(140))
+    assert s.audio_override_for_path(wp).volume == .Some(100)
+    s.set_audio_override_for_path(wp, false, .None)
+    assert s.audio_override_for_path(wp).music_path == .Some("song.mp3")
+    s.set_wallpaper_music(wp, .None)
+    assert s.wallpaper_audio.is_empty()
+}
+
+test "application rules keep one rule per bundle id" {
+    let s = AppSettings {
+        app_rules: [
+            AppRule { exe_name: "  com.apple.TextEdit ", action: .Pause },
+            AppRule { exe_name: "COM.APPLE.TEXTEDIT", action: .Mute },
+            AppRule { exe_name: "com.apple.Safari", action: .KeepRunning },
+            AppRule { exe_name: "   ", action: .Pause },
+        ],
+    }
+    s.sanitize()
+    assert [r.exe_name.clone() for r in s.app_rules] == ["com.apple.textedit", "com.apple.safari"]
+    assert s.app_rules[0].action is .Pause
+    assert s.app_rules[1].action is .KeepRunning
+}
+
+test "sanitizes display settings and playlists" {
+    let s = AppSettings {
+        display_mode: "SPAN",
+        playlists: [NamedPlaylist { id: " night ", name: "Night Chill", items: ["C:\\WP\\A", "c:/wp/a", "c:/wp/b", " "] }, NamedPlaylist { id: "x", name: " " }],
+        active_playlist_id: .Some("missing"),
+    }
+    let wp = "C:\\WP\\A"
+    s.set_display_override_for_path(wp, "fit", 3.5)
+    s.sanitize()
+    assert s.display_mode == "span"
+    let d = s.display_override_for_path(wp)
+    assert d.alignment == "contain"
+    assert d.playback_speed == 2.0
+    assert s.playlists.len() == 1
+    assert s.playlists[0].id == "night"
+    assert s.playlists[0].items == ["c:/wp/a", "c:/wp/b"]
+    assert s.active_playlist_id is .None
+
+    s.set_display_override_for_path(wp, "cover", 1.0)
+    let .Some(explicit) = s.explicit_display_override_for_path(wp) else { fail std.NotFound {} }
+    assert explicit == (WallpaperDisplayOverride {})
+    assert s.explicit_display_override_for_path("/other") is .None
+}
+
+test "numbers out of range are limited and wrong types refused" {
+    let s = AppSettings.parse(r#"{"version": 0, "target_fps": 9999, "render_scale_percent": 1, "particle_density_percent": 255, "master_volume": 200, "quality_preset": "MAX", "shadow_quality": "OFF", "default_monitor": " "}"#)?
+    assert s.version == SETTINGS_SCHEMA_VERSION
+    assert s.target_fps == 240
+    assert s.render_scale_percent == 50
+    assert s.particle_density_percent == 100
+    assert s.master_volume == 100
+    assert s.quality_preset == "high"
+    assert s.shadow_quality == "off"
+    assert s.default_monitor == "default"
+    for bad in [r#"{"master_volume": 300}"#, r#"{"target_fps": 1.5}"#, r#"{"muted": 1}"#, r#"{"app_rules": [{}]}"#, r#"{"app_rules": [{"exe_name": "a", "action": "explode"}]}"#, r#"{"monitors": null}"#, "[]"] {
+        assert (try AppSettings.parse(bad)).is_err()
+    }
+}
+
+test "the desktop picture option is on only without a settings file" {
+    assert (AppSettings {}).sync_windows_wallpaper
+    assert !AppSettings.parse("{}")?.sync_windows_wallpaper
+}
+
+test "colours and mirroring become css" {
+    let d = WallpaperDisplayOverride {}
+    assert d.to_css_filter() is .None
+    assert d.to_css_transform() is .None
+    d.contrast = 1.25
+    d.saturation = 0.0
+    d.hue = -90.0
+    d.flip_x = true
+    assert d.to_css_filter() == .Some("contrast(1.250) saturate(0.000) hue-rotate(-90.0deg)")
+    assert d.to_css_transform() == .Some("scaleX(-1)")
+    d.gamma = 2.0
+    assert (d.to_css_filter() ?? "").starts_with("brightness(1.366) ")
+    d.flip_y = true
+    assert d.to_css_transform() == .Some("scale(-1, -1)")
+    d.hue = 0.0 / 0.0
+    d.gamma = 99.0
+    d.sanitize()
+    assert d.hue == 0.0
+    assert d.gamma == 2.5
+}
+
+test "old settings follow the system language" {
+    assert AppSettings.parse(r#"{"target_fps": 45}"#)?.language == "auto"
+    for pair in [
+        ("zh-cn", "zh-CN"), ("tr-TR", "tr"), ("es", "es"), ("es-ES", "es"), ("es_CO", "es"), ("es-MX", "es"), ("ar-EG", "ar"),
+        ("français", "en"), ("estonian", "en"),
+    ] {
+        let s = AppSettings { language: pair.0.clone() }
+        s.sanitize()
+        assert s.language == pair.1
+        assert reload(s)?.language == pair.1
+    }
+}
+
+test "damaged settings are kept aside and never overwrite a backup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("damaged")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/settings.json"
+        assert AppSettings.load_or_recover(path)?.1 is .None
+        let bodies: Vec<Vec<u8>> = [b"garbage{{", [], [0xff, 0xfe, 0x00]]
+        let names = ["$path.bad", "$path.bad.1", "$path.bad.2"]
+        for i in 0..3 {
+            std.sys.Fs.write(path, bodies[i])?
+            assert (try AppSettings.load_or_default(path)) is .Err(.Parse { .. })
+            let (loaded, backup) = AppSettings.load_or_recover(path)?
+            assert loaded == (AppSettings {})
+            assert backup == .Some(names[i].clone())
+            assert std.sys.Fs.read(names[i])? == bodies[i]
+            assert !std.sys.Fs.exists(path)?
+        }
+        put(path, "\u{feff}{\"language\": \"tr\"}")?
+        let (loaded, backup) = AppSettings.load_or_recover(path)?
+        assert loaded.language == "tr"
+        assert backup is .None
+    }
+}
+
+test "unreadable settings are not replaced" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("unreadable")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/settings.json"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0)?
+        std.sys.Fs.close(move fd)?
+        // Root reads any file, so there is nothing to check then.
+        if (try std.sys.Fs.read(path)).is_err() {
+            assert (try AppSettings.load_or_recover(path)) is .Err(.Read { .. })
+            assert std.sys.Fs.exists(path)?
+            assert !std.sys.Fs.exists("$path.bad")?
+        }
+    }
+}
+
+priv fn shown(s: AppSettings, monitor: str) -> str {
+    if s.assignment_for_monitor(monitor) is .Some(a) { a.wallpaper_path.clone() } else { "" }
+}
+
+priv fn speed_two() -> std.BTreeMap<str, std.json.Value> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    out.insert("speed", std.json.Value.from_u64(2))
+    out
+}
+
+priv fn all_displays(path: str) -> AppSettings {
+    let s = AppSettings {}
+    s.monitors.insert("default", MonitorWallpaperAssignment { wallpaper_path: path.clone(), property_overrides: speed_two() })
+    s
+}
+
+test "one display changes and the others keep their wallpaper and choices" {
+    let s = all_displays("/a")
+    s.assign_wallpaper("D2", "/b", ["D1", "D2", "D3"])
+    assert shown(s, "D2") == "/b"
+    for other in ["D1", "D3"] {
+        assert s.monitors.contains(other)
+        assert shown(s, other) == "/a"
+        let .Some(kept) = s.assignment_for_monitor(other) else { fail std.NotFound {} }
+        assert kept.property_overrides == speed_two()
+    }
+    let .Some(changed) = s.monitors.get_view("D2") else { fail std.NotFound {} }
+    assert changed.property_overrides.is_empty()
+    assert !s.monitors.contains("default")
+    // Plugged in later, also after a restart.
+    assert shown(s, "D9") == "/a"
+    assert shown(reload(s)?, "D9") == "/a"
+}
+
+test "assigning all displays replaces every display" {
+    let s = all_displays("/a")
+    s.assign_wallpaper("D1", "/b", ["D1", "D2"])
+    s.assign_wallpaper("default", "/c", ["D1", "D2"])
+    assert s.monitors.len() == 1
+    assert s.other_monitors is .None
+    assert shown(s, "D9") == "/c"
+}
+
+test "a display given the wallpaper all already show does not split" {
+    let s = all_displays("/a")
+    s.assign_wallpaper("D1", "/a", ["D1", "D2"])
+    assert s == all_displays("/a")
+}
+
+test "settings from before other monitors load unchanged" {
+    let s = AppSettings.parse(r#"{"monitors":{"default":{"wallpaper_path":"/a"}}}"#)?
+    assert s.other_monitors is .None
+    assert shown(s, "D1") == "/a"
+    assert !s.to_pretty_json().contains("other_monitors")
+}
+
+test "connected displays without an entry get a wallpaper to run" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("assign")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (a, b) = ("${tmp.path()}/a", "${tmp.path()}/b")
+        put(a, "")?
+        put(b, "")?
+        let s = AppSettings {}
+        s.set_monitor_wallpaper("default", a)
+        let all = s.worker_assignments(["D1", "D2"])
+        assert all.keys_cloned() == ["default"]
+        assert all.get_cloned("default") == .Some(a.clone())
+        s.assign_wallpaper("D2", b, ["D1", "D2"])
+        let replugged = s.worker_assignments(["D2", "D3"])
+        assert replugged.get_cloned("D2") == .Some(b.clone())
+        assert replugged.get_cloned("D3") == .Some(a.clone())
+        std.sys.Fs.remove(b)?
+        assert !s.worker_assignments(["D2"]).contains("D2")
+    }
+}
+
+test "choices saved for a wallpaper reach every display that shows it" {
+    let s = AppSettings {}
+    s.set_monitor_wallpaper("D1", "/Walls/Cat/")
+    s.set_monitor_wallpaper("D2", "/walls/dog")
+    s.set_property_overrides_for_path("/walls/cat", speed_two())
+    assert s.property_overrides_for_path("/WALLS/cat") == speed_two()
+    let .Some(d1) = s.monitors.get_view("D1") else { fail std.NotFound {} }
+    assert d1.property_overrides == speed_two()
+    assert s.property_overrides_for_path("/walls/dog").is_empty()
+    s.set_property_overrides_for_path("/walls/cat", std.BTreeMap.new())
+    assert s.wallpaper_properties.is_empty()
+    assert s.property_overrides_for_path("/walls/cat").is_empty()
+}
+
+test "music settings have defaults and known names" {
+    let old = AppSettings.parse(r#"{"target_fps": 30}"#)?
+    assert old.music == (MusicWallpaperConfig {})
+    let s = AppSettings {
+        music: MusicWallpaperConfig { source_filter: "apple-music", visualizer_enabled: false, visualizer_style: "WAVEFORM", backdrop_style: "unknown" },
+    }
+    s.sanitize()
+    assert s.music.source_filter == "apple_music"
+    assert !s.music.visualizer_enabled
+    assert s.music.visualizer_style == "wave"
+    assert s.music.backdrop_style == "blur"
+}
+
+test "hidden wallpapers and display playlists round trip" {
+    let s = AppSettings { playlists: [NamedPlaylist { id: "pl-chill", name: "Chill", items: ["c:/wallpapers/a"] }] }
+    let extra = "C:\\Wallpapers\\Extra.mp4"
+    assert s.hide_wallpaper(extra)
+    assert !s.hide_wallpaper("c:/wallpapers/extra.mp4")
+    assert s.is_hidden(extra)
+
+    s.set_monitor_playlist(" D1 ", MonitorPlaylistConfig { playlist_id: .Some("pl-chill"), interval_minutes: .Some(9999) })
+    s.set_monitor_playlist("D2", MonitorPlaylistConfig { playlist_id: .Some("deleted-playlist") })
+    s.set_monitor_playlist("D3", MonitorPlaylistConfig { playlist_id: .Some(MONITOR_PLAYLIST_OFF) })
+    s.sanitize()
+    assert s.monitor_playlists.keys_cloned() == ["D1", "D3"]
+    let back = reload(s)?
+    assert back == s
+    let .Some(d1) = back.monitor_playlists.get_view("D1") else { fail std.NotFound {} }
+    assert d1.playlist_id == .Some("pl-chill")
+    assert d1.interval_minutes == .Some(1440)
+
+    assert s.clear_hidden_wallpapers() == 1
+    assert !s.is_hidden(extra)
+}
+
+test "favourites and imported wallpapers ignore spelling" {
+    let s = AppSettings {}
+    assert s.toggle_favorite("/Walls/Cat/")
+    assert s.is_favorite("/walls/cat")
+    assert !s.toggle_favorite("/walls/CAT")
+    assert s.favorites.is_empty()
+    assert s.hide_wallpaper("/walls/cat")
+    assert s.add_imported_wallpaper("/Walls/Cat")
+    assert !s.is_hidden("/walls/cat")
+    assert !s.add_imported_wallpaper("/walls/cat/")
+    assert s.imported_wallpapers == ["/Walls/Cat"]
+    assert s.remove_imported_wallpaper("/walls/cat")
+    assert !s.remove_imported_wallpaper("/walls/cat")
+    assert !s.hide_wallpaper(" ")
+}

@@ -1,0 +1,83 @@
+/// Cameras: the ones of the scene file, and the paths they follow.
+namespace escena
+
+priv struct CameraKey { at: f32, view: View }
+
+priv struct CameraTrack { duration: f32, keys: Vec<CameraKey> }
+
+/// Animations of the camera, one after another, over and over.
+pub struct CameraPath {
+    /// Never empty, and no track has an empty list of keys.
+    priv tracks: Vec<CameraTrack>
+    priv duration: f32
+}
+
+/// Joins the tracks of some path files. `.None` if there is nothing to follow.
+pub fn CameraPath.new(files: [biblioteca.CameraPathsFile]) -> Option<CameraPath> {
+    let tracks: Vec<CameraTrack> = []
+    let total: f32 = 0.0
+    for file in files {
+        for t in file.paths {
+            let keys: Vec<CameraKey> = []
+            for k in t.transforms {
+                let .Some(eye) = biblioteca.parse_vec3_str(k.eye) else { continue }
+                let .Some(center) = biblioteca.parse_vec3_str(k.center) else { continue }
+                let up: [f32; 3] = biblioteca.parse_vec3_str(k.up) ?? [0.0, 1.0, 0.0]
+                keys.push(CameraKey { at: k.timestamp, view: View { eye, center, up } })
+            }
+            if keys.is_empty() { continue }
+            keys.sort_by() { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+            let duration = if t.duration > 1e-3 { t.duration } else { std.f32.max(keys[keys.len() - 1].at, 1.0) }
+            total += duration
+            tracks.push(CameraTrack { duration, keys })
+        }
+    }
+    if tracks.is_empty() { return .None }
+    .Some(CameraPath { tracks, duration: std.f32.max(total, 1.0) })
+}
+
+/// The view at `time` seconds.
+pub fn CameraPath.at(p: CameraPath, time: f32) -> View {
+    let t = std.f32.rem_euclid(time, p.duration)
+    let chosen: u64 = 0
+    for i in 0..p.tracks.len() {
+        if t <= p.tracks[i].duration {
+            chosen = i
+            break
+        }
+        t -= p.tracks[i].duration
+    }
+    let keys: view Vec<CameraKey> = p.tracks[chosen].keys
+    let last = keys.len() - 1
+    if last == 0 || t <= keys[0].at { return upright(keys[0].view) }
+    if t >= keys[last].at { return upright(keys[last].view) }
+    for i in 0..last {
+        let (from, to) = (keys[i].at, keys[i + 1].at)
+        if t < from || t > to { continue }
+        let raw = std.f32.clamp((t - from) / std.f32.max(to - from, 1e-5), 0.0, 1.0)
+        let u = raw * raw * (3.0 - 2.0 * raw)
+        let (a, b) = (keys[i].view, keys[i + 1].view)
+        return upright(View { eye: lerp3(a.eye, b.eye, u), center: lerp3(a.center, b.center, u), up: lerp3(a.up, b.up, u) })
+    }
+    upright(keys[last].view)
+}
+
+priv fn upright(v: View) -> View { View { up: unit_or(v.up, [0.0, 1.0, 0.0]), ..v } }
+
+/// The view of a camera object. `angles` are pitch, yaw and roll in radians.
+priv fn camera_object_view(origin: [f32; 3], angles: [f32; 3]) -> View {
+    let r = Mat4.rotate(angles).m
+    let forward = unit_or([-r[8], -r[9], -r[10]], [0.0, 1.0, 0.0])
+    View {
+        eye: origin
+        center: [origin[0] + forward[0], origin[1] + forward[1], origin[2] + forward[2]]
+        up: unit_or([r[4], r[5], r[6]], [0.0, 1.0, 0.0])
+    }
+}
+
+/// How the scene is projected.
+@derive(Copy, Eq)
+priv enum Projection {
+    Flat
+    Perspective { fov: f32, near: f32, far: f32 }
+}

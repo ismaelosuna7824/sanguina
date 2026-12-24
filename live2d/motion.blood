@@ -1,0 +1,459 @@
+/// `motion3.json`: curves that move parameters and parts over time, and who plays them.
+namespace live2d
+
+priv const MOTION3: str = "motion3.json"
+
+@derive(Copy, Eq, Show)
+priv enum SegmentKind { Linear, Bezier, Stepped, InverseStepped }
+
+/// Points are time and value.
+@derive(Copy, Eq, Show)
+priv struct Segment { kind: SegmentKind, start: [f32; 2], control1: [f32; 2] = [0.0, 0.0], control2: [f32; 2] = [0.0, 0.0], end: [f32; 2] }
+
+/// What a curve moves. The numbers are of the model, and `.None` for what it does not have.
+@derive(Copy, Eq, Show)
+priv enum CurveTarget {
+    Parameter(Option<u64>),
+    Part(Option<u64>),
+    /// The whole model, or a group of its parameters.
+    Model,
+    Other,
+}
+
+priv struct Curve {
+    target: CurveTarget,
+    id: str,
+    first: [f32; 2],
+    segments: Vec<Segment>,
+    /// Instead of those of the motion.
+    fade_in: Option<f32>,
+    fade_out: Option<f32>,
+}
+
+@derive(Eq, Show)
+priv struct MotionMark { time: f32, text: str }
+
+priv struct Motion {
+    duration: f32,
+    looping: bool,
+    /// Whether the times of Bezier points are evenly spread.
+    restricted: bool,
+    fade_in: f32,
+    fade_out: f32,
+    curves: Vec<Curve>,
+    /// By time.
+    marks: Vec<MotionMark>,
+    // Curves of the whole model.
+    eye_blink: Option<u64> = .None,
+    lip_sync: Option<u64> = .None,
+    opacity: Option<u64> = .None,
+    /// For each parameter of the model, how the motion moves it.
+    effects: Vec<MotionEffect> = [],
+}
+
+@derive(Copy, Eq, Show)
+priv struct MotionEffect {
+    /// Whether it has a curve of its own.
+    own: bool = false,
+    /// Whether some curve moves it, also through a group.
+    moved: bool = false,
+    blinks: bool = false,
+    talks: bool = false,
+}
+
+/// Reads a motion for a model.
+priv fn read_motion(source: [u8], m: Model) -> Motion fails { Error } {
+    let doc = parse_json(source, MOTION3)?
+    let root = doc.root()
+    check_version(root, MOTION3)?
+    let meta = need_object(root, "Meta", MOTION3)?
+    let duration = need_f32(meta, "Duration", MOTION3)?
+    let fps = need_f32(meta, "Fps", MOTION3)?
+    if !duration.is_finite() || duration < 0.0 || !fps.is_finite() { fail wrong(MOTION3, "motion duration and FPS must be valid") }
+    let restricted = if optional(meta, "AreBeziersRestricted").is_some() { need_bool(meta, "AreBeziersRestricted", MOTION3)? } else { false }
+
+    let marks: Vec<MotionMark> = []
+    if optional_list(root, "UserData", MOTION3)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(v) {
+            let time = need_f32(v, "Time", MOTION3)?
+            if !(time >= 0.0 && time <= duration) { fail wrong(MOTION3, "motion event time is outside its duration") }
+            marks.push(MotionMark { time, text: need_str(v, "Value", MOTION3)? })
+        }
+        marks.sort_by { a, b => if a.time < b.time { .Less } else if a.time > b.time { .Greater } else { .Equal } }
+    }
+
+    let curves: Vec<Curve> = []
+    if optional_list(root, "Curves", MOTION3)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(v) {
+            let id = need_str(v, "Id", MOTION3)?
+            let target: CurveTarget = match need_str(v, "Target", MOTION3)? {
+                "Parameter" => .Parameter(m.parameter_index.get_cloned(id))
+                "PartOpacity" => .Part(m.part_index.get_cloned(id))
+                "Model" => .Model
+                _ => .Other
+            }
+            let (first, segments) = read_segments(need(v, "Segments", MOTION3)?)?
+            curves.push(Curve {
+                target, id, first, segments: move segments
+                fade_in: optional_f32(v, "FadeInTime", MOTION3)?, fade_out: optional_f32(v, "FadeOutTime", MOTION3)?
+            })
+        }
+    }
+    let out = Motion {
+        duration, looping: need_bool(meta, "Loop", MOTION3)?, restricted
+        fade_in: optional_seconds(root, "FadeInTime", MOTION3)? ?? 1.0, fade_out: optional_seconds(root, "FadeOutTime", MOTION3)? ?? 1.0
+        curves: move curves, marks: move marks
+    }
+    bind_motion(mut out, m)
+    out
+}
+
+/// Finds what the curves of a motion do to the parameters of the model.
+priv fn bind_motion(mut motion: Motion, m: Model) {
+    refill(mut motion.effects, m.values.len(), MotionEffect {})
+    for i in parameter_group(m, "EyeBlink") { motion.effects[i].blinks = true }
+    for i in parameter_group(m, "LipSync") { motion.effects[i].talks = true }
+    for k in 0..motion.curves.len() {
+        match motion.curves[k].target {
+            .Parameter(p) => {
+                if p is .Some(i) {
+                    motion.effects[i].own = true
+                    motion.effects[i].moved = true
+                }
+            }
+            .Model => {
+                for i in parameter_group(m, motion.curves[k].id) { motion.effects[i].moved = true }
+                if motion.curves[k].id == "EyeBlink" && motion.eye_blink.is_none() { motion.eye_blink = .Some(k) }
+                if motion.curves[k].id == "LipSync" && motion.lip_sync.is_none() { motion.lip_sync = .Some(k) }
+                if motion.curves[k].id == "Opacity" && motion.opacity.is_none() { motion.opacity = .Some(k) }
+            }
+            .Part(_) | .Other => {}
+        }
+    }
+}
+
+/// Reads a first point, and then segments: a type and one point, or three for a Bezier curve.
+priv fn read_segments(list: std.json.DocNode) -> ([f32; 2], Vec<Segment>) fails { Error } {
+    if !list.is_array() { fail wrong(MOTION3, "`Segments` is not an array") }
+    let numbers: Vec<f32> = []
+    let it = list.elems()
+    while it.next(list) is .Some(v) {
+        let .Some(x) = v.as_f64() else { fail wrong(MOTION3, "motion points must be numbers") }
+        if !x.to_f32().is_finite() { fail wrong(MOTION3, "motion points must be finite") }
+        numbers.push(x.to_f32())
+    }
+    if numbers.len() < 2 { fail wrong(MOTION3, "segments must start with a time/value point") }
+    let first: [f32; 2] = [numbers[0], numbers[1]]
+    let out: Vec<Segment> = []
+    let start = first
+    let at: u64 = 2
+    while at < numbers.len() {
+        let kind: SegmentKind = if numbers[at] == 0.0 { .Linear } else if numbers[at] == 1.0 { .Bezier } else if numbers[at] == 2.0 { .Stepped }
+            else if numbers[at] == 3.0 { .InverseStepped } else { fail wrong(MOTION3, "segment type must be 0, 1, 2, or 3") }
+        at += 1
+        let points: u64 = if kind == .Bezier { 3 } else { 1 }
+        if numbers.len() - at < points * 2 { fail wrong(MOTION3, "segment point is incomplete") }
+        let end: [f32; 2] = [numbers[at + points * 2 - 2], numbers[at + points * 2 - 1]]
+        if end[0] < start[0] { fail wrong(MOTION3, "motion segment times must be nondecreasing") }
+        let s = Segment { kind, start, end }
+        if kind == .Bezier {
+            s.control1 = [numbers[at], numbers[at + 1]]
+            s.control2 = [numbers[at + 2], numbers[at + 3]]
+        }
+        out.push(s)
+        start = end
+        at += points * 2
+    }
+    (first, out)
+}
+
+// ---- curves --------------------------------------------------------------------------------------
+
+priv fn sample_curve(c: Curve, time: f32, restricted: bool) -> f32 {
+    if time <= c.first[0] { return c.first[1] }
+    // The first segment that ends after `time`.
+    let lo: u64 = 0
+    let hi = c.segments.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c.segments[mid].end[0] <= time { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < c.segments.len() { return sample_segment(c.segments[lo], time, restricted) }
+    if lo > 0 { c.segments[lo - 1].end[1] } else { c.first[1] }
+}
+
+priv fn sample_segment(s: Segment, time: f32, restricted: bool) -> f32 {
+    match s.kind {
+        .Linear => if s.start[0] == s.end[0] { s.end[1] } else { s.start[1] + (s.end[1] - s.start[1]) * std.f32.max((time - s.start[0]) / (s.end[0] - s.start[0]), 0.0) }
+        .Stepped => s.start[1]
+        .InverseStepped => s.end[1]
+        .Bezier => {
+            let t = if !restricted { bezier_time(s, time) }
+                else if s.start[0] == s.end[0] { 1.0 }
+                else { std.f32.max((time - s.start[0]) / (s.end[0] - s.start[0]), 0.0) }
+            let a = mix(s.start, s.control1, t)
+            let b = mix(s.control1, s.control2, t)
+            let c = mix(s.control2, s.end, t)
+            mix(mix(a, b, t), mix(b, c, t), t)[1]
+        }
+    }
+}
+
+/// How far along a Bezier curve its time is `time`.
+priv fn bezier_time(s: Segment, time: f32) -> f32 {
+    let a = s.end[0] - 3.0 * s.control2[0] + 3.0 * s.control1[0] - s.start[0]
+    let b = 3.0 * s.control2[0] - 6.0 * s.control1[0] + 3.0 * s.start[0]
+    let c = 3.0 * s.control1[0] - 3.0 * s.start[0]
+    let d = s.start[0] - time
+    if a.abs() < 0.000_01 { return unit(quadratic_root(b, c, d)) }
+
+    // Cardano's formula. With three roots, the first one that is about in the curve.
+    let ba = b / a
+    let ca = c / a
+    let da = d / a
+    let p = (3.0 * ca - ba * ba) / 3.0
+    let p3 = p / 3.0
+    let q = (2.0 * ba * ba * ba - 9.0 * ba * ca + 27.0 * da) / 27.0
+    let q2 = q / 2.0
+    let discriminant = q2 * q2 + p3 * p3 * p3
+    if discriminant < 0.0 {
+        let mp3 = -p / 3.0
+        let r = (mp3 * mp3 * mp3).sqrt()
+        let phi = std.f32.acos(limit(-q / (2.0 * r), -1.0, 1.0))
+        let t1 = 2.0 * std.f32.cbrt(r)
+        let root1 = t1 * std.f32.cos(phi / 3.0) - ba / 3.0
+        if is_about_unit(root1) { return unit(root1) }
+        let root2 = t1 * std.f32.cos((phi + 2.0 * std.f32.PI) / 3.0) - ba / 3.0
+        if is_about_unit(root2) { return unit(root2) }
+        return unit(t1 * std.f32.cos((phi + 4.0 * std.f32.PI) / 3.0) - ba / 3.0)
+    }
+    if discriminant == 0.0 {
+        let u1 = -std.f32.cbrt(q2)
+        let root1 = 2.0 * u1 - ba / 3.0
+        if is_about_unit(root1) { return unit(root1) }
+        return unit(-u1 - ba / 3.0)
+    }
+    let sd = discriminant.sqrt()
+    unit(std.f32.cbrt(sd - q2) - std.f32.cbrt(sd + q2) - ba / 3.0)
+}
+
+priv fn is_about_unit(x: f32) -> bool { (x - 0.5).abs() < 0.51 }
+
+priv fn quadratic_root(a: f32, b: f32, c: f32) -> f32 {
+    if a.abs() < 0.000_01 { return if b.abs() < 0.000_01 { -c } else { -c / b } }
+    -(b + (b * b - 4.0 * a * c).sqrt()) / (2.0 * a)
+}
+
+// ---- fades ---------------------------------------------------------------------------------------
+
+priv fn ease(x: f32) -> f32 {
+    if x < 0.0 { return 0.0 }
+    if x > 1.0 { return 1.0 }
+    0.5 - 0.5 * std.f32.cos(x * std.f32.PI)
+}
+
+priv fn fade_in_weight(time: f32, start: f32, seconds: f32) -> f32 { if seconds <= 0.0 { 1.0 } else { ease((time - start) / seconds) } }
+
+/// `end` is negative for a motion without one.
+priv fn fade_out_weight(time: f32, end: f32, seconds: f32) -> f32 { if seconds <= 0.0 || end < 0.0 { 1.0 } else { ease((end - time) / seconds) } }
+
+priv fn fade_towards(from: f32, to: f32, weight: f32) -> f32 { from + (to - from) * weight }
+
+// ---- playing -------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum MotionPriority { Idle, Normal, Force }
+
+priv fn priority_rank(p: MotionPriority) -> u8 { match p { .Idle => 0, .Normal => 1, .Force => 2 } }
+
+/// A motion while it plays.
+@derive(Copy)
+priv struct Playback {
+    /// Which of the motions of the model it is.
+    motion: u64,
+    looping: bool,
+    /// Whether each turn of a loop fades in again.
+    loop_fade_in: bool = true,
+    fade_in: f32,
+    fade_out: f32,
+    /// In the motion, and since it began.
+    time: f32 = 0.0,
+    elapsed: f64 = 0.0,
+    stop_at: Option<f64> = .None,
+    started: bool = false,
+    finished: bool = false,
+}
+
+priv fn playback_of(motion: u64, m: Motion) -> Playback { Playback { motion, looping: m.looping, fade_in: m.fade_in, fade_out: m.fade_out } }
+
+priv fn stop_playback(mut p: Playback) {
+    if p.stop_at.is_some() { return }
+    p.stop_at = .Some(p.elapsed + p.fade_out.to_f64())
+    if p.fade_out == 0.0 { p.finished = true }
+}
+
+priv fn end_of(p: Playback, m: Motion) -> Option<f64> {
+    let duration = m.duration.to_f64()
+    if p.looping && duration > 0.0 { return p.stop_at }
+    if p.stop_at is .Some(stop) { .Some(std.f64.min(duration, stop)) } else { .Some(duration) }
+}
+
+/// Most turns of a loop whose marks count in a frame.
+priv const MAX_TURNS: f64 = 100.0
+
+/// Moves on by `seconds`, and adds to `marks` the positions of the marks that it goes past.
+priv fn tick_playback(mut p: Playback, m: Motion, seconds: f32, mut marks: Vec<u64>) {
+    if p.finished || !seconds.is_finite() || seconds < 0.0 { return }
+    let duration = m.duration.to_f64()
+    let before = p.elapsed
+    let end = end_of(p, m)
+    p.elapsed = p.elapsed + seconds.to_f64()
+    if end is .Some(e) { p.elapsed = std.f64.min(p.elapsed, e) }
+    if p.looping && duration > 0.0 {
+        if !m.marks.is_empty() {
+            let last = std.f64.floor(p.elapsed / duration)
+            // A motion can be shorter than a frame by any factor.
+            let turns = std.f64.min(last - std.f64.floor(before / duration), MAX_TURNS)
+            for k in 0..=turns.to_u64() { pass_marks(p, m, before, (last - turns + k.to_f64()) * duration, mut marks) }
+        }
+        p.time = (p.elapsed % duration).to_f32()
+    } else {
+        pass_marks(p, m, before, 0.0, mut marks)
+        p.time = std.f64.min(p.elapsed, duration).to_f32()
+    }
+    p.started = true
+    if end is .Some(e) { p.finished = p.elapsed >= e }
+}
+
+priv fn pass_marks(p: Playback, m: Motion, before: f64, turn_start: f64, mut out: Vec<u64>) {
+    for i in 0..m.marks.len() {
+        let time = turn_start + m.marks[i].time.to_f64()
+        if (time > before || (!p.started && time == 0.0)) && time <= p.elapsed { out.push(i) }
+    }
+}
+
+priv fn fade_start(p: Playback) -> f32 { if p.looping && p.loop_fade_in { (p.elapsed - p.time.to_f64()).to_f32() } else { 0.0 } }
+
+/// How much the motion counts now.
+priv fn playback_weight(p: Playback, m: Motion) -> f32 { curve_weight(p, m, .None, .None) }
+
+/// The same for a curve with fades of its own. A negative one says nothing.
+priv fn curve_weight(p: Playback, m: Motion, fade_in: Option<f32>, fade_out: Option<f32>) -> f32 {
+    let elapsed = p.elapsed.to_f32()
+    let end: f32 = if end_of(p, m) is .Some(e) { e.to_f32() } else { -1.0 }
+    fade_in_weight(elapsed, fade_start(p), own_fade(fade_in, p.fade_in)) * fade_out_weight(elapsed, end, own_fade(fade_out, p.fade_out))
+}
+
+priv fn own_fade(own: Option<f32>, other: f32) -> f32 { if own is .Some(x) && x >= 0.0 { x } else { other } }
+
+priv fn sample_whole(m: Motion, curve: Option<u64>, time: f32) -> Option<f32> {
+    if curve is .Some(i) { .Some(sample_curve(m.curves[i], time, m.restricted)) } else { .None }
+}
+
+priv fn apply_playback(p: Playback, motion: Motion, mut m: Model) {
+    if p.stop_at.is_some() && p.finished { return }
+    let weight = playback_weight(p, motion)
+    let eye_blink = sample_whole(motion, motion.eye_blink, p.time)
+    let lip_sync = sample_whole(motion, motion.lip_sync, p.time)
+    if sample_whole(motion, motion.opacity, p.time) is .Some(opacity) {
+        let next = fade_towards(m.opacity, opacity, weight)
+        if next.is_finite() { m.opacity = unit(next) }
+    }
+    for c in motion.curves {
+        match c.target {
+            .Parameter(at) => {
+                let .Some(i) = at else { continue }
+                let x = sample_curve(c, p.time, motion.restricted)
+                if motion.effects[i].blinks { x *= eye_blink ?? 1.0 }
+                if motion.effects[i].talks { x += lip_sync ?? 0.0 }
+                // Without this, the fade would go the long way around.
+                if m.moc.parameters[i].repeats { x = fit_value(m, i, x) }
+                set_value(mut m, i, fade_towards(m.values[i], x, curve_weight(p, motion, c.fade_in, c.fade_out)))
+            }
+            .Part(at) => {
+                let .Some(i) = at else { continue }
+                let x = sample_curve(c, p.time, motion.restricted)
+                choose_part(mut m, i, fade_towards(m.choices[i] ?? 1.0, x, curve_weight(p, motion, c.fade_in, c.fade_out)))
+            }
+            .Model | .Other => {}
+        }
+    }
+    // The parameters of a group without a curve of their own take the one of the group.
+    for i in 0..motion.effects.len() {
+        let e = motion.effects[i]
+        if e.own { continue }
+        if e.blinks && eye_blink is .Some(x) { set_value(mut m, i, fade_towards(m.values[i], x, weight)) }
+        if e.talks && lip_sync is .Some(x) { set_value(mut m, i, fade_towards(m.values[i], x, weight)) }
+    }
+}
+
+/// What happens to the motions, in order.
+@derive(Eq, Show)
+pub enum MotionEvent {
+    Started { handle: u64 },
+    /// The motion has gone past a mark of its file.
+    Mark { handle: u64, text: str },
+    /// `interrupted` by another one.
+    Finished { handle: u64, interrupted: bool },
+}
+
+@derive(Copy)
+priv struct ActiveMotion { handle: u64, priority: MotionPriority, playback: Playback, interrupted: bool = false, reported: bool = false }
+
+/// The motions that play: the last one, and those before while they fade out.
+priv struct MotionQueue { active: Vec<ActiveMotion> = [], events: Vec<MotionEvent> = [], next_handle: u64 = 0, marks: Vec<u64> = [] }
+
+/// Most events that wait for somebody to take them.
+priv const MAX_EVENTS: u64 = 256
+
+priv fn tell(mut q: MotionQueue, move e: MotionEvent) {
+    if q.events.len() >= MAX_EVENTS { q.events.drop_front(MAX_EVENTS / 2) }
+    q.events.push(move e)
+}
+
+/// Starts a motion, and fades out the others, unless one of more priority plays.
+priv fn play_motion(mut q: MotionQueue, playback: Playback, priority: MotionPriority) -> Option<u64> {
+    for a in q.active { if !a.interrupted && !a.playback.finished && priority_rank(a.priority) > priority_rank(priority) { return .None } }
+    for a in mut q.active {
+        if a.playback.finished { continue }
+        a.interrupted = true
+        stop_playback(mut a.playback)
+    }
+    let handle = q.next_handle
+    q.next_handle = handle + 1
+    tell(mut q, .Started { handle })
+    q.active.push(ActiveMotion { handle, priority, playback })
+    .Some(handle)
+}
+
+priv fn tick_motions(mut q: MotionQueue, motions: [Motion], seconds: f32) {
+    q.active.retain { a => !a.reported }
+    for i in 0..q.active.len() {
+        let a = q.active[i]
+        q.marks.clear()
+        tick_playback(mut a.playback, motions[a.playback.motion], seconds, mut q.marks)
+        for k in 0..q.marks.len() { tell(mut q, .Mark { handle: a.handle, text: motions[a.playback.motion].marks[q.marks[k]].text.clone() }) }
+        if a.playback.finished {
+            tell(mut q, .Finished { handle: a.handle, interrupted: a.interrupted })
+            a.reported = true
+        }
+        q.active[i] = a
+    }
+}
+
+priv fn apply_motions(q: MotionQueue, motions: [Motion], mut m: Model) {
+    for a in q.active { apply_playback(a.playback, motions[a.playback.motion], mut m) }
+}
+
+/// Whether some motion that plays moves parameter `i`.
+priv fn motions_move(q: MotionQueue, motions: [Motion], i: u64) -> bool {
+    for a in q.active { if !a.playback.finished && motions[a.playback.motion].effects[i].moved { return true } }
+    false
+}
+
+priv fn is_resting(q: MotionQueue) -> bool {
+    for a in q.active { if !a.playback.finished { return false } }
+    true
+}

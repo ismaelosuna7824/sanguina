@@ -1,0 +1,117 @@
+/// Finds the model of a wallpaper, and reads its files. Their names come from strangers, so only
+/// regular files inside of the model's folder count.
+namespace live2d
+
+/// Largest file that a model may have.
+priv const MAX_FILE_BYTES: u64 = 134_217_728
+/// Color of the backdrop when nothing chooses another.
+pub const DEFAULT_COLOR: [f32; 3] = [0.09, 0.11, 0.14]
+
+/// The model of a wallpaper, and what is behind it.
+@derive(Eq, Show)
+pub struct Found {
+    /// The `.model3.json`.
+    pub path: str,
+    /// Empty if the wallpaper has none.
+    pub title: str = "",
+    pub color: [f32; 3] = DEFAULT_COLOR,
+    pub background: Option<str> = .None,
+}
+
+/// Finds the model at `path`: a `.model3.json`, or a folder with one that `project.json` may name.
+/// `choices` are the user's, for the properties of the wallpaper.
+pub fn find(path: str, choices: std.BTreeMap<str, std.json.Value>) -> Found needs { std.sys.Fs } fails { Error } {
+    let is_folder = kind_of(path) == .Some(std.sys.FileKind.Dir)
+    let folder = if is_folder { path.clone() } else { folder_of(path) }
+    let project: Option<biblioteca.WallpaperProject> = try { .Some(biblioteca.WallpaperProject.load_from_dir(folder)?) } catch { _ => .None }
+    if !is_folder && kind_of(path) != .Some(std.sys.FileKind.File) { fail Error.NoModel { path: path.clone() } }
+    let model = path.clone()
+    if is_folder {
+        let named: Option<str> = if project is .Some(p) && !p.file.trim().is_empty() { entry_file(p, path) } else { .None }
+        if named is .Some(file) {
+            model = file.clone()
+        } else {
+            // Its other fields may belong to something else.
+            project = .None
+            let .Some(name) = first_model(path) else { fail Error.NoModel { path: path.clone() } }
+            model = std.path.join(path, name)
+        }
+    }
+    let out = Found { path: move model }
+    if project is .Some(p) {
+        out.title = p.title.trim()
+        let name = if p.all_properties().contains("schemecolor") { "schemecolor" } else { "backgroundcolor" }
+        if property(p, name) is .Some(raw) && parse_color(raw) is .Some(color) { out.color = color }
+        if property(p, "backgroundimage") is .Some(raw) { out.background = inner_picture(folder, raw) }
+    }
+    let color = choices.get_view("schemecolor")
+    if color.is_none() { color = choices.get_view("backgroundcolor") }
+    if color is .Some(v) && v.as_str() is .Some(raw) && parse_color(raw) is .Some(chosen) { out.color = chosen }
+    if choices.get_view("backgroundimage") is .Some(v) && v.as_str() is .Some(raw) { out.background = chosen_picture(folder, raw) }
+    out
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn folder_of(path: str) -> str {
+    let folder = std.path.parent(path) ?? ""
+    if folder.is_empty() { "." } else { folder }
+}
+
+priv fn entry_file(p: biblioteca.WallpaperProject, folder: str) -> Option<str> needs { std.sys.Fs } {
+    let path = try { p.resolve_entry_path(folder)? } catch { _ => return .None }
+    if kind_of(path) == .Some(std.sys.FileKind.File) { .Some(path) } else { .None }
+}
+
+/// The first name in order, so that the choice does not depend on the disk.
+priv fn first_model(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => return .None }
+    let best: Option<str> = .None
+    for e in entries {
+        if !std.text.ascii_lower_str(e.name).ends_with(".model3.json") { continue }
+        if best is .Some(b) && b <= e.name { continue }
+        if kind_of(std.path.join(folder, e.name)) == .Some(std.sys.FileKind.File) { best = .Some(e.name.clone()) }
+    }
+    best
+}
+
+/// The text of a property of the wallpaper.
+priv fn property(p: biblioteca.WallpaperProject, name: str) -> Option<str> {
+    if p.all_properties().get_view(name) is .Some(found) { found.value.as_str() } else { .None }
+}
+
+/// Reads `r g b`, from 0 to 1. Words that are not numbers do not count.
+pub fn parse_color(raw: str) -> Option<[f32; 3]> {
+    let numbers: Vec<f32> = []
+    for word in std.text.split_whitespace(raw) {
+        let x = std.num.parse_f64(word) catch { std.Malformed { .. } => continue }
+        if !x.to_f32().is_finite() { return .None }
+        numbers.push(x.to_f32())
+    }
+    if numbers.len() < 3 { return .None }
+    .Some([unit(numbers[0]), unit(numbers[1]), unit(numbers[2])])
+}
+
+/// The user may choose any file.
+priv fn chosen_picture(folder: str, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let name = raw.trim()
+    if name.is_empty() { return .None }
+    for path in [name.clone(), std.path.join(folder, name)] { if kind_of(path) == .Some(std.sys.FileKind.File) { return .Some(path.clone()) } }
+    .None
+}
+
+/// The wallpaper may only name files of its own.
+priv fn inner_picture(folder: str, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let name = raw.trim()
+    if name.is_empty() { return .None }
+    let path = std.path.join(folder, name)
+    if kind_of(path) == .Some(std.sys.FileKind.File) && biblioteca.is_inside_dir(folder, path) { .Some(path) } else { .None }
+}
+
+/// Reads the file that the model in `folder` calls `name`.
+priv fn read_inner(folder: str, name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(folder, name)
+    biblioteca.read_inside_dir(folder, path, MAX_FILE_BYTES) catch { e => fail Error.File { path, why: "${e.kind}" } }
+}

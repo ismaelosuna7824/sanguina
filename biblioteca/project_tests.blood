@@ -1,0 +1,187 @@
+namespace biblioteca
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir.to_owned())? }
+    std.sys.write_text(path, text)?
+}
+
+test "reads a video project ignoring case" {
+    provide { std.sys.MemFs } {
+        let p = WallpaperProject.parse(r#"{
+            "title": "Cyber Rain Loop",
+            "type": "Video",
+            "file": "rain_4k.mp4",
+            "preview": "preview.jpg",
+            "tags": ["Cyberpunk", "Rain"],
+            "general": {
+                "supportsaudioprocessing": false,
+                "properties": {
+                    "schemecolor": {
+                        "order": 0,
+                        "text": "ui_browse_properties_scheme_color",
+                        "type": "color",
+                        "value": "0.1 0.2 0.3"
+                    }
+                }
+            }
+        }"#)?
+        assert p.title == "Cyber Rain Loop"
+        assert p.wallpaper_type() is .Video
+        assert p.tags == ["Cyberpunk", "Rain"]
+        assert p.all_properties().len() == 1
+        assert p.resolve_entry_path("/wallpapers/123")? == "/wallpapers/123/rain_4k.mp4"
+    }
+}
+
+test "refuses entry files outside the folder" {
+    provide { std.sys.MemFs } {
+        for file in ["../../evil.mp4", "/etc/passwd", "a/../../b.mp4", "..", "", "  "] {
+            let p = WallpaperProject { file: file.clone() }
+            assert (try p.resolve_entry_path("/wallpapers/123")) == .Err(ProjectError.InvalidEntryPath { file: file.clone() })
+        }
+        assert WallpaperProject { file: " a..b/./c.mp4 " }.resolve_entry_path("/w")? == "/w/a..b/./c.mp4"
+        // A path that no system call accepts is just a missing file.
+        assert (try WallpaperProject { file: "a\u{0}.mp4" }.resolve_entry_path("/w")).is_ok()
+    }
+}
+
+test "works out a missing type from the file" {
+    let cases: Vec<(str, WallpaperType)> = [
+        ("techno.json", .Scene), ("scene.pkg", .Scene), ("a.HTML", .Web), ("a.gif", .Video), ("a.MKV", .Video),
+        ("app.exe", .Application), ("cat.model3.json", .Live2D), ("a.txt", .Other { raw: "" }), ("", .Other { raw: "" }),
+    ]
+    for c in cases { assert WallpaperProject { file: c.0.clone() }.wallpaper_type() == c.1 }
+    assert WallpaperProject { raw_type: " LIVE2D ", file: "a.mp4" }.wallpaper_type() is .Live2D
+    assert WallpaperProject { raw_type: "Hologram", file: "a.mp4" }.wallpaper_type() == .Other { raw: "Hologram" }
+}
+
+test "only windows programs are ruled out on macos" {
+    assert WallpaperType.parse("Application").unsupported_reason() is .Some(_)
+    for kind in ["scene", "video", "web", "preset", "live2d", "music"] {
+        assert WallpaperType.parse(kind).unsupported_reason() is .None
+    }
+}
+
+test "a null general block is empty" {
+    let p = WallpaperProject.parse(r#"{"file":"a.mp4","general":null,"title":"Old video","type":"video"}"#)?
+    assert p.title == "Old video"
+    assert p.general.properties.is_empty()
+    assert WallpaperProject.parse(r#"{"general":[]}"#)?.general.properties.is_empty()
+    assert (try WallpaperProject.parse(r#"{"general":"x"}"#)).is_err()
+}
+
+test "reads a workshop preset" {
+    let p = WallpaperProject.parse(r#"{
+        "title": "blue ness",
+        "dependency": "2156479578",
+        "preset": {
+            "background_color": "0 0.02 0.04",
+            "speed": 2.5,
+            "Texte": null
+        }
+    }"#)?
+    assert p.wallpaper_type() is .Preset
+    assert p.preset_target() == .Some("2156479578")
+    let overrides = p.preset_overrides()
+    assert overrides.len() == 2
+    assert overrides.get_cloned("background_color") == .Some(.Str { value: "0 0.02 0.04" })
+    assert WallpaperProject.parse(r#"{"dependency": " ", "preset": " ../base "}"#)?.preset_target() == .Some("../base")
+    assert WallpaperProject.parse(r#"{"dependency": 2156479578}"#)?.preset_target() == .Some("2156479578")
+}
+
+test "reads user properties with their defaults and conditions" {
+    let p = WallpaperProject.parse(r#"{
+        "properties": {
+            "size": { "type": "combo", "value": "2", "condition": "rain.value == true", "options": [{ "label": "Big", "value": 2 }, 7] },
+            "broken": "text",
+            "note": { "type": "hint" }
+        }
+    }"#)?
+    let props = p.all_properties()
+    assert props.keys_cloned() == ["note", "size"]
+    let .Some(size) = props.get_view("size") else { fail std.NotFound {} }
+    assert size.kind() is .Combo
+    assert size.value == .Str { value: "2" }
+    assert size.condition == .Some("rain.value == true")
+    assert size.options.len() == 1
+    assert size.options[0].label == "Big"
+    assert size.options[0].value.as_u64() == .Some(2)
+    let .Some(note) = props.get_view("note") else { fail std.NotFound {} }
+    assert note.kind() == .Other { raw: "hint" }
+}
+
+test "an oversized project json is refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("oversized")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let pad = std.text.repeat(" ", MAX_PROJECT_JSON_BYTES)
+        put("$dir/project.json", "{ \"title\": \"Big\", \"type\": \"video\", \"file\": \"a.mp4\", \"pad\": \"$pad\"}")?
+        put("$dir/index.html", "<html></html>")?
+        assert (try WallpaperProject.load_from_dir(dir)) is .Err(.TooLarge { .. })
+        // The files still say what the wallpaper is.
+        let .Some(inferred) = WallpaperProject.load_or_infer_from_dir(dir) else { fail std.NotFound {} }
+        assert inferred.file == "index.html"
+        assert inferred.wallpaper_type() is .Web
+    }
+}
+
+test "a project json at the limit loads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("at-cap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let body = "{ \"title\": \"Edge\", \"type\": \"video\", \"file\": \"a.mp4\" }"
+        body.push(std.text.repeat(" ", MAX_PROJECT_JSON_BYTES - body.len()))
+        put("$dir/project.json", body)?
+        assert WallpaperProject.load_from_dir(dir)?.title == "Edge"
+    }
+}
+
+test "works out a wallpaper from its files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("infer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        assert WallpaperProject.load_or_infer_from_dir("$dir/none") is .None
+        assert WallpaperProject.load_or_infer_from_dir(dir) is .None
+        // Each file says more than the ones before it.
+        for step in [
+            ("app.exe", "application"), ("clip.mp4", "video"), ("about.html", "web"), ("index.HTML", "web"),
+            ("scene.json", "scene"), ("cat.model3.json", "live2d"), ("other.pkg", "scene"), ("Scene.pkg", "scene"),
+        ] {
+            put("$dir/preview.jpg", "x")?
+            put("$dir/${step.0}", "x")?
+            let .Some(p) = WallpaperProject.load_or_infer_from_dir(dir) else { fail std.NotFound {} }
+            assert p.file == step.0
+            assert p.raw_type == step.1
+        }
+        // A project that names no file gets one, and keeps its title.
+        put("$dir/project.json", "{\"title\": \"Mine\"}")?
+        let .Some(p) = WallpaperProject.load_or_infer_from_dir(dir) else { fail std.NotFound {} }
+        assert p.title == "Mine"
+        assert p.file == "Scene.pkg"
+    }
+}
+
+test "symlinks that leave the wallpaper folder are refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("symlink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/item"
+        put("$root/secret.mp4", "x")?
+        put("$dir/inside.mp4", "x")?
+        std.sys.Fs.symlink("$root/secret.mp4", "$dir/out.mp4")?
+        std.sys.Fs.symlink("$dir/inside.mp4", "$dir/in.mp4")?
+        assert (try WallpaperProject { file: "out.mp4" }.resolve_entry_path(dir)) is .Err(.InvalidEntryPath { .. })
+        assert WallpaperProject { file: "in.mp4" }.resolve_entry_path(dir)? == "$dir/in.mp4"
+        // A missing entry keeps its path, so the caller reports it as missing.
+        assert WallpaperProject { file: "missing.mp4" }.resolve_entry_path(dir)? == "$dir/missing.mp4"
+
+        put("$root/other.json", "{\"title\":\"Other\",\"type\":\"video\",\"file\":\"a.mp4\"}")?
+        std.sys.Fs.symlink("$root/other.json", "$dir/project.json")?
+        let .Err(ProjectError.Io { source }) = try WallpaperProject.load_from_dir(dir) else { fail std.NotFound {} }
+        assert source.kind is .Denied
+    }
+}

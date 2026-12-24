@@ -1,0 +1,496 @@
+/// Deformers: grids that bend what is inside of them (warps) and joints that turn it (rotations),
+/// in a tree. Each one is worked out in the space of the whole model, after its parent.
+namespace live2d
+
+/// Most points that all the grids of a model may have, and the vertices of all its meshes. Damaged
+/// files can name the same numbers many times.
+priv const MAX_POINTS: u64 = 16_777_216
+priv const WHITE: [f32; 3] = [1.0, 1.0, 1.0]
+priv const BLACK: [f32; 3] = [0.0, 0.0, 0.0]
+
+@derive(Copy)
+priv enum Form { Warp(u64), Rotation(u64) }
+
+@derive(Copy)
+priv struct Deformer {
+    parent: Option<u64>,
+    form: Form,
+    /// Its points in [[Pose.points]], for a warp.
+    grid: Span,
+}
+
+@derive(Copy)
+priv struct Warp {
+    band: i32,
+    keyforms: Span,
+    points: u64,
+    cols: u64,
+    rows: u64,
+    colors: Option<u64>,
+}
+
+@derive(Copy)
+priv struct Rotation { band: i32, keyforms: Span, angle: f32, colors: Option<u64> }
+
+@derive(Copy)
+priv struct RotationKeyform { opacity: f32, angle: f32, origin: [f32; 2], scale: f32, flip_x: bool, flip_y: bool }
+
+@derive(Copy)
+priv struct WarpKeyform { opacity: f32, positions: u64 }
+
+priv struct Deformers {
+    items: Vec<Deformer>,
+    /// Parents before children.
+    order: Vec<u64>,
+    warps: Vec<Warp>,
+    rotations: Vec<Rotation>,
+    warp_keyforms: Vec<WarpKeyform>,
+    rotation_keyforms: Vec<RotationKeyform>,
+    multiply: Vec<[f32; 3]>,
+    screen: Vec<[f32; 3]>,
+    points: u64,
+}
+
+/// What a deformer does now to a point.
+@derive(Copy)
+priv enum Effect {
+    /// One of its parameters is outside of its keys: it hides what it has.
+    Hidden,
+    Warp { grid: Span, cols: u64, rows: u64 },
+    /// Columns of a matrix, and where it puts the origin.
+    Rotation { x: [f32; 2], y: [f32; 2], origin: [f32; 2] },
+}
+
+/// A deformer with those above it.
+@derive(Copy)
+priv struct Placed {
+    effect: Effect,
+    scale: f32,
+    opacity: f32,
+    multiply: [f32; 3],
+    screen: [f32; 3],
+}
+
+/// Every deformer as it is now. Kept, so that a frame allocates nothing.
+priv struct Pose { placed: Vec<Placed> = [], points: Vec<[f32; 2]> = [], slots: Vec<Slot> = [], added: Vec<Slot> = [] }
+
+priv fn read_deformers(s: Sections, positions: [f32], shapes: Shapes) -> Deformers fails { Error } {
+    let count = count_of(s, N_DEFORMERS)
+    let warp_count = count_of(s, N_WARPS)
+    let rotation_count = count_of(s, N_ROTATIONS)
+    let types = ints(s, 17, count)?
+    let parents = ints(s, 16, count)?
+    let .Some(order) = hierarchy_order(parents) else { fail damaged("invalid deformer hierarchy") }
+    let specific = ints(s, 18, count)?
+    let multiply = colors(s, 108, count_of(s, N_MULTIPLY), 1.0)?
+    let screen = colors(s, 111, count_of(s, N_SCREEN), 0.0)?
+    let color_count = std.num.min(multiply.len(), screen.len())
+
+    let n = count_of(s, N_WARP_KEYFORMS)
+    let opacities = floats_or(s, 59, n, 1.0)?
+    let begins = ints(s, 60, n)?
+    let warp_keyforms: Vec<WarpKeyform> = Vec.with_capacity(n)
+    for i in 0..n { warp_keyforms.push(WarpKeyform { opacity: opacities[i], positions: position_index(begins[i]) }) }
+    let bands = ints(s, 19, warp_count)?
+    let begins = ints(s, 20, warp_count)?
+    let counts = ints(s, 21, warp_count)?
+    let points = ints(s, 22, warp_count)?
+    let rows = ints(s, 23, warp_count)?
+    let cols = ints(s, 24, warp_count)?
+    let color_begins = ints_or(s, 105, warp_count, -1)?
+    let warps: Vec<Warp> = Vec.with_capacity(warp_count)
+    for i in 0..warp_count {
+        let keyforms = span_in(begins[i], counts[i], n, "warp deformer keyform")?
+        if points[i] < 0 || rows[i] < 0 || cols[i] < 0 { fail damaged("warp deformer $i has a negative size") }
+        let w = Warp {
+            band: bands[i], keyforms, points: points[i].to_u64(), cols: cols[i].to_u64(), rows: rows[i].to_u64()
+            colors: color_run(color_begins[i], keyforms.count, color_count)?
+        }
+        for k in keyforms.from..span_end(keyforms) { check_points(warp_keyforms[k].positions, w.points, positions.len(), "warp deformer")? }
+        check_shape_points(shapes.warps, shapes, i, { k => warp_keyforms[k].positions }, w.points, positions.len())?
+        warps.push(w)
+    }
+
+    let n = count_of(s, N_ROTATION_KEYFORMS)
+    let opacities = floats_or(s, 61, n, 1.0)?
+    let angles = floats(s, 62, n)?
+    let xs = floats(s, 63, n)?
+    let ys = floats(s, 64, n)?
+    let scales = floats(s, 65, n)?
+    let flip_xs = ints(s, 66, n)?
+    let flip_ys = ints(s, 67, n)?
+    let rotation_keyforms: Vec<RotationKeyform> = [RotationKeyform {
+        opacity: opacities[i], angle: angles[i], origin: [xs[i], ys[i]], scale: scales[i], flip_x: flip_xs[i] == 1, flip_y: flip_ys[i] == 1
+    } for i in 0..n]
+    let bands = ints(s, 25, rotation_count)?
+    let begins = ints(s, 26, rotation_count)?
+    let counts = ints(s, 27, rotation_count)?
+    let base_angles = floats(s, 28, rotation_count)?
+    let color_begins = ints_or(s, 106, rotation_count, -1)?
+    let rotations: Vec<Rotation> = Vec.with_capacity(rotation_count)
+    for i in 0..rotation_count {
+        let keyforms = span_in(begins[i], counts[i], n, "rotation deformer keyform")?
+        rotations.push(Rotation { band: bands[i], keyforms, angle: base_angles[i], colors: color_run(color_begins[i], keyforms.count, color_count)? })
+    }
+
+    let items: Vec<Deformer> = Vec.with_capacity(count)
+    let total: u64 = 0
+    for i in 0..count {
+        if specific[i] < 0 { fail damaged("deformer $i has no data") }
+        let at = specific[i].to_u64()
+        let parent: Option<u64> = if parents[i] < 0 { .None } else { .Some(parents[i].to_u64()) }
+        let form: Form = match types[i] { 0 => .Warp(at), 1 => .Rotation(at), t => fail damaged("unsupported deformer type $t") }
+        let own: u64 = match form {
+            .Warp(w) => if w < warps.len() { warps[w].points } else { fail damaged("deformer $i has no data") }
+            .Rotation(r) => if r < rotations.len() { 0 } else { fail damaged("deformer $i has no data") }
+        }
+        items.push(Deformer { parent, form, grid: Span { from: total, count: own } })
+        total += own
+        if total > MAX_POINTS { fail damaged("the grids have more than $MAX_POINTS points") }
+    }
+    Deformers {
+        items: move items, order: move order, warps: move warps, rotations: move rotations
+        warp_keyforms: move warp_keyforms, rotation_keyforms: move rotation_keyforms
+        multiply: move multiply, screen: move screen, points: total
+    }
+}
+
+/// The first of `count` colors, `.None` for an object without them.
+priv fn color_run(from: i32, count: u64, colors: u64) -> Option<u64> fails { Error } {
+    if from < 0 { return .None }
+    if from.to_u64() + count > colors { fail damaged("deformer colors are outside of their section") }
+    .Some(from.to_u64())
+}
+
+/// Where the positions of a form start. A negative index, which is an error only if something uses
+/// the form, becomes one that no file reaches.
+priv fn position_index(i: i32) -> u64 { if i < 0 { 1 << 62 } else { i.to_u64() } }
+
+priv fn check_points(from: u64, points: u64, positions: u64, what: str) fails { Error } {
+    if from + points * 2 > positions { fail damaged("$what keyform positions are outside of their section") }
+}
+
+/// Checks the positions that shapes add to object `target`. `begin` gives where those of a form start.
+priv fn check_shape_points(t: ShapeTargets, s: Shapes, target: u64, begin: u64 -> u64, points: u64, positions: u64) fails { Error } {
+    if target >= t.spans.len() { return }
+    for i in t.spans[target].from..span_end(t.spans[target]) {
+        let f = s.forms[t.items[i]]
+        for k in 0..s.bindings[f.binding].keys.count { check_points(begin(f.first + k), points, positions, "blend shape")? }
+    }
+}
+
+/// Adds the parameters that move deformer `at` and those above it.
+priv fn push_deformer_parameters(d: Deformers, at: Option<u64>, bands: Bands, mut out: Vec<u64>) {
+    let next = at
+    while next is .Some(i) {
+        push_band_parameters(bands, match d.items[i].form { .Warp(w) => d.warps[w].band, .Rotation(r) => d.rotations[r].band }, mut out)
+        next = d.items[i].parent
+    }
+}
+
+/// Works out every deformer for the values of the parameters. False if the model is damaged.
+priv fn pose_deformers(d: Deformers, bands: Bands, positions: [f32], shapes: Shapes, w: ShapeWeights, values: [f32], mut pose: Pose) -> bool {
+    if pose.placed.len() != d.items.len() {
+        refill(mut pose.placed, d.items.len(), Placed { effect: .Hidden, scale: 1.0, opacity: 0.0, multiply: WHITE, screen: BLACK })
+        refill(mut pose.points, d.points, [0.0, 0.0])
+    }
+    for i in d.order {
+        let item = d.items[i]
+        let parent: Option<Placed> = if item.parent is .Some(p) { .Some(pose.placed[p]) } else { .None }
+        let (band, keyforms, run) = match item.form {
+            .Warp(at) => (d.warps[at].band, d.warps[at].keyforms, d.warps[at].colors)
+            .Rotation(at) => (d.rotations[at].band, d.rotations[at].keyforms, d.rotations[at].colors)
+        }
+        if !band_slots(bands, band, keyforms.count, values, mut pose.slots) { return false }
+        let hidden = pose.slots.is_empty()
+        let above = Placed { effect: .Hidden, scale: 1.0, opacity: 1.0, multiply: WHITE, screen: BLACK }
+        if parent is .Some(p) {
+            above = p
+            if p.effect is .Hidden { hidden = true }
+        }
+        if hidden {
+            pose.placed[i] = Placed { effect: .Hidden, scale: 1.0, opacity: 0.0, multiply: WHITE, screen: BLACK }
+            continue
+        }
+        let opacity: f32 = 0.0
+        let effect: Effect = .Hidden
+        let scale = above.scale
+        match item.form {
+            .Warp(at) => {
+                let warp = d.warps[at]
+                let grid = item.grid
+                shape_slots(shapes.warps, at, w, mut pose.added)
+                let cells = pose.points.slice_mut(grid.from, span_end(grid))
+                cells.fill([0.0, 0.0])
+                for s in pose.slots {
+                    let k = d.warp_keyforms[keyforms.from + s.index]
+                    add_positions(mut cells, positions[k.positions..k.positions + warp.points * 2], s.weight)
+                    opacity += k.opacity * s.weight
+                }
+                for s in pose.added {
+                    let from = d.warp_keyforms[s.index].positions
+                    add_positions(mut cells, positions[from..from + warp.points * 2], s.weight)
+                }
+                if parent is .Some(p) {
+                    if grid.count > 0 && !is_sound(p.effect) { return false }
+                    for k in grid.from..span_end(grid) { pose.points[k] = move_point(p.effect, pose.points, pose.points[k]) }
+                }
+                effect = .Warp { grid, cols: warp.cols, rows: warp.rows }
+            }
+            .Rotation(at) => {
+                let angle: f32 = 0.0
+                let origin: [f32; 2] = [0.0, 0.0]
+                let own_scale: f32 = 0.0
+                let flip_x: f32 = 0.0
+                let flip_y: f32 = 0.0
+                for s in pose.slots {
+                    let k = d.rotation_keyforms[keyforms.from + s.index]
+                    angle += k.angle * s.weight
+                    origin = [origin[0] + k.origin[0] * s.weight, origin[1] + k.origin[1] * s.weight]
+                    own_scale += k.scale * s.weight
+                    if k.flip_x { flip_x += s.weight }
+                    if k.flip_y { flip_y += s.weight }
+                    opacity += k.opacity * s.weight
+                }
+                shape_slots(shapes.rotations, at, w, mut pose.added)
+                for s in pose.added {
+                    let k = d.rotation_keyforms[s.index]
+                    angle += k.angle * s.weight
+                    origin = [origin[0] + k.origin[0] * s.weight, origin[1] + k.origin[1] * s.weight]
+                    own_scale += k.scale * s.weight
+                }
+                let turned = d.rotations[at].angle + angle
+                let placed = origin
+                // The parent turns what is on it: how much, shows in where a point beside the origin goes.
+                let step: f32 = if parent is .Some(p) && p.effect is .Rotation { .. } { -10.0 } else { -0.1 }
+                if parent is .Some(p) {
+                    if !is_sound(p.effect) { return false }
+                    placed = move_point(p.effect, pose.points, origin)
+                }
+                let turn = turn_of_parent(if parent is .Some(p) { p.effect } else { .Hidden }, pose.points, origin, placed, step)
+                scale = own_scale * above.scale
+                effect = rotation_effect(turned + turn * DEGREES_PER_RADIAN, scale, placed, is_flipped(flip_x), is_flipped(flip_y))
+            }
+        }
+        let multiply = WHITE
+        let screen = BLACK
+        if run is .Some(first) {
+            multiply = BLACK
+            for s in pose.slots {
+                let m = d.multiply[first + s.index]
+                let c = d.screen[first + s.index]
+                for k in 0u64..3 {
+                    multiply[k] = multiply[k] + m[k] * s.weight
+                    screen[k] = screen[k] + c[k] * s.weight
+                }
+            }
+        }
+        for k in 0u64..3 {
+            multiply[k] = multiply[k] * above.multiply[k]
+            screen[k] = screen[k] + above.screen[k] - screen[k] * above.screen[k]
+        }
+        pose.placed[i] = Placed { effect, scale, opacity: opacity * above.opacity, multiply, screen }
+    }
+    true
+}
+
+priv const DEGREES_PER_RADIAN: f32 = 57.295_78
+
+priv fn is_flipped(weight: f32) -> bool { std.f32.trunc(weight + 0.001) != 0.0 }
+
+priv fn add_positions(mut to: [[f32; 2]], source: [f32], weight: f32) {
+    for i in 0..to.len() { to[i] = [to[i][0] + source[i * 2] * weight, to[i][1] + source[i * 2 + 1] * weight] }
+}
+
+/// The angle, in radians, that a parent turns what is at `origin`, which it puts at `placed`.
+priv fn turn_of_parent(parent: Effect, points: [[f32; 2]], origin: [f32; 2], placed: [f32; 2], step: f32) -> f32 {
+    let direction: [f32; 2] = [0.0, 0.0]
+    let scale: f32 = 1.0
+    for _ in 0..10 {
+        let offset = step * scale
+        let ahead = move_point(parent, points, [origin[0], origin[1] + offset])
+        let dx = ahead[0] - placed[0]
+        let dy = ahead[1] - placed[1]
+        if dx != 0.0 || dy != 0.0 {
+            direction = [dx, dy]
+            break
+        }
+        let behind = move_point(parent, points, [origin[0], origin[1] - offset])
+        let dx = behind[0] - placed[0]
+        let dy = behind[1] - placed[1]
+        if dx != 0.0 || dy != 0.0 {
+            direction = [-dx, -dy]
+            break
+        }
+        scale *= 0.1
+    }
+    let angle = std.f32.atan2(direction[1], direction[0]) - std.f32.atan2(step, 0.0)
+    while angle < -std.f32.PI { angle += 2.0 * std.f32.PI }
+    while angle > std.f32.PI { angle -= 2.0 * std.f32.PI }
+    angle
+}
+
+priv fn rotation_effect(degrees: f32, scale: f32, origin: [f32; 2], flip_x: bool, flip_y: bool) -> Effect {
+    let (sin, cos) = std.f32.sin_cos(degrees / 180.0 * std.f32.PI)
+    let sign_x: f32 = if flip_x { -1.0 } else { 1.0 }
+    let sign_y: f32 = if flip_y { -1.0 } else { 1.0 }
+    .Rotation { x: [cos * scale * sign_x, sin * scale * sign_x], y: [-sin * scale * sign_y, cos * scale * sign_y], origin }
+}
+
+/// Whether a deformer can move points: a grid needs cells, and all of their corners.
+priv fn is_sound(e: Effect) -> bool {
+    match e {
+        .Hidden => false
+        .Warp { grid, cols, rows } => cols > 0 && rows > 0 && (cols + 1) * (rows + 1) <= grid.count
+        .Rotation { .. } => true
+    }
+}
+
+/// Where a sound deformer puts `p`; `.Hidden` leaves it. `points` has the grids of all of them.
+@inline
+priv fn move_point(e: Effect, points: [[f32; 2]], p: [f32; 2]) -> [f32; 2] {
+    match e {
+        .Hidden => p
+        .Warp { grid, cols, rows } => warp_point(points[grid.from..span_end(grid)], cols, rows, p)
+        .Rotation { x, y, origin } => [x[0] * p[0] + y[0] * p[1] + origin[0], x[1] * p[0] + y[1] * p[1] + origin[1]]
+    }
+}
+
+/// [[move_point]] for every point of `own`.
+priv fn move_points(e: Effect, points: [[f32; 2]], mut own: [[f32; 2]]) {
+    match e {
+        .Hidden => {}
+        .Warp { grid, cols, rows } => {
+            let cells = points[grid.from..span_end(grid)]
+            for i in 0..own.len() { own[i] = warp_point(cells, cols, rows, own[i]) }
+        }
+        .Rotation { .. } => { for i in 0..own.len() { own[i] = move_point(e, points, own[i]) } }
+    }
+}
+
+/// Moves `p`, whose coordinates go from 0 to 1 inside of the grid, with the cell that it is in.
+@inline
+priv fn warp_point(grid: [[f32; 2]], cols: u64, rows: u64, p: [f32; 2]) -> [f32; 2] {
+    let x = p[0]
+    let y = p[1]
+    if x >= 0.0 && x < 1.0 && y >= 0.0 && y < 1.0 {
+        let u = x * cols.to_f32()
+        let v = y * rows.to_f32()
+        let i = std.num.min(u.to_u64(), cols - 1)
+        let j = std.num.min(v.to_u64(), rows - 1)
+        let s = u - i.to_f32()
+        let t = v - j.to_f32()
+        let at = j * (cols + 1) + i
+        return mix(mix(grid[at], grid[at + 1], s), mix(grid[at + cols + 1], grid[at + cols + 2], s), t)
+    }
+    outside_point(grid, cols, rows, p)
+}
+
+@inline
+priv fn mix(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] }
+
+@inline
+priv fn plus(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [a[0] + b[0], a[1] + b[1]] }
+@inline
+priv fn minus(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [a[0] - b[0], a[1] - b[1]] }
+@inline
+priv fn times(a: [f32; 2], k: f32) -> [f32; 2] { [a[0] * k, a[1] * k] }
+
+/// Around the grid, from -2 to 3, there is a ring of cells between its border and the parallelogram
+/// that fits its corners best. Farther away only the parallelogram counts.
+priv fn outside_point(grid: [[f32; 2]], cols: u64, rows: u64, p: [f32; 2]) -> [f32; 2] {
+    let x = p[0]
+    let y = p[1]
+    let stride = cols + 1
+    let c00 = grid[0]
+    let c10 = grid[cols]
+    let c01 = grid[rows * stride]
+    let c11 = grid[rows * stride + cols]
+    let main = minus(c11, c00)
+    let other = minus(c10, c01)
+    // Along y, along x, and where (0, 0) would be.
+    let du = times(minus(main, other), 0.5)
+    let dv = times(plus(other, main), 0.5)
+    let o = minus(times(plus(plus(c00, c10), plus(c01, c11)), 0.25), times(main, 0.5))
+    if !(x >= -2.0 && x < 3.0 && y >= -2.0 && y < 3.0) {
+        return [dv[0] * x + o[0] + du[0] * y, dv[1] * x + o[1] + du[1] * y]
+    }
+    let gu = x * cols.to_f32()
+    let gv = y * rows.to_f32()
+    let fu: f32 = 0.0
+    let fv: f32 = 0.0
+    let p00 = o
+    let p10 = o
+    let p01 = o
+    let p11 = o
+    if x <= 0.0 {
+        fu = (x + 2.0) * 0.5
+        if y <= 0.0 {
+            fv = (y + 2.0) * 0.5
+            p00 = minus(o, plus(times(du, 2.0), times(dv, 2.0)))
+            p10 = minus(o, times(du, 2.0))
+            p01 = minus(o, times(dv, 2.0))
+            p11 = grid[0]
+        } else if y < 1.0 {
+            let c = std.num.min(gv.to_u64(), rows - 1)
+            fv = gv - c.to_f32()
+            p00 = plus(minus(o, times(dv, 2.0)), times(du, c.to_f32() / rows.to_f32()))
+            p10 = grid[c * stride]
+            p01 = plus(minus(o, times(dv, 2.0)), times(du, (c + 1).to_f32() / rows.to_f32()))
+            p11 = grid[(c + 1) * stride]
+        } else {
+            fv = (y - 1.0) * 0.5
+            p00 = plus(minus(o, times(dv, 2.0)), du)
+            p10 = grid[rows * stride]
+            p01 = plus(minus(o, times(dv, 2.0)), times(du, 3.0))
+            p11 = plus(o, times(du, 3.0))
+        }
+    } else if x < 1.0 {
+        let c = std.num.min(gu.to_u64(), cols - 1)
+        let at = c.to_f32() / cols.to_f32()
+        let next = (c + 1).to_f32() / cols.to_f32()
+        fu = gu - c.to_f32()
+        if y <= 0.0 {
+            fv = (y + 2.0) * 0.5
+            p00 = plus(times(dv, at), minus(o, times(du, 2.0)))
+            p10 = plus(times(dv, next), minus(o, times(du, 2.0)))
+            p01 = grid[c]
+            p11 = grid[c + 1]
+        } else {
+            fv = (y - 1.0) * 0.5
+            p00 = grid[rows * stride + c]
+            p10 = grid[rows * stride + c + 1]
+            p01 = plus(plus(o, times(dv, at)), times(du, 3.0))
+            p11 = plus(plus(o, times(dv, next)), times(du, 3.0))
+        }
+    } else {
+        fu = (x - 1.0) * 0.5
+        if y <= 0.0 {
+            fv = (y + 2.0) * 0.5
+            p00 = plus(minus(o, times(du, 2.0)), dv)
+            p10 = plus(minus(o, times(du, 2.0)), times(dv, 3.0))
+            p01 = grid[cols]
+            p11 = plus(o, times(dv, 3.0))
+        } else if y < 1.0 {
+            let c = std.num.min(gv.to_u64(), rows - 1)
+            fv = gv - c.to_f32()
+            p00 = grid[cols + c * stride]
+            p10 = plus(plus(o, times(dv, 3.0)), times(du, c.to_f32() / rows.to_f32()))
+            p01 = grid[cols + (c + 1) * stride]
+            p11 = plus(plus(o, times(dv, 3.0)), times(du, (c + 1).to_f32() / rows.to_f32()))
+        } else {
+            fv = (y - 1.0) * 0.5
+            p00 = grid[rows * stride + cols]
+            p10 = plus(plus(o, times(dv, 3.0)), du)
+            p01 = plus(plus(o, times(du, 3.0)), dv)
+            p11 = plus(o, plus(times(dv, 3.0), times(du, 3.0)))
+        }
+    }
+    if fu + fv <= 1.0 { return blend3(p00, p10, p01, 1.0 - fu - fv, fu, fv) }
+    blend3(p10, p11, p01, 1.0 - fv, fu + fv - 1.0, 1.0 - fu)
+}
+
+@inline
+priv fn blend3(a: [f32; 2], b: [f32; 2], c: [f32; 2], wa: f32, wb: f32, wc: f32) -> [f32; 2] {
+    plus(plus(times(a, wa), times(b, wb)), times(c, wc))
+}

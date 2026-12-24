@@ -1,0 +1,124 @@
+/// Reads what DepotDownloader prints.
+namespace fuentes.steam
+
+/// Result of a DepotDownloader run.
+@derive(Eq, Show)
+pub enum Outcome {
+    Done
+    /// The account does not own Wallpaper Engine.
+    NotOwned
+    /// No stored sign-in, or it was revoked: sign in again with a QR code.
+    LoginRequired
+    /// Another error, with DepotDownloader's line.
+    Failed { line: str }
+}
+
+/// What one output line means.
+@derive(Eq, Show)
+pub enum Event {
+    /// Nothing to act on.
+    Other
+    /// A new QR code starts.
+    QrStart
+    /// One row of the QR code.
+    QrLine { row: str }
+    /// The name of the signed-in account.
+    Account { name: str }
+    /// 0 to 100.
+    Progress { percent: f64 }
+    /// An error line, kept as the reason if the run fails.
+    Error { line: str }
+    /// The run must stop with this outcome.
+    End { outcome: Outcome }
+}
+
+/// Reads DepotDownloader output line by line.
+pub struct Parser {
+    priv in_qr: bool = false
+    /// A "was not completely downloaded" line: the run failed even if it exits with 0.
+    pub incomplete: Option<str> = .None
+}
+
+pub fn Parser.new() -> Parser { Parser {} }
+
+/// QR rows are spaces and `█` (two characters per module).
+priv fn is_qr_row(line: str) -> bool {
+    for c in line.chars() {
+        if c != 32 && c != 0x2588 { return false }
+    }
+    !line.is_empty()
+}
+
+/// Classifies a complete line.
+pub fn Parser.line(mut p: Parser, line: str) -> Event {
+    if p.in_qr {
+        if is_qr_row(line) { return .QrLine { row: line.clone() } }
+        p.in_qr = false
+    }
+    let text = fuentes.text.trim(line).to_owned()
+    if text.starts_with("Use the Steam Mobile App to sign in with this QR code") {
+        p.in_qr = true
+        return .QrStart
+    }
+    if account_name(text) is .Some(name) { return .Account { name } }
+    if text.contains("is not available from this account") { return .End { outcome: .NotOwned } }
+    if wants_login(text) { return .End { outcome: .LoginRequired } }
+    if percent(text) is .Some(done) { return .Progress { percent: done } }
+    let lower = std.text.ascii_lower_str(text)
+    let incomplete = lower.contains("was not completely downloaded")
+    if incomplete { p.incomplete = .Some(text.clone()) }
+    if incomplete || lower.starts_with("error") || lower.starts_with("unable to") || lower.starts_with("failed")
+        || lower.starts_with("download failed") || lower.contains("aborting") {
+        return .Error { line: text }
+    }
+    .Other
+}
+
+/// Checks text that has no line end yet: prompts are printed without one.
+pub fn Parser.partial(_p: Parser, text: str) -> Event {
+    if wants_login(fuentes.text.trim(text)) { .End { outcome: .LoginRequired } } else { .Other }
+}
+
+priv fn account_name(text: str) -> Option<str> {
+    let name = ""
+    if fuentes.text.strip_prefix(text, "Success! Next time you can login with -username ") is .Some(rest) {
+        name = rest[0..(fuentes.text.find(rest, " ", 0) ?? rest.len())].clone()
+    } else if fuentes.text.strip_prefix(text, "Logging '") is .Some(rest) {
+        name = rest[0..(fuentes.text.find(rest, "' into Steam3", 0) ?? 0)].clone()
+    }
+    try { .Some(valid_user(name)?) } catch { _ => .None }
+}
+
+priv fn wants_login(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    lower.starts_with("enter account password")
+        || lower.contains("access token was rejected")
+        || lower.contains("please enter your 2 factor")
+        || lower.contains("steam guard")
+        || lower.contains("invalidpassword")
+        || lower.contains("did you forget to specify -remember-password")
+}
+
+/// The `47.85% ` a line starts with. .NET writes the decimal mark of the user's region.
+priv fn percent(text: str) -> Option<f64> {
+    let end = fuentes.text.find(text, "% ", 0)?
+    if end == 0 || end > 16 || !std.text.is_ascii_digit(text.byte(0)) { return .None }
+    let number = text[0..end].clone().replace(",", ".")
+    let n = try { std.num.parse_f64(number)? } catch { std.Malformed { .. } => return .None }
+    .Some(std.num.clamp(n, 0.0, 100.0))
+}
+
+/// Result of a run whose output did not decide it: a zero exit with an incomplete download still
+/// failed.
+pub fn exit_outcome(status: std.sys.Exit, incomplete: Option<str>, last_error: Option<str>) -> Outcome {
+    if status == .Code(0) {
+        return match incomplete { .None => .Done, .Some(line) => .Failed { line: line.clone() } }
+    }
+    if last_error is .Some(line) { return .Failed { line: line.clone() } }
+    let how = match status {
+        .Code(code) => "exit status: $code",
+        .Signal(number) => "signal: $number",
+        .Unknown => "unknown status",
+    }
+    .Failed { line: "DepotDownloader exited ($how)" }
+}

@@ -1,0 +1,191 @@
+namespace biblioteca
+
+priv fn object_of(text: str) -> SceneObject fails { JsonError, std.NotFound } {
+    let doc = SceneDocument.parse("{\"objects\": [$text]}")?
+    if doc.objects.is_empty() { fail std.NotFound {} }
+    doc.objects.pop()?
+}
+
+test "reads bindings and names the unknown fields" {
+    let doc = SceneDocument.parse(r#"{
+        "camera": { "center": "960 540 0", "eye": "960 540 100", "up": "0 1 0" },
+        "general": {
+            "clearcolor": "0 0 0",
+            "bloom": true,
+            "orthogonalprojection": { "width": 1920, "height": 1080 },
+            "future_experimental_flag": 42
+        },
+        "objects": [
+            {
+                "id": 1,
+                "name": "Background",
+                "image": "models/bg.json",
+                "origin": "960 540 0",
+                "alpha": { "user": "bg_opacity", "value": 0.9, "odd": 1 },
+                "visible": { "script": "export function update(v) { return v; }", "value": true },
+                "effects": [
+                    {
+                        "file": "effects/waterwaves/effect.json",
+                        "name": "Water Waves",
+                        "visible": true,
+                        "passes": [
+                            {
+                                "combos": { "MASK": 1 },
+                                "constantshadervalues": { "speed": 2.5 },
+                                "textures": [null, "masks/water_mask.tex"],
+                                "novel": 1
+                            }
+                        ]
+                    }
+                ],
+                "unmodeled_layer_key": "hello"
+            }
+        ]
+    }"#)?
+    assert doc.objects.len() == 1
+    let o = doc.objects[0]
+    assert o.id == .Some(1)
+    assert o.kind() is .ImageOrModel
+    assert o.script_binding_count() == 1
+    let .Some(alpha) = o.alpha else { fail std.NotFound {} }
+    assert alpha.user_binding() == .Some("bg_opacity")
+    assert !alpha.has_script()
+    let .Some(visible) = o.visible else { fail std.NotFound {} }
+    assert visible.script_source() == .Some("export function update(v) { return v; }")
+    assert !visible.has_animation()
+    assert parse_vec3_str(doc.camera.center ?? "") == .Some([960.0, 540.0, 0.0])
+    let pass = o.effects[0].passes[0]
+    assert pass.textures == [.None, .Some("masks/water_mask.tex")]
+    assert pass.combos.contains("MASK")
+
+    assert doc.collect_all_unknown_fields() == [
+        "general.future_experimental_flag", "objects[0].unmodeled_layer_key", "objects[0].alpha.odd",
+        "objects[0].effects[0].passes[0].novel",
+    ]
+}
+
+test "resolves conditional user properties" {
+    let doc = SceneDocument.parse(r#"{
+        "objects": [
+            {
+                "id": 1, "name": "Original", "image": "models/orig.json",
+                "visible": { "user": { "name": "background", "condition": "1" }, "value": true }
+            },
+            {
+                "id": 2, "name": "Improved", "image": "models/imp.json",
+                "visible": { "user": { "name": "background", "condition": "2" }, "value": false }
+            }
+        ]
+    }"#)?
+    let .Some(first) = doc.objects[0].visible else { fail std.NotFound {} }
+    let .Some(second) = doc.objects[1].visible else { fail std.NotFound {} }
+    let props: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    assert first.resolve_value(props) == .Some(.Bool { value: true })
+    assert second.resolve_value(props) == .Some(.Bool { value: false })
+    // A string and a number that read the same are the same choice.
+    for one in ["\"1\"", "1"] {
+        props.insert("background", std.json.Value.parse(one)?)
+        assert first.resolve_value(props) == .Some(.Bool { value: true })
+        assert second.resolve_value(props) == .Some(.Bool { value: false })
+    }
+    props.insert("background", .Str { value: "2" })
+    assert first.resolve_value(props) == .Some(.Bool { value: false })
+    assert second.resolve_value(props) == .Some(.Bool { value: true })
+}
+
+test "a plain binding takes the value of the property" {
+    let o = object_of(r#"{ "alpha": { "user": "opacity", "value": 0.5 }, "visible": { "user": null, "value": false } }"#)?
+    let .Some(alpha) = o.alpha else { fail std.NotFound {} }
+    let props: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    assert (alpha.resolve_value(props) ?? .Null).as_f64() == .Some(0.5)
+    props.insert("opacity", .Str { value: "0.7" })
+    assert alpha.resolve_value(props) == .Some(.Str { value: "0.7" })
+}
+
+test "an object that is no binding stays a plain value" {
+    let o = object_of(r#"{ "alpha": { "script": 5, "value": 1 }, "color": { "user": { "id": 3 } } }"#)?
+    let .Some(alpha) = o.alpha else { fail std.NotFound {} }
+    assert !alpha.is_bound()
+    assert (alpha.base ?? .Null).encode() == "{\"script\":5,\"value\":1}"
+    let .Some(color) = o.color else { fail std.NotFound {} }
+    assert color.user_binding() is .None
+}
+
+test "conditions compare numbers and objects by value" {
+    for pair in [("1.0", "\"1.0\""), ("1.50", "1.5"), ("true", "\"TRUE\""), ("{\"a\":1,\"b\":[2]}", "{\"b\":[2.0e0],\"a\":1}")] {
+        let same = json_values_match(json(pair.0)?, json(pair.1)?)
+        assert same == (pair.0 != "{\"a\":1,\"b\":[2]}")
+    }
+    assert json_values_match(json("{\"a\":1,\"b\":[2]}")?, json("{\"b\":[2],\"a\":1}")?)
+    assert !json_values_match(json("1")?, json("1.0")?)
+}
+
+test "classifies camera relative sprites" {
+    let o = object_of(r#"{
+        "id": 9, "name": "sun", "camerarelative": true,
+        "origin": "-1 0 1", "scale": "1 1 1", "sprite": "materials/sprites/sunsprite.json"
+    }"#)?
+    assert o.kind() is .ImageOrModel
+    assert o.sprite == .Some("materials/sprites/sunsprite.json")
+    assert o.camerarelative == .Some(true)
+}
+
+test "classifies every kind of object" {
+    let cases: Vec<(str, SceneObjectKind)> = [
+        ("{\"particle\": \"p.json\", \"image\": \"i.json\"}", .Particle),
+        ("{\"sound\": \"a.mp3\"}", .Sound),
+        ("{\"sound\": [\"a.mp3\"], \"text\": \"x\"}", .Sound),
+        ("{\"text\": {\"script\": \"s\", \"value\": \"x\"}}", .Text),
+        ("{\"light\": \"point\"}", .Light),
+        ("{\"camera\": \"default\"}", .Camera),
+        ("{\"model\": \"m.mdl\"}", .Model3D),
+        ("{\"solid\": 1}", .ImageOrModel),
+        ("{\"shape\": \"QUAD\"}", .ImageOrModel),
+        ("{\"solid\": false, \"text\": null}", .Other),
+    ]
+    for c in cases { assert object_of(c.0)?.kind() == c.1 }
+}
+
+test "reads text padding as a number or a pair" {
+    assert object_of(r#"{ "text": "12:00", "padding": "32.00000 16.00000" }"#)?.padding_px() == 32.0
+    assert object_of(r#"{ "text": "12:00", "padding": 24 }"#)?.padding_px() == 24.0
+    assert object_of(r#"{ "text": "12:00", "padding": " 7 " }"#)?.padding_px() == 7.0
+    assert object_of(r#"{ "text": "12:00", "padding": [1] }"#)?.padding_px() == 0.0
+}
+
+test "reads parents and puppet attachments" {
+    let doc = SceneDocument.parse(r#"{
+        "objects": [
+            { "id": 22, "name": "body", "image": "models/body.json" },
+            { "id": 114, "parent": 22, "attachment": "head", "name": "hair", "image": "models/hair.json" }
+        ]
+    }"#)?
+    assert doc.objects[0].parent is .None
+    assert doc.objects[0].attachment is .None
+    assert doc.objects[1].parent == .Some(22)
+    assert doc.objects[1].attachment == .Some("head")
+}
+
+test "tolerant fields drift and strict ones drop their object" {
+    let o = object_of(r#"{ "parallaxDepth": "1 2", "colorBlendMode": "9", "fov": "50.5", "maxrows": 3.0, "effects": null, "animationlayers": null }"#)?
+    assert o.parallax_depth_camel == .Some("1 2")
+    assert o.color_blend_mode == .Some(9)
+    assert o.fov == .Some(50.5)
+    assert o.maxrows == .Some(3)
+    let doc = SceneDocument.parse(r#"{ "objects": [{ "id": "7" }, { "id": 1.5 }, { "name": null }, { "effects": 3 }, { "effects": [{ "passes": null }] }, { "id": null }] }"#)?
+    assert doc.objects.len() == 1
+    assert SceneDocument.parse(r#"{ "objects": { "name": "alone" }, "version": "2" }"#)?.objects[0].name == "alone"
+    assert SceneDocument.parse(r#"{ "objects": null }"#)?.objects.is_empty()
+    assert (try SceneDocument.parse("[]")).is_err()
+    assert (try SceneDocument.parse("{\"camera\": 1}")).is_err()
+}
+
+test "reads camera path files" {
+    let file = CameraPathsFile.parse(r#"{ "paths": [{ "duration": 4, "name": "intro", "transforms": [{ "eye": "1 2 3", "center": "0 0 0", "up": "0 1 0", "timestamp": 0.5 }] }, {}] }"#)?
+    assert file.paths.len() == 2
+    assert file.paths[0].duration == 4.0
+    assert file.paths[0].transforms[0].eye == "1 2 3"
+    assert file.paths[0].transforms[0].timestamp == 0.5
+    assert file.paths[1].name == ""
+    assert (try CameraPathsFile.parse(r#"{ "paths": [{ "duration": "4" }] }"#)).is_err()
+}

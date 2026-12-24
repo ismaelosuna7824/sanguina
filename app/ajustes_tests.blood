@@ -1,0 +1,250 @@
+namespace fondo
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// What `gestor/wire.blood` sends.
+priv const FULL: str = r#"{"op":"ajustes","version":1,"volumen":0.4,"silencio":false,"pausado":true,"propiedades":{"speed":2,"name":"x"},"pantalla":"69734","disposicion":"extendido","modo":"fit","velocidad":1.5,"espejo_x":true,"espejo_y":false,"color":{"saturacion":0.5,"tono":-20,"brillo":1.2,"contraste":0.9,"gamma":1.1},"fps":60,"escala":0.75,"calidad":{"nivel":"custom","particulas":0.5,"bloom":false,"sombras":"medium","reflejos":false,"oclusion":false},"pausar":{"pantalla_completa":false,"maximizada":false,"tapado":80,"bajo_consumo":false,"bateria":true},"reglas":[{"app":"com.apple.Safari","accion":"keep_running"},{"app":"a.b","accion":"mute"},{"app":"","accion":"pause"},{"app":"c","accion":"dance"}],"silenciar_con_otro_audio":true,"ocultar_iconos_min":5,"liberar_en_pausa":true,"un_solo_video":true,"web":{"redirecciones":true,"puntero":false},"recursos_we":"/we/assets","musica":"/m/a.mp3","reproductor":{"fuente":"spotify","espectro":false,"estilo_espectro":"wave","fondo":"minimal","caratula":false,"datos":false,"progreso":false,"sin_navegadores":true,"controles":false},"escuchar":true,"idioma":"es"}"#
+
+test "every field of the settings is read" {
+    let s = Settings {}
+    assert take_message(bytes(FULL), Settings {}, mut s) == .Settings
+    assert s.volume == 0.4 && !s.muted && s.paused && s.display == 69734 && s.layout == .Span && s.fit == .Fit && s.rate == 1.5
+    assert s.flip_x && !s.flip_y && s.fps == 60.0 && s.scale == .Some(0.75)
+    assert s.colors == Colors { saturation: 0.5, hue: -20.0, brightness: 1.2, contrast: 0.9, gamma: 1.1 }
+    assert s.quality == Quality { particles: 0.5, bloom: false, shadows: 512, reflections: false, occlusion: false }
+    assert !s.on_fullscreen && !s.on_maximized && !s.on_low_power && s.on_battery && s.mute_on_other && s.hide_icons == 5.0 && s.free_on_pause
+    assert s.hidden_from == 80.0 && s.policy().hidden_from == 80.0
+    // Rules without an app or with an unknown action are left out.
+    assert s.rules.len() == 2 && s.rules[0].behavior == .KeepRunning && s.quiet_apps() == ["com.apple.Safari"]
+    assert s.redirects && !s.pointer && s.assets == "/we/assets" && s.music == "/m/a.mp3" && s.listen && s.language == .Spanish
+    assert s.look == MusicLook { source: "spotify", spectrum: false, style: "wave", backdrop: "minimal", cover: false, info: false, progress: false, no_browsers: true, controls: false }
+    assert s.properties.get_view("speed") is .Some(v) && v.as_u64() == .Some(2)
+}
+
+test "a settings message replaces everything before it" {
+    let base = Settings { volume: 0.2, listen: true }
+    let s = base.clone()
+    let _ = take_message(bytes(FULL), base, mut s)
+    let _ = take_message(bytes("{\"op\":\"ajustes\",\"version\":2,\"new\":[1]}"), base, mut s)
+    // What it leaves out is as in the arguments.
+    assert s == base
+}
+
+test "single messages change one thing" {
+    let base = Settings {}
+    let s = Settings {}
+    assert take_message(bytes("{\"op\":\"volumen\",\"valor\":0.7}"), base, mut s) == .Change
+    assert take_message(bytes("{\"op\":\"silencio\",\"activo\":true}"), base, mut s) == .Change
+    assert take_message(bytes("{\"op\":\"pausa\",\"activa\":true}"), base, mut s) == .Change
+    assert take_message(bytes("{\"op\":\"propiedades\",\"valores\":{\"a\":1}}"), base, mut s) == .Change
+    assert s.volume == 0.7 && s.muted && s.paused && s.properties.len() == 1
+    let _ = take_message(bytes("{\"op\":\"propiedades\",\"valores\":{}}"), base, mut s)
+    let _ = take_message(bytes("{\"op\":\"volumen\",\"valor\":70}"), base, mut s)
+    assert s.properties.is_empty() && s.volume == 1.0
+}
+
+test "malformed lines change nothing" {
+    let base = Settings {}
+    let s = Settings { volume: 0.5 }
+    let bad: Vec<str> = [
+        "", " ", "null", "7", "[]", "{", "{}", "\"ajustes\"", "{\"op\":7}", "{\"op\":\"salir\"}", "{\"op\":\"volumen\"}", "{\"op\":\"volumen\",\"valor\":\"1\"}"
+        "{\"op\":\"volumen\",\"valor\":null}", "{\"op\":\"pausa\",\"activa\":1}", "{\"op\":\"silencio\"}", "{\"op\":\"propiedades\",\"valores\":[1]}"
+        "{\"op\":\"volumen\",\"valor\":0.1} x", "{\"op\":\"ajustes\",\"volumen\":0.1"
+    ]
+    for line in bad { assert take_message(bytes(line), base, mut s) == .Ignored }
+    assert take_message([0xff, 0xfe, '{'], base, mut s) == .Ignored
+    let deep = "[".repeat(200_000)
+    assert take_message(bytes(deep), base, mut s) == .Ignored
+    assert take_message(bytes("{\"op\":\"propiedades\",\"valores\":{\"a\":$deep"), base, mut s) == .Ignored
+    assert s == Settings { volume: 0.5 }
+}
+
+test "values out of range are limited and values of another type ignored" {
+    let s = Settings {}
+    let line = r#"{"op":"ajustes","volumen":-3,"velocidad":99,"fps":1e300,"escala":0,"color":{"tono":720,"gamma":"x"},"pantalla":"99999999999","disposicion":7,"modo":[],"reglas":{"app":"a"},"calidad":3,"pausar":null,"musica":7,"ocultar_iconos_min":-1,"reproductor":[],"idioma":"tlh"}"#
+    assert take_message(bytes(line), Settings {}, mut s) == .Settings
+    assert s.volume == 0.0 && s.rate == 2.0 && s.fps == 240.0 && s.scale == .Some(0.5)
+    assert s.colors.hue == 180.0 && s.colors.gamma == 1.0 && s.display == 0 && s.layout == .Each && s.fit == .Fill
+    assert s.rules.is_empty() && s.quality == Quality {} && s.on_fullscreen && s.music == "" && s.hide_icons == 0.0 && s.language == .English
+}
+
+test "lines arrive in any pieces" (seed: u64) {
+    let text = "one\ntwo two\n\nthree\nunfinished"
+    let l = Lines {}
+    let got: Vec<str> = []
+    let from: u64 = 0
+    let step = seed + 1
+    while from < text.len() {
+        let to = std.num.min(from + step, text.len())
+        for line in l.push(bytes(text[from..to])) { got.push(std.text.from_utf8_slice(line)?) }
+        from = to
+    }
+    assert got == ["one", "two two", "", "three"]
+}
+
+test "a huge line is dropped and the next one is read" {
+    let l = Lines {}
+    let block: Vec<u8> = Vec.filled(65536, 'x')
+    for _ in 0..40 { assert l.push(block).is_empty() }
+    let lines = l.push(bytes("tail\nnext\n"))
+    assert lines.len() == 1 && lines[0] == bytes("next")
+}
+
+test "only what changed is told" {
+    let old = Settings {}
+    assert old.changes(old) == Changes {}
+    assert (Settings { volume: 1.0, muted: true }).changes(old) == Changes {}
+    assert (Settings { paused: true }).changes(old) == Changes { policy: true }
+    assert (Settings { fit: .Center, flip_y: true }).changes(old) == Changes { fit: true, flip: true }
+    assert (Settings { rate: 2.0, fps: 10.0, scale: .Some(1.0) }).changes(old) == Changes { rate: true, fps: true, scale: true }
+    assert (Settings { colors: Colors { hue: 5.0 }, quality: Quality { bloom: false } }).changes(old) == Changes { colors: true, quality: true }
+    assert (Settings { display: 3, layout: .Span }).changes(old) == Changes { target: true, layout: true }
+    assert (Settings { assets: "/a", pointer: false, language: .Spanish }).changes(old) == Changes { assets: true, web: true, look: true }
+    let chosen = Settings {}
+    chosen.properties.insert("a", std.json.Value.from_u64(1))
+    assert chosen.changes(old) == Changes { properties: true } && old.changes(chosen) == Changes { properties: true }
+}
+
+test "the user's pause wins over everything" {
+    let s = Settings { paused: true, never_pause: true }
+    let screen = Screen { bounds: Rect.new(0, 0, 100, 100), work: Rect.new(0, 0, 100, 100) }
+    assert decide(screen, [], .None, System {}, s.policy()) == .ByUser
+    assert decide(screen, [], .None, System { locked: true }, (Settings { never_pause: true }).policy()) == .Active
+}
+
+// ---- layouts -----------------------------------------------------------------------------------
+
+/// A display at `x`, `y` points of `w` x `h` points.
+priv fn panel(x: i32, y: i32, w: i32, h: i32, scale: f64) -> Panel {
+    Panel { bounds: Rect.new(x, y, x + w, y + h), px: ((w.to_f64() * scale).to_u32(), (h.to_f64() * scale).to_u32()), scale }
+}
+
+test "displays side by side split one picture" {
+    let two = [panel(0, 0, 1920, 1080, 1.0), panel(1920, 0, 1920, 1080, 1.0)]
+    let p = shared_picture(two, .Span, false) ?? fail NotFound {}
+    assert p.size == (3840, 1080) && p.parts == [Part { w: 0.5 }, Part { x: 0.5, w: 0.5 }]
+    assert p.parts[1].to_picture([0.5, 0.25]) == [0.75, 0.25]
+    // A mirrored display on the left shows the right end.
+    assert p.parts[0].mirrored(true, false) == Part { x: 0.5, w: 0.5 }
+}
+
+test "displays of other sizes and densities line up in points" {
+    let retina = [panel(0, 0, 1728, 1117, 2.0), panel(1728, 0, 1920, 1080, 1.0)]
+    let p = shared_picture(retina, .Span, false) ?? fail NotFound {}
+    assert p.size == (7296, 2234)
+    let above = [panel(0, 0, 1920, 1080, 1.0), panel(0, -1080, 1920, 1080, 1.0)]
+    let q = shared_picture(above, .Span, false) ?? fail NotFound {}
+    assert q.size == (1920, 2160) && q.parts[0].y == 0.5 && q.parts[1].y == 0.0
+    // The longer side has a limit.
+    let wide = [panel(0, 0, 2560, 1440, 2.0), panel(2560, 0, 2560, 1440, 2.0)]
+    assert (shared_picture(wide, .Span, false) ?? fail NotFound {}).size == (8192, 2304)
+}
+
+test "only displays that look the same share a picture without spanning" {
+    let same = [panel(0, 0, 1920, 1080, 1.0), panel(1920, 0, 1280, 720, 2.0)]
+    let p = shared_picture(same, .Clone, false) ?? fail NotFound {}
+    assert p.size == (2560, 1440) && p.parts == [Part {}, Part {}]
+    assert shared_picture(same, .Clone, true) is .None
+    assert shared_picture([panel(0, 0, 1920, 1080, 1.0), panel(1920, 0, 1080, 1920, 1.0)], .Each, false) is .None
+    assert shared_picture(same[..1], .Span, false) is .None && shared_picture([], .Span, false) is .None
+}
+
+test "media across displays goes around all of them" {
+    let two = [panel(0, 0, 1000, 1000, 2.0), panel(1000, 200, 1000, 800, 1.0)]
+    let at = stage_of(two[1], two, .Span)
+    assert at == Placement { x: -1000, y: -200, w: 2000, h: 1000 }
+    assert place_media(.Stretch, 10, 10, at) == at
+    assert stage_of(two[0], two, .Span) == Placement { x: 0, y: 0, w: 4000, h: 2000 }
+    assert stage_of(two[1], two, .Clone) == Placement { x: 0, y: 0, w: 1000, h: 800 }
+    assert seen_part(at, (1000, 800), false, false) == Placement { x: 1000, y: 200, w: 1000, h: 800 }
+    assert seen_part(at, (1000, 800), true, true) == Placement { x: 0, y: 0, w: 1000, h: 800 }
+}
+
+test "a still picture keeps only the pixels that show" {
+    let one = [panel(0, 0, 1512, 982, 2.0)]
+    let d = decode_plan(.Fill, 3840, 2160, one, .Each)
+    assert d.side == 3492 && d.size == (3492, 1964) && d.keep == (3024, 1964)
+    let whole = place_media(.Fill, 3840, 2160, stage_of(one[0], one, .Each))
+    assert d.shrink(whole) == Placement { x: 0, y: 0, w: 3024, h: 1964 }
+    // A smaller image is not made larger, and an unscaled one keeps its pixels.
+    assert decode_plan(.Fill, 100, 50, one, .Each).side == 100
+    let c = decode_plan(.Center, 8000, 1000, one, .Each)
+    assert c.side == 8000 && c.keep == (3024, 1000)
+    assert c.shrink(place_media(.Center, 8000, 1000, stage_of(one[0], one, .Each))) == Placement { x: 0, y: 482, w: 3024, h: 1000 }
+    assert decode_plan(.Fill, 10, 10, [], .Each).keep == (10, 10)
+}
+
+test "a scene smaller than the display is drawn at its own size" {
+    assert authored_scale((3840, 2160), 2.0, .Some((1920, 1080))) == 0.5
+    assert authored_scale((3840, 2160), 2.0, .Some((640, 360))) == 0.5
+    assert authored_scale((1920, 1080), 1.0, .Some((640, 360))) == 1.0
+    assert authored_scale((3840, 2160), 2.0, .Some((7680, 4320))) == 1.0
+    assert authored_scale((3840, 2160), 2.0, .None) == 1.0
+}
+
+// ---- colours -----------------------------------------------------------------------------------
+
+test "neutral colours cost nothing" {
+    assert (Colors {}).matrix().is_empty() && (Colors {}).css() == ""
+}
+
+priv fn near(a: f32, b: f64) -> bool { std.f64.abs(a.to_f64() - b) < 1e-4 }
+
+test "the colour matrix" {
+    let gray = (Colors { saturation: 0.0 }).matrix()
+    assert gray.len() == 11 && near(gray[0], 1.0) && near(gray[1], 0.2126) && near(gray[5], 0.7152) && near(gray[9], 0.0722)
+    let hard = (Colors { contrast: 2.0, brightness: 0.5, gamma: 2.0 }).matrix()
+    assert near(hard[0], 0.5) && near(hard[1], 1.0) && near(hard[2], 0.0) && near(hard[10], -0.5)
+    // A third of a turn takes red to green.
+    let turned = (Colors { hue: 120.0 }).matrix()
+    assert near(turned[1], 0.0) && near(turned[4], 1.0) && near(turned[7], 0.0)
+}
+
+test "the colours of pages" {
+    assert (Colors { saturation: 0.5, hue: 30.0 }).css() == "saturate(0.5) hue-rotate(30.0deg)"
+    assert (Colors { brightness: 1.5, contrast: 0.25 }).css() == "brightness(1.5) contrast(0.25)"
+    assert (Colors { gamma: 2.0 }).css().starts_with("brightness(1.366)")
+}
+
+// ---- texts -------------------------------------------------------------------------------------
+
+priv fn holes(s: str) -> u64 { s.split("{}").len() - 1 }
+
+test "every text exists in both languages" {
+    let seen: Vec<str> = []
+    for c in CAUSES {
+        let (en, es) = c.texts()
+        assert !en.is_empty() && !es.is_empty() && en != es && holes(en) == holes(es) && holes(en) <= 1
+        assert !seen.contains(c.code())
+        seen.push(c.code())
+    }
+    for n in NOTES {
+        let (en, es) = n.texts()
+        assert !en.is_empty() && !es.is_empty() && holes(en) == holes(es)
+    }
+    assert Note.Usage.texts().0 != Note.Usage.texts().1
+}
+
+test "failures are told in English to the manager and in the user's language to the terminal" {
+    let f = failure(.UnsupportedVideo, "a \"b\".mkv")
+    assert f.event() == r#"{"evento":"error","codigo":"unsupported_video","mensaje":"macOS cannot play this video format; convert it to MP4 (H.264 or HEVC): a \"b\".mkv","detalle":"a \"b\".mkv"}"#
+    assert f.say(.Spanish).starts_with("macOS no puede reproducir")
+    let bare = failure(.SceneFailed, "")
+    assert bare.say(.English) == "the scene cannot be shown" && !bare.event().contains("detalle")
+    assert fill_text("{} and {}", ["{}", "b"]) == "{} and b"
+}
+
+test "icons are covered after the idle time and back at the first input" {
+    assert !covers_icons(0.0, 1e9) && !covers_icons(1.0, 59.0) && covers_icons(1.0, 60.0) && !covers_icons(1.0, 0.01)
+}
+
+test "the hidden percentage is limited and its change is noticed" {
+    let base = Settings {}
+    let s = base.clone()
+    let _ = take_message(bytes("{\"op\":\"ajustes\",\"pausar\":{\"tapado\":10}}"), base, mut s)
+    assert s.hidden_from == 50.0 && s.changes(base).policy
+    let _ = take_message(bytes("{\"op\":\"ajustes\",\"pausar\":{\"tapado\":1000}}"), base, mut s)
+    assert s.hidden_from == 100.0
+    let _ = take_message(bytes("{\"op\":\"ajustes\",\"pausar\":{\"tapado\":\"x\"}}"), base, mut s)
+    assert s.hidden_from == 95.0 && !s.changes(base).policy
+}

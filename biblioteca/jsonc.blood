@@ -1,0 +1,106 @@
+/// Cleans the relaxed JSON that Wallpaper Engine writes: byte order marks, `//` and `/* */`
+/// comments, and trailing commas. Text inside quoted strings is never touched.
+namespace biblioteca
+
+/// The end of the string literal that starts at `at`, past its closing quote.
+priv fn string_end(src: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < src.len() {
+        if src[i] == '\\' {
+            i += 2
+        } else if src[i] == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    src.len()
+}
+
+priv fn strip_comments(src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        let next = if i + 1 < src.len() { src[i + 1] } else { 0 }
+        if b == '"' {
+            let end = string_end(src, i)
+            out.push_bytes(src[i..end])
+            i = end
+        } else if b == '/' && next == '/' {
+            i = src.find_byte(i, src.len(), '\n')
+        } else if b == '/' && next == '*' {
+            i += 2
+            while i + 1 < src.len() && !(src[i] == '*' && src[i + 1] == '/') {
+                if src[i] == '\n' { out.push_byte('\n') }
+                i += 1
+            }
+            i = std.num.min(i + 2, src.len())
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn strip_trailing_commas(src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        if b == '"' {
+            let end = string_end(src, i)
+            out.push_bytes(src[i..end])
+            i = end
+            continue
+        }
+        i += 1
+        if b == ',' {
+            // The whitespace is copied here too, so a run of commas costs one pass, not one each.
+            let next = std.json.skip_ws(src, i)
+            if next < src.len() && (src[next] == '}' || src[next] == ']') { continue }
+            out.push_byte(b)
+            out.push_bytes(src[i..next])
+            i = next
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// `src` as strict JSON bytes, for `std.json`.
+pub fn sanitize_jsonc(src: [u8]) -> std.bytes.Bytes {
+    let from: u64 = 0
+    while src.len() - from >= 3 && src[from] == 0xef && src[from + 1] == 0xbb && src[from + 2] == 0xbf { from += 3 }
+    strip_trailing_commas(strip_comments(src[from..]))
+}
+
+/// Why a document could not be read.
+@derive(Eq)
+pub enum JsonError {
+    /// Not JSON, even after [[sanitize_jsonc]].
+    Syntax { source: std.json.Bad },
+    /// `field` holds another type than the one the format needs there.
+    Mismatch { field: str, expected: str },
+}
+
+impl std.Show for JsonError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Syntax { source } => s.push(source.format()),
+            .Mismatch { field, expected } => s.push("`$field`: expected $expected"),
+        }
+    }
+}
+
+/// Parses relaxed JSON into a value.
+pub fn parse_jsonc(src: [u8]) -> std.json.Value fails { JsonError } {
+    let clean = sanitize_jsonc(src)
+    parse_json(clean)?
+}
+
+priv fn parse_json(src: [u8]) -> std.json.Value fails { JsonError } {
+    try { std.json.Value.parse_bytes(src)? } catch { e => fail JsonError.Syntax { source: e } }
+}

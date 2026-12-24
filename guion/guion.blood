@@ -1,0 +1,4 @@
+namespace guion
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "guion"

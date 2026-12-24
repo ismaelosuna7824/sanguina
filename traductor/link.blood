@@ -1,0 +1,107 @@
+/// Values the vertex stage passes to the fragment stage, and what the caller learns of a stage.
+namespace traductor
+
+/// Vectors Metal passes between stages, besides the position.
+priv const MAX_SLOTS: u64 = 31
+/// Past this many, small varyings share `vec4` slots.
+priv const MAX_UNPACKED_SLOTS: u64 = 28
+
+/// One vector passed between stages.
+@derive(Copy)
+priv struct Slot { k: Kind, n: u8 }
+
+/// A varying as a run of vectors: its array elements, or the columns of its matrices.
+priv struct LinkVar {
+    name: str
+    k: Kind
+    width: u8
+    count: u32
+    columns: u32
+    /// First slot.
+    first: u32
+    /// Components from one vector to the next when packed; 4 otherwise.
+    stride: u32
+}
+
+priv struct Link { vars: Vec<LinkVar> = [], slots: Vec<Slot> = [] }
+
+/// Assigns slots to the varyings of the stage that writes them.
+priv fn link_varyings(u: Unit) -> Link fails { Error } {
+    let link = Link {}
+    let floats_only = true
+    for sym in u.varyings {
+        let s = u.syms[sym.to_u64()]
+        let elem = s.ty
+        let count: u32 = 1
+        if s.ty is .Array(i) { elem = u.arrays[i.to_u64()].of; count = u.arrays[i.to_u64()].len }
+        let columns: u32 = 1
+        if elem is .Mat { c, r } { columns = c.to_u32(); elem = floats(r) }
+        let .Num { k, n } = elem else { fail varying_error(u, s.name, .Unsupported, "has a type that cannot pass between stages") }
+        if k == .Bool { fail varying_error(u, s.name, .Unsupported, "is boolean, which cannot pass between stages") }
+        if k != .Float { floats_only = false }
+        let first = link.slots.len().to_u32()
+        // 31 slots hold at most 124 numbers, so a longer array cannot fit packed either.
+        if (count * columns).to_u64() > MAX_SLOTS * 4 { fail varying_error(u, s.name, .TooLarge, "does not fit between the stages") }
+        for _ in 0..count * columns { link.slots.push(Slot { k, n }) }
+        link.vars.push(LinkVar { name: name_text(u, s.name).to_owned(), k, width: n, count: count * columns, columns, first, stride: 4 })
+        if link.slots.len() > 4096 { fail varying_error(u, s.name, .TooLarge, "does not fit between the stages") }
+    }
+    if link.slots.len() > MAX_UNPACKED_SLOTS && floats_only {
+        link.slots.clear()
+        for v in mut link.vars {
+            v.stride = if v.width == 3 { 4 } else { v.width.to_u32() }
+            v.first = link.slots.len().to_u32()
+            for _ in 0..(v.count * v.stride + 3) / 4 { link.slots.push(Slot { k: .Float, n: 4 }) }
+        }
+    }
+    if link.slots.len() > MAX_SLOTS {
+        fail varying_error(u, u.syms[u.varyings[u.varyings.len() - 1].to_u64()].name, .TooLarge, "does not fit between the stages")
+    }
+    link
+}
+
+priv fn varying_error(u: Unit, name: u32, kind: Error.Kind, why: str) -> Error {
+    let last = (std.num.max(u.text.lines.len(), 1) - 1).to_u32()
+    unit_error(u, last, kind, "the varying `${name_text(u, name)}` $why")
+}
+
+priv fn reflect(u: Unit, link: Link) -> StageInfo {
+    let uniforms: Vec<Uniform> = []
+    for d in u.uniforms {
+        let (ty, array_len) = flat_type(u, d.sym)
+        uniforms.push(Uniform {
+            name: sym_name(u, d.sym), ty, array_len, offset: d.offset, size: d.size, stride: d.stride
+            material: d.material.clone(), default: d.default.clone()
+        })
+    }
+    let textures: Vec<Texture> = []
+    for i in 0..u.textures.len() {
+        let d = u.textures[i].clone()
+        let dimension: Dimension = if u.syms[d.sym.to_u64()].ty is .Sampler(of) { of } else { .Flat }
+        textures.push(Texture { name: sym_name(u, d.sym), index: i.to_u32(), dimension, default: d.default.clone(), combo: d.combo.clone() })
+    }
+    let attributes = [Attribute { name: sym_name(u, a.sym), ty: flat_type(u, a.sym).0, location: a.location } for a in u.attributes]
+    let varyings: Vec<Varying> = []
+    for sym in u.varyings {
+        let name = sym_name(u, sym)
+        let .Some(i) = link.vars.find_index({ v => v.name == name }) else { continue }
+        let (ty, array_len) = flat_type(u, sym)
+        varyings.push(Varying { name, ty, array_len, location: link.vars[i].first })
+    }
+    StageInfo {
+        entry: if u.stage == .Vertex { VERTEX_ENTRY } else { FRAGMENT_ENTRY }
+        uniforms, uniform_size: u.uniform_size, textures, attributes, varyings, combos: u.combos.clone()
+    }
+}
+
+priv fn sym_name(u: Unit, sym: u32) -> str { name_text(u, u.syms[sym.to_u64()].name).to_owned() }
+
+/// Element type and element count, 0 for no array.
+priv fn flat_type(u: Unit, sym: u32) -> (str, u32) {
+    let ty = u.syms[sym.to_u64()].ty
+    if ty is .Array(i) {
+        let a = u.arrays[i.to_u64()]
+        return (type_text(u, a.of), a.len)
+    }
+    (type_text(u, ty), 0)
+}

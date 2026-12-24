@@ -1,0 +1,226 @@
+/// The wallpapers behind everything: the same shaders, pages, players and videos that Sanguina plays, drawn for a
+/// moment of the film. Each is a pure function of that moment, whatever was asked before.
+namespace trailer
+
+@derive(Copy, Eq, Show)
+pub enum Wall { Sky, Page, Music, Eruption, Sun }
+
+/// In the order of the tabs.
+pub const TAB_WALLS: [Wall; 4] = [.Sky, .Page, .Music, .Eruption]
+
+/// The wallpaper on the desktop at `t`, if there is a desktop.
+pub fn wall_at(t: f64) -> Option<Wall> {
+    let (shot, from, _) = shot_at(t)
+    match shot {
+        .What => .Some(TAB_WALLS[std.num.min(((t - from) / KIND_LENGTH + 1e-6).to_u64(), 3)])
+        .Use => .Some(if t < APPLIED { .Page } else { .Sun })
+        .Pause => .Some(.Sun)
+        _ => .None
+    }
+}
+
+/// Seconds that each wallpaper has been playing at `t`. The last one stops while a window covers it.
+pub fn wall_time(w: Wall, t: f64) -> f64 {
+    match w {
+        .Sky => 21.0 + t - WHAT
+        .Page => t - WHAT
+        .Music => 2.0 + t - WHAT - 2.0 * KIND_LENGTH
+        .Eruption => ERUPTION_FROM + t - WHAT - 3.0 * KIND_LENGTH
+        .Sun => SUN_FROM + std.f64.min(t, COVERED) - APPLIED
+    }
+}
+
+/// Where the parts that are shown begin in their files.
+priv const ERUPTION_FROM: f64 = 64.6
+priv const SUN_FROM: f64 = 3.0
+priv const CLIP_SIZE: (u32, u32) = (1280, 720)
+priv const COVER_SIDE: u32 = 512
+
+/// A shader of the `shader` package reads two blocks of numbers and `grafica` gives it one: here they are together.
+priv const TWO_BUFFERS: str = "constant Frame &_f [[buffer(0)]], constant Params &_p [[buffer(1)]]) {"
+priv const ONE_BUFFER: str = "constant Both &_both [[buffer(0)]]) {\n  constant Frame &_f = _both.frame;\n  constant Params &_p = _both.params;"
+
+@derive(Copy)
+priv struct Clip { handle: u64, texture: grafica.Texture, shown: Option<u64> = .None }
+
+pub struct Walls {
+    priv size: (u32, u32)
+    /// Without the files, every wallpaper is a flat gray.
+    priv is_bare: bool
+    priv gray: grafica.Texture
+    priv sky: grafica.Pipeline
+    priv sky_params: Vec<u8>
+    priv sky_target: grafica.Texture
+    priv player: sonando.Player
+    priv player_steps: u64 = 0
+    priv cover: Vec<u8>
+    priv music_target: grafica.Texture
+    priv page_path: str
+    priv page: u64 = 0
+    priv page_steps: u64 = 0
+    priv page_texture: grafica.Texture
+    priv eruption: Clip
+    priv sun: Clip
+}
+
+/// `root` is the repository and `material` the folder with the videos; `.None` for a film without wallpapers.
+pub fn Walls.open(mut g: grafica.Gpu, root: str, material: Option<str>, width: u32, height: u32) -> Walls
+    needs { grafica.Metal, Mac, std.sys.Fs } fails { grafica.Error, shader.Error, std.sys.IoError, MacError, std.Malformed } {
+    let text = std.sys.Fs.read_text("$root/app/cielo.wgsl")?
+    let msl = shader.load_source("cielo", text)?.msl()?.replace(TWO_BUFFERS, ONE_BUFFER)
+        .replace("vertex float4 shader_vs", "struct Both { Frame frame; Params params; };\nvertex float4 shader_vs")
+    let schema = schema_of(text)?
+    let gray = g.solid([64, 64, 64, 255])?
+    let blank: Vec<u8> = Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4)
+    let eruption = Clip { handle: 0, texture: gray }
+    let sun = Clip { handle: 0, texture: gray }
+    if material is .Some(folder) {
+        eruption = open_clip(mut g, "$folder/GSFC_20150630_SDO_m11908_ArchingEruption.mp4")?
+        sun = open_clip(mut g, "$folder/GSFC_20160624_SDO_m12292_TwistingSolarMaterial.mp4")?
+    }
+    Walls {
+        size: (width, height), is_bare: material is .None, gray
+        sky: g.pipeline(grafica.PipelineDesc { msl, vertex: "shader_vs", fragment: "shader_fs" })
+        sky_params: shader.pack_params(schema, shader.default_values(schema))
+        sky_target: g.target(grafica.TargetDesc { width, height })?
+        player: open_player(mut g, width, height)?
+        cover: made_up_cover()
+        music_target: g.target(grafica.TargetDesc { width, height })?
+        page_path: "$root/gestor/assets/catalog/synthwave-horizon/index.html"
+        page_texture: g.load_rgba(width, height, blank, 0)?
+        eruption, sun
+    }
+}
+
+pub fn Walls.close(w: Walls) needs { Mac } {
+    if w.page != 0 { Mac.page_close(w.page) }
+    for c in [w.eruption.handle, w.sun.handle] { if c != 0 { Mac.clip_close(c) } }
+}
+
+/// `Shader.schema` is sealed outside its package, so derive it again from the public parser, as the player does.
+priv fn schema_of(src: str) -> shader.Schema fails { shader.Error } {
+    let module = shader.assemble(src)
+    let at = module.find(src) ?? 0
+    shader.derive_schema(src, shader.parse(module)?, shader.line_count(module[0..at]))?
+}
+
+priv fn open_clip(mut g: grafica.Gpu, path: str) -> Clip needs { grafica.Metal, Mac } fails { grafica.Error, MacError } {
+    let blank: Vec<u8> = Vec.zeroed_u8(CLIP_SIZE.0.to_u64() * CLIP_SIZE.1.to_u64() * 4)
+    Clip { handle: check_handle(Mac.clip_open(path))?, texture: g.load_rgba(CLIP_SIZE.0, CLIP_SIZE.1, blank, 0)? }
+}
+
+/// The picture of a wallpaper at `t`, drawn now.
+pub fn Walls.show(mut w: Walls, mut g: grafica.Gpu, wall: Wall, t: f64) -> grafica.Texture needs { grafica.Metal, Mac } fails { grafica.Error, MacError } {
+    let at = wall_time(wall, t)
+    if w.is_bare && wall != .Sky && wall != .Music { return w.gray }
+    match wall {
+        .Sky => { draw_sky(mut w, mut g, at)?; w.sky_target }
+        .Music => { play_music(mut w, mut g, at)?; w.music_target }
+        .Page => { turn_page(mut w, mut g, at)?; w.page_texture }
+        .Eruption => { show_clip(mut w.eruption, mut g, at)?; w.eruption.texture }
+        .Sun => { show_clip(mut w.sun, mut g, at)?; w.sun.texture }
+    }
+}
+
+priv fn steps_at(t: f64) -> u64 { std.f64.round(std.f64.max(t, 0.0) * FPS.to_f64()).to_u64() }
+
+priv fn show_clip(mut c: Clip, mut g: grafica.Gpu, t: f64) needs { grafica.Metal, Mac } fails { grafica.Error, MacError } {
+    // The videos have 30 frames per second.
+    let index = steps_at(t) / 2
+    if c.shown == .Some(index) { return }
+    let out: Vec<u8> = Vec.zeroed_u8(CLIP_SIZE.0.to_u64() * CLIP_SIZE.1.to_u64() * 4)
+    check(Mac.clip_frame(c.handle, (index.to_f64() + 0.5) / 30.0, CLIP_SIZE.0, CLIP_SIZE.1, mut out))?
+    g.write_rgba(c.texture, out)?
+    c.shown = .Some(index)
+}
+
+priv fn turn_page(mut w: Walls, mut g: grafica.Gpu, t: f64) needs { grafica.Metal, Mac } fails { grafica.Error, MacError } {
+    // The first step only starts the clock of the page.
+    let to = steps_at(t) + 1
+    if w.page != 0 && w.page_steps == to { return }
+    let (width, height) = w.size
+    if w.page != 0 && w.page_steps > to {
+        Mac.page_close(w.page)
+        w.page = 0
+    }
+    if w.page == 0 {
+        w.page = check_handle(Mac.page_open(w.page_path, width, height))?
+        w.page_steps = 0
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4)
+    check(Mac.page_advance(w.page, (to - w.page_steps).to_u32(), width, height, mut out))?
+    w.page_steps = to
+    g.write_rgba(w.page_texture, out)?
+}
+
+priv fn draw_sky(mut w: Walls, mut g: grafica.Gpu, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    let dpr = 2.0 * w.size.0.to_f32() / WIDTH
+    let numbers = std.bytes.Bytes.new()
+    numbers.push_bytes(shader.pack_frame(shader.frame_values(w.size.0.to_u64(), w.size.1.to_u64(), t.to_f32(), dpr, 0.5, 0.5, 0.0)))
+    numbers.push_bytes(w.sky_params)
+    let f = grafica.Frame.new()
+    f.begin_pass(grafica.Pass { color: w.sky_target, load: .DontCare })
+    f.set_pipeline(w.sky)
+    f.set_uniforms(.Fragment, numbers)
+    f.draw(3, 1)
+    f.end_pass()
+    let _ = g.submit(mut f)?
+}
+
+// ---- a track that does not exist -----------------------------------------------------------------
+
+priv fn open_player(mut g: grafica.Gpu, width: u32, height: u32) -> sonando.Player needs { grafica.Metal } fails { grafica.Error } {
+    sonando.Player.open(mut g, width, height, sonando.Options {}, .Rgba8)?
+}
+
+priv fn play_music(mut w: Walls, mut g: grafica.Gpu, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    let to = steps_at(t) + 1
+    if w.player_steps > to {
+        let old = std.mem.replace(mut w.player, open_player(mut g, w.size.0, w.size.1)?)
+        old.close(mut g)
+        w.player_steps = 0
+        g.wait_pipelines()
+    }
+    for i in w.player_steps..to {
+        let time = time_of(i)
+        let track = sonando.Track { title: "Faded Lights", artist: "Demo Ensemble", album: "Night Drive", state: .Playing, position: 83.0 + time, duration: 214.0, cover_rev: 1 }
+        let cover = sonando.Cover { width: COVER_SIDE, height: COVER_SIDE, rgba: w.cover }
+        let _ = w.player.update(mut g, sonando.Input { time, spectrum: made_up_sound(time) }, track, .Some(cover))?
+    }
+    w.player_steps = to
+    let _ = w.player.draw(mut g, w.music_target, w.size.0, w.size.1)?
+}
+
+/// Low bands jump with the beat of the film and high ones between beats.
+priv fn made_up_sound(time: f64) -> sonando.Spectrum {
+    let s = sonando.Spectrum {}
+    let phase = std.f64.rem_euclid(time, BEAT) / BEAT
+    let low = std.f64.exp(-3.2 * phase).to_f32()
+    let high = std.f64.exp(-6.0 * std.f64.rem_euclid(phase + 0.5, 1.0)).to_f32()
+    for i in 0u64..64 {
+        let x = i.to_f32() / 63.0
+        let voice = 0.30 + 0.24 * std.f32.sin(11.0 * x + 2.1 * time.to_f32()) + 0.16 * std.f32.sin(29.0 * x - 3.7 * time.to_f32())
+        let level = std.f32.clamp(voice * (1.0 - 0.45 * x) + 0.62 * low * std.f32.exp(-5.0 * x) + 0.30 * high * x, 0.04, 1.0)
+        s.left[i] = level
+        s.right[i] = std.f32.clamp(level * (0.86 + 0.14 * std.f32.sin(7.0 * x + time.to_f32())), 0.03, 1.0)
+        s.peak = std.f32.max(s.peak, level)
+    }
+    s
+}
+
+/// A sun behind a hill, in flat colors.
+priv fn made_up_cover() -> Vec<u8> {
+    let out = Vec.with_capacity_u8(COVER_SIDE.to_u64() * COVER_SIDE.to_u64() * 4)
+    for y in 0i32..512 {
+        for x in 0i32..512 {
+            let dx = x - 318
+            let dy = y - 214
+            let c: [u8; 4] = if y > 372 + (x - 150).abs() / 4 { [18, 14, 26, 255] }
+                else if dx * dx + dy * dy < 112 * 112 { [236, 62, 72, 255] }
+                else if y > 300 { [84, 28, 62, 255] }
+                else { [38, 22, 54, 255] }
+            out.push_bytes(c)
+        }
+    }
+    out
+}

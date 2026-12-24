@@ -1,0 +1,85 @@
+/// Brings the forms of the page into the settings. Every value is checked by `sanitize` afterwards.
+namespace gestor
+
+/// Applies the settings page. The default display, starting with the session and what they change
+/// outside the file are the caller's.
+pub fn SettingsForm.apply(f: SettingsForm, mut s: biblioteca.AppSettings) {
+    if f.quality_preset is .Some(v) { s.quality_preset = v.clone() }
+    s.target_fps = f.target_fps
+    if f.render_scale_percent is .Some(v) { s.render_scale_percent = v }
+    if f.particle_density_percent is .Some(v) { s.particle_density_percent = v }
+    if f.bloom_enabled is .Some(v) { s.bloom_enabled = v }
+    if f.shadow_quality is .Some(v) { s.shadow_quality = v.clone() }
+    if f.reflections_enabled is .Some(v) { s.reflections_enabled = v }
+    if f.ssao_enabled is .Some(v) { s.ssao_enabled = v }
+    s.master_volume = f.master_volume
+    s.muted = f.muted
+    s.pause_on_fullscreen = f.pause_on_fullscreen
+    s.pause_on_maximized = f.pause_on_maximized
+    s.pause_on_battery_saver = f.pause_on_battery_saver
+    if f.pause_on_battery is .Some(v) { s.pause_on_battery = v }
+    if f.pause_free_memory is .Some(v) { s.pause_free_memory = v }
+    if f.mute_on_other_audio is .Some(v) { s.mute_on_other_audio = v }
+    if f.listen is .Some(v) { set_listen(mut s, v) }
+    if f.pause_hidden_percent is .Some(v) { set_pause_hidden(mut s, v) }
+    if f.display_mode is .Some(v) { s.display_mode = v.clone() }
+    if f.global_hotkeys_enabled is .Some(v) { s.global_hotkeys_enabled = v }
+    if f.single_decode_clone is .Some(v) { s.single_decode_clone = v }
+    if f.close_to_tray is .Some(v) { s.close_to_tray = v }
+    if f.hide_desktop_icons_minutes is .Some(v) { s.hide_desktop_icons_minutes = std.num.min(v, 1440) }
+    if f.check_for_updates is .Some(v) { s.check_for_updates = v }
+    if f.include_prereleases is .Some(v) { s.include_prereleases = v }
+    if f.allow_web_redirects is .Some(v) { s.allow_web_redirects = v }
+    if f.allow_web_pointer_input is .Some(v) { s.allow_web_pointer_input = v }
+    if f.playlist_interval_minutes is .Some(v) { s.playlist_interval_minutes = std.num.min(v, 1440) }
+    if f.playlist_favorites_only is .Some(v) { s.playlist_favorites_only = v }
+    if f.playlist_shuffle is .Some(v) { s.playlist_shuffle = v }
+    s.we_assets_override = .None
+    if f.we_assets_override is .Some(v) && trim(v).starts_with("/") { s.we_assets_override = .Some(trim(v).to_owned()) }
+    // A relative path would depend on where the application was started.
+    s.extra_library_dirs = [trim(d).to_owned() for d in f.extra_library_dirs if trim(d).starts_with("/")]
+    s.sanitize()
+}
+
+/// Applies the first-run questions.
+pub fn OnboardingForm.apply(f: OnboardingForm, mut s: biblioteca.AppSettings) {
+    if f.quality_preset is .Some(v) { s.quality_preset = v.clone() }
+    if f.target_fps is .Some(v) { s.target_fps = v }
+    if f.render_scale_percent is .Some(v) { s.render_scale_percent = v }
+    if f.particle_density_percent is .Some(v) { s.particle_density_percent = v }
+    if f.bloom_enabled is .Some(v) { s.bloom_enabled = v }
+    if f.shadow_quality is .Some(v) { s.shadow_quality = v.clone() }
+    if f.reflections_enabled is .Some(v) { s.reflections_enabled = v }
+    if f.ssao_enabled is .Some(v) { s.ssao_enabled = v }
+    if f.pause_on_fullscreen is .Some(v) { s.pause_on_fullscreen = v }
+    if f.pause_on_maximized is .Some(v) { s.pause_on_maximized = v }
+    if f.pause_on_battery_saver is .Some(v) { s.pause_on_battery_saver = v }
+    if f.close_to_tray is .Some(v) { s.close_to_tray = v }
+    s.onboarding_completed = true
+    s.sanitize()
+}
+
+/// The rules of the page; an unknown action is refused.
+pub fn app_rules(forms: Vec<RuleForm>) -> Option<Vec<biblioteca.AppRule>> {
+    let out: Vec<biblioteca.AppRule> = []
+    for f in forms {
+        let action: biblioteca.AppRuleAction = match f.action {
+            "pause" => .Pause,
+            "keep_running" => .KeepRunning,
+            "mute" => .Mute,
+            _ => return .None,
+        }
+        out.push(biblioteca.AppRule { exe_name: f.exe_name.clone(), action })
+    }
+    .Some(out)
+}
+
+/// The members of a JSON object; `.None` for anything else.
+pub fn object_members(v: std.json.Value) -> Option<std.BTreeMap<str, std.json.Value>> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    match v.clone() {
+        .Object { keys, values } => { for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].clone()) } }
+        _ => return .None
+    }
+    .Some(out)
+}

@@ -1,0 +1,112 @@
+/// The process where the scripts run: what it is asked, and when it has to be stopped.
+namespace guion
+
+priv const REPLY_READY: u32 = 1
+priv const REPLY_FAILED: u32 = 2
+priv const PROCESS_ENDED: u32 = 4
+
+/// How often a script that does not answer is looked at.
+priv const POLL_MS: i32 = 10
+/// Largest reply. It has every layer that changed in a frame.
+priv const MAX_REPLY: u64 = 16777216
+/// Memory of the whole process, which starts with about 10 MiB. JavaScriptCore lets garbage grow to
+/// several times what is in use, so a lower limit would end processes that do not leak.
+priv const MAX_FOOTPRINT: u64 = 268435456
+
+/// A script that runs for this long gets an exception in its next loop.
+priv const SOFT: Limit = Limit { busy: 0.05, waiting: 0.5 }
+/// A script that goes on for this long is not in a loop of its own, but in one of JavaScriptCore,
+/// such as a regular expression. Only ending the process stops it.
+priv const HARD: Limit = Limit { busy: 0.25, waiting: 1.0 }
+/// The same while no script runs: the process may be starting in a loaded system.
+priv const HARD_IDLE: Limit = Limit { busy: 1.0, waiting: 10.0 }
+/// Longest that a whole request can take, with any number of scripts.
+priv const MAX_REQUEST: f64 = 10.0
+
+/// Seconds. A script that has used the processor for `busy` seconds is over the limit, and one that
+/// has not is over it after `waiting`: a loaded system can leave it without a turn.
+@derive(Copy)
+priv struct Limit { busy: f64, waiting: f64 }
+
+// Mirrors the struct of the same name in `host_mac.c`.
+@repr(C) @derive(Copy)
+priv struct GuionState {
+    now: f64
+    /// Seconds of processor that the process has used.
+    cpu: f64
+    footprint: u64
+    /// Bytes of the reply.
+    size: u64
+    /// The script that runs, or -1.
+    script: i32
+    /// Changes whenever a script starts to run.
+    turn: i32
+    flags: u32
+    pad: u32
+}
+
+/// JavaScriptCore, in a process of its own.
+pub extern service Js {
+    priv fn start(mut code: i32) -> u64 = "guion_start"
+    priv fn send(host: u64, text: [u8]) -> i32 = "guion_send"
+    priv fn wait(host: u64, ms: i32, max: u64, mut s: GuionState) = "guion_wait"
+    priv fn read(host: u64, mut out: [u8]) = "guion_read"
+    priv fn interrupt(host: u64, turn: i32) = "guion_interrupt"
+    priv fn collect(host: u64) = "guion_collect"
+    priv fn stop(host: u64) = "guion_stop"
+}
+
+/// What is known of the script that runs, since it started.
+@derive(Copy)
+priv struct Turn { number: i32, since: f64, cpu: f64 }
+
+@derive(Copy, Eq, Show)
+priv enum Verdict { Wait, Interrupt, End }
+
+/// Decides about a process that has not answered yet.
+priv fn judge(mut t: Turn, s: GuionState, asked_at: f64) -> Verdict {
+    if s.turn != t.number { t = Turn { number: s.turn, since: s.now, cpu: s.cpu } }
+    let time = s.now - t.since
+    let busy = s.cpu - t.cpu
+    let hard = if s.script < 0 { HARD_IDLE } else { HARD }
+    if s.footprint > MAX_FOOTPRINT || s.now - asked_at >= MAX_REQUEST || hard.is_over(time, busy) { return .End }
+    if SOFT.is_over(time, busy) { .Interrupt } else { .Wait }
+}
+
+priv fn Limit.is_over(l: Limit, time: f64, busy: f64) -> bool {
+    (time >= l.busy && busy >= l.busy) || time >= l.waiting
+}
+
+/// How a request ended.
+priv enum Reply {
+    Done { text: std.bytes.Bytes }
+    /// The preamble failed. Commands report their errors in the text.
+    Failed { message: str }
+    /// The process is of no use any more, because of a script unless it is -1.
+    Ended { script: i32 }
+}
+
+/// Sends a request to the process and waits for its reply. If it ended, the host has to be stopped.
+priv fn request(host: u64, text: [u8]) -> Reply needs { Js } {
+    let s = GuionState { now: 0.0, cpu: 0.0, footprint: 0, size: 0, script: -1, turn: 0, flags: 0, pad: 0 }
+    Js.wait(host, 0, 0, mut s)
+    let asked_at = s.now
+    let turn = Turn { number: s.turn, since: s.now, cpu: s.cpu }
+    if Js.send(host, text) != 0 { return .Ended { script: -1 } }
+    while true {
+        Js.wait(host, POLL_MS, MAX_REPLY, mut s)
+        if (s.flags & PROCESS_ENDED) != 0 { return .Ended { script: s.script } }
+        if (s.flags & REPLY_READY) != 0 { break }
+        match judge(mut turn, s, asked_at) {
+            .Wait => {}
+            .Interrupt => Js.interrupt(host, s.turn)
+            .End => return .Ended { script: s.script }
+        }
+    }
+    // Too much memory after the scripts ended: no one of them can be blamed.
+    if s.footprint > MAX_FOOTPRINT { return .Ended { script: -1 } }
+    let out = std.bytes.Bytes.zeroed(s.size)
+    Js.read(host, mut out.slice_mut(0, s.size))
+    if (s.flags & REPLY_FAILED) != 0 { return .Failed { message: out.to_str() ?? "unknown exception" } }
+    .Done { text: move out }
+}

@@ -1,0 +1,921 @@
+/// The scripts of one scene.
+///
+/// All of them share a JavaScript context, in a process of its own. What the scene tells them waits
+/// until something needs an answer, so a frame costs one or two exchanges with that process however
+/// many scripts there are.
+/// In a host that sleeps between frames, 100 small scripts take about 1.5 ms of each one.
+///
+/// A script that fails is disabled: its property keeps the value it had. A loop that takes too long
+/// is a failure too. If nothing but ending the process stops a script, or it takes too much memory, a
+/// new process takes its place without that script, and the others start again as if the scene had
+/// just loaded.
+namespace guion
+
+/// Times that the process can end without a script to blame.
+priv const MAX_STRIKES: u32 = 3
+/// Reports that nobody has taken yet.
+priv const MAX_REPORTS: u64 = 100
+/// Commands that can wait for an answer to be needed.
+priv const MAX_WAITING: u64 = 4096
+/// Names of the layers that scripts create, before their number.
+priv const CREATED_PREFIX: str = "__dyn_"
+
+/// The scripts of a scene, and the process where they run until [[Engine.close]].
+pub linear struct Engine {
+    /// 0 while there is no process.
+    priv host: u64 = 0
+    /// Whether no more processes are started.
+    priv is_over: bool = false
+    priv strikes: u32 = 0
+    priv user_props: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    priv scripts: Vec<ScriptState> = []
+    /// Scripts that ended a process.
+    priv dead: Vec<u64> = []
+    priv waiting: Vec<Waiting> = []
+    /// What a new process has to be told, in order.
+    priv setup: Vec<std.bytes.Bytes> = []
+    /// The same, of what only counts the last time.
+    priv latest: std.BTreeMap<str, std.bytes.Bytes> = std.BTreeMap.new()
+    /// Values that timelines gave to layers.
+    priv values: std.BTreeMap<str, LayerChanges> = std.BTreeMap.new()
+    /// Scripts whose `init()` has run, in order.
+    priv begun: Vec<u64> = []
+    priv runtime: f32 = 0.0
+    priv uses_audio: bool = false
+    priv uses_media: bool = false
+    priv has_cursor_handlers: bool = false
+    /// Whether scripts wait for [[Engine.start_scripts]] to run `init()`.
+    priv holds_scripts: bool = false
+    priv sent_silence: bool = true
+    /// Media the scripts already know about.
+    priv media: Option<Media> = .None
+    priv timelines: u64 = 0
+    /// Where the timelines are, while no script can have moved them.
+    priv clocks: Option<Clocks> = .None
+    priv effects: u64 = 0
+    priv has_camera: bool = false
+    /// Layers that scripts have created.
+    priv created: Vec<str> = []
+    priv next_created: u64 = 1
+    /// The ones that a process that ended had created.
+    priv lost: Vec<str> = []
+    priv reports: Vec<str> = []
+}
+
+priv struct ScriptState {
+    label: str
+    /// What `init()` gets.
+    initial: Value
+    is_waiting: bool = true
+    is_faulted: bool = false
+    /// Whether the script exports `update`. Many only react to events.
+    has_update: bool = false
+    /// What `init()` returned, if it did, until the property takes it.
+    started: Option<Value> = .None
+}
+
+/// A command that has not been sent.
+priv struct Waiting { text: std.bytes.Bytes, keep: Keep = .No }
+
+/// Whether a process that takes the place of another one has to be told too.
+priv enum Keep {
+    No
+    Always
+    /// Instead of the last one with the same key.
+    Latest { key: str }
+}
+
+/// What a command returned, or why it failed.
+priv enum Answer {
+    Ok { value: std.json.Value }
+    Err { message: str }
+}
+
+/// Starts an engine for a scene with the size of its canvas and the values of the user properties.
+pub fn Engine.open(width: u32, height: u32, move user_props: std.BTreeMap<str, std.json.Value>) -> Engine needs { Js } fails { Error } {
+    let c = Command.new("canvas")
+    c.number(width.to_f64())
+    c.number(height.to_f64())
+    let props = std.bytes.Bytes.new()
+    user_props.for_each() { key, value =>
+        put_key(mut props, key)
+        props.push_str(value.encode())
+    }
+    props.push_str(if props.is_empty() { "{}" } else { "}" })
+    c.raw(props.to_str() ?? "{}")
+    let e = Engine { user_props: move user_props, setup: [c.end()] }
+    e.revive()
+    if e.host == 0 {
+        let message = e.reports.pop() ?? "unknown error"
+        e.close()
+        fail Error.Start { message }
+    }
+    e
+}
+
+/// Ends the process of the scripts.
+pub fn Engine.close(move e: Engine) needs { Js } {
+    let Engine { host, .. } = move e
+    if host != 0 { Js.stop(host) }
+}
+
+/// Whether any script asked for the spectrum of the audio.
+pub fn Engine.uses_audio(e: Engine) -> bool { e.uses_audio }
+
+/// Whether any script listens to media events.
+pub fn Engine.uses_media(e: Engine) -> bool { e.uses_media }
+
+/// Whether any script listens to the cursor.
+pub fn Engine.has_cursor_handlers(e: Engine) -> bool { e.has_cursor_handlers }
+
+/// Whether the scripts have ended for good. Everything still works, and nothing changes.
+pub fn Engine.is_over(e: Engine) -> bool { e.is_over }
+
+/// Asks for the memory that scripts no longer use, after a load or when the scene pauses.
+pub fn Engine.collect_garbage(e: Engine) needs { Js } {
+    if e.host != 0 { Js.collect(e.host) }
+}
+
+/// Takes what went wrong since the last call, in English, for a log.
+pub fn Engine.take_reports(mut e: Engine) -> Vec<str> { std.mem.take(mut e.reports) }
+
+// ---- what the scene tells the scripts ----------------------------------------------------------
+
+/// Adds a layer that `thisScene.getLayer(name)` finds.
+pub fn Engine.register_layer(mut e: Engine, layer: Layer, parent: Option<str>) needs { Js } {
+    let c = Command.new("layer")
+    c.out.push_byte(',')
+    put_layer(mut c.out, layer, parent)
+    e.tell(c.end(), .Always)
+}
+
+/// Sets the drawing order of the layers, which `getLayerIndex` and `sortLayer` use.
+pub fn Engine.set_layer_order(mut e: Engine, names: [str]) needs { Js } {
+    let c = Command.new("order")
+    c.out.push_str(",[")
+    for i in 0..names.len() {
+        if i > 0 { c.out.push_byte(',') }
+        std.json.push_str(mut c.out, names[i])
+    }
+    c.out.push_byte(']')
+    e.tell(c.end(), .Latest { key: "order" })
+}
+
+/// Sets the values that timelines gave to a layer. Only the ones that can be animated count.
+pub fn Engine.set_layer_values(mut e: Engine, name: str, values: LayerChanges) needs { Js } {
+    let all = e.values.remove(name) ?? LayerChanges {}
+    all.update(LayerChanges {
+        origin: values.origin, scale: values.scale, angles: values.angles
+        color: values.color, alpha: values.alpha, visible: values.visible
+    })
+    e.values.insert(name.clone(), move all)
+    e.tell(values_command(name, values), .No)
+}
+
+priv fn values_command(name: str, values: LayerChanges) -> std.bytes.Bytes {
+    let c = Command.new("values")
+    c.text(name)
+    c.out.push_byte(',')
+    put_values(mut c.out, values)
+    c.end()
+}
+
+/// Sets the static camera that `thisScene.getCameraTransforms()` returns.
+pub fn Engine.set_camera(mut e: Engine, camera: Camera) needs { Js } {
+    let c = Command.new("camera")
+    c.out.push_byte(',')
+    put_point(mut c.out, "eye", camera.eye)
+    put_point(mut c.out, "center", camera.center)
+    put_point(mut c.out, "up", camera.up)
+    put_number(mut c.out, "zoom", camera.zoom.to_f64())
+    c.out.push_byte('}')
+    // Scripts can also ask for the first one.
+    let keep = if e.has_camera { Keep.Latest { key: "camera" } } else { Keep.Always }
+    e.has_camera = true
+    e.tell(c.end(), move keep)
+}
+
+/// Sets the parallax that scripts read and change through `thisScene`.
+pub fn Engine.set_parallax(mut e: Engine, parallax: Parallax) needs { Js } {
+    let c = Command.new("settings")
+    c.out.push_byte(',')
+    put_flag(mut c.out, "cameraparallax", parallax.enabled)
+    put_number(mut c.out, "cameraparallaxamount", parallax.amount.to_f64())
+    put_number(mut c.out, "cameraparallaxdelay", parallax.delay.to_f64())
+    put_number(mut c.out, "cameraparallaxmouseinfluence", parallax.mouse_influence.to_f64())
+    c.out.push_byte('}')
+    e.tell(c.end(), .Latest { key: "settings" })
+}
+
+/// Sets the animations of the puppets and what plays them.
+pub fn Engine.set_puppets(mut e: Engine, puppets: [Puppet]) needs { Js } {
+    let c = Command.new("puppets")
+    c.out.push_str(",[")
+    for i in 0..puppets.len() {
+        if i > 0 { c.out.push_byte(',') }
+        put_puppet(mut c.out, puppets[i])
+    }
+    c.out.push_byte(']')
+    e.tell(c.end(), .Always)
+}
+
+/// Sets where the bones of some puppets are.
+pub fn Engine.set_poses(mut e: Engine, poses: [Pose]) needs { Js } {
+    for p in poses {
+        let c = Command.new("poses")
+        c.out.push_str(",[[")
+        std.json.push_str(mut c.out, p.layer)
+        c.out.push_byte(',')
+        put_list(mut c.out, p.place)
+        c.out.push_str(",[")
+        for i in 0..p.bones.len() {
+            if i > 0 { c.out.push_byte(',') }
+            put_list(mut c.out, p.bones[i])
+        }
+        c.out.push_str("]]]")
+        e.tell(c.end(), .Latest { key: "pose ${p.layer}" })
+    }
+}
+
+/// Sets the size of some layers.
+pub fn Engine.set_layer_sizes(mut e: Engine, sizes: [LayerSize]) needs { Js } {
+    for s in sizes {
+        let c = Command.new("sizes")
+        c.out.push_str(",[[")
+        std.json.push_str(mut c.out, s.layer)
+        c.number(s.size[0].to_f64())
+        c.number(s.size[1].to_f64())
+        c.out.push_str("]]")
+        e.tell(c.end(), .Latest { key: "size ${s.layer}" })
+    }
+}
+
+/// Sets the frames of the texture of a layer and the seconds they take, for
+/// `thisLayer.getTextureAnimation()`.
+pub fn Engine.set_layer_texture_animation(mut e: Engine, name: str, frames: u32, duration: f32) needs { Js } {
+    let c = Command.new("texture")
+    c.text(name)
+    c.number(frames.to_f64())
+    c.number(duration.to_f64())
+    e.tell(c.end(), .Latest { key: "texture $name" })
+}
+
+/// Sets what `isPlaying()` and `volume` answer for a sound layer before any script runs.
+pub fn Engine.set_sound_state(mut e: Engine, name: str, is_playing: bool, volume: f32) needs { Js } {
+    let c = Command.new("sound")
+    c.text(name)
+    c.flag(is_playing)
+    c.number(std.f64.clamp(volume.to_f64(), 0.0, 1.0))
+    e.tell(c.end(), .Latest { key: "sound $name" })
+}
+
+/// Tells scripts that a sound layer started or ended without one of their calls.
+pub fn Engine.set_sound_playing(mut e: Engine, name: str, is_playing: bool) needs { Js } {
+    let c = Command.new("playing")
+    c.text(name)
+    c.flag(is_playing)
+    // After the state in the order of the keys, as it counts more.
+    e.tell(c.end(), .Latest { key: "sound $name\u{1}playing" })
+}
+
+/// Sets the volume of a sound layer as if a script had, so that the player hears of it.
+pub fn Engine.set_sound_volume(mut e: Engine, name: str, volume: f32) needs { Js } {
+    let c = Command.new("volume")
+    c.text(name)
+    c.number(volume.to_f64())
+    e.tell(c.end(), .Latest { key: "sound $name\u{1}volume" })
+}
+
+/// Adds the timelines that `getAnimation()` can return, before the scripts that use them are
+/// compiled. Their numbers follow the order in which they are added.
+pub fn Engine.add_timelines(mut e: Engine, timelines: [Timeline]) needs { Js } {
+    for t in timelines {
+        let c = Command.new("timeline")
+        c.out.push_byte(',')
+        put_timeline(mut c.out, t)
+        e.tell(c.end(), .Always)
+    }
+    e.timelines += timelines.len()
+    e.clocks = .None
+}
+
+/// Adds the effect `index` of a layer, whose visibility a script controls, for [[Target]]`.effect`.
+pub fn Engine.add_effect(mut e: Engine, layer: str, index: u64, is_visible: bool) -> EffectHandle needs { Js } {
+    let c = Command.new("effect")
+    c.text(layer)
+    c.number(index.to_f64())
+    c.flag(is_visible)
+    e.tell(c.end(), .Always)
+    e.effects += 1
+    EffectHandle { id: e.effects - 1 }
+}
+
+/// Sends a cursor event to the scripts of the layers that it is for.
+pub fn Engine.send_cursor_event(mut e: Engine, event: CursorEvent, world: [f32; 3], hits: [CursorHit]) needs { Js } {
+    if hits.is_empty() { return }
+    let c = Command.new("cursor")
+    c.text(handler_name(event))
+    c.out.push_byte(',')
+    put_list(mut c.out, world)
+    c.out.push_str(",[")
+    for i in 0..hits.len() {
+        c.out.push_str(if i > 0 { ",[" } else { "[" })
+        std.json.push_str(mut c.out, hits[i].layer)
+        c.number(hits[i].local[0].to_f64())
+        c.number(hits[i].local[1].to_f64())
+        c.out.push_byte(']')
+    }
+    c.out.push_byte(']')
+    e.tell(c.end(), .No)
+    e.clocks = .None
+}
+
+/// Tells scripts whether the main button of the mouse is pressed.
+pub fn Engine.set_cursor_button(mut e: Engine, is_down: bool) needs { Js } {
+    let c = Command.new("button")
+    c.flag(is_down)
+    e.tell(c.end(), .Latest { key: "button" })
+}
+
+/// Tells the scripts what changed in the media that is playing: the track, its cover, the playback
+/// state or the position. The first call sends everything.
+pub fn Engine.dispatch_media(mut e: Engine, media: Media) needs { Js } {
+    if !e.uses_media { return }
+    let last = std.mem.replace(mut e.media, .Some(media.clone()))
+    e.tell(media_command(media, last), .No)
+    e.clocks = .None
+}
+
+priv fn media_command(media: Media, last: Option<Media>) -> std.bytes.Bytes {
+    let c = Command.new("media")
+    c.out.push_byte(',')
+    put_media(mut c.out, media, last)
+    c.end()
+}
+
+/// Starts a frame: moves the clock, the timers and the animations of the scripts, and gives them the
+/// position of the cursor in the scene and the audio. Both times are in seconds.
+pub fn Engine.begin_frame(mut e: Engine, frametime: f32, runtime: f32, audio: Spectrum, cursor: [f32; 3]) needs { Js } {
+    let c = Command.new("tick")
+    c.number(frametime.to_f64())
+    c.number(runtime.to_f64())
+    for axis in cursor { c.number(axis.to_f64()) }
+    e.runtime = runtime
+    e.tell(c.end(), .No)
+    if !e.uses_audio { return }
+    let is_silent = audio.is_silent()
+    if !is_silent || !e.sent_silence {
+        let a = Command.new("audio")
+        a.out.push_byte(',')
+        put_list(mut a.out, audio.left)
+        a.out.push_byte(',')
+        put_list(mut a.out, audio.right)
+        e.tell(a.end(), .No)
+    }
+    e.sent_silence = is_silent
+}
+
+// ---- what the scripts answer -------------------------------------------------------------------
+
+/// Unique names of the layers with scripts that listen to the cursor.
+pub fn Engine.cursor_layers(mut e: Engine) -> Set<str> needs { Js } {
+    let out: Set<str> = Set.new()
+    let list = e.ask("cursorLayers")
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(v) && v.as_str() is .Some(name) { let _ = out.insert(name) }
+    }
+    out
+}
+
+/// What the scripts keep in `shared`, as an object.
+pub fn Engine.shared_values(mut e: Engine) -> std.json.Value needs { Js } {
+    let text = e.ask("shared").as_str() ?? "{}"
+    std.json.Value.parse(text) ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+/// Current frame of every timeline. It only costs an exchange if a script can have moved one since
+/// [[Engine.run_frame]].
+pub fn Engine.timeline_frames(mut e: Engine) -> Vec<f32> needs { Js } {
+    if e.timelines == 0 { return [] }
+    if e.clocks is .Some(c) && known_frames(c, e.runtime.to_f64()) is .Some(frames) { return frames }
+    let list = e.ask("frames")
+    let out: Vec<f32> = []
+    for i in 0..list.len() { out.push(read_number_at(list, i) ?? 0.0) }
+    out
+}
+
+/// Takes what scripts have changed in the layers.
+pub fn Engine.take_layer_changes(mut e: Engine) -> Vec<ChangedLayer> needs { Js } { read_changes(e.ask("changes")) }
+
+/// Takes what scripts did to the scene: layers, sounds, camera and parallax.
+pub fn Engine.take_scene_ops(mut e: Engine) -> SceneOps needs { Js } {
+    let answer = e.ask("ops")
+    e.scene_ops(answer)
+}
+
+/// Runs the scripts of a frame and takes everything they did, in one exchange.
+pub fn Engine.run_frame(mut e: Engine, steps: [Step]) -> Frame needs { Js } {
+    let more: Vec<Waiting> = [Waiting { text: Command.new("ops").end() }, Waiting { text: Command.new("changes").end() }]
+    if e.timelines > 0 { more.push(Waiting { text: Command.new("clocks").end() }) }
+    let (values, answers) = e.run_steps(steps, move more)
+    if e.timelines > 0 { e.clocks = read_clocks(answered(answers, 2), e.timelines) }
+    let ops = e.scene_ops(answered(answers, 0))
+    Frame { values: move values, changes: read_changes(answered(answers, 1)), ops: move ops }
+}
+
+/// Runs `update()` of a property, which keeps its value and its kind if the script fails.
+pub fn Engine.update_value(mut e: Engine, script: ScriptHandle, current: Value) -> Value needs { Js } {
+    let (values, _) = e.run_steps([Step.Property { script, current: current.clone() }], [])
+    values.pop() ?? current.clone()
+}
+
+/// Like [[Engine.update_value]], for a number.
+pub fn Engine.update_f32(mut e: Engine, script: ScriptHandle, current: f32) -> f32 needs { Js } {
+    if e.update_value(script, .Float(current)) is .Float(v) && std.f32.is_finite(v) { v } else { current }
+}
+
+/// Like [[Engine.update_value]], for a boolean.
+pub fn Engine.update_bool(mut e: Engine, script: ScriptHandle, current: bool) -> bool needs { Js } {
+    if e.update_value(script, .Bool(current)) is .Bool(v) { v } else { current }
+}
+
+/// Like [[Engine.update_value]], for a text.
+pub fn Engine.update_str(mut e: Engine, script: ScriptHandle, current: str) -> str needs { Js } {
+    match e.update_value(script, .Str(current.clone())) {
+        .Str(v) => v.clone()
+        _ => current.clone()
+    }
+}
+
+/// Like [[Engine.update_value]], for a point or a color, which also has to be finite.
+pub fn Engine.update_vec3(mut e: Engine, script: ScriptHandle, current: [f32; 3]) -> [f32; 3] needs { Js } {
+    let .Vec3(v) = e.update_value(script, .Vec3(current)) else { return current }
+    if std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]) { v } else { current }
+}
+
+/// Runs the script of an effect's visibility and returns whether the effect is shown.
+pub fn Engine.update_effect(mut e: Engine, script: ScriptHandle, effect: EffectHandle) -> bool needs { Js } {
+    let (values, _) = e.run_steps([Step.Effect { script, effect }], [])
+    let shown = values.pop() ?? Value.Bool(true)
+    if shown is .Bool(on) { on } else { true }
+}
+
+// ---- scripts -----------------------------------------------------------------------------------
+
+/// Compiles the script of a property and runs its `init()`, unless scripts are held.
+pub fn Engine.compile(mut e: Engine, s: Script) -> Compiled needs { Js } fails { Error } {
+    let id = e.scripts.len()
+    let body = module_to_body(s.source)
+    let guarded = guard_loops(body)
+    let c = Command.new("compile")
+    c.number(id.to_f64())
+    c.text(wrap_factory(guarded))
+    if guarded == body { c.raw("null") } else { c.text(wrap_factory(body)) }
+    c.raw(resolve_properties(s.properties, e.user_props))
+    c.out.push_byte(',')
+    put_layer(mut c.out, s.layer, .None)
+    c.text(s.target.owner)
+    c.text(s.target.property)
+    if s.target.effect is .Some(effect) { c.number(effect.id.to_f64()) } else { c.raw("null") }
+    // Most scripts only need their layer.
+    c.flag(s.target.effect.is_some() || (!s.target.owner.is_empty()
+        && (s.source.contains("thisObject") || s.source.contains("getAnimation") || is_obfuscated(s.source))))
+
+    // It keeps its number even if it fails: another process has to skip it.
+    e.scripts.push(ScriptState { label: s.label.clone(), initial: s.initial.clone() })
+    let starts = !e.holds_scripts
+    let commands: Vec<Waiting> = [Waiting { text: c.end(), keep: .Always }]
+    if starts { commands.push(Waiting { text: init_command(id, s.initial, true) }) }
+    commands.push(Waiting { text: Command.new("listeners").end() })
+    let answers = e.run(move commands)
+
+    let failure: Option<str> = .None
+    match answers[0] {
+        .Ok(has_update) => { e.scripts[id].has_update = has_update.as_bool() ?? false }
+        .Err(message) => { failure = .Some(message.clone()) }
+    }
+    if failure is .None && starts {
+        match answers[1] {
+            .Ok(_) => e.begin_script(id, answers[1])
+            .Err(message) => {
+                failure = .Some("init(): $message")
+                // The command to compile it is the last one that was kept.
+                let _ = e.setup.pop() catch { std.NotFound => std.bytes.Bytes.new() }
+            }
+        }
+    }
+    if failure is .Some(message) {
+        e.scripts[id].is_waiting = false
+        e.scripts[id].is_faulted = true
+        fail Error.Script { label: s.label.clone(), message: message.clone() }
+    }
+    e.note_listeners(answers[answers.len() - 1])
+    let value = std.mem.replace(mut e.scripts[id].started, .None) ?? s.initial.clone()
+    Compiled { script: ScriptHandle { id }, value: move value }
+}
+
+/// Makes the scripts that are compiled from now on wait for [[Engine.start_scripts]]: Wallpaper
+/// Engine runs `init()` when all the layers are loaded.
+pub fn Engine.hold_scripts(mut e: Engine) { e.holds_scripts = true }
+
+/// Runs `init()` of the scripts that are waiting, in the order in which they were compiled. Their
+/// properties take what it returns in their first update.
+pub fn Engine.start_scripts(mut e: Engine) needs { Js } {
+    e.holds_scripts = false
+    let ids: Vec<u64> = [id for id in 0..e.scripts.len() if e.scripts[id].is_waiting]
+    let commands: Vec<Waiting> = [Waiting { text: init_command(id, e.scripts[id].initial, false) } for id in ids]
+    commands.push(Waiting { text: Command.new("listeners").end() })
+    let answers = e.run(move commands)
+    for i in 0..ids.len() { e.begin_script(ids[i], answers[i]) }
+    e.note_listeners(answers[ids.len()])
+}
+
+/// Takes the value that `init()` gave to the property of a script, if nothing took it yet.
+pub fn Engine.take_started(mut e: Engine, script: ScriptHandle) -> Option<Value> {
+    if script.id >= e.scripts.len() { return .None }
+    std.mem.replace(mut e.scripts[script.id].started, .None)
+}
+
+priv fn init_command(id: u64, initial: Value, forgets: bool) -> std.bytes.Bytes {
+    let c = Command.new("init")
+    c.number(id.to_f64())
+    c.value(initial)
+    c.flag(forgets)
+    c.end()
+}
+
+/// Notes the answer to `init()`.
+priv fn Engine.begin_script(mut e: Engine, id: u64, answer: Answer) {
+    if !e.begun.contains(id) { e.begun.push(id) }
+    e.scripts[id].is_waiting = false
+    match answer {
+        .Ok(result) => {
+            if result.at_view(0) is .Some(v) { e.scripts[id].started = .Some(read_value(v, e.scripts[id].initial)) }
+        }
+        .Err(message) => e.fault(id, "init(): $message")
+    }
+}
+
+/// Disables a script.
+priv fn Engine.fault(mut e: Engine, id: u64, message: str) {
+    if e.scripts[id].is_faulted { return }
+    e.scripts[id].is_faulted = true
+    e.report("script `${e.scripts[id].label}` disabled: $message")
+}
+
+priv fn Engine.report(mut e: Engine, move message: str) {
+    if e.reports.len() < MAX_REPORTS { e.reports.push(move message) }
+}
+
+priv fn Engine.note_listeners(mut e: Engine, answer: Answer) {
+    let .Ok(list) = answer else { return }
+    e.uses_audio = e.uses_audio || flag_at(list, 0)
+    e.uses_media = e.uses_media || flag_at(list, 1)
+    e.has_cursor_handlers = e.has_cursor_handlers || flag_at(list, 2)
+}
+
+priv fn flag_at(list: std.json.Value, i: u64) -> bool {
+    if list.at_view(i) is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+/// Where the answers of a step are, from the first one of the frame.
+@derive(Copy)
+priv struct Plan { init: Option<u64> = .None, step: Option<u64> = .None }
+
+/// Runs scripts, and `more` commands after them. Returns the new values and the answers to `more`.
+priv fn Engine.run_steps(mut e: Engine, steps: [Step], move more: Vec<Waiting>) -> (Vec<Value>, Vec<Answer>) needs { Js } {
+    let commands: Vec<Waiting> = []
+    let plans: Vec<Plan> = []
+    // Each property as it is before its script runs.
+    let values: Vec<Value> = []
+    for s in steps {
+        let plan = Plan {}
+        match s {
+            .Property { script, current } => {
+                let id = script.id
+                if id < e.scripts.len() {
+                    let started = std.mem.replace(mut e.scripts[id].started, .None)
+                    let before = started ?? current.clone()
+                    if e.scripts[id].is_waiting {
+                        plan.init = .Some(commands.len())
+                        commands.push(Waiting { text: init_command(id, e.scripts[id].initial, false) })
+                        e.scripts[id].is_waiting = false
+                    }
+                    if e.scripts[id].has_update && !e.scripts[id].is_faulted {
+                        plan.step = .Some(commands.len())
+                        let c = Command.new("step")
+                        c.number(id.to_f64())
+                        c.value(before)
+                        commands.push(Waiting { text: c.end() })
+                    }
+                    values.push(move before)
+                } else {
+                    values.push(current.clone())
+                }
+            }
+            .Effect { script, effect } => {
+                if script.id < e.scripts.len() && !e.scripts[script.id].is_faulted {
+                    plan.step = .Some(commands.len())
+                    let c = Command.new("stepEffect")
+                    c.number(script.id.to_f64())
+                    c.number(effect.id.to_f64())
+                    commands.push(Waiting { text: c.end() })
+                }
+                values.push(.Bool(true))
+            }
+        }
+        plans.push(plan)
+    }
+    let count = commands.len()
+    commands.append_move(move more)
+    if commands.is_empty() { return (move values, []) }
+    let answers = e.run(move commands)
+
+    for i in 0..steps.len() {
+        match steps[i] {
+            .Property { script, .. } => {
+                let id = script.id
+                if plans[i].init is .Some(at) {
+                    e.begin_script(id, answers[at])
+                    if std.mem.replace(mut e.scripts[id].started, .None) is .Some(v) { values[i] = v.clone() }
+                }
+                let .Some(at) = plans[i].step else { continue }
+                match answers[at] {
+                    .Ok(v) => { if !v.is_null() { values[i] = read_value(v, values[i]) } }
+                    .Err(message) => e.fault(id, message)
+                }
+            }
+            .Effect { script, .. } => {
+                let .Some(at) = plans[i].step else { continue }
+                match answers[at] {
+                    .Ok(v) => { values[i] = .Bool(v.as_bool() ?? true) }
+                    // Other failures can be of a single frame.
+                    .Err(message) => { if message == "interrupted" { e.fault(script.id, message) } }
+                }
+            }
+        }
+    }
+    answers.drop_front(count)
+    (move values, move answers)
+}
+
+/// Reads what scripts did to the scene, and follows the layers they create.
+priv fn Engine.scene_ops(mut e: Engine, answer: std.json.Value) -> SceneOps {
+    let ops = read_ops(answer)
+    for op in ops.layers {
+        match op {
+            .Create { name, .. } => {
+                e.created.push(name.clone())
+                if name.starts_with(CREATED_PREFIX) {
+                    let number = std.num.parse_u64(name[CREATED_PREFIX.len()..name.len()]) ?? 0
+                    e.next_created = std.num.max(e.next_created, std.num.min(number, 4294967296) + 1)
+                }
+            }
+            .Destroy { name } => e.created.retain() { other => other != name }
+            .Sort { .. } => {}
+        }
+    }
+    if !e.lost.is_empty() {
+        // The scripts that made them do not know them any more.
+        let layers: Vec<LayerOp> = [LayerOp.Destroy { name: name.clone() } for name in e.lost]
+        e.lost.clear()
+        layers.append_move(std.mem.take(mut ops.layers))
+        ops.layers = move layers
+    }
+    ops
+}
+
+// ---- exchanges ---------------------------------------------------------------------------------
+
+/// Leaves a command for the next exchange.
+priv fn Engine.tell(mut e: Engine, move text: std.bytes.Bytes, move keep: Keep) needs { Js } {
+    e.waiting.push(Waiting { text: move text, keep: move keep })
+    if e.waiting.len() >= MAX_WAITING { let _ = e.run([]) }
+}
+
+/// The answer to a command without arguments, or `null` if it failed.
+priv fn Engine.ask(mut e: Engine, name: str) -> std.json.Value needs { Js } {
+    answered(e.run([Waiting { text: Command.new(name).end() }]), 0)
+}
+
+priv fn answered(answers: [Answer], i: u64) -> std.json.Value {
+    match answers[i] {
+        .Ok(v) => v.clone()
+        .Err(_) => .Null
+    }
+}
+
+/// Sends the commands that were waiting and some more. Returns an answer for each of the last ones.
+priv fn Engine.run(mut e: Engine, move more: Vec<Waiting>) -> Vec<Answer> needs { Js } {
+    let count = more.len()
+    let all = std.mem.take(mut e.waiting)
+    all.append_move(move more)
+    let earlier = all.len() - count
+    if all.is_empty() { return [] }
+    e.clocks = .None
+    let text = list_of([w.text.clone() for w in all])
+    let answers = e.exchange(text, all.len())
+    let i: u64 = 0
+    for w in move all {
+        let Waiting { text: command, keep } = move w
+        match answers[i] {
+            .Ok(_) => {
+                match move keep {
+                    .No => {}
+                    .Always => e.setup.push(move command)
+                    .Latest { key } => e.latest.insert(move key, move command)
+                }
+            }
+            .Err(message) => { if i < earlier && !e.is_over { e.report("command failed: $message") } }
+        }
+        i += 1
+    }
+    answers.drop_front(earlier)
+    answers
+}
+
+priv fn list_of(commands: [std.bytes.Bytes]) -> std.bytes.Bytes {
+    let size: u64 = 2
+    for c in commands { size += c.len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_byte('[')
+    for i in 0..commands.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(commands[i])
+    }
+    out.push_byte(']')
+    out
+}
+
+/// Sends a list of commands until a process answers all of them.
+priv fn Engine.exchange(mut e: Engine, text: std.bytes.Bytes, count: u64) -> Vec<Answer> needs { Js } {
+    let problem = "the scripts have ended"
+    while !e.is_over {
+        if e.host == 0 {
+            e.revive()
+            continue
+        }
+        match request(e.host, text) {
+            .Done { text: reply } => return read_answers(reply, count)
+            // A script replaced something that the preamble needs.
+            .Failed { message } => {
+                problem = message.clone()
+                break
+            }
+            .Ended { script } => e.end_process(script)
+        }
+    }
+    [Answer.Err(problem.clone()) for _ in 0..count]
+}
+
+/// The answers in a reply: `[result]`, or the text of an error.
+priv fn read_answers(reply: std.bytes.Bytes, count: u64) -> Vec<Answer> {
+    let all = std.json.Value.parse_bytes(reply) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let out: Vec<Answer> = Vec.with_capacity(count)
+    for i in 0..count {
+        let .Some(a) = all.at_view(i) else {
+            out.push(.Err("unreadable answer"))
+            continue
+        }
+        if a.at_view(0) is .Some(v) { out.push(.Ok(v.to_owned())) }
+        else { out.push(.Err(a.as_str() ?? "unreadable answer")) }
+    }
+    out
+}
+
+/// Ends the process because of a script, or of none if it is -1.
+priv fn Engine.end_process(mut e: Engine, script: i32) needs { Js } {
+    Js.stop(e.host)
+    e.host = 0
+    e.lost.append_move(std.mem.take(mut e.created))
+    // It starts with no audio in its buffers.
+    e.sent_silence = true
+    let id = script.to_i64().to_u64()
+    if script >= 0 && id < e.scripts.len() && !e.dead.contains(id) {
+        e.dead.push(id)
+        e.fault(id, "it took too long or too much memory")
+        return
+    }
+    e.strikes += 1
+    if e.strikes < MAX_STRIKES { e.report("the scripts started again: their process ended") }
+    else {
+        e.is_over = true
+        e.report("scripts disabled: their process ended too many times")
+    }
+}
+
+/// Starts a process and tells it everything that the scene has told so far.
+priv fn Engine.revive(mut e: Engine) needs { Js } {
+    let code: i32 = 0
+    e.host = Js.start(mut code)
+    if e.host == 0 {
+        e.is_over = true
+        e.report("the process of the scripts did not start: error $code")
+        return
+    }
+    match request(e.host, std.bytes.of_str(PREAMBLE)) {
+        .Done { .. } => {}
+        .Failed { message } => {
+            e.end_process(-1)
+            e.report("preamble: $message")
+            return
+        }
+        .Ended { .. } => {
+            e.end_process(-1)
+            return
+        }
+    }
+    let r = Command.new("resume")
+    r.number(e.runtime.to_f64())
+    r.out.push_str(",[")
+    for i in 0..e.dead.len() {
+        if i > 0 { r.out.push_byte(',') }
+        r.out.push_u64(e.dead[i])
+    }
+    r.out.push_byte(']')
+    r.number(e.next_created.to_f64())
+    let commands: Vec<std.bytes.Bytes> = [r.end()]
+    for c in e.setup { commands.push(c.clone()) }
+    e.latest.for_each() { _, c => commands.push(c.clone()) }
+    e.values.for_each() { name, values => commands.push(values_command(name, values)) }
+    let first_init = commands.len()
+    let ids: Vec<u64> = [id for id in e.begun if !e.dead.contains(id)]
+    for id in ids { commands.push(init_command(id, e.scripts[id].initial, false)) }
+    if e.media is .Some(m) { commands.push(media_command(m, .None)) }
+    match request(e.host, list_of(commands)) {
+        .Done { text } => {
+            let answers = read_answers(text, commands.len())
+            for i in 0..ids.len() { e.begin_script(ids[i], answers[first_init + i]) }
+        }
+        .Failed { message } => {
+            e.end_process(-1)
+            e.report("restart: $message")
+        }
+        .Ended { script } => e.end_process(script)
+    }
+}
+
+// ---- commands ----------------------------------------------------------------------------------
+
+/// A command for the preamble: its name and arguments, in a list.
+priv struct Command { out: std.bytes.Bytes }
+
+priv fn Command.new(name: str) -> Command {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('[')
+    std.json.push_str(mut out, name)
+    Command { out }
+}
+
+priv fn Command.text(mut c: Command, s: str) {
+    c.out.push_byte(',')
+    std.json.push_str(mut c.out, s)
+}
+
+priv fn Command.number(mut c: Command, x: f64) {
+    c.out.push_byte(',')
+    put_f64(mut c.out, x)
+}
+
+/// JSON that is already written.
+priv fn Command.raw(mut c: Command, json: str) {
+    c.out.push_byte(',')
+    c.out.push_str(json)
+}
+
+priv fn Command.flag(mut c: Command, on: bool) { c.raw(if on { "true" } else { "false" }) }
+
+priv fn Command.end(move c: Command) -> std.bytes.Bytes {
+    let Command { out } = move c
+    out.push_byte(']')
+    out
+}
+
+/// The kind of a value and the value, as two arguments of a command.
+priv fn Command.value(mut c: Command, v: Value) {
+    match v {
+        .Float(x) => {
+            c.text("f")
+            c.out.push_byte(',')
+            put_any(mut c.out, x)
+        }
+        .Bool(b) => {
+            c.text("b")
+            c.flag(b)
+        }
+        .Str(s) => {
+            c.text("s")
+            c.text(s)
+        }
+        .Vec2(p) => {
+            c.text("v2")
+            c.out.push_byte(',')
+            put_axes(mut c.out, p)
+        }
+        .Vec3(p) => {
+            c.text("v3")
+            c.out.push_byte(',')
+            put_axes(mut c.out, p)
+        }
+    }
+}

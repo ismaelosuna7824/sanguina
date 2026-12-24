@@ -1,0 +1,660 @@
+/// Writes checked units as Metal Shading Language.
+///
+/// Metal has no mutable globals, so uniforms, textures, varyings and globals live in a `Ctx`
+/// that every function takes. Names the shader chose end in `_`, `_f` (functions) or `_s`
+/// (structs), which keeps them apart from Metal's own.
+namespace traductor
+
+/// Rounds a loop may run when nothing shows that it ends.
+priv const MAX_ROUNDS: str = "1048576u"
+
+priv struct Out { text: str = "", loops: u64 = 0 }
+
+priv fn space(u: Unit) -> str { if u.stage == .Vertex { "we_v" } else { "we_f" } }
+
+priv fn msl_type(u: Unit, ty: Ty) -> str {
+    match ty {
+        .Num { n: 1, .. } => type_text(u, ty)
+        .Num { k, n } => match k { .Bool => "metal::bool$n", .Int => "metal::int$n", .Uint => "metal::uint$n", .Float => "metal::float$n" }
+        .Mat { c, r } => "metal::float${c}x$r"
+        .Array(i) => "metal::array<${msl_type(u, u.arrays[i.to_u64()].of)}, ${u.arrays[i.to_u64()].len}>"
+        .Struct(i) => "${name_text(u, u.structs[i.to_u64()].name)}_s"
+        .Sampler(d) => match d { .Flat => "metal::texture2d<float>", .Cube => "metal::texturecube<float>", .Volume => "metal::texture3d<float>" }
+        .Void => "void"
+    }
+}
+
+/// Name without suffix for textures, whole name for the rest.
+priv fn sym_text(u: Unit, sym: u32) -> str {
+    let s = u.syms[sym.to_u64()]
+    let word = name_text(u, s.name)
+    match s.place {
+        .Local | .Param | .OutParam | .CaseLocal => if s.copy > 0 { "${word}_${s.copy}" } else { "${word}_" }
+        .Const => "${word}_"
+        .Uniform => "_c.u->${word}_"
+        _ => "_c.${word}_"
+    }
+}
+
+priv fn known_text(v: Known, ty: Ty) -> Option<str> {
+    let .Num { k, n: 1 } = ty else { return .None }
+    match v {
+        .No => .None
+        .Int(i) => .Some(match k {
+            .Bool => if i != 0 { "true" } else { "false" }
+            .Uint => "${i}u"
+            _ if i == -2_147_483_648 => "(-2147483647 - 1)"
+            _ => if i < 0 { "($i)" } else { "$i" }
+        })
+        .Real(x) => {
+            let s: str = ""
+            std.text.push_f64_shortest(mut s, x)
+            if !s.contains(".") && !s.contains("e") { s.push(".0") }
+            .Some(if x < 0.0 { "($s)" } else { s })
+        }
+    }
+}
+
+priv fn put_run(u: Unit, from: u32, n: u32, mut o: Out) {
+    for i in 0..n {
+        if i > 0 { o.text.push(", ") }
+        put_expr(u, u.lists[(from + i).to_u64()], mut o)
+    }
+}
+
+/// Reads of a uniform, turned from its storage into its GLSL type.
+priv fn put_uniform(u: Unit, sym: u32, mut o: Out) {
+    let ty = u.syms[sym.to_u64()].ty
+    let name = sym_text(u, sym)
+    match ty {
+        .Num { k: .Bool, .. } => o.text.push("($name != 0u)")
+        .Num { n: 3, .. } => o.text.push("${msl_type(u, ty)}($name)")
+        .Mat { c, r: 2 } => o.text.push("we::load_mat2<$c>($name)")
+        .Array(i) => {
+            let of = u.arrays[i.to_u64()].of
+            o.text.push(match of { .Num { n: 1, .. } => "we::load1", .Num { n: 2, .. } => "we::load2", .Num { n: 3, .. } => "we::load3", _ => "we::load" })
+            o.text.push("($name)")
+        }
+        _ => o.text.push(name)
+    }
+}
+
+priv fn put_index(u: Unit, of: u32, at: u32, mut o: Out) {
+    let base = node(u, of)
+    let lanes = ""
+    let direct = false
+    if base.ex is .Var(sym) && u.syms[sym.to_u64()].place == .Uniform && base.ty is .Array(i) {
+        // One element straight from the buffer, without loading the whole array.
+        direct = true
+        o.text.push(sym_text(u, sym))
+        lanes = match u.arrays[i.to_u64()].of { .Num { n: 1, .. } => ".x", .Num { n: 2, .. } => ".xy", .Num { n: 3, .. } => ".xyz", _ => "" }
+    }
+    if !direct { put_expr(u, of, mut o) }
+    let len: u32 = match base.ty {
+        .Array(i) => u.arrays[i.to_u64()].len
+        .Mat { c, .. } => c.to_u32()
+        .Num { n, .. } => n.to_u32()
+        _ => 1
+    }
+    o.text.push("[")
+    if node(u, at).known is .Int(i) { o.text.push("$i") } else {
+        o.text.push("we::at(")
+        put_expr(u, at, mut o)
+        o.text.push(", ${len}u)")
+    }
+    o.text.push("]")
+    o.text.push(lanes)
+}
+
+priv fn put_binary(u: Unit, op: P, x: u32, y: u32, ty: Ty, mut o: Out) {
+    let tx = type_of(u, x)
+    let whole = tx is .Num { k: .Int | .Uint, .. }
+    let signed = tx is .Num { k: .Int, .. }
+    let f = match op {
+        .Add if signed => "we::add"
+        .Sub if signed => "we::sub"
+        .Mul if signed => "we::mul"
+        .Div if whole => "we::div"
+        .Rem => "we::left"
+        .Shl => "we::shl"
+        .Shr => "we::shr"
+        _ => ""
+    }
+    if !f.is_empty() {
+        o.text.push(f)
+        o.text.push("(")
+        put_expr(u, x, mut o)
+        o.text.push(", ")
+        put_expr(u, y, mut o)
+        o.text.push(")")
+        return
+    }
+    // GLSL compares whole vectors; Metal compares components.
+    let joined = ty == BOOL && tx is .Num { n, .. } && n > 1
+    if joined { o.text.push(if op == .Eq { "metal::all" } else { "metal::any" }) }
+    o.text.push("(")
+    put_expr(u, x, mut o)
+    o.text.push(" ${op_text(op)} ")
+    put_expr(u, y, mut o)
+    o.text.push(")")
+}
+
+priv fn put_cast(u: Unit, x: u32, to: Ty, mut o: Out) {
+    let from = type_of(u, x)
+    if to is .Mat { c, r } {
+        o.text.push("we::mat_fit<$c, $r>(")
+        put_expr(u, x, mut o)
+        o.text.push(")")
+        return
+    }
+    if to is .Num { k: .Bool, .. } {
+        o.text.push("(")
+        put_expr(u, x, mut o)
+        o.text.push(" != ${msl_type(u, from)}(0))")
+        return
+    }
+    let float = from is .Num { k: .Float, .. }
+    o.text.push(match to {
+        .Num { k: .Int, .. } if float => "we::to_int"
+        .Num { k: .Uint, .. } if float => "we::to_uint"
+        _ => msl_type(u, to)
+    })
+    o.text.push("(")
+    put_expr(u, x, mut o)
+    o.text.push(")")
+}
+
+priv fn put_expr(u: Unit, id: u32, mut o: Out) {
+    let e = node(u, id)
+    // Folding first keeps program-scope initializers free of function calls.
+    if !(e.ex is .Real(_)) && !e.effect && known_text(e.known, e.ty) is .Some(s) { o.text.push(s); return }
+    match e.ex {
+        .Real(text) => o.text.push(name_text(u, text))
+        .Int(_) | .Bool(_) => {}
+        .Var(sym) => {
+            let place = u.syms[sym.to_u64()].place
+            if e.ty is .Sampler(_) {
+                let name = sym_text(u, sym)
+                o.text.push("${name}tx, ${name}sm")
+            } else if place == .Uniform {
+                put_uniform(u, sym, mut o)
+            } else {
+                o.text.push(sym_text(u, sym))
+            }
+        }
+        .Swizzle { of, lanes } => {
+            put_expr(u, of, mut o)
+            o.text.push(".")
+            let .Num { n, .. } = e.ty else { return }
+            for i in 0..n.to_u32() {
+                let lane = (lanes >> (i * 2)) & 3
+                o.text.push(if lane == 0 { "x" } else if lane == 1 { "y" } else if lane == 2 { "z" } else { "w" })
+            }
+        }
+        .Index { of, at } => put_index(u, of, at, mut o)
+        .Field { of, member } => {
+            put_expr(u, of, mut o)
+            if type_of(u, of) is .Struct(s) {
+                o.text.push(".${name_text(u, u.structs[s.to_u64()].members[member.to_u64()].name)}_")
+            }
+        }
+        .Unary { op, x } => {
+            o.text.push("(${op_text(op)}")
+            put_expr(u, x, mut o)
+            o.text.push(")")
+        }
+        .Binary { op, x, y } => put_binary(u, op, x, y, e.ty, mut o)
+        .Cond { cond, yes, no } => {
+            o.text.push("(")
+            put_expr(u, cond, mut o)
+            o.text.push(" ? ")
+            put_expr(u, yes, mut o)
+            o.text.push(" : ")
+            put_expr(u, no, mut o)
+            o.text.push(")")
+        }
+        .Set { to, value } => {
+            o.text.push("(")
+            put_expr(u, to, mut o)
+            o.text.push(" = ")
+            put_expr(u, value, mut o)
+            o.text.push(")")
+        }
+        .Step { op, x, post } => {
+            o.text.push("(")
+            if !post { o.text.push(op_text(op)) }
+            put_expr(u, x, mut o)
+            if post { o.text.push(op_text(op)) }
+            o.text.push(")")
+        }
+        .Cast(x) => put_cast(u, x, e.ty, mut o)
+        .Build { args, n } => {
+            o.text.push(msl_type(u, e.ty))
+            let (open, close) = match e.ty { .Array(_) => ("{{", "}}"), .Struct(_) => ("{", "}"), _ => ("(", ")") }
+            o.text.push(open)
+            put_run(u, args, n, mut o)
+            o.text.push(close)
+        }
+        .Call { f, args, n } => {
+            o.text.push("${name_text(u, u.funcs[f.to_u64()].name)}_f(_c")
+            if n > 0 { o.text.push(", ") }
+            put_run(u, args, n, mut o)
+            o.text.push(")")
+        }
+        .Native { f, args, n } => {
+            o.text.push(name_text(u, f))
+            o.text.push("(")
+            put_run(u, args, n, mut o)
+            o.text.push(")")
+        }
+        .Then { x, y } => {
+            o.text.push("(")
+            put_expr(u, x, mut o)
+            o.text.push(", ")
+            put_expr(u, y, mut o)
+            o.text.push(")")
+        }
+    }
+}
+
+priv fn put_line(mut o: Out, level: u64, s: str) {
+    for _ in 0..level { o.text.push("    ") }
+    o.text.push(s)
+    o.text.push("\n")
+}
+
+priv fn put_start(mut o: Out, level: u64, s: str) {
+    for _ in 0..level { o.text.push("    ") }
+    o.text.push(s)
+}
+
+priv fn put_temps(u: Unit, temps: Vec<u32>, level: u64, mut o: Out) {
+    for t in temps { put_line(mut o, level, "${msl_type(u, u.syms[t.to_u64()].ty)} ${sym_text(u, t)} = {};") }
+}
+
+priv fn put_run_of(u: Unit, from: u32, n: u32, level: u64, mut o: Out) {
+    for i in from..from + n { put_st(u, u.lists[i.to_u64()], level, mut o) }
+}
+
+/// The statements of a block, without its braces.
+priv fn put_inside(u: Unit, id: u32, level: u64, mut o: Out) {
+    if u.stmts[id.to_u64()] is .Block { body, n } { put_run_of(u, body, n, level, mut o) }
+}
+
+priv fn put_st(u: Unit, id: u32, level: u64, mut o: Out) {
+    match u.stmts[id.to_u64()] {
+        .Do(e) => {
+            put_start(mut o, level, "")
+            if node(u, e).ex is .Set { to, value } {
+                put_expr(u, to, mut o)
+                o.text.push(" = ")
+                put_expr(u, value, mut o)
+            } else {
+                put_expr(u, e, mut o)
+            }
+            o.text.push(";\n")
+        }
+        .Let { sym, init } => {
+            let s = u.syms[sym.to_u64()]
+            let ty = msl_type(u, s.ty)
+            let late = s.place == .CaseLocal
+            put_start(mut o, level, if late { "" } else { "$ty " })
+            o.text.push(sym_text(u, sym))
+            o.text.push(" = ")
+            // HLSL leaves it undefined; zero is what the reference renderer shows.
+            if init is .Some(e) { put_expr(u, e, mut o) } else { o.text.push(if late { "$ty()" } else { "{}" }) }
+            o.text.push(";\n")
+        }
+        .Block { body, n } => {
+            put_line(mut o, level, "{")
+            put_run_of(u, body, n, level + 1, mut o)
+            put_line(mut o, level, "}")
+        }
+        .If { cond, yes, no } => {
+            put_start(mut o, level, "if (")
+            put_expr(u, cond, mut o)
+            o.text.push(") {\n")
+            put_inside(u, yes, level + 1, mut o)
+            if no is .Some(n) {
+                put_line(mut o, level, "} else {")
+                put_inside(u, n, level + 1, mut o)
+            }
+            put_line(mut o, level, "}")
+        }
+        .Loop { init, n, cond, step, body, guard } => {
+            put_line(mut o, level, "{")
+            let rounds = put_guard(guard, level + 1, mut o)
+            put_run_of(u, init, n, level + 1, mut o)
+            put_start(mut o, level + 1, "for (; ")
+            if cond is .Some(e) { put_expr(u, e, mut o) }
+            o.text.push("; ")
+            if step is .Some(e) { put_expr(u, e, mut o) }
+            o.text.push(") {\n")
+            if guard { put_line(mut o, level + 2, "if (++$rounds > $MAX_ROUNDS) { break; }") }
+            put_inside(u, body, level + 2, mut o)
+            put_line(mut o, level + 1, "}")
+            put_line(mut o, level, "}")
+        }
+        .DoWhile { cond, body } => {
+            put_line(mut o, level, "{")
+            let rounds = put_guard(true, level + 1, mut o)
+            put_line(mut o, level + 1, "do {")
+            put_line(mut o, level + 2, "if (++$rounds > $MAX_ROUNDS) { break; }")
+            put_inside(u, body, level + 2, mut o)
+            put_start(mut o, level + 1, "} while (")
+            put_expr(u, cond, mut o)
+            o.text.push(");\n")
+            put_line(mut o, level, "}")
+        }
+        .Switch { on, body, n, vars, vars_n } => {
+            put_line(mut o, level, "{")
+            put_temps(u, u.lists.slice(vars.to_u64(), (vars + vars_n).to_u64()), level + 1, mut o)
+            put_start(mut o, level + 1, "switch (")
+            put_expr(u, on, mut o)
+            o.text.push(") {\n")
+            put_run_of(u, body, n, level + 2, mut o)
+            put_line(mut o, level + 1, "}")
+            put_line(mut o, level, "}")
+        }
+        .Case(k) => put_line(mut o, level - 1, "case ${known_text(.Int(k), INT) ?? ""}:;")
+        .Default => put_line(mut o, level - 1, "default:;")
+        .Return(value) => {
+            put_start(mut o, level, "return")
+            if value is .Some(e) { o.text.push(" "); put_expr(u, e, mut o) }
+            o.text.push(";\n")
+        }
+        .Break => put_line(mut o, level, "break;")
+        .Continue => put_line(mut o, level, "continue;")
+        .Discard => put_line(mut o, level, "metal::discard_fragment();")
+    }
+}
+
+/// Declares the round counter of a loop that needs one, and names it.
+priv fn put_guard(guard: bool, level: u64, mut o: Out) -> str {
+    if !guard { return "" }
+    o.loops += 1
+    let name = "_n${o.loops}"
+    put_line(mut o, level, "uint $name = 0u;")
+    name
+}
+
+priv fn put_signature(u: Unit, f: u32, mut o: Out) {
+    let i = f.to_u64()
+    o.text.push("${msl_type(u, u.funcs[i].ret)} ${name_text(u, u.funcs[i].name)}_f(thread Ctx& _c")
+    for p in u.funcs[i].params {
+        let ty = msl_type(u, p.ty)
+        let name = sym_text(u, p.sym)
+        if p.ty is .Sampler(_) { o.text.push(", $ty ${name}tx, metal::sampler ${name}sm") } else if p.out { o.text.push(", thread $ty& $name") } else { o.text.push(", $ty $name") }
+    }
+    o.text.push(")")
+}
+
+priv fn put_function(u: Unit, f: u32, mut o: Out) {
+    let i = f.to_u64()
+    put_signature(u, f, mut o)
+    o.text.push(" {\n")
+    put_temps(u, u.funcs[i].temps, 1, mut o)
+    let returns = false
+    if u.funcs[i].body is .Some(b) {
+        put_inside(u, b, 1, mut o)
+        if u.stmts[b.to_u64()] is .Block { body, n } && n > 0 {
+            returns = u.stmts[u.lists[(body + n - 1).to_u64()].to_u64()] is .Return(_)
+        }
+    }
+    // A path without `return`, such as one that ends in `discard`, must still give a value.
+    if !returns && u.funcs[i].ret != .Void { put_line(mut o, 1, "return ${msl_type(u, u.funcs[i].ret)}();") }
+    o.text.push("}\n\n")
+}
+
+/// The uniform block, laid out as `std140` with explicit padding.
+priv fn put_uniforms(u: Unit, mut o: Out) {
+    if u.uniforms.is_empty() { return }
+    o.text.push("struct Uniforms {\n")
+    let end: u32 = 0
+    let pads: u64 = 0
+    for d in u.uniforms {
+        if d.offset > end {
+            put_line(mut o, 1, "uint _pad$pads[${(d.offset - end) / 4}];")
+            pads += 1
+        }
+        end = d.offset + d.size
+        let s = u.syms[d.sym.to_u64()]
+        let name = "${name_text(u, s.name)}_"
+        put_line(mut o, 1, match s.ty {
+            .Num { k: .Bool, .. } => "uint $name;"
+            .Num { k, n: 3 } => "packed_${match k { .Int => "int3", .Uint => "uint3", _ => "float3" }} $name;"
+            .Mat { c, r: 2 } => "metal::float4 $name[$c];"
+            .Array(i) => {
+                let a = u.arrays[i.to_u64()]
+                let ty = if a.of is .Num { k, .. } { msl_type(u, .Num { k, n: 4 }) } else { msl_type(u, a.of) }
+                "$ty $name[${a.len}];"
+            }
+            _ => "${msl_type(u, s.ty)} $name;"
+        })
+    }
+    if u.uniform_size > end { put_line(mut o, 1, "uint _pad$pads[${(u.uniform_size - end) / 4}];") }
+    o.text.push("};\nstatic_assert(sizeof(Uniforms) == ${u.uniform_size}, \"uniform layout\");\n\n")
+}
+
+priv fn put_context(u: Unit, mut o: Out) {
+    o.text.push("struct Ctx {\n")
+    if !u.uniforms.is_empty() { put_line(mut o, 1, "constant Uniforms* u;") }
+    for s in u.syms {
+        let name = "${name_text(u, s.name)}_"
+        let ty = msl_type(u, s.ty)
+        if !s.used { continue }
+        match s.place {
+            .Texture => put_line(mut o, 1, "$ty ${name}tx; metal::sampler ${name}sm;")
+            .Attribute | .Varying | .Builtin | .Global => put_line(mut o, 1, "$ty $name = {};")
+            _ => {}
+        }
+    }
+    o.text.push("};\n\n")
+}
+
+/// Everything of a stage but its entry point, in a namespace of its own.
+priv fn put_stage(u: Unit, mut o: Out) {
+    o.text.push("\nnamespace ${space(u)} {\n")
+    put_uniforms(u, mut o)
+    for s in u.structs {
+        o.text.push("struct ${name_text(u, s.name)}_s {\n")
+        for m in s.members { put_line(mut o, 1, "${msl_type(u, m.ty)} ${name_text(u, m.name)}_;") }
+        o.text.push("};\n\n")
+    }
+    put_context(u, mut o)
+    for g in u.globals {
+        let s = u.syms[g.to_u64()]
+        if s.place != .Const || !s.used || !(s.known is .No) { continue }
+        o.text.push("constant ${msl_type(u, s.ty)} ${sym_text(u, g)} = ")
+        if s.init is .Some(e) { put_expr(u, e, mut o) }
+        o.text.push(";\n")
+    }
+    for f in u.reached {
+        put_signature(u, f, mut o)
+        o.text.push(";\n")
+    }
+    o.text.push("\n")
+    for f in u.reached { put_function(u, f, mut o) }
+
+    o.text.push("void start(thread Ctx& _c) {\n")
+    put_temps(u, u.temps, 1, mut o)
+    for g in u.globals {
+        let s = u.syms[g.to_u64()]
+        if s.place == .Const || !s.used { continue }
+        let .Some(e) = s.init else { continue }
+        put_start(mut o, 1, sym_text(u, g))
+        o.text.push(" = ")
+        put_expr(u, e, mut o)
+        o.text.push(";\n")
+    }
+    o.text.push("}\n")
+    if !u.attributes.is_empty() {
+        o.text.push("\nstruct In {\n")
+        for a in u.attributes {
+            let s = u.syms[a.sym.to_u64()]
+            put_line(mut o, 1, "${msl_type(u, s.ty)} ${name_text(u, s.name)}_ [[attribute(${a.location})]];")
+        }
+        o.text.push("};\n")
+    }
+    if u.stage == .Fragment {
+        o.text.push("\nstruct Out {\n    metal::float4 color [[color(0)]];\n")
+        if uses(u, "gl_FragDepth") { put_line(mut o, 1, "float depth [[depth(any)]];") }
+        o.text.push("};\n")
+    }
+    o.text.push("}\n")
+}
+
+/// Whether the shader touches a `gl_` variable.
+priv fn uses(u: Unit, name: str) -> bool {
+    for s in u.syms { if s.place == .Builtin && s.used && name_text(u, s.name) == name { return true } }
+    false
+}
+
+priv fn library_head(link: Link) -> Out {
+    let o = Out { text: RUNTIME.clone() }
+    o.text.push("\nstruct we_varyings {\n    metal::float4 position [[position]];\n")
+    for i in 0..link.slots.len() {
+        let s = link.slots[i]
+        let kind = match s.k { .Int => "int", .Uint => "uint", _ => "float" }
+        let ty = if s.n == 1 { kind } else { "metal::$kind${s.n}" }
+        let flat = if s.k == .Float { "" } else { " [[flat]]" }
+        put_line(mut o, 1, "$ty v$i [[user(locn$i)]]$flat;")
+    }
+    o.text.push("};\n")
+    o
+}
+
+priv const LANES: [str; 4] = ["x", "y", "z", "w"]
+
+/// Where vector `i` of a varying travels: `v3`, or `v3.zw` when slots are shared.
+priv fn slot_text(v: LinkVar, link: Link, i: u32) -> str {
+    let at = i * v.stride
+    let slot = v.first + at / 4
+    let out = "v$slot"
+    if link.slots[slot.to_u64()].n != v.width {
+        out.push(".")
+        for k in 0..v.width.to_u32() { out.push(LANES[(at % 4 + k).to_u64()]) }
+    }
+    out
+}
+
+/// Vector `i` of a varying, seen as a variable of the shader.
+priv fn vector_text(u: Unit, sym: u32, columns: u32, i: u32) -> str {
+    let out = sym_text(u, sym)
+    if u.syms[sym.to_u64()].ty is .Array(_) { out.push("[${i / columns}]") }
+    if columns > 1 { out.push("[${i % columns}]") }
+    out
+}
+
+/// Copies the fragment's varyings in, cutting or filling with zeros where the vertex shader
+/// declared another width, and leaving at zero what it never wrote.
+priv fn put_varyings_in(u: Unit, link: Link, mut o: Out) {
+    for sym in u.varyings {
+        let s = u.syms[sym.to_u64()]
+        let name = sym_name(u, sym)
+        if !s.used { continue }
+        let .Some(at) = link.vars.find_index({ v => v.name == name }) else { continue }
+        let v = link.vars[at].clone()
+        let elem = s.ty
+        let count: u32 = 1
+        if s.ty is .Array(i) { elem = u.arrays[i.to_u64()].of; count = u.arrays[i.to_u64()].len }
+        let columns: u32 = 1
+        if elem is .Mat { c, r } { columns = c.to_u32(); elem = floats(r) }
+        let .Num { k, n } = elem else { continue }
+        if columns != v.columns && columns > 1 { continue }
+        for i in 0..std.num.min(count * columns, v.count) {
+            let value = "_in.${slot_text(v, link, i)}"
+            if v.width > n {
+                let lanes: str = ""
+                for l in 0..n.to_u64() { lanes.push(LANES[l]) }
+                // The slot may already be a swizzle; a second one still picks its first lanes.
+                value = "$value.$lanes"
+            }
+            if k != v.k { value = "${msl_type(u, .Num { k, n: std.num.min(n, v.width) })}($value)" }
+            if v.width < n {
+                value = "${msl_type(u, elem)}($value"
+                for _ in v.width..n { value.push(", 0") }
+                value.push(")")
+            }
+            put_line(mut o, 1, "${vector_text(u, sym, columns, i)} = $value;")
+        }
+    }
+}
+
+priv fn put_varyings_out(u: Unit, link: Link, mut o: Out) {
+    for at in 0..u.varyings.len() {
+        let sym = u.varyings[at]
+        if !u.syms[sym.to_u64()].used { continue }
+        let v = link.vars[at].clone()
+        for i in 0..v.count { put_line(mut o, 1, "_out.${slot_text(v, link, i)} = ${vector_text(u, sym, v.columns, i)};") }
+    }
+}
+
+priv fn put_entry(u: Unit, link: Link, mut o: Out) {
+    let ns = space(u)
+    let args: Vec<str> = []
+    let setup: Vec<str> = []
+    if u.stage == .Vertex {
+        if !u.attributes.is_empty() { args.push("$ns::In _in [[stage_in]]") }
+        for a in u.attributes {
+            let s = u.syms[a.sym.to_u64()]
+            let name = "${name_text(u, s.name)}_"
+            if s.used { setup.push("_c.$name = _in.$name;") }
+        }
+        let by_id = uses(u, "gl_VertexID")
+        let by_index = uses(u, "gl_VertexIndex")
+        if by_id || by_index { args.push("uint _vertex [[vertex_id]]") }
+        if by_id { setup.push("_c.gl_VertexID_ = int(_vertex);") }
+        if by_index { setup.push("_c.gl_VertexIndex_ = int(_vertex);") }
+        let by_id = uses(u, "gl_InstanceID")
+        let by_index = uses(u, "gl_InstanceIndex")
+        if by_id || by_index { args.push("uint _instance [[instance_id]]") }
+        if by_id { setup.push("_c.gl_InstanceID_ = int(_instance);") }
+        if by_index { setup.push("_c.gl_InstanceIndex_ = int(_instance);") }
+    } else {
+        args.push("we_varyings _in [[stage_in]]")
+        if uses(u, "gl_FragCoord") { setup.push("_c.gl_FragCoord_ = _in.position;") }
+        if uses(u, "gl_PointCoord") {
+            args.push("metal::float2 _point [[point_coord]]")
+            setup.push("_c.gl_PointCoord_ = _point;")
+        }
+        if uses(u, "gl_FrontFacing") {
+            args.push("bool _front [[front_facing]]")
+            setup.push("_c.gl_FrontFacing_ = _front;")
+        }
+    }
+    if !u.uniforms.is_empty() {
+        args.push("constant $ns::Uniforms& _u [[buffer($UNIFORM_BUFFER)]]")
+        setup.push("_c.u = &_u;")
+    }
+    for i in 0..u.textures.len() {
+        let s = u.syms[u.textures[i].sym.to_u64()]
+        if !s.used { continue }
+        let name = "${name_text(u, s.name)}_"
+        args.push("${msl_type(u, s.ty)} ${name}tx [[texture($i)]]")
+        args.push("metal::sampler ${name}sm [[sampler($i)]]")
+        setup.push("_c.${name}tx = ${name}tx; _c.${name}sm = ${name}sm;")
+    }
+    let vertex = u.stage == .Vertex
+    o.text.push(if vertex { "\nvertex we_varyings $VERTEX_ENTRY(" } else { "\nfragment $ns::Out $FRAGMENT_ENTRY(" })
+    o.text.push(std.text.join(args, ", "))
+    o.text.push(") {\n    $ns::Ctx _c;\n")
+    for s in setup { put_line(mut o, 1, s) }
+    if !vertex { put_varyings_in(u, link, mut o) }
+    put_line(mut o, 1, "$ns::start(_c);")
+    put_line(mut o, 1, "$ns::main_f(_c);")
+    if vertex {
+        put_line(mut o, 1, "we_varyings _out = {};")
+        if uses(u, "gl_Position") { put_line(mut o, 1, "_out.position = _c.gl_Position_;") }
+        put_varyings_out(u, link, mut o)
+    } else {
+        put_line(mut o, 1, "$ns::Out _out = {};")
+        if uses(u, "gl_FragColor") { put_line(mut o, 1, "_out.color = _c.gl_FragColor_;") }
+        // Blend modes that ignore alpha need it applied here: 1 screens or multiplies, 2 darkens.
+        if u.alpha_mode == 1 { put_line(mut o, 1, "_out.color.rgb *= _out.color.a;") }
+        if u.alpha_mode == 2 { put_line(mut o, 1, "_out.color.rgb = metal::mix(metal::float3(1.0), _out.color.rgb, _out.color.a);") }
+        if uses(u, "gl_FragDepth") { put_line(mut o, 1, "_out.depth = _c.gl_FragDepth_;") }
+    }
+    put_line(mut o, 1, "return _out;")
+    o.text.push("}\n")
+}

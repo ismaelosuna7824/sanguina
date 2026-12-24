@@ -1,0 +1,157 @@
+/// The colors of a cover, its blurred copy for the backdrop, and the grain that hides the steps of
+/// dark gradients.
+namespace sonando
+
+priv const GRAIN_SIDE: u32 = 128
+/// Side of the sample that the colors come from.
+priv const PALETTE_SIDE: u32 = 32
+
+@derive(Copy, Eq, Show)
+priv struct Palette {
+    base: [f32; 3] = [0.055, 0.068, 0.115]
+    mid: [f32; 3] = [0.16, 0.25, 0.44]
+    accent: [f32; 3] = [0.84, 0.48, 0.30]
+    highlight: [f32; 3] = [0.96, 0.78, 0.58]
+    /// Average luminance of the cover: light ones get a darker backdrop.
+    luminance: f32 = 0.18
+}
+
+priv fn mixed(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+priv fn between(a: Palette, b: Palette, t: f32) -> Palette {
+    Palette {
+        base: mixed(a.base, b.base, t), mid: mixed(a.mid, b.mid, t), accent: mixed(a.accent, b.accent, t)
+        highlight: mixed(a.highlight, b.highlight, t), luminance: a.luminance + (b.luminance - a.luminance) * t
+    }
+}
+
+priv fn luminance(c: [f32; 3]) -> f32 { 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] }
+
+priv fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let x = a[0] - b[0]
+    let y = a[1] - b[1]
+    let z = a[2] - b[2]
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+/// Scales light colors down and lifts dark ones until the luminance is in range.
+priv fn within(c: [f32; 3], low: f32, high: f32) -> [f32; 3] {
+    let l = luminance(c)
+    let k = if l > high && l > 1e-4 { high / l } else { 1.0 }
+    let lift = if l < low { low - l } else { 0.0 }
+    [std.f32.clamp(c[0] * k + lift, 0.02, 0.98), std.f32.clamp(c[1] * k + lift, 0.02, 0.98), std.f32.clamp(c[2] * k + lift, 0.02, 0.98)]
+}
+
+/// Four colors that go together, from the RGBA8 pixels of a small sample.
+priv fn palette_of(rgba: [u8]) -> Palette {
+    let plain = Palette {}
+    let sum: [f32; 3] = [0.0; 3]
+    let dark: [f32; 3] = [0.0; 3]
+    let darks: f32 = 0.0
+    let count: f32 = 0.0
+    let accent = plain.accent
+    let accent_score: f32 = -1.0
+    let mid = plain.mid
+    let mid_score: f32 = -1.0
+    let light = plain.highlight
+    let light_score: f32 = -1.0
+    let at: u64 = 0
+    while at + 4 <= rgba.len() {
+        let c: [f32; 3] = [rgba[at].to_f32() / 255.0, rgba[at + 1].to_f32() / 255.0, rgba[at + 2].to_f32() / 255.0]
+        at += 4
+        let l = luminance(c)
+        count += 1.0
+        for i in 0u64..3 { sum[i] += c[i] }
+        if l < 0.35 {
+            for i in 0u64..3 { dark[i] += c[i] }
+            darks += 1.0
+        }
+        let top = std.f32.max(std.f32.max(c[0], c[1]), c[2])
+        let low = std.f32.min(std.f32.min(c[0], c[1]), c[2])
+        let saturation = if top > 0.05 { (top - low) / top } else { 0.0 }
+
+        // Saturated and neither dark nor light.
+        let score = saturation * std.f32.max(1.0 - (l - 0.54).abs() * 1.35, 0.12)
+        let is_other = distance(c, accent) > 0.22
+        if score > accent_score {
+            if is_other {
+                mid = accent
+                mid_score = accent_score
+            }
+            accent = c
+            accent_score = score
+        } else if score > mid_score && is_other {
+            mid = c
+            mid_score = score
+        }
+        let shine = l * (0.55 + saturation * 0.65)
+        if shine > light_score {
+            light = c
+            light_score = shine
+        }
+    }
+    if count == 0.0 { return plain }
+
+    let avg: [f32; 3] = [sum[0] / count, sum[1] / count, sum[2] / count]
+    let shadow: [f32; 3] = if darks >= 6.0 { [dark[0] / darks, dark[1] / darks, dark[2] / darks] } else { [avg[0] * 0.22, avg[1] * 0.22, avg[2] * 0.25] }
+    let a = within(if accent_score > 0.06 { accent } else { avg }, 0.30, 0.62)
+    let second: [f32; 3] = if mid_score > 0.05 && distance(mid, a) > 0.18 { mid } else { [
+        std.f32.clamp(a[0] * 0.45 + avg[2] * 0.55, 0.08, 0.50)
+        std.f32.clamp(a[1] * 0.45 + avg[0] * 0.55, 0.08, 0.50)
+        std.f32.clamp(a[2] * 0.55 + avg[1] * 0.45, 0.10, 0.56)
+    ] }
+    let bright: [f32; 3] = if light_score > 0.2 {
+        [light[0] * 0.65 + a[0] * 0.35, light[1] * 0.65 + a[1] * 0.35, light[2] * 0.65 + a[2] * 0.35]
+    } else {
+        [std.f32.min(a[0] + 0.25, 1.0), std.f32.min(a[1] + 0.22, 1.0), std.f32.min(a[2] + 0.18, 1.0)]
+    }
+    Palette {
+        base: within(shadow, 0.025, 0.085), mid: within(second, 0.10, 0.28), accent: a, highlight: within(bright, 0.52, 0.84)
+        luminance: std.f32.clamp(luminance(avg), 0.0, 1.0)
+    }
+}
+
+/// Gray noise that repeats without seams, always the same.
+@overflow(wrap)
+priv fn grain_pixels() -> Vec<u8> {
+    let texels = GRAIN_SIDE.to_u64() * GRAIN_SIDE.to_u64()
+    let out = Vec.with_capacity_u8(texels * 4)
+    let seed: u32 = 0x9e37_79b9
+    for _ in 0..texels {
+        seed ^= seed << 13
+        seed ^= seed >> 17
+        seed ^= seed << 5
+        let v = (seed & 0xff).to_u8()
+        out.push_bytes([v, v, v, 255])
+    }
+    out
+}
+
+/// Two box blurs of 9 pixels each way over square RGBA8 pixels, which become opaque.
+priv fn blur(mut rgba: Vec<u8>, side: u64) {
+    let other = Vec.zeroed_u8(rgba.len())
+    for _ in 0..2 {
+        blur_lines(rgba, mut other, side, 4, side * 4)
+        blur_lines(other, mut rgba, side, side * 4, 4)
+    }
+}
+
+/// Averages along lines whose pixels are `step` bytes apart; the lines are `next` bytes apart.
+priv fn blur_lines(from: [u8], mut to: [u8], side: u64, step: u64, next: u64) {
+    for line in 0..side {
+        for i in 0..side {
+            for channel in 0u64..3 {
+                let sum: u32 = 0
+                for k in i..i + 9 {
+                    // Beyond the ends, the pixel at the end.
+                    let near = std.num.min(std.num.max(k, 4) - 4, side - 1)
+                    sum += from[line * next + near * step + channel].to_u32()
+                }
+                to[line * next + i * step + channel] = ((sum + 4) / 9).to_u8()
+            }
+            to[line * next + i * step + 3] = 255
+        }
+    }
+}

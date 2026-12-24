@@ -1,0 +1,37 @@
+/// The bridge: the MP4 writer, and what macOS reads for us. Mirrors `film_mac.m` and `sources_mac.m`.
+namespace trailer
+
+pub extern service Mac {
+    priv fn message(mut out: [u8]) -> u64 = "trailer_message"
+    priv fn film_open(path: [u8], width: u32, height: u32, fps: u32, bits: u32, rate: u32, samples: [f32]) -> u64 = "trailer_film_open"
+    priv fn film_frame(film: u64, index: u64, rgba: [u8]) -> i32 = "trailer_film_frame"
+    priv fn film_close(film: u64, frames: u64) -> i32 = "trailer_film_close"
+    priv fn picture(path: [u8], width: u32, height: u32, mut out: [u8]) -> i32 = "trailer_picture"
+    priv fn clip_open(path: [u8]) -> u64 = "trailer_clip_open"
+    priv fn clip_frame(clip: u64, seconds: f64, width: u32, height: u32, mut out: [u8]) -> i32 = "trailer_clip_frame"
+    priv fn clip_close(clip: u64) = "trailer_clip_close"
+    priv fn page_open(path: [u8], width: u32, height: u32) -> u64 = "trailer_page_open"
+    priv fn page_advance(page: u64, steps: u32, width: u32, height: u32, mut out: [u8]) -> i32 = "trailer_page_advance"
+    priv fn page_close(page: u64) = "trailer_page_close"
+    priv fn machine(mut out: [u8]) -> u64 = "trailer_machine"
+}
+
+/// Why macOS could not do something.
+@derive(Eq, Show)
+pub struct MacError { pub why: str }
+
+priv fn check(status: i32) needs { Mac } fails { MacError } { if status < 0 { fail MacError { why: last_error() } } }
+priv fn check_handle(handle: u64) -> u64 needs { Mac } fails { MacError } { if handle == 0 { fail MacError { why: last_error() } } else { handle } }
+
+priv fn last_error() -> str needs { Mac } {
+    let out = Vec.zeroed_u8(1024)
+    out.truncate(Mac.message(mut out))
+    std.text.from_utf8_lossy(out)
+}
+
+/// The name of this computer, its chip and its system.
+pub fn machine_text() -> str needs { Mac } {
+    let out = Vec.zeroed_u8(256)
+    out.truncate(Mac.machine(mut out))
+    std.text.from_utf8_lossy(out)
+}

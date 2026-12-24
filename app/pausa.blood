@@ -1,0 +1,191 @@
+/// When a display stops drawing: covering windows, lock, power, per-app rules and visibility.
+/// Ported from frame-rust's `pause.rs`; every display is decided on its own.
+namespace fondo
+
+/// A rectangle in global points, top-left origin.
+@derive(Copy, Eq, Show)
+pub struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect { Rect { left, top, right, bottom } }
+
+/// Whether `other` covers this rectangle, give or take `tolerance` on every side.
+pub fn Rect.covered_by(r: Rect, other: Rect, tolerance: i64) -> bool {
+    other.left.to_i64() <= r.left.to_i64() + tolerance
+        && other.top.to_i64() <= r.top.to_i64() + tolerance
+        && other.right.to_i64() >= r.right.to_i64() - tolerance
+        && other.bottom.to_i64() >= r.bottom.to_i64() - tolerance
+}
+
+/// Whether the two share any area.
+priv fn Rect.touches(r: Rect, other: Rect) -> bool {
+    r.left < other.right && other.left < r.right && r.top < other.bottom && other.top < r.bottom
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reason { Active, ByUser, SessionLocked, LowPower, OnBattery, AppRule, Fullscreen, Maximized, Hidden }
+
+pub fn Reason.paused(r: Reason) -> bool { !(r is .Active) }
+
+@derive(Copy, Eq, Show)
+pub enum Behavior { Pause, KeepRunning, Mute }
+
+/// `bundle_id` is matched ignoring case.
+@derive(Eq, Show)
+pub struct AppRule { bundle_id: str, behavior: Behavior }
+
+pub struct Policy {
+    /// The user paused everything.
+    by_user: bool = false
+    /// Draws also where nobody sees it.
+    ignores_cover: bool = false
+    on_fullscreen: bool = true
+    on_maximized: bool = true
+    /// Percentage of the work area under windows from which a display pauses; 100 when nothing is seen.
+    hidden_from: f64 = 95.0
+    on_low_power: bool = true
+    on_battery: bool = false
+    on_lock: bool = true
+    tolerance: i64 = 2
+    rules: Vec<AppRule> = []
+}
+
+/// A policy that never pauses, for measurements.
+pub fn Policy.never() -> Policy {
+    Policy { ignores_cover: true, on_fullscreen: false, on_maximized: false, hidden_from: 100.0, on_low_power: false, on_lock: false }
+}
+
+/// Only the covering-window settings need the window list.
+pub fn Policy.needs_windows(p: Policy) -> bool { p.on_fullscreen || p.on_maximized || p.hidden_from < 100.0 }
+
+@derive(Copy, Eq, Show)
+pub struct AppWindow { pid: i32, bounds: Rect, is_opaque: bool = true }
+
+/// Windows with a shorter side, in points, hide nothing: badges, handles and the like.
+priv const MIN_SIDE: i32 = 40
+/// Points of the percentage that have to be seen again before a display goes on.
+priv const HIDDEN_SLACK: f64 = 5.0
+/// Seconds that a display has to stay hidden before it pauses.
+priv const HIDDEN_AFTER: f64 = 1.0
+
+/// Percentage of `area` under opaque windows, however they overlap.
+pub fn hidden_share(area: Rect, windows: [AppWindow]) -> f64 {
+    let total = area.width() * area.height()
+    if total <= 0.0 { return 0.0 }
+    let cut: Vec<Rect> = []
+    let edges: Vec<i32> = []
+    for w in windows {
+        let b = w.bounds
+        if !w.is_opaque || b.width() < MIN_SIDE.to_f64() || b.height() < MIN_SIDE.to_f64() { continue }
+        let c = Rect.new(std.num.max(b.left, area.left), std.num.max(b.top, area.top), std.num.min(b.right, area.right), std.num.min(b.bottom, area.bottom))
+        if c.left >= c.right || c.top >= c.bottom { continue }
+        cut.push(c)
+        edges.push(c.left)
+        edges.push(c.right)
+    }
+    cut.sort_by_key({ r => r.top })
+    edges.sort()
+    let covered: f64 = 0.0
+    // Between two edges the same windows reach from side to side, so only heights are left to join.
+    for i in 1..std.num.max(edges.len(), 1) {
+        let (left, right) = (edges[i - 1], edges[i])
+        if left == right { continue }
+        let height: i64 = 0
+        let end = area.top
+        for r in cut {
+            if r.left > left || r.right < right || r.bottom <= end { continue }
+            height += r.bottom.to_i64() - std.num.max(r.top, end).to_i64()
+            end = r.bottom
+        }
+        covered += (right.to_i64() - left.to_i64()).to_f64() * height.to_f64()
+    }
+    covered / total * 100.0
+}
+
+/// Whether windows hide a display, without following every one that passes by.
+@derive(Copy, Eq, Show)
+pub struct Cover { is_hidden: bool = false, since: Option<f64> = .None }
+
+pub fn Cover.step(mut c: Cover, share: f64, from: f64, now: f64) {
+    if c.is_hidden {
+        if share < from - HIDDEN_SLACK { c = Cover {} }
+    } else if share < from {
+        c.since = .None
+    } else if c.since is .Some(at) {
+        c.is_hidden = now - at >= HIDDEN_AFTER
+    } else {
+        c.since = .Some(now)
+    }
+}
+
+pub fn Reason.note(r: Reason) -> Note {
+    match r {
+        .Active => .Active, .ByUser => .ByUser, .SessionLocked => .Locked, .LowPower => .LowPower, .OnBattery => .Battery
+        .AppRule => .AppRule, .Fullscreen => .Fullscreen, .Maximized => .Maximized, .Hidden => .Hidden
+    }
+}
+
+/// The app in front, with its lowercase bundle id.
+pub struct Front { pid: i32, bundle_id: str }
+
+@derive(Copy)
+pub struct System { locked: bool = false, low_power: bool = false, battery: bool = false }
+
+/// One display. `safe_top` is the camera housing, which fullscreen apps do not cover. `occluded`
+/// means no pixel of the wallpaper is on screen, and `hidden` that windows leave almost none.
+@derive(Copy)
+pub struct Screen { bounds: Rect, work: Rect, safe_top: i32 = 0, asleep: bool = false, occluded: bool = false, hidden: bool = false }
+
+priv fn rule_for(front: Option<Front>, p: Policy) -> Option<Behavior> {
+    if front is .Some(f) {
+        for r in p.rules {
+            if std.text.eq_ignore_ascii_case(r.bundle_id, f.bundle_id) { return .Some(r.behavior) }
+        }
+    }
+    .None
+}
+
+/// Whether a Mute rule matches the app in front.
+pub fn rule_mutes(front: Option<Front>, p: Policy) -> bool { rule_for(front, p) == .Some(Behavior.Mute) }
+
+priv fn covers(windows: [AppWindow], area: Rect, tolerance: i64) -> bool {
+    for w in windows {
+        if area.covered_by(w.bounds, tolerance) { return true }
+    }
+    false
+}
+
+/// Whether the front app has a Keep Running rule and a window on this display.
+priv fn keeps_running(s: Screen, windows: [AppWindow], front: Option<Front>, rule: Option<Behavior>) -> bool {
+    if rule != .Some(Behavior.KeepRunning) { return false }
+    let .Some(f) = front else { return false }
+    for w in windows { if w.pid == f.pid && w.bounds.touches(s.work) { return true } }
+    false
+}
+
+/// Decides one display. A Keep Running rule counts only where a window of the front app covers
+/// the work area.
+pub fn decide(s: Screen, windows: [AppWindow], front: Option<Front>, sys: System, p: Policy) -> Reason {
+    if p.by_user { return .ByUser }
+    if p.on_lock && sys.locked { return .SessionLocked }
+    if p.on_low_power && sys.low_power { return .LowPower }
+    if p.on_battery && sys.battery { return .OnBattery }
+    let rule = rule_for(front, p)
+    if rule == .Some(Behavior.Pause) { return .AppRule }
+
+    let kept = false
+    if rule == .Some(Behavior.KeepRunning) && front is .Some(f) {
+        for w in windows {
+            if w.pid == f.pid && s.work.covered_by(w.bounds, p.tolerance) { kept = true }
+        }
+    }
+    if !kept {
+        let full = Rect { top: s.bounds.top + s.safe_top, ..s.bounds }
+        if p.on_fullscreen && covers(windows, full, p.tolerance) { return .Fullscreen }
+        if p.on_maximized && covers(windows, s.work, p.tolerance) { return .Maximized }
+    }
+    if s.asleep && p.on_lock { return .SessionLocked }
+    if s.occluded && p.on_fullscreen { return .Fullscreen }
+    if s.occluded && p.on_maximized { return .Maximized }
+    if s.hidden && p.hidden_from < 100.0 && !keeps_running(s, windows, front, rule) { return .Hidden }
+    .Active
+}

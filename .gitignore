@@ -1,0 +1,8 @@
+toolchain/
+ref/
+.blood/
+/fondo
+/descargar
+/out/
+*.log
+.DS_Store

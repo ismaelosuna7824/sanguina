@@ -1,0 +1,197 @@
+/// MSL every library starts with: GLSL functions Metal lacks, and versions of its own that stay
+/// defined for any input (indexes, divisions, shifts and conversions out of range).
+namespace traductor
+
+priv const RUNTIME: str = r#"#include <metal_stdlib>
+
+namespace we {
+using metal::vec;
+using metal::matrix;
+
+inline uint at(int i, uint n) { return metal::min(uint(i), n - 1u); }
+
+template <typename T> T mod(T x, T y) { return x - y * metal::floor(x / y); }
+template <typename T> T rem(T x, T y) { return x - y * metal::trunc(x / y); }
+template <typename T> T degrees(T x) { return x * 57.295779513082322; }
+template <typename T> T radians(T x) { return x * 0.017453292519943295; }
+
+inline float length(float x) { return metal::abs(x); }
+inline float normalize(float x) { return metal::sign(x); }
+inline float distance(float x, float y) { return metal::abs(x - y); }
+inline float dot(float x, float y) { return x * y; }
+inline float reflect(float i, float n) { return i - 2.0 * n * i * n; }
+
+inline float smoothstep(float a, float b, float x) {
+    float d = b - a;
+    if (metal::abs(d) < 1e-6) { return a <= b ? metal::step(a, x) : 1.0 - metal::step(b, x); }
+    float t = metal::saturate((x - a) / d);
+    return t * t * (3.0 - 2.0 * t);
+}
+template <int N> vec<float, N> smoothstep(vec<float, N> a, vec<float, N> b, vec<float, N> x) {
+    vec<float, N> r;
+    for (int i = 0; i < N; ++i) { r[i] = smoothstep(a[i], b[i], x[i]); }
+    return r;
+}
+
+inline float sign(float x) { return metal::sign(x); }
+inline int sign(int x) { return int(x > 0) - int(x < 0); }
+template <int N> vec<float, N> sign(vec<float, N> x) { return metal::sign(x); }
+template <int N> vec<int, N> sign(vec<int, N> x) { return vec<int, N>(x > 0) - vec<int, N>(x < 0); }
+
+inline int to_int(float x) { return int(metal::clamp(x, -2147483600.0f, 2147483500.0f)); }
+inline uint to_uint(float x) { return uint(metal::clamp(x, 0.0f, 4294967000.0f)); }
+template <int N> vec<int, N> to_int(vec<float, N> x) { return vec<int, N>(metal::clamp(x, -2147483600.0f, 2147483500.0f)); }
+template <int N> vec<uint, N> to_uint(vec<float, N> x) { return vec<uint, N>(metal::clamp(x, 0.0f, 4294967000.0f)); }
+
+#define WE_WHOLE(I, U) \
+inline I add(I a, I b) { return I(U(a) + U(b)); } \
+inline I sub(I a, I b) { return I(U(a) - U(b)); } \
+inline I mul(I a, I b) { return I(U(a) * U(b)); } \
+inline I divisor(I a, I b) { return metal::select(b, I(1), (b == I(0)) | ((a == I(-2147483647 - 1)) & (b == I(-1)))); } \
+inline U divisor(U a, U b) { return metal::select(b, U(1u), b == U(0u)); } \
+inline I div(I a, I b) { return a / divisor(a, b); } \
+inline U div(U a, U b) { return a / divisor(a, b); } \
+inline I left(I a, I b) { I d = divisor(a, b); return a - a / d * d; } \
+inline U left(U a, U b) { return a % divisor(a, b); } \
+inline I shl(I a, I b) { return I(U(a) << (U(b) & U(31u))); } \
+inline U shl(U a, U b) { return a << (b & U(31u)); } \
+inline I shr(I a, I b) { return a >> (b & I(31)); } \
+inline U shr(U a, U b) { return a >> (b & U(31u)); }
+WE_WHOLE(int, uint)
+WE_WHOLE(metal::int2, metal::uint2)
+WE_WHOLE(metal::int3, metal::uint3)
+WE_WHOLE(metal::int4, metal::uint4)
+
+// Uniform arrays keep one element per 16 bytes.
+template <typename T, uint N> metal::array<T, N> load1(constant vec<T, 4> (&a)[N]) {
+    metal::array<T, N> r;
+    for (uint i = 0; i < N; ++i) { r[i] = a[i].x; }
+    return r;
+}
+template <typename T, uint N> metal::array<vec<T, 2>, N> load2(constant vec<T, 4> (&a)[N]) {
+    metal::array<vec<T, 2>, N> r;
+    for (uint i = 0; i < N; ++i) { r[i] = a[i].xy; }
+    return r;
+}
+template <typename T, uint N> metal::array<vec<T, 3>, N> load3(constant vec<T, 4> (&a)[N]) {
+    metal::array<vec<T, 3>, N> r;
+    for (uint i = 0; i < N; ++i) { r[i] = a[i].xyz; }
+    return r;
+}
+template <typename T, uint N> metal::array<T, N> load(constant T (&a)[N]) {
+    metal::array<T, N> r;
+    for (uint i = 0; i < N; ++i) { r[i] = a[i]; }
+    return r;
+}
+
+struct Numbers {
+    float v[16];
+    int n;
+    void push(float x) { v[n++] = x; }
+    void push(metal::float2 x) { push(x.x); push(x.y); }
+    void push(metal::float3 x) { push(x.xy); push(x.z); }
+    void push(metal::float4 x) { push(x.xy); push(x.zw); }
+};
+template <int C, int R, typename... A> matrix<float, C, R> mat_from(A... args) {
+    Numbers f;
+    f.n = 0;
+    int order[] = { (f.push(args), 0)... };
+    (void)order;
+    matrix<float, C, R> m;
+    for (int c = 0; c < C; ++c) { for (int r = 0; r < R; ++r) { m[c][r] = f.v[c * R + r]; } }
+    return m;
+}
+/// Cuts a matrix, or grows it with the identity.
+template <int C, int R, int C2, int R2> matrix<float, C, R> mat_fit(matrix<float, C2, R2> a) {
+    matrix<float, C, R> m;
+    for (int c = 0; c < C; ++c) {
+        for (int r = 0; r < R; ++r) { m[c][r] = c < C2 && r < R2 ? a[c][r] : (c == r ? 1.0 : 0.0); }
+    }
+    return m;
+}
+template <int C, int R> matrix<float, C, R> mat_div(matrix<float, C, R> m, float s) {
+    for (int c = 0; c < C; ++c) { m[c] /= s; }
+    return m;
+}
+template <int C, int R> matrix<float, C, R> mat_add(matrix<float, C, R> m, float s) {
+    for (int c = 0; c < C; ++c) { m[c] += s; }
+    return m;
+}
+template <int C, int R> matrix<float, C, R> mat_sub(matrix<float, C, R> m, float s) { return mat_add(m, -s); }
+// uniform mat2: each column takes 16 bytes.
+template <int C> matrix<float, C, 2> load_mat2(constant metal::float4 (&a)[C]) {
+    matrix<float, C, 2> m;
+    for (int c = 0; c < C; ++c) { m[c] = a[c].xy; }
+    return m;
+}
+
+inline metal::float2x2 inverse(metal::float2x2 m) {
+    return metal::float2x2(m[1][1], -m[0][1], -m[1][0], m[0][0]) * (1.0 / metal::determinant(m));
+}
+inline metal::float3x3 inverse(metal::float3x3 m) {
+    metal::float3x3 rows = metal::float3x3(metal::cross(m[1], m[2]), metal::cross(m[2], m[0]), metal::cross(m[0], m[1]));
+    return metal::transpose(rows) * (1.0 / metal::determinant(m));
+}
+inline metal::float4x4 inverse(metal::float4x4 m) {
+    float s0 = m[0][0] * m[1][1] - m[1][0] * m[0][1], c5 = m[2][2] * m[3][3] - m[3][2] * m[2][3];
+    float s1 = m[0][0] * m[1][2] - m[1][0] * m[0][2], c4 = m[2][1] * m[3][3] - m[3][1] * m[2][3];
+    float s2 = m[0][0] * m[1][3] - m[1][0] * m[0][3], c3 = m[2][1] * m[3][2] - m[3][1] * m[2][2];
+    float s3 = m[0][1] * m[1][2] - m[1][1] * m[0][2], c2 = m[2][0] * m[3][3] - m[3][0] * m[2][3];
+    float s4 = m[0][1] * m[1][3] - m[1][1] * m[0][3], c1 = m[2][0] * m[3][2] - m[3][0] * m[2][2];
+    float s5 = m[0][2] * m[1][3] - m[1][2] * m[0][3], c0 = m[2][0] * m[3][1] - m[3][0] * m[2][1];
+    metal::float4x4 r = metal::float4x4(
+        m[1][1] * c5 - m[1][2] * c4 + m[1][3] * c3, -m[0][1] * c5 + m[0][2] * c4 - m[0][3] * c3,
+        m[3][1] * s5 - m[3][2] * s4 + m[3][3] * s3, -m[2][1] * s5 + m[2][2] * s4 - m[2][3] * s3,
+        -m[1][0] * c5 + m[1][2] * c2 - m[1][3] * c1, m[0][0] * c5 - m[0][2] * c2 + m[0][3] * c1,
+        -m[3][0] * s5 + m[3][2] * s2 - m[3][3] * s1, m[2][0] * s5 - m[2][2] * s2 + m[2][3] * s1,
+        m[1][0] * c4 - m[1][1] * c2 + m[1][3] * c0, -m[0][0] * c4 + m[0][1] * c2 - m[0][3] * c0,
+        m[3][0] * s4 - m[3][1] * s2 + m[3][3] * s0, -m[2][0] * s4 + m[2][1] * s2 - m[2][3] * s0,
+        -m[1][0] * c3 + m[1][1] * c1 - m[1][2] * c0, m[0][0] * c3 - m[0][1] * c1 + m[0][2] * c0,
+        -m[3][0] * s3 + m[3][1] * s1 - m[3][2] * s0, m[2][0] * s3 - m[2][1] * s1 + m[2][2] * s0);
+    return r * (1.0 / (s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0));
+}
+
+using metal::float4;
+using metal::sampler;
+typedef metal::texture2d<float> Flat;
+typedef metal::texturecube<float> Cube;
+typedef metal::texture3d<float> Volume;
+inline float4 tex(Flat t, sampler s, metal::float2 p) { return t.sample(s, p); }
+inline float4 tex(Cube t, sampler s, metal::float3 p) { return t.sample(s, p); }
+inline float4 tex(Volume t, sampler s, metal::float3 p) { return t.sample(s, p); }
+inline float4 tex_bias(Volume t, sampler s, metal::float3 p, float b) { return t.sample(s, p, metal::bias(b)); }
+inline float4 tex_level(Volume t, sampler s, metal::float3 p, float l) { return t.sample(s, p, metal::level(l)); }
+inline float4 tex_grad(Volume t, sampler s, metal::float3 p, metal::float3 x, metal::float3 y) { return t.sample(s, p, metal::gradient3d(x, y)); }
+inline float4 tex_bias(Flat t, sampler s, metal::float2 p, float b) { return t.sample(s, p, metal::bias(b)); }
+inline float4 tex_bias(Cube t, sampler s, metal::float3 p, float b) { return t.sample(s, p, metal::bias(b)); }
+inline float4 tex_level(Flat t, sampler s, metal::float2 p, float l) { return t.sample(s, p, metal::level(l)); }
+inline float4 tex_level(Cube t, sampler s, metal::float3 p, float l) { return t.sample(s, p, metal::level(l)); }
+inline float4 tex_grad(Flat t, sampler s, metal::float2 p, metal::float2 x, metal::float2 y) { return t.sample(s, p, metal::gradient2d(x, y)); }
+inline float4 tex_grad(Cube t, sampler s, metal::float3 p, metal::float3 x, metal::float3 y) { return t.sample(s, p, metal::gradientcube(x, y)); }
+inline metal::int2 tex_size(Flat t, sampler, int l) {
+    uint k = at(l, t.get_num_mip_levels());
+    return metal::int2(t.get_width(k), t.get_height(k));
+}
+inline metal::int2 tex_size(Cube t, sampler, int l) {
+    uint k = at(l, t.get_num_mip_levels());
+    return metal::int2(t.get_width(k), t.get_height(k));
+}
+inline metal::int3 tex_size(Volume t, sampler, int l) {
+    uint k = at(l, t.get_num_mip_levels());
+    return metal::int3(t.get_width(k), t.get_height(k), t.get_depth(k));
+}
+inline float4 tex_fetch(Volume t, sampler, metal::int3 p, int l) {
+    if (uint(l) >= t.get_num_mip_levels()) { return float4(0.0); }
+    metal::uint3 q = metal::uint3(p);
+    if (q.x >= t.get_width(l) || q.y >= t.get_height(l) || q.z >= t.get_depth(l)) { return float4(0.0); }
+    return t.read(q, l);
+}
+inline float4 tex_fetch(Flat t, sampler, metal::int2 p, int l) {
+    // Outside the texture reads as zero, as in Direct3D.
+    if (uint(l) >= t.get_num_mip_levels()) { return float4(0.0); }
+    metal::uint2 q = metal::uint2(p);
+    if (q.x >= t.get_width(l) || q.y >= t.get_height(l)) { return float4(0.0); }
+    return t.read(q, l);
+}
+}
+"#

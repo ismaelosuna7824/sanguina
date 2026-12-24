@@ -1,0 +1,295 @@
+/// Clipping, framing and what comes out of the GPU.
+namespace live2d
+
+test "masks have tiles that fit and do not overlap" {
+    for count in [1u64, 2, 9, 36, 64, 144, 256] {
+        let tiles = [mask_tile(i, count) for i in 0..count]
+        for i in 0..count {
+            let (channel, a) = tiles[i]
+            assert channel < 4 && a[0] >= 0.0 && a[1] >= 0.0 && a[0] + a[2] <= 1.000_01 && a[1] + a[3] <= 1.000_01
+            for k in i + 1..count {
+                let (other, b) = tiles[k]
+                let apart = a[0] + a[2] <= b[0] + 1e-5 || b[0] + b[2] <= a[0] + 1e-5 || a[1] + a[3] <= b[1] + 1e-5 || b[1] + b[3] <= a[1] + 1e-5
+                assert channel != other || apart
+            }
+        }
+    }
+}
+
+test "what a mask covers goes inside of its tile" {
+    let masks: Vec<Mask> = [Mask { set: i, bounds: [-1.0, 0.5, 3.0, 2.5] } for i in 0u64..40]
+    place_masks(mut masks)
+    for m in masks {
+        for p in [[-1.0f32, 0.5], [3.0, 2.5]] {
+            let x = p[0] * m.to_target[0] + m.to_target[2]
+            let y = p[1] * m.to_target[1] + m.to_target[3]
+            // The same place, as a target and as a texture.
+            assert (p[0] * m.to_texture[0] + m.to_texture[2] - (x + 1.0) * 0.5).abs() < 1e-5
+            assert (p[1] * m.to_texture[1] + m.to_texture[3] - (1.0 - y) * 0.5).abs() < 1e-5
+            let u = (x + 1.0) * 0.5
+            let v = (y + 1.0) * 0.5
+            assert u > m.tile[0] && u < m.tile[0] + m.tile[2] && v > m.tile[1] && v < m.tile[1] + m.tile[3]
+        }
+    }
+}
+
+test "meshes that clip with the same ones share a mask" {
+    let m = Meshes { items: [], bands: [], deformers: [], uvs: [], indices: [], masks: [1, 0, 0, 1, 2, 1, -1, 9] }
+    for s in [(4u8, 0u64, 2u64), (4, 2, 2), (12, 0, 2), (4, 4, 2), (4, 0, 0), (4, 6, 2)] {
+        m.items.push(Mesh { texture: 0, flags: s.0, uvs: 0, vertices: 0, indices: Span {}, masks: Span { from: s.1, count: s.2 } })
+    }
+    let (sets, own) = mask_sets(m)
+    assert own == [.Some(0), .Some(0), .Some(1), .Some(2), .None, .Some(3)]
+    assert sets == [
+        MaskSet { meshes: [0, 1], inverted: false }, MaskSet { meshes: [0, 1], inverted: true }
+        MaskSet { meshes: [1, 2], inverted: false }, MaskSet { meshes: [], inverted: false }
+    ]
+}
+
+test "a model goes to the middle, as large as it fits" {
+    let frame: [f32; 4] = [-0.5, -1.0, 0.5, 0.0]
+    let v = view_of(frame, 1920, 1080, .Contain)
+    assert is_near(v[0], 1.125) && is_near(v[1], 2.0) && is_near(v[2], 0.0) && is_near(v[3], 1.0)
+    assert view_of(frame, 1920, 1080, .Center) == v
+    let cover = view_of(frame, 1920, 1080, .Cover)
+    assert is_near(cover[0], 2.0) && is_near(cover[1], 2.0 * 1920.0 / 1080.0)
+    let stretch = view_of(frame, 1920, 1080, .Stretch)
+    assert is_near(stretch[0], 2.0) && is_near(stretch[1], 2.0)
+    // A picture covers the target and loses what is left over.
+    assert crop_of((100, 100), 200, 100) == [1.0, 0.5, 0.0, 0.25]
+    assert crop_of((400, 100), 200, 100) == [0.5, 1.0, 0.25, 0.0]
+}
+
+/// A square of the model, from left to right and from top to bottom, and how it is drawn.
+@derive(Copy)
+priv struct Quad { at: [f32; 4], texture: i32 = 0, flags: u8 = 4, opacity: f32 = 1.0, order: f32 = 500.0, multiply: [f32; 3] = WHITE, screen: [f32; 3] = BLACK, mask: i32 = -1 }
+
+fn quads_moc(quads: [Quad]) -> Vec<u8> {
+    let w = moc_writer(4, false)
+    let n = quads.len()
+    let positions: Vec<f32> = []
+    let uvs: Vec<f32> = []
+    let indices: Vec<u16> = []
+    let masks: Vec<i32> = []
+    let mask_from: Vec<i32> = []
+    for q in quads {
+        for k in [0u64, 1, 2, 1, 0, 3, 2, 3] { positions.push(q.at[k]) }
+        for x in [0.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0] { uvs.push(x) }
+        for k in [0u16, 1, 2, 1, 3, 2] { indices.push(k) }
+        mask_from.push(masks.len().to_i32())
+        if q.mask >= 0 { masks.push(q.mask) }
+    }
+    put_ids(mut w, 33, ["Mesh$i" for i in 0..n])
+    put_ints(mut w, 34, [0 for _ in 0..n])
+    put_ints(mut w, 35, [i.to_i32() for i in 0..n])
+    put_ints(mut w, 36, [1 for _ in 0..n])
+    put_ints(mut w, 39, [-1 for _ in 0..n])
+    put_ints(mut w, 40, [-1 for _ in 0..n])
+    put_ints(mut w, 41, [q.texture for q in quads])
+    put_octets(mut w, 42, [q.flags for q in quads])
+    put_ints(mut w, 43, [4 for _ in 0..n])
+    put_ints(mut w, 44, [i.to_i32() * 8 for i in 0..n])
+    put_ints(mut w, 45, [i.to_i32() * 6 for i in 0..n])
+    put_ints(mut w, 46, [6 for _ in 0..n])
+    put_ints(mut w, 47, mask_from)
+    put_ints(mut w, 48, [if q.mask >= 0 { 1 } else { 0 } for q in quads])
+    put_floats(mut w, 68, [q.opacity for q in quads])
+    put_floats(mut w, 69, [q.order for q in quads])
+    put_ints(mut w, 70, [i.to_i32() * 8 for i in 0..n])
+    put_floats(mut w, 71, positions)
+    put_ints(mut w, 73, [0])
+    put_ints(mut w, 74, [0])
+    put_floats(mut w, 78, uvs)
+    put_shorts(mut w, 79, indices)
+    put_ints(mut w, 80, masks)
+    put_ints(mut w, 107, [i.to_i32() for i in 0..n])
+    for c in 0u64..3 {
+        put_floats(mut w, 108 + c, [q.multiply[c] for q in quads])
+        put_floats(mut w, 111 + c, [q.screen[c] for q in quads])
+    }
+    for c in [(N_MESHES, n), (N_MESH_KEYFORMS, n), (N_POSITIONS, n * 8), (N_BANDS, 1), (N_UVS, n * 8), (N_INDICES, n * 6), (N_MASKS, masks.len()), (N_MULTIPLY, n), (N_SCREEN, n)] {
+        w.counts[c.0] = c.1.to_u32()
+    }
+    moc_bytes(w)
+}
+
+/// A picture of a single color.
+fn one_color(rgba: [u8; 4]) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0u64..64 { pixels.push_bytes(rgba) }
+    image.png_encode(image.Image { w: 8, h: 8, pixels: move pixels })?
+}
+
+const SIDE: u32 = 64
+
+/// The colors at some points of a model of squares, from (-1, -1) to (1, 1), over a black backdrop.
+/// Its textures are white, and red that lets half through.
+fn drawn(mut g: grafica.Gpu, quads: [Quad], points: [[f32; 2]]) -> Vec<[u8; 3]> needs { grafica.Metal, std.sys.Fs, std.sys.Env } fails { Error, image.Error, std.sys.IoError, grafica.Error } {
+    let tmp = std.r#test.TempDir.with_prefix("live2d-quads")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let path = write_model(tmp.path(), [
+        ("doll.model3.json", b"{\"Version\":3,\"FileReferences\":{\"Moc\":\"doll.moc3\",\"Textures\":[\"textures/0.png\",\"textures/1.png\"]}}".to_vec())
+        ("doll.moc3", quads_moc(quads)), ("textures/0.png", one_color([255, 255, 255, 255])?), ("textures/1.png", one_color([255, 0, 0, 128])?), ("back.png", one_color([0, 0, 0, 255])?)
+    ])?
+    let p = Player.open(mut g, path, SIDE, SIDE, Options { properties: chosen([("backgroundimage", "back.png")]) })?
+    p.actor.frame = [-1.0, -1.0, 1.0, 1.0]
+    let pixels = picture(mut p, mut g, SIDE, SIDE)?
+    p.close(mut g)
+    let out: Vec<[u8; 3]> = []
+    for at in points {
+        let x = ((at[0] + 1.0) * 0.5 * SIDE.to_f32()).to_u64()
+        let y = ((1.0 - at[1]) * 0.5 * SIDE.to_f32()).to_u64()
+        let i = (y * SIDE.to_u64() + x) * 4
+        out.push([pixels[i], pixels[i + 1], pixels[i + 2]])
+    }
+    out
+}
+
+/// Draws the model as it is.
+fn picture(mut p: Player, mut g: grafica.Gpu, width: u32, height: u32) -> Vec<u8> needs { grafica.Metal } fails { Error, grafica.Error } {
+    let target = g.target(grafica.TargetDesc { width, height })?
+    defer g.free_texture(target)
+    let _ = p.draw(mut g, target, width, height)?
+    g.read_rgba(target)?
+}
+
+fn alike(a: [u8; 3], b: [u8; 3]) -> bool {
+    for c in 0u64..3 { if a[c].to_i32() - b[c].to_i32() > 1 || b[c].to_i32() - a[c].to_i32() > 1 { return false } }
+    true
+}
+
+const LEFT: [f32; 4] = [-0.8, -0.8, 0.0, 0.8]
+const WHOLE: [f32; 4] = [-0.8, -0.8, 0.8, 0.8]
+
+test "blend modes, tints and order" {
+    provide { std.sys.Host, grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let points: [[f32; 2]; 2] = [[-0.4, 0.1], [0.4, 0.1]]
+        let grey: [f32; 3] = [0.4, 0.4, 0.4]
+        let base = drawn(mut g, [Quad { at: WHOLE, multiply: grey }], points)?
+        assert alike(base[0], [102, 102, 102]) && alike(base[1], [102, 102, 102])
+        // Normal: red, half over grey.
+        let normal = drawn(mut g, [Quad { at: WHOLE, multiply: grey }, Quad { at: LEFT, texture: 1 }], points)?
+        assert alike(normal[0], [179, 51, 51]) && normal[1] == base[1]
+        let additive = drawn(mut g, [Quad { at: WHOLE, multiply: grey }, Quad { at: LEFT, texture: 1, flags: FLAG_ADDITIVE, opacity: 0.5 }], points)?
+        assert alike(additive[0], [166, 102, 102]) && additive[1] == base[1]
+        // Grey times red where it is opaque, and grey alone where it is not.
+        let multiplied = drawn(mut g, [Quad { at: WHOLE, multiply: grey }, Quad { at: LEFT, texture: 1, flags: FLAG_MULTIPLICATIVE }], points)?
+        assert alike(multiplied[0], [102, 51, 51]) && multiplied[1] == base[1]
+        // The screen color lightens: 1 - (1 - 0.5) * (1 - 0.5).
+        let screened = drawn(mut g, [Quad { at: WHOLE, multiply: [0.5, 0.5, 0.5], screen: [0.5, 0.0, 1.0], opacity: 0.5 }], points)?
+        assert alike(screened[0], [96, 64, 128])
+        // The draw order decides, and not the one in the file.
+        let behind = drawn(mut g, [Quad { at: LEFT, order: 700.0, multiply: [0.0, 1.0, 0.0] }, Quad { at: WHOLE, order: 300.0 }], points)?
+        assert behind == [[0, 255, 0], [255, 255, 255]]
+        let hidden = drawn(mut g, [Quad { at: WHOLE, multiply: grey }, Quad { at: LEFT, opacity: 0.0 }], points)?
+        assert hidden == base
+    }
+}
+
+test "masks clip, and inverted ones clip the rest" {
+    provide { std.sys.Host, grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let points: [[f32; 2]; 3] = [[-0.4, 0.1], [0.4, 0.1], [-0.4, -0.95]]
+        // The mask itself is not seen, but its shape still counts.
+        let mask = Quad { at: LEFT, order: 100.0, multiply: [0.0, 0.0, 1.0] }
+        assert drawn(mut g, [mask, Quad { at: WHOLE, mask: 0 }], points)? == [[255, 255, 255], [0, 0, 0], [0, 0, 0]]
+        assert drawn(mut g, [mask, Quad { at: WHOLE, mask: 0, flags: 4 | FLAG_INVERTED }], points)? == [[0, 0, 255], [255, 255, 255], [0, 0, 0]]
+        // One that lets half through.
+        let half = drawn(mut g, [Quad { at: LEFT, texture: 1, order: 100.0, multiply: BLACK }, Quad { at: WHOLE, mask: 0 }], points)?
+        assert alike(half[0], [128, 128, 128]) && half[1] == [0, 0, 0]
+        let added = drawn(mut g, [mask, Quad { at: WHOLE, multiply: [0.5, 0.0, 0.0], mask: 0, flags: FLAG_ADDITIVE }], points)?
+        assert alike(added[0], [128, 0, 255]) && added[1] == [0, 0, 0]
+        // A masked multiplication leaves alone what is out of the mask.
+        let dark = drawn(mut g, [mask, Quad { at: WHOLE, order: 200.0 }, Quad { at: WHOLE, multiply: [0.5, 0.5, 0.5], mask: 0, flags: FLAG_MULTIPLICATIVE }], points)?
+        assert alike(dark[0], [128, 128, 128]) && dark[1] == [255, 255, 255]
+        // What hides a mesh does not hide the mask that it makes. One that cannot be drawn makes none.
+        assert drawn(mut g, [Quad { at: LEFT, opacity: 0.0 }, Quad { at: WHOLE, mask: 0 }], points)? == [[255, 255, 255], [0, 0, 0], [0, 0, 0]]
+        let none = Quad { at: LEFT, texture: 7 }
+        assert drawn(mut g, [none, Quad { at: WHOLE, mask: 0 }], points)? == [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+        assert drawn(mut g, [none, Quad { at: WHOLE, mask: 0, flags: FLAG_INVERTED }], points)? == [[255, 255, 255], [255, 255, 255], [0, 0, 0]]
+    }
+}
+
+test "many masks at once" {
+    provide { std.sys.Host, grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // The Y axis of the file goes down. More than those that fit in the small texture, each one over a square that is twice as wide.
+        let quads: Vec<Quad> = []
+        let points: Vec<[f32; 2]> = []
+        for i in 0u64..40 {
+            let x = -1.0 + (i % 8).to_f32() * 0.25
+            let y = -1.0 + (i / 8).to_f32() * 0.4
+            quads.push(Quad { at: [x, y, x + 0.125, y + 0.25], order: 100.0, multiply: BLACK })
+            quads.push(Quad { at: [x, y, x + 0.25, y + 0.25], mask: (i * 2).to_i32(), multiply: if i % 2 == 0 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] } })
+            points.push([x + 0.05, -y - 0.12])
+            points.push([x + 0.2, -y - 0.12])
+        }
+        let seen = drawn(mut g, quads, points)?
+        for i in 0u64..40 {
+            assert alike(seen[i * 2], if i % 2 == 0 { [255, 0, 0] } else { [0, 255, 0] })
+            assert seen[i * 2 + 1] == [0, 0, 0]
+        }
+    }
+}
+
+test "a player opens, draws, pauses and changes size" {
+    provide { std.sys.Host, grafica.Metal } {
+        let tmp = std.r#test.TempDir.with_prefix("live2d-player")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let path = write_model(dir, random_model(5, 6, false, 9, 1)?)?
+        std.sys.Fs.write("$dir/back.png", one_color([10, 200, 30, 255])?)?
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        assert (try Player.open(mut g, "$dir/none", 96, 64, Options {})) is .Err(e) && e is Error.NoModel { .. }
+
+        let p = Player.open(mut g, dir, 96, 64, Options { properties: chosen([("backgroundimage", "back.png")]) })?
+        let r = p.report().to_owned()
+        assert r.path == path && r.meshes == 9 && r.textures == 2 && r.idle_motions == 2 && r.tap_motions == 2 && r.expressions == 2 && r.physics && r.background && r.hit_areas == 1
+        let target = g.target(grafica.TargetDesc { width: 96, height: 64 })?
+        let _ = p.frame(mut g, target, 100.0, Input {})?
+        let first = g.read_rgba(target)?
+        assert alike([first[0], first[1], first[2]], [10, 200, 30])
+        for i in 1u64..60 { let _ = p.frame(mut g, target, 100.0 + i.to_f64() / 30.0, Input { cursor: .Some([0.9, 0.1]), tap: if i == 5 { .Some([0.5, 0.5]) } else { .None } })? }
+        let moved = g.read_rgba(target)?
+        assert moved != first
+
+        // A pause stops it, and its time does not count.
+        p.pause(true)
+        let _ = p.frame(mut g, target, 105.0, Input {})?
+        assert g.read_rgba(target)? == moved
+        p.pause(false)
+        let _ = p.frame(mut g, target, 900.0, Input {})?
+        assert g.read_rgba(target)? == moved
+
+        assert !p.take_events().is_empty() && p.take_events().is_empty()
+        p.resize(40, 80)
+        p.set_alignment(.Cover)
+        let tall = g.target(grafica.TargetDesc { width: 40, height: 80 })?
+        let _ = p.frame(mut g, tall, 900.1, Input {})?
+        assert g.read_rgba(tall)?.len() == 40 * 80 * 4
+        g.free_texture(tall)
+        g.free_texture(target)
+        p.close(mut g)
+
+        // The color of the backdrop, when there is no picture.
+        let plain = Player.open(mut g, dir, 96, 64, Options { properties: chosen([("schemecolor", "1 0 0")]) })?
+        let red = picture(mut plain, mut g, 96, 64)?
+        plain.set_color([0.0, 0.0, 1.0])
+        let blue = picture(mut plain, mut g, 96, 64)?
+        assert red[0] > red[2] && blue[2] > blue[0]
+        plain.close(mut g)
+    }
+}
+
+test "a texture that is not there leaves its meshes out" {
+    provide { std.sys.Host, grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        assert drawn(mut g, [Quad { at: WHOLE, multiply: [0.0, 1.0, 0.0] }, Quad { at: WHOLE, texture: 7 }, Quad { at: WHOLE, texture: -1 }], [[0.0, 0.0]])? == [[0, 255, 0]]
+    }
+}

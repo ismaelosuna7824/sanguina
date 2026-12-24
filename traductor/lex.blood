@@ -1,0 +1,314 @@
+/// Tokens and macro expansion.
+namespace traductor
+
+/// Tokens the macro expander may touch before it gives up.
+priv const MAX_EXPANSION: u64 = 2_000_000
+priv const MAX_MACRO_NESTING: u64 = 64
+
+@derive(Copy, Eq)
+priv enum P {
+    OpenParen, CloseParen, OpenBrace, CloseBrace, OpenBracket, CloseBracket
+    Semi, Comma, Dot, Colon, Question
+    Set, AddSet, SubSet, MulSet, DivSet, RemSet, AndSet, OrSet, XorSet, ShlSet, ShrSet
+    Inc, Dec
+    Add, Sub, Mul, Div, Rem
+    Shl, Shr, And, Or, Xor
+    Eq, Ne, Lt, Le, Gt, Ge
+    AndAnd, OrOr, XorXor
+    Not, Flip
+}
+
+/// Longest first, so that a prefix never wins over the whole operator.
+priv const PUNCT: [(str, P); 45] = [
+    ("<<=", .ShlSet), (">>=", .ShrSet),
+    ("++", .Inc), ("--", .Dec), ("<=", .Le), (">=", .Ge), ("==", .Eq), ("!=", .Ne),
+    ("&&", .AndAnd), ("||", .OrOr), ("^^", .XorXor), ("+=", .AddSet), ("-=", .SubSet),
+    ("*=", .MulSet), ("/=", .DivSet), ("%=", .RemSet), ("&=", .AndSet), ("|=", .OrSet),
+    ("^=", .XorSet), ("<<", .Shl), (">>", .Shr),
+    ("+", .Add), ("-", .Sub), ("*", .Mul), ("/", .Div), ("%", .Rem), ("<", .Lt), (">", .Gt),
+    ("=", .Set), ("!", .Not), ("~", .Flip), ("&", .And), ("|", .Or), ("^", .Xor),
+    ("?", .Question), (":", .Colon), (";", .Semi), (",", .Comma), (".", .Dot),
+    ("(", .OpenParen), (")", .CloseParen), ("{", .OpenBrace), ("}", .CloseBrace),
+    ("[", .OpenBracket), ("]", .CloseBracket),
+]
+
+/// Names and numbers are ids into `Names`.
+@derive(Copy, Eq)
+priv enum Tk { Name(u32), Num(u32), P(P), End }
+
+/// `line` indexes the active text.
+@derive(Copy)
+priv struct Tok { t: Tk, line: u32 }
+
+/// Every distinct word of the shader, numbered from 0. Ordered maps keep hostile names cheap.
+priv struct Names { text: Vec<str> = [], ids: std.BTreeMap<str, u32> }
+
+priv fn intern(mut n: Names, word: view str) -> u32 {
+    if n.ids.get_cloned(word) is .Some(id) { return id }
+    let id = n.text.len().to_u32()
+    n.text.push(word.to_owned())
+    n.ids.insert(word.to_owned(), id)
+    id
+}
+
+priv struct Macro { params: Option<Vec<u32>>, body: Vec<Tok> }
+
+priv struct Macros {
+    /// Indexed by name id.
+    defs: Vec<Option<Macro>> = []
+    budget: u64 = MAX_EXPANSION
+}
+
+priv fn define(mut m: Macros, name: u32, move mac: Option<Macro>) {
+    while m.defs.len() <= name.to_u64() { m.defs.push(.None) }
+    m.defs[name.to_u64()] = move mac
+}
+
+priv fn line_error(t: Text, line: u32, kind: Error.Kind, message: str) -> Error {
+    let i = line.to_u64()
+    let at = if i < t.origins.len() { t.origins[i] } else if t.origins.is_empty() { Origin { file: 0, line: 1 } } else { t.origins[t.origins.len() - 1] }
+    text_error(t, at, kind, message)
+}
+
+/// Lexes active text and expands its macros. `macros` starts with the combos.
+priv fn tokenize(t: Text, mut names: Names, mut macros: Macros) -> Vec<Tok> fails { Error } {
+    let out: Vec<Tok> = []
+    let segment: Vec<Tok> = []
+    let in_comment = false
+    let i: u64 = 0
+    while i < t.lines.len() {
+        let line: view str = t.lines[i]
+        if !in_comment && line.trim_view().starts_with("#") {
+            expand_macros(t, segment, mut macros, mut out, 0)?
+            segment.clear()
+            i = read_directive(t, i, mut names, mut macros)?
+            continue
+        }
+        in_comment = lex_line(t, line, i.to_u32(), in_comment, mut names, mut segment)?
+        i += 1
+    }
+    expand_macros(t, segment, mut macros, mut out, 0)?
+    out
+}
+
+/// Applies a `#define` or `#undef` and returns the line after it. The rest were handled before.
+priv fn read_directive(t: Text, at: u64, mut names: Names, mut macros: Macros) -> u64 fails { Error } {
+    let text: str = ""
+    let i = at
+    loop {
+        let line: view str = before_comment(t.lines[i]).trim_end_view()
+        i += 1
+        if line.ends_with("\\") && i < t.lines.len() {
+            text.push(line[0..line.len() - 1])
+            text.push(" ")
+        } else {
+            text.push(line)
+            break
+        }
+    }
+    let .Some(d) = directive(text) else { return i }
+    if d.name != "define" && d.name != "undef" { return i }
+    let rest = d.rest.trim()
+    let end: u64 = 0
+    while end < rest.len() && is_name_byte(rest.byte(end)) { end += 1 }
+    if end == 0 { fail line_error(t, at.to_u32(), .Syntax, "#${d.name} needs a name") }
+    let name = intern(mut names, rest[0..end])
+    if d.name == "undef" {
+        define(mut macros, name, .None)
+        return i
+    }
+    let tail: view str = rest[end..]
+    let params: Option<Vec<u32>> = .None
+    if tail.starts_with("(") {
+        let close = tail.find(")") ?? fail line_error(t, at.to_u32(), .Syntax, "#define has no closing `)`")
+        let list: Vec<u32> = []
+        let words: Vec<Tok> = []
+        let _ = lex_line(t, tail[1..close], at.to_u32(), false, mut names, mut words)?
+        for w in words { if w.t is .Name(p) { list.push(p) } }
+        params = .Some(move list)
+        tail = tail[close + 1..]
+    }
+    let body: Vec<Tok> = []
+    let _ = lex_line(t, tail, at.to_u32(), false, mut names, mut body)?
+    define(mut macros, name, .Some(Macro { params, body }))
+    i
+}
+
+/// Appends the tokens of one line. Returns whether a `/*` comment stays open.
+priv fn lex_line(t: Text, s: str, line: u32, inside: bool, mut names: Names, mut out: Vec<Tok>) -> bool fails { Error } {
+    let i: u64 = 0
+    let open = inside
+    while i < s.len() {
+        if open {
+            let end = s.find_from("*/", i) ?? return true
+            i = end + 2
+            open = false
+            continue
+        }
+        let b = s.byte(i)
+        if std.text.is_ascii_space(b) || b == '\\' { i += 1; continue }
+        if std.text.matches_at(s, i, "//") { return false }
+        if std.text.matches_at(s, i, "/*") { open = true; i += 2; continue }
+        let from = i
+        if std.text.is_ascii_alpha(b) || b == '_' {
+            while i < s.len() && is_name_byte(s.byte(i)) { i += 1 }
+            out.push(Tok { t: .Name(intern(mut names, s[from..i])), line })
+            continue
+        }
+        if std.text.is_ascii_digit(b) || (b == '.' && i + 1 < s.len() && std.text.is_ascii_digit(s.byte(i + 1))) {
+            let n = lex_number(s, mut i)
+            out.push(Tok { t: .Num(intern(mut names, n)), line })
+            continue
+        }
+        let hit: Option<P> = .None
+        for p in PUNCT {
+            if std.text.matches_at(s, i, p.0) {
+                hit = .Some(p.1)
+                i += p.0.len()
+                break
+            }
+        }
+        let .Some(p) = hit else { fail line_error(t, line, .Syntax, "unexpected character") }
+        out.push(Tok { t: .P(p), line })
+    }
+    open
+}
+
+/// Reads a number, normalised: floats always have a `.` or an exponent, unsigned ones end in `u`.
+priv fn lex_number(s: str, mut i: u64) -> str {
+    let from = i
+    let hex = std.text.matches_at(s, i, "0x") || std.text.matches_at(s, i, "0X")
+    if hex {
+        i += 2
+        while i < s.len() && std.text.is_ascii_hexdigit(s.byte(i)) { i += 1 }
+    } else {
+        skip_digits(s, mut i)
+        if i < s.len() && s.byte(i) == '.' {
+            i += 1
+            skip_digits(s, mut i)
+        }
+        if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+            let j = i + 1
+            if j < s.len() && (s.byte(j) == '+' || s.byte(j) == '-') { j += 1 }
+            if j < s.len() && std.text.is_ascii_digit(s.byte(j)) {
+                i = j
+                skip_digits(s, mut i)
+            }
+        }
+    }
+    let n: str = s[from..i].clone()
+    if i < s.len() {
+        let c = s.byte(i)
+        if !hex && (c == 'f' || c == 'F' || c == 'h' || c == 'H') {
+            i += 1
+            if !is_float_text(n) { n.push(".0") }
+        } else if c == 'u' || c == 'U' {
+            i += 1
+            n.push("u")
+        }
+    }
+    n
+}
+
+priv fn is_float_text(n: str) -> bool {
+    !n.starts_with("0x") && !n.starts_with("0X") && (n.contains(".") || n.contains("e") || n.contains("E"))
+}
+
+priv fn skip_digits(s: str, mut i: u64) {
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+}
+
+@derive(Copy)
+priv enum Item { Tok(Tok), Show(u32) }
+
+/// Expands macros the way C does: a macro is hidden inside its own expansion.
+/// Expanded tokens take the line of the call, which is where the author should look.
+priv fn expand_macros(t: Text, segment: Vec<Tok>, mut m: Macros, mut out: Vec<Tok>, depth: u64) fails { Error } {
+    if segment.is_empty() { return }
+    let first = segment[0].line
+    if depth > MAX_MACRO_NESTING { fail line_error(t, first, .TooLarge, "macro calls nest too deeply") }
+    let hidden: Vec<u32> = []
+    let stack: Vec<Item> = Vec.with_capacity(segment.len())
+    for k in 0..segment.len() { stack.push(.Tok(segment[segment.len() - 1 - k])) }
+    while stack.try_pop() is .Some(item) {
+        if m.budget == 0 { fail line_error(t, first, .TooLarge, "macros expand to too many tokens") }
+        m.budget -= 1
+        let tok = match item {
+            .Show(name) => { unhide(mut hidden, name); continue }
+            .Tok(tok) => tok
+        }
+        let name: u32 = match tok.t {
+            .Name(name) => name
+            _ => { out.push(tok); continue }
+        }
+        let known = name.to_u64() < m.defs.len() && m.defs[name.to_u64()].is_some() && !hidden.contains(name)
+        if !known { out.push(tok); continue }
+        let args: Vec<Vec<Tok>> = []
+        let params: Vec<u32> = []
+        let body: Vec<Tok> = []
+        let takes_args = false
+        if m.defs[name.to_u64()] is .Some(mac) {
+            body = mac.body.clone()
+            if mac.params is .Some(list) { params = list.clone(); takes_args = true }
+        }
+        if takes_args {
+            while !stack.is_empty() && stack[stack.len() - 1] is .Show(h) {
+                unhide(mut hidden, h)
+                let _ = stack.try_pop()
+            }
+            let called = !stack.is_empty() && stack[stack.len() - 1] is .Tok(next) && next.t == .P(.OpenParen)
+            if !called { out.push(tok); continue }
+            let _ = stack.try_pop()
+            for raw in macro_args(t, tok.line, mut stack, mut hidden)? {
+                let arg: Vec<Tok> = []
+                expand_macros(t, raw, mut m, mut arg, depth + 1)?
+                args.push(arg)
+            }
+        }
+        hidden.push(name)
+        stack.push(.Show(name))
+        for k in 0..body.len() {
+            let b = body[body.len() - 1 - k]
+            let param: Option<u64> = .None
+            if b.t is .Name(id) { param = params.find_index { p => p == id } }
+            let .Some(p) = param else {
+                stack.push(.Tok(Tok { t: b.t, line: tok.line }))
+                continue
+            }
+            if p >= args.len() { continue }
+            let arg = args[p]
+            // Counted here too: an argument repeated in a body multiplies.
+            m.budget = m.budget.saturating_sub(arg.len())
+            for j in 0..arg.len() { stack.push(.Tok(arg[arg.len() - 1 - j])) }
+        }
+    }
+}
+
+priv fn unhide(mut hidden: Vec<u32>, name: u32) {
+    let i = hidden.len()
+    while i > 0 {
+        i -= 1
+        if hidden[i] == name { let _ = hidden.try_remove(i); return }
+    }
+}
+
+priv fn macro_args(t: Text, line: u32, mut stack: Vec<Item>, mut hidden: Vec<u32>) -> Vec<Vec<Tok>> fails { Error } {
+    let args: Vec<Vec<Tok>> = []
+    let arg: Vec<Tok> = []
+    let depth: u64 = 0
+    while stack.try_pop() is .Some(item) {
+        let tok = match item {
+            .Show(name) => { unhide(mut hidden, name); continue }
+            .Tok(tok) => tok
+        }
+        match tok.t {
+            .P(.OpenParen) | .P(.OpenBracket) | .P(.OpenBrace) => { depth += 1 }
+            .P(.CloseParen) if depth == 0 => { args.push(move arg); return args }
+            .P(.CloseParen) | .P(.CloseBracket) | .P(.CloseBrace) => { depth = depth.saturating_sub(1) }
+            .P(.Comma) if depth == 0 => { args.push(std.mem.take(mut arg)); continue }
+            _ => {}
+        }
+        arg.push(tok)
+    }
+    fail line_error(t, line, .Syntax, "a macro call has no closing `)`")
+}

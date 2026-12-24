@@ -1,0 +1,28 @@
+/// What the application is called, its version, and where its updates come from. The scripts that
+/// package a release read these lines too, so each constant stays on one line.
+namespace gestor
+
+pub const APP_NAME: str = "Sanguina"
+
+/// Names the application to macOS.
+pub const APP_ID: str = "org.sanguina.wallpapers"
+
+/// The only place with the version. A release is tagged `v` and this.
+pub const VERSION: str = "1.0.0"
+
+/// Where the page lives. Only its documents may send messages.
+pub const ORIGIN: str = "sanguina://localhost"
+
+/// The GitHub repository that publishes the releases.
+pub const UPDATE_REPO: str = "ismaelosuna7824/sanguina"
+pub const UPDATE_API: str = "https://api.github.com"
+pub const UPDATE_SITE: str = "https://github.com"
+
+/// Where GitHub sends the download of a release file.
+pub const UPDATE_HOSTS: [str; 2] = ["https://objects.githubusercontent.com/", "https://release-assets.githubusercontent.com/"]
+
+/// The only protocol that a request may use, as curl calls it.
+pub const UPDATE_PROTOCOL: str = "https"
+
+/// The public half of the release key: a point of P-256, uncompressed, in hexadecimal.
+pub const UPDATE_KEY: str = "049e677735a59654d76af5bdb1376451c2c18fa1bec24eca2c1b3227fb8235bf4db240e9943788801b6ffaef6789c82f45a76abcca5ef1e1c8c73559d5a72549dc"

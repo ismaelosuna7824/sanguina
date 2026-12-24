@@ -1,0 +1,273 @@
+/// Shader passes: a pipeline with its textures and uniforms, and where it draws.
+namespace escena
+
+/// Texture slots that a pass can use.
+priv const MAX_SLOTS: u64 = 32
+
+/// What a pass draws.
+@derive(Copy, Eq)
+priv enum Geometry {
+    /// The mesh of the puppet.
+    Puppet
+    /// The quad of the layer, with the part of its texture that has the image.
+    Quad
+    /// The quad of the layer, with a whole image: for passes that read what others drew.
+    WholeQuad
+    /// The quad of the layer, to copy what is behind it.
+    Capture
+    /// The whole target.
+    Full
+}
+
+/// Where a pass draws.
+@derive(Copy, Eq)
+priv enum Target {
+    Image { texture: grafica.Texture }
+    /// The scene, or its target if the scene has no image.
+    Scene
+    /// The target of the frame, without going through the image of the scene.
+    Final
+}
+
+/// A texture that the shader reads, and the slot of the material that it comes from.
+@derive(Copy)
+priv struct Binding { stage: grafica.Stage, index: u32, slot: u64, is_volume: bool }
+
+/// Runs a pass only while an effect is shown or, for the copy that stands in for it, hidden.
+@derive(Copy)
+priv struct PassSwitch {
+    /// Place in [[ImageLayer]]`.effects`.
+    effect: u64
+    when_shown: bool
+}
+
+/// How a pass does without the effects before its own while all of them are hidden.
+priv struct Untouched {
+    /// How many there are.
+    effects_before: u64
+    /// Textures to read then, if any is another one: the image that they would have changed.
+    textures: Option<Vec<grafica.Texture>>
+    /// Whether the pass only hands on that image, which the next effect can read by itself.
+    is_copy: bool
+}
+
+struct Pass {
+    pipeline: grafica.Pipeline
+    vertex: StageBlock
+    fragment: StageBlock
+    bindings: Vec<Binding>
+    /// By slot of the material.
+    textures: Vec<grafica.Texture>
+    /// `g_TextureNResolution` and `g_TextureNTexel` of each slot.
+    resolutions: Vec<[f32; 4]> = []
+    texels: Vec<[f32; 4]> = []
+    /// Whether each slot has a color table, which only fits in a `sampler3D`.
+    volumes: Vec<bool> = []
+    /// Pages of an animated texture for slot 0, if it has several.
+    pages: Vec<grafica.Texture> = []
+    scripted: Vec<ScriptedConstant> = []
+    animated: Vec<AnimatedConstant> = []
+    geometry: Geometry
+    target: Target
+    /// Copies to make right before.
+    copies: Vec<ImageCopy> = []
+    switch: Option<PassSwitch> = .None
+    /// What to read instead while the layer has a color or an opacity of its own, if the pass takes
+    /// the image straight from the texture of the layer.
+    tinted: Option<Vec<grafica.Texture>> = .None
+    /// Draws the image that the passes with `tinted` read. Only needed for them.
+    only_tinted: bool = false
+    untouched: Option<Untouched> = .None
+    uses: Uses = Uses {}
+    /// Whether the scripts of its constants have run in this frame.
+    is_stepped: bool = false
+    /// Whether what it draws changes with time or with the pointer.
+    is_live: bool = false
+    /// Tells its shader apart, to recognize the ones that Metal does not compile.
+    shader_key: u64 = 0
+}
+
+/// Shader constant that a script computes.
+struct ScriptedConstant {
+    key: str
+    script: guion.ScriptHandle
+    /// Last value: a number, or a vector for constants such as colors.
+    value: guion.Value
+    /// What the shader gets.
+    shown: [f32; 4] = [0.0; 4]
+}
+
+/// Shader constant that a timeline moves.
+priv struct AnimatedConstant { key: str, track: simulacion.BoundTrack, base: [f32; 4] }
+
+/// What a pass is made of.
+priv struct PassSpec {
+    shader: traductor.Shader
+    textures: Vec<grafica.Texture>
+    pages: Vec<grafica.Texture> = []
+    constants: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    scripted: Vec<ScriptedConstant> = []
+    animated: Vec<AnimatedConstant> = []
+    format: grafica.Format = .Rgba8
+    blend: grafica.Blend = grafica.Blend.REPLACE
+    write_mask: u8 = 15
+    depth: Option<grafica.Depth> = .None
+    culls: bool = false
+    geometry: Geometry
+    target: Target
+    copies: Vec<ImageCopy> = []
+    /// Whether it draws the vertices of a particle system, whose shaders get fewer uniforms.
+    of_particles: bool = false
+}
+
+/// Where each attribute of a shader is in a vertex.
+priv fn vertex_layout(attributes: [traductor.Attribute]) -> grafica.VertexLayout {
+    let out: Vec<grafica.Attribute> = []
+    for a in attributes {
+        let (format, offset) = match a.name {
+            "a_Position" => (grafica.VertexFormat.Float3, 0u32)
+            "a_TexCoord" => (grafica.VertexFormat.Float2, 12u32)
+            "a_Normal" => (grafica.VertexFormat.Float3, 20u32)
+            "a_BlendIndices" => (grafica.VertexFormat.UInt4, 48u32)
+            "a_BlendWeights" => (grafica.VertexFormat.Float4, 64u32)
+            "a_Tangent4" => (grafica.VertexFormat.Float4, 80u32)
+            "a_TexCoordVec4" => (grafica.VertexFormat.Float4, 96u32)
+            _ => (grafica.VertexFormat.Float4, 32u32)
+        }
+        out.push(grafica.Attribute { location: a.location, format, offset })
+    }
+    grafica.VertexLayout { attributes: out, stride: VERTEX_STRIDE }
+}
+
+/// Builds a pass. Fails if its shader needs what scenes do not have, or did not compile before.
+fn Scene.build_pass(mut s: Scene, mut g: grafica.Gpu, l: Load, move spec: PassSpec) -> Pass needs { grafica.Metal } fails { Error } {
+    let shader_key = std.hash.xxh64(spec.shader.msl, 0)
+    if l.broken.contains(shader_key) { fail Error.Shader { message: "Metal does not compile it" } }
+    let bindings: Vec<Binding> = []
+    for t in spec.shader.vertex.textures {
+        if t.dimension == .Cube { fail Error.Shader { message: "cube texture `${t.name}`" } }
+        bindings.push(Binding { stage: .Vertex, index: t.index, slot: sampler_slot(t.name), is_volume: t.dimension == .Volume })
+    }
+    for t in spec.shader.fragment.textures {
+        if t.dimension == .Cube { fail Error.Shader { message: "cube texture `${t.name}`" } }
+        bindings.push(Binding { stage: .Fragment, index: t.index, slot: sampler_slot(t.name), is_volume: t.dimension == .Volume })
+    }
+    let scripted = [c.key.clone() for c in spec.scripted]
+    let animated = [c.key.clone() for c in spec.animated]
+    let vertex = StageBlock.new(spec.shader.vertex, spec.constants, scripted, animated, spec.of_particles)
+    let fragment = StageBlock.new(spec.shader.fragment, spec.constants, scripted, animated, spec.of_particles)
+    let uses = Uses {}
+    let is_live = false
+    for u in spec.shader.vertex.uniforms { note_use(u.name, mut uses, mut is_live) }
+    for u in spec.shader.fragment.uniforms { note_use(u.name, mut uses, mut is_live) }
+    let layout = if spec.of_particles { particle_layout(spec.shader.vertex.attributes) } else { vertex_layout(spec.shader.vertex.attributes) }
+    let spec_of_particles = spec.of_particles
+    let PassSpec { shader, textures, pages, scripted: scripts, animated: tracks, format, blend, write_mask, depth, culls, geometry, target, copies, .. } = move spec
+    let traductor.Shader { msl, .. } = move shader
+    let pipeline = g.pipeline(grafica.PipelineDesc {
+        msl: move msl, vertex: traductor.VERTEX_ENTRY, fragment: traductor.FRAGMENT_ENTRY
+        layout: move layout, format, blend, write_mask, depth, cull_back: culls
+    })
+    s.pipelines.push(pipeline)
+    let p = Pass {
+        pipeline, vertex, fragment, bindings, textures: move textures, pages: if pages.len() > 1 { pages } else { [] }
+        scripted: move scripts, animated: move tracks, geometry, target, copies: move copies, uses, is_live, shader_key
+    }
+    p.measure_textures(g)
+    if spec_of_particles && !p.textures.is_empty() {
+        // The samplers of particles read the image of the particle in the slots that nothing fills.
+        for b in p.bindings { while b.slot < MAX_SLOTS && p.textures.len() <= b.slot { p.textures.push(p.textures[0]) } }
+    }
+    p
+}
+
+priv fn note_use(name: str, mut uses: Uses, mut is_live: bool) {
+    if name.starts_with("g_AudioSpectrum") {
+        uses.audio = true
+        is_live = true
+    }
+    match name {
+        "g_PointerState" => {
+            uses.buttons = true
+            is_live = true
+        }
+        "g_PointerPosition" | "g_PointerPositionLast" => {
+            uses.pointer = true
+            is_live = true
+        }
+        "g_Time" | "g_TimeOfDay" | "g_Daytime" | "g_Frametime" => { is_live = true }
+        _ => {}
+    }
+}
+
+fn Pass.measure_textures(mut p: Pass, g: grafica.Gpu) {
+    p.resolutions.clear()
+    p.texels.clear()
+    p.volumes.clear()
+    for t in p.textures {
+        if g.info(t) is .Some(i) {
+            p.resolutions.push(i.resolution())
+            p.texels.push(i.texel())
+            p.volumes.push(i.depth > 1)
+        } else {
+            p.resolutions.push([1.0; 4])
+            p.texels.push([1.0; 4])
+            p.volumes.push(false)
+        }
+    }
+}
+
+/// `textures` with `new` in every slot that has `old`, or `.None` if there is none.
+priv fn with_replaced(textures: Vec<grafica.Texture>, old: grafica.Texture, new: grafica.Texture) -> Option<Vec<grafica.Texture>> {
+    if !textures.contains(old) { return .None }
+    .Some([if t == old { new } else { t } for t in textures])
+}
+
+/// Reads `new` in every slot that read `old`.
+fn Pass.replace_texture(mut p: Pass, g: grafica.Gpu, old: grafica.Texture, new: grafica.Texture) {
+    if with_replaced(p.textures, old, new) is .Some(list) {
+        p.textures = list
+        p.measure_textures(g)
+    }
+    let tinted: Option<Vec<grafica.Texture>> = if p.tinted is .Some(list) { with_replaced(list, old, new) } else { .None }
+    if tinted.is_some() { p.tinted = move tinted }
+    let untouched: Option<Untouched> = if p.untouched is .Some(u) && u.textures is .Some(list) && with_replaced(list, old, new) is .Some(changed) {
+        .Some(Untouched { effects_before: u.effects_before, textures: .Some(changed), is_copy: u.is_copy })
+    } else {
+        .None
+    }
+    if untouched.is_some() { p.untouched = move untouched }
+}
+
+/// Whether it can read a texture.
+fn Pass.reads(p: Pass, t: grafica.Texture) -> bool {
+    if p.textures.contains(t) { return true }
+    if p.tinted is .Some(list) && list.contains(t) { return true }
+    p.untouched is .Some(u) && u.textures is .Some(list) && list.contains(t)
+}
+
+// ---- which passes run --------------------------------------------------------------------------
+
+/// What a pass reads: its own textures, or instead of them [[Pass]]`.tinted` or `.untouched`.
+@derive(Copy, Eq)
+priv enum PassInput { Own, Tinted, Untouched }
+
+fn ImageLayer.input_of(l: ImageLayer, p: Pass, is_tinted: bool) -> PassInput {
+    if is_tinted { return .Tinted }
+    let .Some(u) = p.untouched else { return .Own }
+    for i in 0..u.effects_before { if l.effects[i].shown { return .Own } }
+    .Untouched
+}
+
+/// Whether a pass is drawn, given the effects that are shown now.
+fn ImageLayer.runs(l: ImageLayer, p: Pass, is_tinted: bool) -> bool {
+    if p.switch is .Some(w) && l.effects[w.effect].shown != w.when_shown { return false }
+    if p.only_tinted && !is_tinted { return false }
+    !(p.untouched is .Some(u) && u.is_copy && l.input_of(p, is_tinted) == .Untouched)
+}
+
+/// Whether a layer has a color, a brightness or an opacity of its own.
+fn LayerState.is_tinted(s: LayerState) -> bool {
+    for x in [s.color[0], s.color[1], s.color[2], s.brightness, s.alpha] { if std.f32.abs(x - 1.0) >= 1e-3 { return true } }
+    false
+}

@@ -1,0 +1,742 @@
+/// The shaders of the Rust reference's own tests, and what those tests expect.
+namespace traductor
+
+priv fn reference_samples() -> Vec<Sample> {
+    [
+        Sample { name: "typical-vertex", vertex: REF_TYPICAL_VERTEX_VERT, fragment: REF_TYPICAL_VERTEX_FRAG }
+        Sample { name: "typical", vertex: REF_TYPICAL_VERTEX_VERT, fragment: REF_TYPICAL_FRAG }
+        Sample { name: "reserved-sample", vertex: REF_TYPICAL_VERTEX_VERT, fragment: REF_RESERVED_SAMPLE_FRAG }
+        Sample { name: "workshop-idioms", vertex: REF_TYPICAL_VERTEX_VERT, fragment: REF_WORKSHOP_IDIOMS_FRAG }
+        Sample { name: "audio-arrays", vertex: REF_TYPICAL_VERTEX_VERT, fragment: REF_AUDIO_ARRAYS_FRAG }
+        Sample { name: "sampler-alias", fragment: REF_SAMPLER_ALIAS_FRAG }
+        Sample { name: "audio-argument", vertex: REF_AUDIO_ARGUMENT_VERT, fragment: REF_TYPICAL_VERTEX_FRAG }
+        Sample { name: "uint-modulo", fragment: REF_UINT_MODULO_FRAG }
+        Sample { name: "custom-particle", vertex: REF_CUSTOM_PARTICLE_VERT, fragment: REF_CUSTOM_PARTICLE_FRAG }
+        Sample { name: "narrow-varying", vertex: REF_NARROW_VARYING_VERT, fragment: REF_TYPICAL_VERTEX_FRAG }
+        Sample { name: "float-index", fragment: REF_FLOAT_INDEX_FRAG, combos: [("AUDIOSAMPLES", 32)] }
+        Sample { name: "fxaa", vertex: QUAD4, fragment: REF_FXAA_FRAG }
+        Sample { name: "hlsl-aliases", fragment: REF_HLSL_ALIASES_FRAG }
+        Sample { name: "int-from-step", fragment: REF_INT_FROM_STEP_FRAG }
+        Sample { name: "alpha-output", vertex: REF_NARROW_VARYING_VERT, fragment: REF_ALPHA_OUTPUT_FRAG }
+        Sample { name: "runtime-const", fragment: REF_RUNTIME_CONST_FRAG }
+        Sample { name: "scalar-ternary", fragment: REF_SCALAR_TERNARY_FRAG }
+        Sample { name: "mutated-varying", fragment: REF_MUTATED_VARYING_FRAG }
+        Sample { name: "narrow-local", vertex: REF_NARROW_LOCAL_VERT, fragment: REF_TYPICAL_VERTEX_FRAG }
+        Sample { name: "implicit-truncation", vertex: REF_IMPLICIT_TRUNCATION_VERT, fragment: REF_IMPLICIT_TRUNCATION_FRAG }
+        Sample { name: "implicit-splat", vertex: REF_IMPLICIT_SPLAT_VERT, fragment: REF_IMPLICIT_SPLAT_FRAG }
+        Sample { name: "implicit-array-alias", vertex: REF_IMPLICIT_SPLAT_VERT, fragment: REF_IMPLICIT_ARRAY_ALIAS_FRAG }
+        Sample { name: "implicit-arguments", vertex: REF_IMPLICIT_TRUNCATION_VERT, fragment: REF_IMPLICIT_ARGUMENTS_FRAG }
+        Sample { name: "lighting-shadows", vertex: REF_LIGHTING_SHADOWS_VERT, fragment: REF_LIGHTING_SHADOWS_FRAG, combos: [("LIGHTING", 1), ("FRAME_SHADOW_MAP", 1)] }
+        Sample { name: "lighting", vertex: REF_LIGHTING_SHADOWS_VERT, fragment: REF_LIGHTING_SHADOWS_FRAG, combos: [("LIGHTING", 1)] }
+        Sample { name: "puppet-channels", vertex: REF_PUPPET_CHANNELS_VERT, fragment: REF_PUPPET_CHANNELS_FRAG, combos: [("BLENDROWCOUNT", 1)] }
+        Sample { name: "packed-varyings", vertex: REF_PACKED_VARYINGS_VERT, fragment: REF_PACKED_VARYINGS_FRAG }
+        Sample { name: "widened-varying", vertex: REF_WIDENED_VARYING_VERT, fragment: REF_WIDENED_VARYING_FRAG }
+        Sample { name: "engine-model-skinned", vertex: REF_ENGINE_MODEL_SKINNED_VERT, fragment: REF_ENGINE_MODEL_SKINNED_FRAG, combos: [("SKINNING", 1), ("BONECOUNT", 8)] }
+        Sample { name: "engine-sprite-skinned", vertex: REF_ENGINE_SPRITE_SKINNED_VERT, fragment: REF_ENGINE_SPRITE_SKINNED_FRAG, combos: [("SKINNING", 1), ("BONECOUNT", 8)] }
+        Sample { name: "engine-compose", vertex: REF_ENGINE_COMPOSE_VERT, fragment: REF_ENGINE_COMPOSE_FRAG }
+        Sample { name: "engine-text", vertex: REF_ENGINE_SPRITE_SKINNED_VERT, fragment: REF_ENGINE_TEXT_FRAG }
+        Sample { name: "alpha-output-screen", fragment: REF_ALPHA_OUTPUT_FRAG, combos: [("FRAME_ALPHA_OUTPUT_MODE", 1)] }
+        Sample { name: "alpha-output-darken", fragment: REF_ALPHA_OUTPUT_FRAG, combos: [("FRAME_ALPHA_OUTPUT_MODE", 2)] }
+    ]
+}
+
+// ---- helpers
+
+priv fn combo_map(list: Vec<(str, i64)>) -> std.BTreeMap<str, i64> {
+    let out = std.BTreeMap.new<str, i64>()
+    for c in list { out.insert(c.0.clone(), c.1) }
+    out
+}
+
+priv fn translate_sample(s: Sample) -> Shader fails { Error } {
+    let vertex = Source { name: "${s.name}.vert", text: s.vertex.clone() }
+    let fragment = Source { name: "${s.name}.frag", text: s.fragment.clone() }
+    translate(vertex, fragment, combo_map(s.combos)) { path => include_file(path) }?
+}
+
+priv fn sample(name: str) -> Shader fails { Error } {
+    for s in samples() { if s.name == name { return translate_sample(s)? } }
+    fail Error { shader: name.clone(), line: 0, kind: .MissingInclude, message: "no such sample" }
+}
+
+/// `name type[len] @offset +size` of each uniform.
+priv fn layout(info: StageInfo) -> Vec<str> {
+    ["${u.name} ${u.ty}[${u.array_len}] @${u.offset} +${u.size}" for u in info.uniforms]
+}
+
+priv fn texture_names(info: StageInfo) -> Vec<str> { ["${t.name}=${t.index}" for t in info.textures] }
+priv fn varying_slots(info: StageInfo) -> Vec<str> { ["${v.name}=${v.location}" for v in info.varyings] }
+priv fn attribute_slots(info: StageInfo) -> Vec<str> { ["${a.name}=${a.location}" for a in info.attributes] }
+
+// ---- the reference's tests; `metal_tests.blood` compiles and draws the same shaders
+
+test "translates a typical vertex and fragment pair" {
+    let s = sample("typical")?
+    let vertex = sample("typical-vertex")?.vertex
+    assert vertex.entry == "we_vertex"
+    assert layout(vertex) == ["g_ModelViewProjectionMatrix mat4[0] @0 +64"]
+    assert vertex.uniform_size == 64
+    assert vertex.combos.get_cloned("EXTRA_FX") is .Some(0)
+    assert s.fragment.entry == "we_fragment"
+    assert texture_names(s.fragment) == ["g_Texture0=0"]
+    assert layout(s.fragment) == ["g_Brightness float[0] @0 +4", "g_UserAlpha float[0] @4 +4"]
+    assert s.fragment.uniform_size == 8
+    assert varying_slots(s.vertex) == ["v_TexCoord=0"]
+    assert varying_slots(s.fragment) == ["v_TexCoord=0"]
+}
+
+test "a stage translates alone, with the word sample, pow, an include and require" {
+    let frag = Source { name: "helper.frag", text: REF_RESERVED_SAMPLE_FRAG }
+    let s = translate_stage(.Fragment, frag, std.BTreeMap.new()) { path => include_file(path) }?
+    assert s.info.entry == "we_fragment"
+    assert s.info.combos.get_cloned("USE_POW") is .Some(1)
+    assert varying_slots(s.info) == ["v_TexCoord=0"]
+}
+
+test "scalar uniform arrays keep a stride of 16 bytes" {
+    let s = sample("audio-arrays")?
+    assert layout(s.fragment) == ["g_AudioSpectrum64Left float[64] @0 +1024", "g_AudioSpectrum64Right float[64] @1024 +1024"]
+    assert s.fragment.uniforms[0].stride == 16
+    assert s.fragment.uniform_size == 2048
+}
+
+test "sampler aliases, array arguments and custom particles reflect" {
+    assert texture_names(sample("sampler-alias")?.fragment) == ["g_Texture0=0", "g_Texture1=1"]
+    assert sample("audio-argument")?.vertex.uniform_size == 576
+    let s = sample("custom-particle")?
+    assert attribute_slots(s.vertex) == ["a_Position=0", "a_TexCoordVec4=5", "a_Color=7", "a_TexCoordC2=8"]
+    assert s.vertex.uniforms[1].material == .Some("color1")
+    assert s.vertex.uniforms[1].default == .Some(std.json.Value.Str("1 1 1"))
+}
+
+test "an unknown function is an error" {
+    let frag = Source { name: "broken.frag", text: "void main() { gl_FragColor = undefined_fn(1.0); }" }
+    let r = try translate_stage(.Fragment, frag, std.BTreeMap.new()) { _ => .None }
+    let .Err(e) = r else { assert false; return }
+    assert e.shader == "broken.frag" && e.line == 1 && e.kind == .Type
+    assert e.message == "no function `undefined_fn` takes (float)"
+}
+
+test "directives work without a space" {
+    let text = "#define A 1\nvoid main() {\n#if(A == 1)\n gl_FragColor = vec4(1.0);\n#else\n broken\n#endif\n}"
+    let _ = translate_stage(.Fragment, Source { name: "f", text }, std.BTreeMap.new()) { _ => .None }?
+}
+
+test "varyings past the register limit share slots" {
+    let s = sample("packed-varyings")?
+    assert varying_slots(s.vertex) == ["v_T=0", "v_K=1"]
+    assert varying_slots(s.fragment) == ["v_T=0", "v_K=1"]
+    // 50 pairs take 26 slots: 0 to 25.
+    assert s.msl.contains("locn25") && !s.msl.contains("locn26")
+}
+
+test "a fragment input wider than the vertex output reads the vertex type" {
+    let s = sample("widened-varying")?
+    assert s.vertex.varyings[0].ty == "vec2" && s.fragment.varyings[0].ty == "vec4"
+    assert s.msl.contains("metal::float2 v0 [[user(locn0)]]")
+}
+
+test "lighting declares its uniforms, and shadows only with a shadow map" {
+    let s = sample("lighting-shadows")?
+    assert s.fragment.uniforms.any({ u => u.name == "g_ShadowMatrices" })
+    assert s.fragment.uniforms.any({ u => u.name == "g_ShadowAtlasInfo" })
+    assert texture_names(s.fragment) == ["g_Texture7=0"]
+    let lit = sample("lighting")?
+    assert lit.fragment.uniforms.any({ u => u.name == "g_LightsPosition" })
+    assert !lit.fragment.uniforms.any({ u => u.name == "g_ShadowMatrices" })
+}
+
+test "textures say which dimension they take" {
+    let s = sample("volume")?
+    assert s.fragment.textures[0].dimension == .Flat && s.fragment.textures[1].dimension == .Volume
+    assert sample("skybox")?.fragment.textures[0].dimension == .Cube
+}
+
+test "uniforms keep their annotation and order when an include uses them first" {
+    let s = sample("late-uniform")?
+    assert layout(s.fragment) == ["g_Gain float[0] @0 +4", "g_List float[2] @16 +32"]
+    assert s.fragment.uniforms[0].material == .Some("gain")
+}
+
+test "a combo can size a uniform array" {
+    let s = sample("puppet-channels")?
+    assert layout(s.vertex) == ["g_ModelViewProjectionMatrix mat4[0] @0 +64", "g_BlendMap vec4[1] @64 +16"]
+    assert texture_names(s.fragment) == ["g_Texture0=0"]
+    assert s.vertex.attributes[2] == Attribute { name: "a_BlendIndices", ty: "uvec4", location: 3 }
+}
+
+priv const MASK_ANNOTATIONS: str = r#"
+uniform sampler2D g_Texture1; // {"combo":"NORMALMAP","requireany":true,"require":{"LIGHTING":1,"REFLECTION":1}}
+uniform sampler2D g_Texture2; // {"combo":"PBRMASKS","default":"util/white","components":[{"combo":"METALLIC_MAP"},{"combo":"ROUGHNESS_MAP"},{},{"combo":"EMISSIVE_MAP"}],"require":{"LIGHTING":1,"REFLECTION":1}}
+uniform highp samplerCube g_Texture0; // not json
+uniform float g_Texture3; // {"combo":"NOT_A_SAMPLER"}
+"#
+
+test "sampler annotations say when a slot counts" {
+    let all = sampler_annotations("uniform sampler2D g_Texture2; // {\"combo\":\"FIRST\"}", MASK_ANNOTATIONS)
+    assert [a.slot for a in all] == [0, 1, 2]
+    assert all[0].combo.is_none() && all[0].default.is_none()
+    assert all[1].combo == .Some("NORMALMAP")
+    // The vertex shader spoke first.
+    assert all[2].combo == .Some("FIRST")
+    assert all[2].default == .Some("util/white")
+    assert all[2].component_combos == [.Some("METALLIC_MAP"), .Some("ROUGHNESS_MAP"), .None, .Some("EMISSIVE_MAP")]
+    let lit = combo_map([("LIGHTING", 1)])
+    let both = combo_map([("LIGHTING", 1), ("REFLECTION", 1)])
+    let none = std.BTreeMap.new<str, i64>()
+    assert all[0].is_enabled(none)
+    assert all[1].is_enabled(lit) && !all[1].is_enabled(none)
+    assert !all[2].is_enabled(lit) && all[2].is_enabled(both)
+}
+
+// ---- shaders
+priv const REF_TYPICAL_VERTEX_VERT: str = r#"
+// [COMBO] {"combo":"EXTRA_FX","default":0}
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#
+
+priv const REF_TYPICAL_VERTEX_FRAG: str = r#"
+void main() { gl_FragColor = vec4(1.0); }
+"#
+
+priv const REF_TYPICAL_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform float g_Brightness;
+uniform float g_UserAlpha;
+varying vec2 v_TexCoord;
+
+void main() {
+    vec4 c = texSample2D(g_Texture0, v_TexCoord);
+    c.rgb = lerp(c.rgb, CAST3(saturate(g_Brightness)), smoothstep(0.5, 0.5, v_TexCoord.x));
+    c.a *= g_UserAlpha;
+    gl_FragColor = c;
+}
+"#
+
+priv const REF_RESERVED_SAMPLE_FRAG: str = r#"
+// [COMBO] {"combo":"USE_POW","default":1}
+#include "helper.h"
+#require LightingV1
+uniform sampler2D g_Texture0;
+uniform float g_Power;
+varying vec2 v_TexCoord;
+
+void main() {
+    vec4 sample = texSample2D(g_Texture0, v_TexCoord);
+#if USE_POW
+    sample.rgb = pow(abs(sample.rgb), g_Power);
+#endif
+    gl_FragColor = helper_tint(sample);
+}
+"#
+
+priv const REF_WORKSHOP_IDIOMS_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+uniform float g_Strength;
+varying vec2 v_TexCoord;
+
+const mat3 ToneMat = mat3(
+    vec3(0.59719, 0.35458, 0.04823),
+    vec3(0.07600, 0.90834, 0.01566),
+    vec3(0.02840, 0.13383, 0.83777)
+);
+
+vec3 ToneMap(vec3 c) {
+    return saturate(mul(ToneMat, c));
+}
+
+void main() {
+    float mask = texSample2D(g_Texture1, v_TexCoord);
+    float depth = mask;
+    depth *= (depth < 0.6) * 6.0;
+    vec3 graded = mix(0.5, ToneMap(texSample2D(g_Texture0, v_TexCoord) * g_Strength), saturate(depth));
+    gl_FragColor = vec4(graded, 1.0);
+}
+"#
+
+priv const REF_AUDIO_ARRAYS_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform float g_AudioSpectrum64Left[64];
+uniform float g_AudioSpectrum64Right[64];
+varying vec2 v_TexCoord;
+
+void main() {
+    int idx = int(clamp(v_TexCoord.x * 63.0, 0.0, 63.0));
+    float amp = (g_AudioSpectrum64Left[idx] + g_AudioSpectrum64Right[idx]) * 0.5;
+    vec4 base = texSample2D(g_Texture0, v_TexCoord);
+    gl_FragColor = vec4(base.rgb + vec3(amp), 1.0);
+}
+"#
+
+priv const REF_SAMPLER_ALIAS_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+#define g_NormalMapSampler g_Texture1
+varying vec2 v_TexCoord;
+void main() {
+    vec4 a = texSample2D(g_Texture0, v_TexCoord);
+    vec4 n = texSample2D(g_NormalMapSampler, v_TexCoord);
+    gl_FragColor = vec4(a.rgb * n.rgb, 1.0);
+}
+"#
+
+priv const REF_AUDIO_ARGUMENT_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform float g_AudioSpectrum16Left[16];
+uniform float g_AudioSpectrum16Right[16];
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying float v_Pulse;
+float CreateAudioResponse(float l[16], float r[16]) {
+    return (l[0] + r[0]) * 0.5;
+}
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_Pulse = CreateAudioResponse(g_AudioSpectrum16Left, g_AudioSpectrum16Right);
+}
+"#
+
+priv const REF_UINT_MODULO_FRAG: str = r#"
+#define RESOLUTION 16
+uniform float g_AudioSpectrum16Left[16];
+varying vec2 v_TexCoord;
+void main() {
+    float frequency = floor(v_TexCoord.x * 16.0);
+    uint barFreq1 = frequency % RESOLUTION;
+    uint barFreq2 = (barFreq1 + 1) % RESOLUTION;
+    float v = (g_AudioSpectrum16Left[barFreq1] + g_AudioSpectrum16Left[barFreq2]) * 0.5;
+    gl_FragColor = vec4(vec3(v), 1.0);
+}
+"#
+
+priv const REF_CUSTOM_PARTICLE_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec3 g_Color1; // {"material":"color1","default":"1 1 1"}
+uniform vec3 g_Color2; // {"material":"color2","default":"0 0 1"}
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+attribute vec4 a_Color;
+attribute vec2 a_TexCoordC2;
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+varying float v_Blur;
+void main() {
+    v_Blur = smoothstep(-1.0, 1.0, a_Position.z);
+    v_TexCoord = a_TexCoordVec4.xy;
+    v_Color = vec4(mix(g_Color1, g_Color2, a_Color.r), a_Color.a * 0.5);
+    gl_Position = mul(vec4(a_Position + vec3(a_TexCoordC2, 0.0), 1.0), g_ModelViewProjectionMatrix);
+}
+"#
+
+priv const REF_CUSTOM_PARTICLE_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+varying float v_Blur;
+void main() {
+    float a = texSample2D(g_Texture0, v_TexCoord).r;
+    float blur = v_Blur * 0.4;
+    a = smoothstep(0.4 - blur, 0.5 + blur, a);
+    gl_FragColor = v_Color * a;
+}
+"#
+
+priv const REF_NARROW_VARYING_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_TexCoord;
+varying vec2 v_NoiseCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = vec4(a_TexCoord, 0.0, 0.0);
+    v_NoiseCoord = v_TexCoord;
+}
+"#
+
+priv const REF_FLOAT_INDEX_FRAG: str = r#"
+uniform float g_AudioSpectrum32Left[32];
+varying vec2 v_TexCoord;
+void main() {
+#if AUDIOSAMPLES == 16
+    float v = 0.0;
+#elif AUDIOSAMPLES == 32;
+    float i = floor(v_TexCoord.x * 32.0);
+    float v = g_AudioSpectrum32Left[i];
+#endif
+    gl_FragColor = vec4(vec3(v), 1.0);
+}
+"#
+
+priv const REF_FXAA_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform float u_spanMax;
+varying vec4 v_TexCoord;
+void main() {
+    float mask = texSample2D(g_Texture0, v_TexCoord - vec2(0.0, v_TexCoord.w)).r;
+    float span = CAST2(mask * u_spanMax);
+    gl_FragColor = vec4(vec3(span), 1.0);
+}
+"#
+
+priv const REF_HLSL_ALIASES_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+static const float GAIN = 1.25;
+void main() {
+    float2 uv = v_TexCoord;
+    half3 tint = half3(1.0, 0.9, 0.8);
+    float4 col = texSample2D(g_Texture0, uv);
+    gl_FragColor = float4(col.rgb * tint * GAIN, col.a);
+}
+"#
+
+priv const REF_INT_FROM_STEP_FRAG: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    bool isLeft = v_TexCoord.x < 0.5;
+    int bar = step(v_TexCoord.y, 0.5);
+    bar *= isLeft;
+    gl_FragColor = vec4(vec3(float(bar)), 1.0);
+}
+"#
+
+priv const REF_ALPHA_OUTPUT_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 col = texSample2D(g_Texture0, v_TexCoord);
+    if (col.a < 0.01) {
+        gl_FragColor = vec4(1.0, 0.8, 0.0, 0.0);
+        return;
+    }
+    gl_FragColor = col;
+}
+"#
+
+priv const REF_RUNTIME_CONST_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform float u_Feather;
+varying vec2 v_TexCoord;
+const float FEATHER = u_Feather * 0.5;
+void main() {
+    vec4 col = texSample2D(g_Texture0, v_TexCoord);
+    gl_FragColor = vec4(col.rgb * FEATHER, col.a);
+}
+"#
+
+priv const REF_SCALAR_TERNARY_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 a = texSample2D(g_Texture0, v_TexCoord);
+    vec4 b = vec4(0.0, 0.0, 0.0, 1.0);
+    float outside = step(0.5, v_TexCoord.x);
+    vec4 final = outside ? a : b;
+    gl_FragColor = final;
+}
+"#
+
+priv const REF_MUTATED_VARYING_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    v_TexCoord.y += 0.1;
+    v_TexCoord.x = fract(v_TexCoord.x);
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord);
+}
+"#
+
+priv const REF_NARROW_LOCAL_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec2 g_CursorScale;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 transformedCursorPosition = vec4(a_Position, 1.0);
+    vec2 da = transformedCursorPosition * g_CursorScale * 0.001;
+    v_TexCoord = a_TexCoord + da;
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+}
+"#
+
+priv const REF_IMPLICIT_TRUNCATION_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_T;
+void main() { gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix); v_T = vec4(a_TexCoord, 0.25, 0.125); }
+"#
+
+priv const REF_IMPLICIT_TRUNCATION_FRAG: str = r#"
+uniform vec2 g_P;
+uniform sampler2D g_Texture0;
+varying vec4 v_T;
+void main() {
+ float p = g_P * 0.5;
+ vec4 t = texSample2D(g_Texture0, v_T.xy - (0.1 * v_T + p));
+ vec3 c = vec4(t.r, t.g, t.b, 0.1);
+ gl_FragColor = vec4(c, 1.0);
+}
+"#
+
+priv const REF_IMPLICIT_SPLAT_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_T;
+void main() { gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix); v_T = a_TexCoord; }
+"#
+
+priv const REF_IMPLICIT_SPLAT_FRAG: str = r#"
+varying vec2 v_T;
+float f(float a) { if (a > 1.0) { return 0; } return a; }
+void main() {
+ vec2 r = 0.0, q = 1;
+ float c[2], k;
+ k = f(v_T.x);
+ c[0] = k; c[1] = 0;
+ gl_FragColor = vec4(r + q, c[0], c[1]);
+}
+"#
+
+priv const REF_IMPLICIT_ARRAY_ALIAS_FRAG: str = r#"
+uniform float g_A[16];
+varying vec2 v_T;
+void main() {
+ float a[] = g_A;
+ int bar = int(step(1 - v_T.y, a[3]));
+ bar *= step(v_T.x, 0.5);
+ gl_FragColor = vec4(bar);
+}
+"#
+
+priv const REF_IMPLICIT_ARGUMENTS_FRAG: str = r#"
+varying vec4 v_T;
+void main() {
+ vec3 m = mix(v_T, v_T.xyz, step(0, v_T.x));
+ m *= mul(2, v_T.y);
+ gl_FragColor = vec4(max(m, v_T), 1);
+}
+"#
+
+priv const REF_LIGHTING_SHADOWS_VERT: str = r#"
+uniform mat4 g_ModelMatrix;
+uniform mat4 g_ViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec3 a_Normal;
+varying vec3 v_WorldPos;
+varying vec3 v_Normal;
+void main() {
+    vec4 wp = mul(vec4(a_Position, 1.0), g_ModelMatrix);
+    v_WorldPos = wp.xyz;
+    v_Normal = a_Normal;
+    gl_Position = mul(wp, g_ViewProjectionMatrix);
+}
+"#
+
+priv const REF_LIGHTING_SHADOWS_FRAG: str = r#"
+#require LightingV1
+uniform vec3 g_EyePosition;
+varying vec3 v_WorldPos;
+varying vec3 v_Normal;
+void main() {
+    vec3 lit = PerformLighting_V1(v_WorldPos, vec3(1.0), v_Normal, g_EyePosition - v_WorldPos, vec3(1.0), vec3(0.04), 0.5, 0.0);
+    gl_FragColor = vec4(lit, 1.0);
+}
+"#
+
+priv const REF_PUPPET_CHANNELS_VERT: str = r#"
+// [COMBO] {"combo":"BLENDROWCOUNT","default":1}
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_BlendMap[BLENDROWCOUNT];
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+attribute uint4 a_BlendIndices;
+varying vec3 v_TexCoordBlend;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoordBlend = vec3(a_TexCoordVec4.xy, g_BlendMap[0].x);
+}
+"#
+
+priv const REF_PUPPET_CHANNELS_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+varying vec3 v_TexCoordBlend;
+void main() {
+    vec4 albedo = texSample2D(g_Texture0, v_TexCoordBlend.xy);
+    albedo.rgb *= g_Color4 * max(1.0, v_TexCoordBlend.z);
+    gl_FragColor = albedo;
+}
+"#
+
+priv const REF_PACKED_VARYINGS_VERT: str = r#"
+uniform mat4 g_M;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_T;
+varying vec2 v_K[49];
+void main() {
+ gl_Position = mul(vec4(a_Position, 1.0), g_M);
+ v_T = a_TexCoord;
+ for (int i = 0; i < 49; i++) { v_K[i] = a_TexCoord + float(i); }
+}
+"#
+
+priv const REF_PACKED_VARYINGS_FRAG: str = r#"
+varying vec2 v_T;
+varying vec2 v_K[49];
+void main() {
+ vec2 s = v_T;
+ for (int i = 0; i < 49; i++) { s += v_K[i]; }
+ gl_FragColor = vec4(s, 0.0, 1.0);
+}
+"#
+
+priv const REF_WIDENED_VARYING_VERT: str = r#"
+attribute vec3 a_Position;
+varying vec2 v_T;
+void main() {
+ gl_Position = vec4(a_Position, 1.0);
+ v_T = a_Position.xy;
+}
+"#
+
+priv const REF_WIDENED_VARYING_FRAG: str = r#"
+varying vec4 v_T;
+void main() { v_T.x += 0.5; gl_FragColor = v_T; }
+"#
+
+priv const REF_ENGINE_MODEL_SKINNED_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform mat4 g_ModelMatrix;
+uniform mat3 g_NormalModelMatrix;
+#if SKINNING
+uniform mat4x3 g_Bones[BONECOUNT];
+#endif
+attribute vec3 a_Position;
+attribute vec3 a_Normal;
+attribute vec2 a_TexCoord;
+#if SKINNING
+attribute uvec4 a_BlendIndices;
+attribute vec4 a_BlendWeights;
+#endif
+varying vec2 v_TexCoord;
+varying vec3 v_WorldNormal;
+varying vec3 v_WorldPos;
+
+void main() {
+    vec3 localPos = a_Position;
+#if SKINNING
+    localPos = mul(vec4(localPos, 1.0),
+        g_Bones[a_BlendIndices.x] * a_BlendWeights.x +
+        g_Bones[a_BlendIndices.y] * a_BlendWeights.y +
+        g_Bones[a_BlendIndices.z] * a_BlendWeights.z +
+        g_Bones[a_BlendIndices.w] * a_BlendWeights.w);
+#endif
+    vec4 wp = mul(vec4(localPos, 1.0), g_ModelMatrix);
+    v_WorldPos = wp.xyz;
+    v_WorldNormal = normalize(mul(a_Normal, g_NormalModelMatrix));
+    gl_Position = mul(vec4(localPos, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#
+
+priv const REF_ENGINE_MODEL_SKINNED_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+uniform vec3 g_LightAmbientColor;
+varying vec2 v_TexCoord;
+varying vec3 v_WorldNormal;
+varying vec3 v_WorldPos;
+
+void main() {
+    vec4 tex = texSample2D(g_Texture0, v_TexCoord) * g_Color4;
+    vec3 n = normalize(v_WorldNormal);
+    float ndl = max(dot(n, normalize(vec3(0.4, 0.8, 0.5))), 0.0);
+    vec3 lit = tex.rgb * (max(g_LightAmbientColor, vec3(0.35)) + vec3(0.65) * ndl);
+    gl_FragColor = vec4(lit, tex.a);
+}
+"#
+
+priv const REF_ENGINE_SPRITE_SKINNED_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+#if SKINNING
+uniform mat4x3 g_Bones[BONECOUNT];
+#endif
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+#if SKINNING
+attribute uvec4 a_BlendIndices;
+attribute vec4 a_BlendWeights;
+#endif
+varying vec2 v_TexCoord;
+
+void main() {
+    vec3 localPos = a_Position;
+#if SKINNING
+    localPos = mul(vec4(localPos, 1.0),
+        g_Bones[a_BlendIndices.x] * a_BlendWeights.x +
+        g_Bones[a_BlendIndices.y] * a_BlendWeights.y +
+        g_Bones[a_BlendIndices.z] * a_BlendWeights.z +
+        g_Bones[a_BlendIndices.w] * a_BlendWeights.w);
+#endif
+    gl_Position = mul(vec4(localPos, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#
+
+priv const REF_ENGINE_SPRITE_SKINNED_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+varying vec2 v_TexCoord;
+
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * g_Color4;
+}
+"#
+
+priv const REF_ENGINE_COMPOSE_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    v_ScreenCoord = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix).xyw;
+    vec2 ndc = vec2(a_TexCoord.x * 2.0 - 1.0, (1.0 - a_TexCoord.y) * 2.0 - 1.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+"#
+
+priv const REF_ENGINE_COMPOSE_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    vec2 ndc = v_ScreenCoord.xy / v_ScreenCoord.z;
+    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    gl_FragColor = vec4(texSample2D(g_Texture0, uv).rgb, 1.0);
+}
+"#
+
+priv const REF_ENGINE_TEXT_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+varying vec2 v_TexCoord;
+
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * vec4(1.0, 1.0, 1.0, g_Color4.a);
+}
+"#

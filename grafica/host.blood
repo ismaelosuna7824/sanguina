@@ -1,0 +1,80 @@
+/// The bridge to Metal, Core Text and AVFoundation. It holds the objects and checks what it is
+/// given; everything else is decided in the other files.
+namespace grafica
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "grafica"
+
+// These mirror the structs of the same name in the Objective-C files.
+@repr(C) @derive(Copy)
+priv struct GraficaTexture { format: u32, width: u32, height: u32, depth: u32, levels: u32, target: u32, compact: u32, sampler: u32 }
+@repr(C) @derive(Copy)
+priv struct GraficaPipeline {
+    format: u32
+    blend: [u32; 6]
+    write_mask: u32
+    has_depth: u32
+    compare: u32
+    depth_write: u32
+    cull_back: u32
+    stride: u32
+    instance_stride: u32
+    bias: f32
+    bias_slope: f32
+}
+@repr(C) @derive(Copy)
+priv struct GraficaAttribute { location: u32, format: u32, offset: u32, stream: u32 }
+@repr(C) @derive(Copy)
+priv struct GraficaResult { index: u32, draws: u32, skipped: u32, presented: u32 }
+@repr(C) @derive(Copy)
+priv struct GraficaStats { gpu_last: f64, gpu_total: f64, frames: u64, texture_bytes: u64, buffer_bytes: u64, faults: u64 }
+@repr(C) @derive(Copy)
+priv struct GraficaGlyph { glyph: u32, advance: f32, x: f32, y: f32, width: f32, height: f32 }
+@repr(C) @derive(Copy)
+priv struct GraficaPlaced { font: u32, glyph: u32, x: f32, y: f32 }
+
+/// The numbers of objects are 0 when the call failed, and statuses are negative; `message` then
+/// says why.
+pub extern service Metal {
+    priv fn open() -> u64 = "grafica_open"
+    priv fn close(host: u64) = "grafica_close"
+    priv fn idle(host: u64) = "grafica_idle"
+    priv fn message(host: u64, mut out: [u8]) -> u64 = "grafica_message"
+    priv fn fault(host: u64) -> i32 = "grafica_fault"
+    priv fn stats(host: u64, mut s: GraficaStats) = "grafica_stats"
+    priv fn free(host: u64, id: u32) = "grafica_free"
+    priv fn texture(host: u64, d: GraficaTexture) -> u32 = "grafica_texture"
+    priv fn texture_write(host: u64, id: u32, level: u32, bytes: [u8]) -> i32 = "grafica_texture_write"
+    priv fn mipmaps(host: u64, id: u32) -> i32 = "grafica_mipmaps"
+    priv fn read(host: u64, id: u32, mut out: [u8]) -> i32 = "grafica_read"
+    priv fn layer(host: u64, layer: u64, width: u32, height: u32) -> u32 = "grafica_layer"
+    priv fn layer_resize(host: u64, id: u32, width: u32, height: u32) -> i32 = "grafica_layer_resize"
+    priv fn sampler(host: u64, linear: u32, mip_linear: u32, repeat: u32) -> u32 = "grafica_sampler"
+    priv fn buffer(host: u64, bytes: [u8], is_index: u32) -> u32 = "grafica_buffer"
+    priv fn buffer_write(host: u64, id: u32, offset: u64, bytes: [u8]) -> i32 = "grafica_buffer_write"
+    priv fn pipeline(host: u64, msl: [u8], vertex: [u8], fragment: [u8], d: GraficaPipeline, attributes: [GraficaAttribute]) -> u32 = "grafica_pipeline"
+    priv fn pipeline_state(host: u64, id: u32) -> i32 = "grafica_pipeline_state"
+    priv fn pipelines_wait(host: u64) = "grafica_pipelines_wait"
+    priv fn submit(host: u64, commands: [u8], data: [u8], mut r: GraficaResult) -> i32 = "grafica_submit"
+    priv fn video(host: u64, mp4: [u8], mut width: u32, mut height: u32, mut seconds: f64) -> u32 = "grafica_video"
+    priv fn video_start(host: u64, id: u32, texture: u32, width: u32, height: u32) -> i32 = "grafica_video_start"
+    priv fn video_request(host: u64, id: u32, seconds: f64) = "grafica_video_request"
+    priv fn video_started(host: u64, id: u32) -> i32 = "grafica_video_started"
+    priv fn videos_wait(host: u64) = "grafica_videos_wait"
+    priv fn video_free(host: u64, id: u32) = "grafica_video_free"
+    priv fn font(host: u64, bytes: [u8]) -> u32 = "grafica_font"
+    priv fn font_file(host: u64, path: [u8]) -> u32 = "grafica_font_file"
+    priv fn font_table(host: u64, id: u32, tag: u32, mut out: [u8]) -> u64 = "grafica_font_table"
+    priv fn glyphs(host: u64, id: u32, px: f32, chars: [u32], mut out: [GraficaGlyph]) -> i32 = "grafica_glyphs"
+    priv fn draw_glyphs(host: u64, px: f32, glyphs: [GraficaPlaced], width: u32, height: u32, mut out: [u8]) -> i32 = "grafica_draw_glyphs"
+}
+
+priv fn flag(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+priv fn message(host: u64) -> str needs { Metal } {
+    // Metal's logs of a shader can have many errors; the first ones are enough.
+    let out: Vec<u8> = Vec.zeroed_u8(16_384)
+    let n = Metal.message(host, mut out)
+    out.truncate(n)
+    std.text.from_utf8_lossy(out)
+}

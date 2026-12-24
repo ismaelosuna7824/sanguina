@@ -1,0 +1,436 @@
+/// The movement of the particles.
+namespace simulacion
+
+/// The xorshift64 generator of the reference, so that both give the same particles.
+@derive(Copy)
+priv struct Rng { state: u64 }
+
+priv fn Rng.new(seed: u64) -> Rng { Rng { state: std.num.max(seed, 1) ^ 0x9E37_79B9_7F4A_7C15 } }
+
+@inline @overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    x
+}
+
+/// From 0 up to, but not, 1.
+priv fn Rng.unit(mut r: Rng) -> f32 { (r.next() >> 40).to_f32() / 16_777_216.0 }
+
+priv fn Rng.range(mut r: Rng, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * r.unit() }
+
+priv fn Rng.spread(mut r: Rng, s: Spread) -> f32 {
+    // Raising to 1 changes nothing and costs the most.
+    let u = r.unit()
+    s.lo + (s.hi - s.lo) * (if s.exponent == 1.0 { u } else { u.pow(s.exponent) })
+}
+
+priv struct Particle {
+    pos: [f32; 3],
+    vel: [f32; 3],
+    rot: f32,
+    spin: f32,
+    base_size: f32,
+    size: f32,
+    base_alpha: f32,
+    alpha: f32,
+    base_color: [f32; 3],
+    color: [f32; 3],
+    /// Seconds.
+    age: f32,
+    lifetime: f32,
+    /// Age at the start of the operators, from 0 to 1.
+    life: f32,
+    /// From 0 to 1, different for each.
+    seed: f32,
+    frame: u64,
+}
+
+/// What changes while a system runs.
+priv struct Swarm {
+    particles: Vec<Particle>,
+    /// Fraction of a particle that each emitter owes.
+    owed: Vec<f32>,
+    bursted: bool,
+    /// Seconds, at the speed of the movement.
+    time: f32,
+    /// Time of the scene of the last update.
+    updated: Option<f32>,
+    rng: Rng,
+}
+
+priv fn new_swarm(recipe: Recipe, seed: u64) -> Swarm {
+    Swarm {
+        particles: Vec.with_capacity(recipe.max_count),
+        owed: Vec.filled(recipe.emitters.len(), 0.0),
+        bursted: false,
+        time: 0.0,
+        updated: .None,
+        rng: Rng.new(seed),
+    }
+}
+
+/// Simulates `seconds` in short steps. `cursor` is in the space of the system.
+priv fn advance(mut s: Swarm, recipe: Recipe, seconds: f32, cursor: Option<[f32; 3]>) {
+    let longest: f32 = if seconds > 10.0 { 1.0 / 15.0 } else { 1.0 / 30.0 }
+    let left = seconds
+    while left > 1e-5 {
+        let dt = std.f32.min(left, longest)
+        left -= dt
+        step(mut s, recipe, dt, cursor)
+    }
+}
+
+priv fn follows_cursor(r: Recipe) -> bool { r.points.any { p => p.locked } }
+
+/// Where a control point is, or `.None` if it is on a cursor that is somewhere else.
+priv fn point_of(r: Recipe, id: u32, cursor: Option<[f32; 3]>) -> Option<[f32; 3]> {
+    for p in r.points {
+        if p.id != id { continue }
+        if !p.locked { return .Some(p.offset) }
+        let .Some(c) = cursor else { return .None }
+        return .Some([c[0] + p.offset[0], c[1] + p.offset[1], c[2] + p.offset[2]])
+    }
+    .Some([0.0, 0.0, 0.0])
+}
+
+/// Like [[point_of]], but point 0 is the origin of the system unless it follows the cursor.
+priv fn anchor_of(r: Recipe, id: u32, cursor: Option<[f32; 3]>) -> Option<[f32; 3]> {
+    if id == 0 && !(r.points.any { p => p.id == 0 && p.locked }) { return .Some([0.0, 0.0, 0.0]) }
+    point_of(r, id, cursor)
+}
+
+/// Turns `v` by the angles of a control point.
+priv fn turned(r: Recipe, id: u32, seconds: f32, v: [f32; 3]) -> [f32; 3] {
+    for a in r.angles {
+        if a.id != id { continue }
+        let rot = if a.track is .Some(track) { track.eval_vec3(track.frame_at(seconds), a.base) } else { a.base }
+        let m = BoneTrs { rot }.to_matrix()
+        let out: [f32; 3] = [0.0; 3]
+        for i in 0u64..3 { out[i] = m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2] }
+        return out
+    }
+    v
+}
+
+priv fn step(mut s: Swarm, recipe: Recipe, dt: f32, cursor: Option<[f32; 3]>) {
+    if recipe.max_count == 0 { return }
+    let motion = dt * std.f32.max(recipe.speed, 0.0)
+    s.time += motion
+    let bursts = !s.bursted
+    s.bursted = true
+    for i in 0..recipe.emitters.len() { s.emit(recipe, i, dt, bursts, cursor) }
+
+    for p in mut s.particles {
+        p.age += dt
+        p.life = limit(p.age / std.f32.max(p.lifetime, 1e-4), 0.0, 1.0)
+        p.alpha = p.base_alpha
+        p.size = p.base_size
+        p.color = p.base_color
+    }
+    // An operator only looks at the particle it changes, so each one can do them all at once.
+    for operator in recipe.operators { s.apply(recipe, operator, motion, cursor) }
+    s.particles.retain { p => p.age < p.lifetime }
+}
+
+priv fn Swarm.emit(mut s: Swarm, recipe: Recipe, index: u64, dt: f32, bursts: bool, cursor: Option<[f32; 3]>) {
+    let e = recipe.emitters[index]
+    let .Some(anchor) = anchor_of(recipe, e.point, cursor) else { return }
+    // Without this limit a system fills up at once and then waits for all its particles to die.
+    let steady = recipe.max_count.to_f32() / std.f32.max(recipe.average_lifetime, 0.1) * 0.98
+    let rate = std.f32.min(e.rate * recipe.rate * recipe.count, std.f32.max(steady, 1.0))
+    let owed = s.owed[index] + rate * dt
+    let whole = std.f32.floor(owed)
+    s.owed[index] = owed - whole
+    let wanted = whole.to_u32().to_u64() + (if bursts { e.burst.to_u64() } else { 0 })
+    for _ in 0..std.num.min(wanted, recipe.max_count - s.particles.len()) {
+        let p = spawn(recipe, e, mut s.rng, s.time)
+        if e.speed[1] > 0.0 {
+            let away = [p.pos[0] - e.origin[0], p.pos[1] - e.origin[1], p.pos[2] - e.origin[2]]
+            if length3(away) < 1e-3 {
+                let (sin, cos) = std.f32.sin_cos(s.rng.range(0.0, std.f32.TAU))
+                away = [cos, sin, 0.0]
+            }
+            let speed = s.rng.range(std.f32.min(e.speed[0], e.speed[1]), e.speed[1]) / length3(away)
+            for i in 0u64..3 { p.vel[i] = p.vel[i] + away[i] * speed }
+        }
+        for i in 0u64..3 { p.pos[i] = p.pos[i] + anchor[i] }
+        s.particles.push(p)
+    }
+}
+
+/// A new particle, without the position of the control point. The order of the random numbers is
+/// that of the reference.
+priv fn spawn(recipe: Recipe, e: Emitter, mut rng: Rng, seconds: f32) -> Particle {
+    let pos = e.origin
+    if e.is_box {
+        for i in 0u64..3 {
+            let sign: f32 = if rng.unit() < 0.5 { -1.0 } else { 1.0 }
+            pos[i] = pos[i] + sign * rng.range(e.near[i], e.far[i]) * e.directions[i]
+        }
+    } else {
+        let (sin, cos) = std.f32.sin_cos(rng.range(0.0, std.f32.TAU))
+        let dir = [cos, sin, 0.0]
+        let reach: f32 = 0.0
+        if e.directions[2].abs() > 1e-4 && e.far[2].abs() > 1e-4 {
+            let z = rng.range(-1.0, 1.0)
+            let flat = std.f32.max(1.0 - z * z, 0.0).sqrt()
+            dir = [flat * cos, flat * sin, z]
+            reach = rng.unit().cbrt()
+        } else {
+            reach = rng.unit().sqrt()
+        }
+        for i in 0u64..3 { pos[i] = pos[i] + dir[i] * e.directions[i] * (e.near[i] + (e.far[i] - e.near[i]) * reach) }
+    }
+
+    let lifetime: f32 = 3.0
+    let size: f32 = 32.0
+    let alpha: f32 = 1.0
+    let color: [f32; 3] = [1.0; 3]
+    let vel: [f32; 3] = [0.0; 3]
+    let rot: f32 = 0.0
+    let spin: f32 = 0.0
+    for initializer in recipe.initializers {
+        match initializer {
+            .Lifetime(x) => { lifetime = std.f32.max(rng.spread(x), 0.05) }
+            .Size(x) => { size = std.f32.max(rng.spread(x), 1e-4) }
+            .Alpha(x) => { alpha = limit(rng.spread(x), 0.0, 1.0) }
+            .Color { lo, hi, exponent } => {
+                let k = rng.spread(Spread { lo: 0.0, hi: 1.0, exponent })
+                for i in 0u64..3 { color[i] = lo[i] + (hi[i] - lo[i]) * k }
+            }
+            .Hsv { hue, saturation, value } => {
+                let h = rng.spread(hue)
+                let s = limit(rng.spread(saturation), 0.0, 1.0)
+                let v = limit(rng.spread(value), 0.0, 1.0)
+                color = hsv_to_rgb(h, s, v)
+            }
+            .Velocity { x, y, z } => {
+                vel[0] = vel[0] + rng.spread(x)
+                vel[1] = vel[1] + rng.spread(y)
+                vel[2] = vel[2] + rng.spread(z)
+            }
+            .Turbulent { speed, angle, scale, timescale, offset, phase } => {
+                let fast = rng.spread(speed)
+                let towards = angle
+                if scale.abs() > 1e-4 {
+                    let shift = if (phase[1] - phase[0]).abs() > 1e-5 { rng.range(phase[0], phase[1]) } else { phase[0] }
+                    let t = seconds * timescale + offset + shift
+                    // Sways slowly, so that ropes do not kink.
+                    let wave = (t * 0.35).sin() * 0.70 + (t * 0.65 + 1.3).sin() * 0.30
+                    towards = angle + wave * scale * 0.90
+                }
+                vel[0] = vel[0] + towards.cos() * fast
+                vel[1] = vel[1] + towards.sin() * fast
+            }
+            .Rotation(x) => { rot = rng.spread(x) }
+            .Spin(x) => { spin = rng.spread(x) }
+        }
+    }
+
+    if recipe.color is .Some(c) {
+        // The colour of the instance, as bright as the one of the preset.
+        let peak = limit(std.f32.max(std.f32.max(color[0], color[1]), color[2]), 0.0, 1.0)
+        color = [c[0] * peak, c[1] * peak, c[2] * peak]
+    }
+    lifetime = std.f32.max(lifetime * recipe.lifetime, 0.05)
+    size = std.f32.max(size * recipe.size, 1e-4)
+    let seed = rng.unit()
+    Particle {
+        pos, vel, rot, spin, base_size: size, size, base_alpha: alpha, alpha, base_color: color, color,
+        age: 0.0, lifetime, life: 0.0, seed, frame: rng.next(),
+    }
+}
+
+priv fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h6 = h.rem_euclid(1.0) * 6.0
+    let c = v * s
+    let x = c * (1.0 - (h6 % 2.0 - 1.0).abs())
+    let m = v - c
+    let rgb: [f32; 3] = if h6 < 1.0 { [c, x, 0.0] }
+        else if h6 < 2.0 { [x, c, 0.0] }
+        else if h6 < 3.0 { [0.0, c, x] }
+        else if h6 < 4.0 { [0.0, x, c] }
+        else if h6 < 5.0 { [x, 0.0, c] }
+        else { [c, 0.0, x] }
+    [rgb[0] + m, rgb[1] + m, rgb[2] + m]
+}
+
+@inline
+priv fn ramp_at(start: f32, end: f32, life: f32) -> f32 { limit((life - start) / (end - start), 0.0, 1.0) }
+
+/// Where in its wave a particle is, from 0 to 1. `k` makes two waves of a particle differ.
+@inline
+priv fn wave_at(w: Wave, p: Particle, k: f32) -> f32 {
+    let frequency = w.frequency[0] + (w.frequency[1] - w.frequency[0]) * (p.seed * k).fract()
+    0.5 + 0.5 * (p.age * frequency + p.seed * std.f32.TAU).sin()
+}
+
+/// Runs one operator on every particle. `dt` is in seconds at the speed of the movement.
+priv fn Swarm.apply(mut s: Swarm, recipe: Recipe, operator: Operator, dt: f32, cursor: Option<[f32; 3]>) {
+    match operator {
+        .Movement { gravity, drag } => {
+            let damp = limit(1.0 - drag * dt, 0.0, 1.0)
+            let pull = [gravity[0] * dt, gravity[1] * dt, gravity[2] * dt]
+            for p in mut s.particles {
+                for i in 0u64..3 {
+                    p.vel[i] = (p.vel[i] + pull[i]) * damp
+                    p.pos[i] = p.pos[i] + p.vel[i] * dt
+                }
+            }
+        }
+        .AngularMovement { force, drag } => {
+            let damp = limit(1.0 - drag * dt, 0.0, 1.0)
+            for p in mut s.particles {
+                p.spin = (p.spin + force * dt) * damp
+                p.rot += p.spin * dt
+            }
+        }
+        .AlphaFade { fade_in, fade_out } => {
+            for p in mut s.particles {
+                if fade_in > 1e-4 && p.life < fade_in { p.alpha *= limit(p.life / fade_in, 0.0, 1.0) }
+                if fade_out < 1.0 - 1e-4 && p.life > fade_out { p.alpha *= limit((1.0 - p.life) / (1.0 - fade_out), 0.0, 1.0) }
+            }
+        }
+        .SizeChange(r) => {
+            for p in mut s.particles { p.size *= r.from + (r.to - r.from) * ramp_at(r.start, r.end, p.life) }
+        }
+        .AlphaChange(r) => {
+            for p in mut s.particles { p.alpha *= r.from + (r.to - r.from) * ramp_at(r.start, r.end, p.life) }
+        }
+        .ColorChange { start, end, from, to } => {
+            for p in mut s.particles {
+                let a = from ?? p.base_color
+                let b = to ?? p.base_color
+                let k = ramp_at(start, end, p.life)
+                for i in 0u64..3 { p.color[i] = a[i] + (b[i] - a[i]) * k }
+            }
+        }
+        .OscillateAlpha(w) => {
+            for p in mut s.particles { p.alpha *= w.scale[0] + (w.scale[1] - w.scale[0]) * wave_at(w, p, 7.13) }
+        }
+        .OscillateSize(w) => {
+            for p in mut s.particles { p.size *= w.scale[0] + (w.scale[1] - w.scale[0]) * wave_at(w, p, 11.37) }
+        }
+        .OscillatePosition { wave, mask } => {
+            for p in mut s.particles {
+                let frequency = wave.frequency[0] + (wave.frequency[1] - wave.frequency[0]) * (p.seed * 5.71).fract()
+                let scale = wave.scale[0] + (wave.scale[1] - wave.scale[0]) * (p.seed * 13.19).fract()
+                let t = s.time * frequency + p.seed * std.f32.TAU
+                p.pos[0] = p.pos[0] + t.cos() * scale * mask[0] * dt
+                p.pos[1] = p.pos[1] + (t * 0.7).sin() * scale * mask[1] * dt
+                p.pos[2] = p.pos[2] + (t * 0.5).cos() * scale * mask[2] * dt
+            }
+        }
+        .Turbulence { speed, scale, timescale } => {
+            let t = s.time * timescale
+            for p in mut s.particles {
+                p.vel[0] = p.vel[0] + (p.pos[1] * scale + t + p.seed * 13.7).sin() * speed * dt
+                p.vel[1] = p.vel[1] + (p.pos[0] * scale - t + p.seed * 7.3).cos() * speed * dt
+            }
+        }
+        .Swirl(v) => s.swirl(recipe, v, dt, cursor),
+        .Tether { point, distance, strength } => {
+            let .Some(centre) = anchor_of(recipe, point, cursor) else { return }
+            let k: f32 = if strength > 0.0 { 1.0 - (-strength * dt).exp() } else { 1.0 }
+            for p in mut s.particles {
+                let out = [p.pos[0] - centre[0], p.pos[1] - centre[1], p.pos[2] - centre[2]]
+                let reach = length3(out)
+                if reach > 1e-3 {
+                    let scale = 1.0 + (distance / reach - 1.0) * k
+                    for i in 0u64..3 { p.pos[i] = centre[i] + out[i] * scale }
+                }
+            }
+        }
+        .Attract { point, origin, scale, threshold } => {
+            let .Some(at) = point_of(recipe, point, cursor) else { return }
+            for p in mut s.particles {
+                let to = [at[0] + origin[0] - p.pos[0], at[1] + origin[1] - p.pos[1], at[2] + origin[2] - p.pos[2]]
+                let distance = length3(to)
+                if distance > 1e-3 && distance < threshold {
+                    let pull = scale * (1.0 - distance / threshold) * dt
+                    for i in 0u64..3 { p.vel[i] = p.vel[i] + to[i] * (1.0 / distance) * pull }
+                }
+            }
+        }
+        .CapVelocity { speed } => {
+            for p in mut s.particles {
+                let squared = dot3(p.vel, p.vel)
+                if squared > speed * speed && squared > 1e-6 {
+                    let k = speed / squared.sqrt()
+                    for i in 0u64..3 { p.vel[i] = p.vel[i] * k }
+                }
+            }
+        }
+        .Floor { y, bounce, deletes } => {
+            for p in mut s.particles {
+                if !(p.pos[1] < y) { continue }
+                if deletes {
+                    p.age = p.lifetime
+                } else {
+                    p.pos[1] = y
+                    if p.vel[1] < 0.0 { p.vel[1] = -p.vel[1] * bounce }
+                }
+            }
+        }
+        .Bounds { lo, hi, bounce } => {
+            for p in mut s.particles {
+                for i in 0u64..3 {
+                    if p.pos[i] < lo[i] {
+                        p.pos[i] = lo[i]
+                        if p.vel[i] < 0.0 { p.vel[i] = -p.vel[i] * bounce }
+                    } else if p.pos[i] > hi[i] {
+                        p.pos[i] = hi[i]
+                        if p.vel[i] > 0.0 { p.vel[i] = -p.vel[i] * bounce }
+                    }
+                }
+            }
+        }
+        .Leash { point, near, far } => {
+            let .Some(centre) = point_of(recipe, point, cursor) else { return }
+            for p in mut s.particles {
+                let out = [p.pos[0] - centre[0], p.pos[1] - centre[1], p.pos[2] - centre[2]]
+                let distance = length3(out)
+                if distance > 1e-3 && (distance < near || distance > far) {
+                    let k = limit(distance, near, far) / distance
+                    for i in 0u64..3 { p.pos[i] = centre[i] + out[i] * k }
+                }
+            }
+        }
+    }
+}
+
+priv fn Swarm.swirl(mut s: Swarm, recipe: Recipe, v: Vortex, dt: f32, cursor: Option<[f32; 3]>) {
+    let .Some(centre) = anchor_of(recipe, v.point, cursor) else { return }
+    let axis = turned(recipe, v.point, s.time, v.axis)
+    let n = length3(axis)
+    if !(n >= 1e-4) { return }
+    axis = [axis[0] / n, axis[1] / n, axis[2] / n]
+    for p in mut s.particles {
+        let out: [f32; 3] = [0.0; 3]
+        for i in 0u64..3 { out[i] = p.pos[i] - centre[i] - v.offset[i] }
+        let along = dot3(out, axis)
+        let radial = [out[0] - axis[0] * along, out[1] - axis[1] * along, out[2] - axis[2] * along]
+        let speed = v.inner
+        if v.outer is .Some(outer) && v.far is .Some(far) {
+            let distance = length3(if v.from_axis { radial } else { out })
+            let t = limit((distance - v.near) / std.f32.max(far - v.near, 1e-3), 0.0, 1.0)
+            speed = v.inner + (outer - v.inner) * t * t * (3.0 - 2.0 * t)
+        }
+        let tangent = cross3(axis, radial)
+        let radius = std.f32.max(length3(radial), 1.0)
+        for i in 0u64..3 { p.vel[i] = p.vel[i] + tangent[i] / radius * speed * dt }
+
+        let reach = length3(out)
+        if v.orbits && reach > 1e-3 {
+            let outward = [out[0] / reach, out[1] / reach, out[2] / reach]
+            let escaping = dot3(p.vel, outward)
+            for i in 0u64..3 { p.vel[i] = p.vel[i] - outward[i] * escaping }
+            let pull = dot3(p.vel, p.vel) / reach * dt
+            for i in 0u64..3 { p.vel[i] = p.vel[i] - outward[i] * pull }
+        }
+    }
+}

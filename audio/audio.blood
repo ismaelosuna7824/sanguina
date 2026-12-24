@@ -1,0 +1,4 @@
+namespace audio
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "audio"

@@ -1,0 +1,867 @@
+/// Shaders the tests translate, compile with Metal and draw.
+///
+/// All of them are written for these tests in the style of Wallpaper Engine's, whose own files
+/// are not redistributable.
+namespace traductor
+
+priv struct Sample {
+    name: str
+    vertex: str = QUAD
+    fragment: str
+    combos: Vec<(str, i64)> = []
+}
+
+/// The include files of the samples.
+priv fn include_file(path: str) -> Option<str> {
+    match path {
+        "common.h" => .Some(COMMON_H)
+        "common_blending.h" => .Some(COMMON_BLENDING_H)
+        "common_fragment.h" => .Some(COMMON_FRAGMENT_H)
+        "late.h" => .Some("vec4 Late(vec2 uv) { return texSample2D(g_Texture0, uv) * g_Gain; }")
+        "helper.h" => .Some("vec4 helper_tint(vec4 c) { return c; }")
+        _ => .None
+    }
+}
+
+priv const QUAD: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#
+
+/// Passes four coordinates, as most effect shaders do.
+priv const QUAD4: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_TexCoord;
+
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = vec4(a_TexCoord, 0.25, 0.125);
+}
+"#
+
+priv const COMMON_H: str = r#"
+#ifndef COMMON_H
+#define COMMON_H
+#define M_PI 3.14159265359
+#define M_PI_HALF 1.57079632679
+#define M_PI_2 6.28318530718
+#define SQRT_2 1.41421356237
+
+vec2 rotateVec2(vec2 v, float r) {
+	vec2 cs = vec2(cos(r), sin(r));
+	return vec2(v.x * cs.x - v.y * cs.y, v.x * cs.y + v.y * cs.x);
+}
+
+float greyscale(vec3 color) {
+	return dot(color, vec3(0.11, 0.59, 0.3));
+}
+
+vec3 hsv2rgb(vec3 c) {
+	vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+	vec3 p = abs(frac(c.xxx + K.xyz) * 6.0 - K.www);
+	return c.z * lerp(K.xxx, saturate(p - K.xxx), c.y);
+}
+
+vec3 rgb2hsv(vec3 RGB) {
+	vec4 P = (RGB.g < RGB.b) ? vec4(RGB.bg, -1.0, 2.0/3.0) : vec4(RGB.gb, 0.0, -1.0/3.0);
+	vec4 Q = (RGB.r < P.x) ? vec4(P.xyw, RGB.r) : vec4(RGB.r, P.yzx);
+	float C = Q.x - min(Q.w, Q.y);
+	float H = abs((Q.w - Q.y) / (6 * C + 1e-10) + Q.z);
+	vec3 HCV = vec3(H, C, Q.x);
+	float S = HCV.y / (HCV.z + 1e-10);
+	return vec3(HCV.x, S, HCV.z);
+}
+#endif
+"#
+
+priv const COMMON_FRAGMENT_H: str = r#"
+vec3 DecompressNormal(vec4 packed) {
+	vec3 n;
+	n.xy = packed.wy * 2.0 - 1.0;
+	n.z = sqrt(saturate(1.0 - dot(n.xy, n.xy)));
+	return n;
+}
+
+vec4 ConvertTexture0Format(vec4 s) {
+#if TEX0FORMAT == 8
+	return s.rrrg;
+#elif TEX0FORMAT == 9
+	return vec4(1.0, 1.0, 1.0, s.r);
+#else
+	return s;
+#endif
+}
+"#
+
+priv const COMMON_BLENDING_H: str = r#"
+vec3 BlendOverlay(vec3 base, vec3 blend) {
+	return vec3(
+		base.r < 0.5 ? (2.0 * base.r * blend.r) : (1.0 - 2.0 * (1.0 - base.r) * (1.0 - blend.r)),
+		base.g < 0.5 ? (2.0 * base.g * blend.g) : (1.0 - 2.0 * (1.0 - base.g) * (1.0 - blend.g)),
+		base.b < 0.5 ? (2.0 * base.b * blend.b) : (1.0 - 2.0 * (1.0 - base.b) * (1.0 - blend.b)));
+}
+float BlendBurn(float base, float blend) { return blend == 0.0 ? blend : max(1.0 - (1.0 - base) / blend, 0.0); }
+float BlendDodge(float base, float blend) { return blend == 1.0 ? blend : min(base / (1.0 - blend), 1.0); }
+float BlendVivid(float base, float blend) {
+	return blend < 0.5 ? BlendBurn(base, 2.0 * blend) : BlendDodge(base, 2.0 * (blend - 0.5));
+}
+float BlendSoft(float base, float blend) {
+	return (blend < 0.5) ? (2.0 * base * blend + base * base * (1.0 - 2.0 * blend)) : (sqrt(base) * (2.0 * blend - 1.0) + 2.0 * base * (1.0 - blend));
+}
+float hue2rgb(float f1, float f2, float hue) {
+	if (hue < 0.0) hue += 1.0;
+	else if (hue > 1.0) hue -= 1.0;
+	float res;
+	if ((6.0 * hue) < 1.0) res = f1 + (f2 - f1) * 6.0 * hue;
+	else if ((2.0 * hue) < 1.0) res = f2;
+	else if ((3.0 * hue) < 2.0) res = f1 + (f2 - f1) * ((2.0 / 3.0) - hue) * 6.0;
+	else res = f1;
+	return res;
+}
+vec3 hslToRgb(vec3 hsl) {
+	if (hsl.y == 0.0) return CAST3(hsl.z);
+	float f2 = hsl.z < 0.5 ? hsl.z * (1.0 + hsl.y) : (hsl.z + hsl.y) - (hsl.y * hsl.z);
+	float f1 = 2.0 * hsl.z - f2;
+	return vec3(hue2rgb(f1, f2, hsl.x + (1.0/3.0)), hue2rgb(f1, f2, hsl.x), hue2rgb(f1, f2, hsl.x - (1.0/3.0)));
+}
+vec3 rgbToHsl(vec3 color) {
+	vec3 hsl = CAST3(0.0);
+	float fmin = min(min(color.r, color.g), color.b);
+	float fmax = max(max(color.r, color.g), color.b);
+	float delta = fmax - fmin;
+	hsl.z = (fmax + fmin) / 2.0;
+	if (delta != 0.0) {
+		hsl.y = hsl.z < 0.5 ? delta / (fmax + fmin) : delta / (2.0 - fmax - fmin);
+		vec3 d = (((CAST3(fmax) - color) / 6.0) + (delta / 2.0)) / delta;
+		if (color.r == fmax) hsl.x = d.b - d.g;
+		else if (color.g == fmax) hsl.x = (1.0 / 3.0) + d.r - d.b;
+		else if (color.b == fmax) hsl.x = (2.0 / 3.0) + d.g - d.r;
+		if (hsl.x < 0.0) hsl.x += 1.0;
+		else if (hsl.x > 1.0) hsl.x -= 1.0;
+	}
+	return hsl;
+}
+#define EachChannel(f, base, blend) vec3(f(base.r, blend.r), f(base.g, blend.g), f(base.b, blend.b))
+
+vec3 ApplyBlending(const int blendMode, in vec3 A, in vec3 B, in float opacity) {
+#if BLENDMODE == 0
+	return mix(A, B, opacity);
+#elif BLENDMODE == 1
+	return mix(A, min(A, B), opacity);
+#elif BLENDMODE == 2
+	return mix(A, A * B, opacity);
+#elif BLENDMODE == 3
+	return mix(A, EachChannel(BlendBurn, A, B), opacity);
+#elif BLENDMODE == 4
+	return mix(A, max(A + B - 1.0, 0.0), opacity);
+#elif BLENDMODE == 5
+	return min(A, B);
+#elif BLENDMODE == 6
+	return mix(A, max(A, B), opacity);
+#elif BLENDMODE == 7
+	return mix(A, 1.0 - (1.0 - A) * (1.0 - B), opacity);
+#elif BLENDMODE == 8
+	return mix(A, EachChannel(BlendDodge, A, B), opacity);
+#elif BLENDMODE == 9 || BLENDMODE == 31
+	return mix(A, min(A + B, 1.0), opacity);
+#elif BLENDMODE == 10
+	return max(A, B);
+#elif BLENDMODE == 11
+	return mix(A, BlendOverlay(A, B), opacity);
+#elif BLENDMODE == 12
+	return mix(A, EachChannel(BlendSoft, A, B), opacity);
+#elif BLENDMODE == 13
+	return mix(A, BlendOverlay(B, A), opacity);
+#elif BLENDMODE == 14
+	return mix(A, EachChannel(BlendVivid, A, B), opacity);
+#elif BLENDMODE == 17
+	return mix(A, step(1.0, A + B), opacity);
+#elif BLENDMODE == 18
+	return mix(A, abs(A - B), opacity);
+#elif BLENDMODE == 19
+	return mix(A, A + B - 2.0 * A * B, opacity);
+#elif BLENDMODE == 20
+	return mix(A, max(A - B, 0.0), opacity);
+#elif BLENDMODE == 26
+	vec3 baseHsl = rgbToHsl(A);
+	return mix(A, hslToRgb(vec3(rgbToHsl(B).r, baseHsl.g, baseHsl.b)), opacity);
+#elif BLENDMODE == 29
+	vec3 blendHsl = rgbToHsl(B);
+	return mix(A, hslToRgb(vec3(rgbToHsl(A).rg, blendHsl.b)), opacity);
+#else
+	return A + B * opacity;
+#endif
+}
+"#
+
+/// Every blend mode `COMMON_BLENDING_H` knows, and one it does not.
+priv const BLEND_MODES: [i64; 22] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 18, 19, 20, 26, 29, 31]
+
+priv fn samples() -> Vec<Sample> {
+    let all = effect_samples()
+    all.append_move(language_samples())
+    all.append_move(reference_samples())
+    for mode in BLEND_MODES {
+        all.push(Sample { name: "blend-$mode", vertex: BLEND_VERT, fragment: BLEND_FRAG, combos: [("BLENDMODE", mode)] })
+    }
+    all
+}
+
+priv fn effect_samples() -> Vec<Sample> {
+    [
+        Sample { name: "blur", vertex: BLUR_VERT, fragment: BLUR_FRAG }
+        Sample { name: "blur-vertical-3", vertex: BLUR_VERT, fragment: BLUR_FRAG, combos: [("VERTICAL", 1), ("KERNEL", 2)] }
+        Sample { name: "blur-mask", vertex: BLUR_VERT, fragment: BLUR_FRAG, combos: [("MASK", 1), ("BLURALPHA", 0)] }
+        Sample { name: "ripple", vertex: RIPPLE_VERT, fragment: RIPPLE_FRAG }
+        Sample { name: "ripple-mask", vertex: RIPPLE_VERT, fragment: RIPPLE_FRAG, combos: [("MASK", 1), ("PERSPECTIVE", 1), ("SPECULAR", 1)] }
+        Sample { name: "scroll", vertex: SCROLL_VERT, fragment: SCROLL_FRAG }
+        Sample { name: "shake", vertex: SHAKE_VERT, fragment: SHAKE_FRAG }
+        Sample { name: "shake-audio", vertex: SHAKE_VERT, fragment: SHAKE_FRAG, combos: [("AUDIOPROCESSING", 1), ("NOISE", 1), ("OPACITYMASK", 1)] }
+        Sample { name: "opacity", vertex: QUAD4, fragment: OPACITY_FRAG }
+        Sample { name: "opacity-mask", vertex: QUAD4, fragment: OPACITY_FRAG, combos: [("MASK", 1)] }
+        Sample { name: "opacity-screen", vertex: QUAD4, fragment: OPACITY_FRAG, combos: [("FRAME_ALPHA_OUTPUT_MODE", 1)] }
+        Sample { name: "opacity-darken", vertex: QUAD4, fragment: OPACITY_FRAG, combos: [("FRAME_ALPHA_OUTPUT_MODE", 2)] }
+        Sample { name: "generic-image", vertex: IMAGE_VERT, fragment: IMAGE_FRAG }
+        Sample { name: "generic-image-lit", vertex: IMAGE_VERT, fragment: IMAGE_FRAG, combos: [("LIGHTING", 1), ("NORMALMAP", 1), ("RIMLIGHTING", 1)] }
+        Sample { name: "generic-image-shadows", vertex: IMAGE_VERT, fragment: IMAGE_FRAG, combos: [("LIGHTING", 1), ("FRAME_SHADOW_MAP", 1), ("REFLECTION", 1)] }
+        Sample { name: "generic-image-skinned", vertex: IMAGE_VERT, fragment: IMAGE_FRAG, combos: [("SKINNING", 1), ("BONECOUNT", 4)] }
+        Sample { name: "particle", vertex: PARTICLE_VERT, fragment: PARTICLE_FRAG }
+        Sample { name: "particle-sheet", vertex: PARTICLE_VERT, fragment: PARTICLE_FRAG, combos: [("SPRITESHEET", 1), ("SPRITESHEETBLEND", 1), ("REFRACT", 1), ("ALPHATOCOVERAGE", 1)] }
+        Sample { name: "shine", vertex: QUAD4, fragment: SHINE_FRAG }
+        Sample { name: "bars", fragment: BARS_FRAG }
+        Sample { name: "skybox", vertex: SKY_VERT, fragment: SKY_FRAG }
+    ]
+}
+
+priv const BLUR_VERT: str = r#"
+// [COMBO] {"material":"ui_editor_properties_vertical","combo":"VERTICAL","type":"options","default":0}
+// [COMBO] {"material":"ui_editor_properties_kernel_size","combo":"KERNEL","type":"options","default":0,"options":{"13x13":0,"7x7":1,"3x3":2}}
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_Texture0Resolution;
+uniform vec2 u_Scale; // {"material":"scale","label":"ui_editor_properties_scale","default":"1 1","linked":true,"range":[0.01, 2.0]}
+
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+
+#if KERNEL == 0
+varying vec2 v_TexCoord[13];
+#elif KERNEL == 1
+varying vec2 v_TexCoord[7];
+#else
+varying vec2 v_TexCoord[3];
+#endif
+varying vec4 v_MaskCoord;
+
+void main() {
+	gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+#if VERTICAL
+	vec2 offset = vec2(0.0, u_Scale.y / g_Texture0Resolution.w);
+#else
+	vec2 offset = vec2(u_Scale.x / g_Texture0Resolution.z, 0.0);
+#endif
+#if KERNEL == 0
+	const int half_width = 6;
+#elif KERNEL == 1
+	const int half_width = 3;
+#else
+	const int half_width = 1;
+#endif
+	for (int i = 0; i < half_width * 2 + 1; ++i) {
+		v_TexCoord[i] = a_TexCoord + offset * float(i - half_width) * 0.01;
+	}
+	v_MaskCoord = a_TexCoord.xyxy;
+}
+"#
+
+priv const BLUR_FRAG: str = r#"
+// [COMBO] {"material":"ui_editor_properties_blur_alpha","combo":"BLURALPHA","type":"options","default":1}
+#include "common.h"
+
+uniform sampler2D g_Texture0; // {"material":"framebuffer","label":"ui_editor_properties_framebuffer","hidden":true}
+uniform sampler2D g_Texture1; // {"material":"mask","label":"ui_editor_properties_opacity_mask","mode":"opacitymask","combo":"MASK","paintdefaultcolor":"0 0 0 1"}
+
+#if KERNEL == 0
+varying vec2 v_TexCoord[13];
+#elif KERNEL == 1
+varying vec2 v_TexCoord[7];
+#else
+varying vec2 v_TexCoord[3];
+#endif
+varying vec4 v_MaskCoord;
+
+#if KERNEL == 0
+static const float weights[7] = { 0.196483, 0.176033, 0.121003, 0.063327, 0.02522, 0.007646, 0.00853 };
+#endif
+
+vec4 blur(vec2 u) {
+#if KERNEL == 0
+	vec4 sum = texSample2D(g_Texture0, v_TexCoord[6]) * weights[0];
+	for (int i = 1; i < 7; i++) {
+		sum += (texSample2D(g_Texture0, v_TexCoord[6 - i]) + texSample2D(g_Texture0, v_TexCoord[6 + i])) * weights[i];
+	}
+	return sum;
+#elif KERNEL == 1
+	return texSample2D(g_Texture0, v_TexCoord[0]) * 0.071303 +
+		texSample2D(g_Texture0, v_TexCoord[1]) * 0.131514 +
+		texSample2D(g_Texture0, v_TexCoord[2]) * 0.189879 +
+		texSample2D(g_Texture0, v_TexCoord[3]) * 0.214607 +
+		texSample2D(g_Texture0, v_TexCoord[4]) * 0.189879 +
+		texSample2D(g_Texture0, v_TexCoord[5]) * 0.131514 +
+		texSample2D(g_Texture0, v_TexCoord[6]) * 0.071303;
+#else
+	return texSample2D(g_Texture0, v_TexCoord[0]) * 0.25 + texSample2D(g_Texture0, v_TexCoord[1]) * 0.5 + texSample2D(g_Texture0, v_TexCoord[2]) * 0.25;
+#endif
+}
+
+void main() {
+	vec4 albedo = blur(v_MaskCoord.xy);
+#if MASK || BLURALPHA == 0
+	vec4 prev = texSample2D(g_Texture0, v_MaskCoord.xy);
+#endif
+#if MASK
+	float mask = texSample2D(g_Texture1, v_MaskCoord.zw).r;
+	albedo = mix(prev, albedo, mask);
+#endif
+#if BLURALPHA == 0
+	albedo.a = prev.a;
+#endif
+	gl_FragColor = albedo;
+}
+"#
+
+priv const RIPPLE_VERT: str = r#"
+#include "common.h"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform float g_Time;
+uniform vec4 g_Texture0Resolution;
+uniform vec4 g_Texture1Resolution;
+uniform vec4 g_Texture2Resolution;
+
+uniform float g_AnimationSpeed; // {"material":"animationspeed","label":"ui_editor_properties_animation_speed","default":0.15,"range":[0,0.5]}
+uniform float g_Scale; // {"material":"ripplescale","label":"ui_editor_properties_ripple_scale","default":1,"range":[0,10]}
+uniform float g_ScrollSpeed; // {"material":"scrollspeed","label":"ui_editor_properties_scroll_speed","default":0,"range":[0,0.5]}
+uniform float g_Direction; // {"material":"scrolldirection","label":"ui_editor_properties_scroll_direction","default":0,"range":[0,6.28],"direction":true}
+uniform float g_Ratio; // {"material":"ratio","label":"ui_editor_properties_ratio","default":1,"range":[0,10]}
+
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+
+varying vec4 v_TexCoord;
+varying vec4 v_TexCoordRipple;
+
+void main() {
+	gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+	v_TexCoord = a_TexCoord.xyxy;
+
+	float pixelRatio = g_Texture0Resolution.x / g_Texture0Resolution.y;
+	vec2 coordsRotated = rotateVec2(a_TexCoord, 0.78);
+	vec2 coordsRotated2 = rotateVec2(a_TexCoord, 1.57);
+	vec2 scroll = rotateVec2(vec2(0, -1), g_Direction) * g_ScrollSpeed * g_ScrollSpeed * g_Time;
+
+	v_TexCoordRipple.xy = (coordsRotated + g_Time * g_AnimationSpeed * g_AnimationSpeed + scroll) * g_Scale;
+	v_TexCoordRipple.zw = (coordsRotated2 - g_Time * g_AnimationSpeed * g_AnimationSpeed + scroll) * g_Scale;
+	v_TexCoordRipple.xz *= pixelRatio;
+	v_TexCoordRipple.yw *= g_Ratio;
+#if MASK
+	v_TexCoord.zw = vec2(v_TexCoord.x * g_Texture1Resolution.z / g_Texture1Resolution.x,
+		v_TexCoord.y * g_Texture1Resolution.w / g_Texture1Resolution.y);
+#endif
+}
+"#
+
+// `v_Scroll` is never written by the vertex shader.
+priv const RIPPLE_FRAG: str = r#"
+// [COMBO] {"material":"ui_editor_properties_specular","combo":"SPECULAR","type":"options","default":0}
+// [COMBO] {"material":"ui_editor_properties_perspective","combo":"PERSPECTIVE","type":"options","default":0}
+#include "common_fragment.h"
+varying vec4 v_TexCoord;
+varying vec4 v_TexCoordRipple;
+varying vec2 v_Scroll;
+
+uniform sampler2D g_Texture0; // {"material":"framebuffer","label":"ui_editor_properties_framebuffer","hidden":true}
+uniform sampler2D g_Texture1; // {"material":"mask","label":"ui_editor_properties_opacity_mask","mode":"opacitymask","combo":"MASK","paintdefaultcolor":"0 0 0 1"}
+uniform sampler2D g_Texture2; // {"material":"normal","label":"ui_editor_properties_normal","format":"normalmap","default":"effects/waterripplenormal"}
+uniform float g_Strength; // {"material":"ripplestrength","label":"ui_editor_properties_ripple_strength","default":0.1,"range":[0,1]}
+uniform float g_SpecularPower; // {"material":"ripplespecularpower","label":"ui_editor_properties_ripple_specular_power","default":1.0,"range":[0,100]}
+uniform float g_SpecularStrength; // {"material":"ripplespecularstrength","label":"x","default":1.0,"range":[0,10]}
+uniform vec3 g_SpecularColor; // {"material":"ripplespecularcolor","label":"x","default":"1 1 1","type":"color"}
+
+void main() {
+	vec2 texCoord = v_TexCoord.xy;
+#if MASK
+	float mask = texSample2D(g_Texture1, v_TexCoord.zw).r;
+#else
+	float mask = 1.0;
+#endif
+	vec3 n1 = DecompressNormal(texSample2D(g_Texture2, v_TexCoordRipple.xy + v_Scroll));
+	vec3 n2 = DecompressNormal(texSample2D(g_Texture2, v_TexCoordRipple.zw));
+	vec3 normal = normalize(vec3(n1.xy + n2.xy, n1.z));
+	texCoord.xy += normal.xy * g_Strength * g_Strength * mask;
+	gl_FragColor = texSample2D(g_Texture0, texCoord);
+#if SPECULAR == 1
+	vec2 direction = vec2(0.5, 0.0) - v_TexCoord.xy;
+	float specular = max(0.0, dot(normal.xy, normalize(direction))) * max(0.0, dot(direction, vec2(0.0, -1.0)));
+	specular = pow(specular, g_SpecularPower) * g_SpecularStrength;
+	gl_FragColor.rgb += specular * g_SpecularColor * gl_FragColor.a * mask;
+#endif
+}
+"#
+
+priv const SCROLL_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform float g_Time;
+uniform float g_ScrollX; // {"material":"speedx","label":"ui_editor_properties_speed_x","default":0.2,"range":[-2,2]}
+uniform float g_ScrollY; // {"material":"speedy","label":"ui_editor_properties_speed_y","default":0.2,"range":[-2,2]}
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+varying vec2 v_Scroll;
+void main() {
+	gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+	v_TexCoord = a_TexCoord;
+	v_Scroll.x = sign(g_ScrollX) * pow(abs(g_ScrollX), 2.0) * g_Time;
+	v_Scroll.y = sign(g_ScrollY) * pow(abs(g_ScrollY), 2.0) * g_Time;
+}
+"#
+
+priv const SCROLL_FRAG: str = r#"
+varying vec2 v_TexCoord;
+varying vec2 v_Scroll;
+uniform sampler2D g_Texture0; // {"hidden":true}
+uniform vec2 g_Repeat; // {"material":"repeat","default":"1 1"}
+void main() {
+	vec2 texCoord = frac(v_TexCoord + v_Scroll);
+	texCoord = fmod(texCoord * g_Repeat - 3.25, 1.0);
+	gl_FragColor = texSample2D(g_Texture0, texCoord);
+}
+"#
+
+priv const SHAKE_VERT: str = r#"
+// [COMBO] {"material":"ui_editor_properties_audio_response","combo":"AUDIOPROCESSING","type":"audioprocessingoptions","default":0}
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_Texture1Resolution;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_TexCoord;
+#if AUDIOPROCESSING
+uniform float g_AudioSpectrum16Left[16];
+uniform float g_AudioSpectrum16Right[16];
+uniform float g_AudioFrequencyMin; // {"material":"frequencymin","label":"x","int":true,"default":0,"range":[0,15]}
+uniform float g_AudioFrequencyMax; // {"material":"frequencymax","label":"x","int":true,"default":1,"range":[0,15]}
+uniform vec2 g_AudioBounds; // {"material":"audiobounds","default":"0.2 1.0","range":[0,1]}
+varying float v_AudioShift;
+
+float CreateAudioResponse(float bufferLeft[16], float bufferRight[16]) {
+	float audioFrequencyEnd = max(g_AudioFrequencyMin, g_AudioFrequencyMax);
+	float audioResponse = 0.0;
+	for (int a = g_AudioFrequencyMin; a <= audioFrequencyEnd; ++a) {
+		audioResponse += bufferLeft[a];
+		audioResponse += bufferRight[a];
+	}
+	audioResponse /= (audioFrequencyEnd - g_AudioFrequencyMin + 1.0) * 2.0;
+	return smoothstep(g_AudioBounds.x, g_AudioBounds.y, audioResponse);
+}
+#endif
+
+void main() {
+	gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+	v_TexCoord.xy = a_TexCoord;
+	v_TexCoord.zw = a_TexCoord * g_Texture1Resolution.zw / g_Texture1Resolution.xy;
+#if AUDIOPROCESSING
+	v_AudioShift = CreateAudioResponse(g_AudioSpectrum16Left, g_AudioSpectrum16Right);
+#endif
+}
+"#
+
+priv const SHAKE_FRAG: str = r#"
+// [COMBO] {"material":"ui_editor_properties_noise","combo":"NOISE","type":"options","default":0}
+#include "common.h"
+varying vec4 v_TexCoord;
+uniform sampler2D g_Texture0; // {"material":"framebuffer","hidden":true}
+uniform sampler2D g_Texture1; // {"material":"flowmap","mode":"flowmask","default":"util/noflow"}
+uniform sampler2D g_Texture2; // {"material":"noise","default":"util/noise","combo":"OPACITYMASK"}
+uniform float g_Time;
+uniform float g_Speed; // {"material":"speed","default":1,"range":[0.01, 10]}
+uniform float g_Amp; // {"material":"strength","default":0.1,"range":[0.01, 1]}
+uniform vec2 g_Bounds; // {"material":"bounds","default":"0 1","range":[0, 1]}
+uniform vec2 g_Friction; // {"material":"friction","default":"1 1","range":[0.01, 10.0]}
+#if AUDIOPROCESSING
+varying float v_AudioShift;
+#endif
+
+float noise1(float t) { return frac(sin(t * 12.9898) * 43.5453); }
+
+void main() {
+	vec2 flowColors = texSample2D(g_Texture1, v_TexCoord.zw).rg;
+	vec2 flowMask = (flowColors.rg - vec2(0.498, 0.498)) * 2.0;
+	float flowPhase = length(flowMask);
+	float mask = 1;
+#if AUDIOPROCESSING
+	float base = v_AudioShift;
+#else
+	float phase = frac(g_Time * g_Speed / M_PI_2 + flowPhase);
+	float friction = g_Friction.x;
+	if (phase > 0.5) friction = g_Friction.y;
+	float cycle = cos(phase * M_PI_2);
+	float base = smoothstep(g_Bounds.x, g_Bounds.y, sign(cycle) * pow(abs(cycle), friction) * 0.5 + 0.5);
+#endif
+#if NOISE
+	base += noise1(floor(g_Time * 10.0)) * 0.1;
+#endif
+#if OPACITYMASK
+	mask = texSample2D(g_Texture2, v_TexCoord);
+#endif
+	vec2 offset = (base - 0.5) * 2.0 * g_Amp * g_Amp * flowMask;
+	gl_FragColor = texSample2D(g_Texture0, v_TexCoord.xy + offset * mask);
+}
+"#
+
+priv const OPACITY_FRAG: str = r#"
+varying vec4 v_TexCoord;
+uniform sampler2D g_Texture0; // {"material":"framebuffer","label":"ui_editor_properties_framebuffer","hidden":true}
+uniform sampler2D g_Texture1; // {"material":"mask","label":"ui_editor_properties_opacity_mask","mode":"opacitymask","combo":"MASK"}
+uniform float g_UserAlpha; // {"material":"alpha","label":"ui_editor_properties_alpha","default":1,"range":[0.01, 1]}
+void main() {
+	vec4 albedo = texSample2D(g_Texture0, v_TexCoord.xy);
+#if MASK
+	float mask = texSample2D(g_Texture1, v_TexCoord.zw).r;
+#else
+	float mask = 1.0;
+#endif
+	albedo.a *= mask * g_UserAlpha;
+	gl_FragColor = albedo;
+}
+"#
+
+priv const BLEND_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_ScreenCoord = gl_Position.xyw;
+    v_TexCoord = a_TexCoord;
+}
+"#
+
+priv const BLEND_FRAG: str = r#"
+// [COMBO] {"material":"ui_editor_properties_blend_mode","combo":"BLENDMODE","type":"imageblending","default":0}
+#include "common_blending.h"
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+varying vec2 v_TexCoord;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    vec2 ndc = v_ScreenCoord.xy / v_ScreenCoord.z;
+    vec4 scene = texSample2D(g_Texture1, vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5));
+    vec4 layer = texSample2D(g_Texture0, v_TexCoord.yx);
+    gl_FragColor = vec4(ApplyBlending(BLENDMODE, scene.rgb, layer.rgb, layer.a), scene.a);
+}
+"#
+
+priv const IMAGE_VERT: str = r#"
+#include "common.h"
+uniform mat4 g_ModelMatrix;
+uniform mat4 g_ViewProjectionMatrix;
+uniform mat3 g_NormalModelMatrix;
+uniform vec3 g_EyePosition;
+#if SKINNING
+uniform mat4x3 g_Bones[BONECOUNT];
+attribute uvec4 a_BlendIndices;
+attribute vec4 a_BlendWeights;
+#endif
+attribute vec3 a_Position;
+attribute vec3 a_Normal;
+attribute vec4 a_Tangent4;
+attribute vec2 a_TexCoord;
+varying vec4 v_TexCoord;
+varying vec3 v_ViewDir;
+varying vec3 v_WorldPos;
+#if NORMALMAP
+varying mat3 v_Tangents;
+#else
+varying vec3 v_Normal;
+#endif
+
+mat3 BuildTangentSpace(const mat3 modelTransform, const vec3 normal, const vec4 signedTangent) {
+	vec3 tangent = signedTangent.xyz;
+	vec3 bitangent = cross(normal, tangent) * signedTangent.w;
+	return mat3(normalize(mul(tangent, modelTransform)), normalize(mul(bitangent, modelTransform)), normalize(mul(normal, modelTransform)));
+}
+
+void main() {
+	vec3 localPos = a_Position;
+#if SKINNING
+	localPos = mul(vec4(a_Position, 1.0), g_Bones[a_BlendIndices.x] * a_BlendWeights.x +
+		g_Bones[a_BlendIndices.y] * a_BlendWeights.y +
+		g_Bones[a_BlendIndices.z] * a_BlendWeights.z +
+		g_Bones[a_BlendIndices.w] * a_BlendWeights.w);
+#endif
+	vec4 worldPos = mul(vec4(localPos, 1.0), g_ModelMatrix);
+	gl_Position = mul(worldPos, g_ViewProjectionMatrix);
+#if NORMALMAP
+	v_Tangents = BuildTangentSpace(CAST3X3(g_ModelMatrix), a_Normal, a_Tangent4);
+#else
+	v_Normal = normalize(mul(a_Normal, g_NormalModelMatrix));
+#endif
+	v_ViewDir = g_EyePosition - worldPos.xyz;
+	v_WorldPos = worldPos.xyz;
+	v_TexCoord = a_TexCoord.xyxy;
+}
+"#
+
+priv const IMAGE_FRAG: str = r#"
+// [COMBO] {"material":"ui_editor_properties_lighting","combo":"LIGHTING","default":0}
+// [COMBO] {"material":"ui_editor_properties_reflection","combo":"REFLECTION","default":0}
+// [COMBO] {"material":"ui_editor_properties_rim_lighting","combo":"RIMLIGHTING","default":0,"require":{"LIGHTING":1}}
+#include "common_fragment.h"
+#require LightingV1
+
+uniform sampler2D g_Texture0; // {"material":"albedo","label":"ui_editor_properties_albedo","default":"util/white"}
+uniform sampler2D g_Texture1; // {"combo":"NORMALMAP","format":"normalmap","material":"normal","requireany":true,"require":{"LIGHTING":1,"REFLECTION":1}}
+uniform sampler2D g_Texture3; // {"material":"reflection","default":"_rt_MipMappedFrameBuffer"}
+uniform vec4 g_Color4;
+uniform float g_Brightness; // {"material":"brightness","label":"x","default":1,"range":[0,2]}
+uniform float g_Roughness; // {"material":"roughness","label":"x","default":0.7,"range":[0,1]}
+uniform float g_Metallic; // {"material":"metallic","label":"x","default":0,"range":[0,1]}
+uniform vec3 g_LightAmbientColor;
+varying vec4 v_TexCoord;
+varying vec3 v_ViewDir;
+varying vec3 v_WorldPos;
+#if NORMALMAP
+varying mat3 v_Tangents;
+#else
+varying vec3 v_Normal;
+#endif
+
+void main() {
+	vec4 color = ConvertTexture0Format(texSample2D(g_Texture0, v_TexCoord.xy)) * g_Color4;
+#if NORMALMAP
+	vec3 normal = DecompressNormal(texSample2D(g_Texture1, v_TexCoord.xy));
+	normal = normalize(mul(v_Tangents, normal));
+#else
+	vec3 normal = normalize(v_Normal);
+#endif
+#if LIGHTING
+	vec3 viewDir = normalize(v_ViewDir);
+	vec3 f0 = mix(CAST3(0.04), color.rgb, g_Metallic);
+	vec3 light = PerformLighting_V1(v_WorldPos, color.rgb, normal, viewDir, CAST3(1.0), f0, g_Roughness, g_Metallic);
+	light += g_LightAmbientColor * color.rgb;
+#if RIMLIGHTING
+	light += pow(1.0 - saturate(dot(normal, viewDir)), 4.0) * 0.5;
+#endif
+	color.rgb = light;
+#endif
+#if REFLECTION
+	vec2 screenUV = gl_FragCoord.xy / vec2(8.0, 8.0);
+	color.rgb += texSample2DLod(g_Texture3, screenUV + normal.xy * 0.01, 0.0).rgb * (1.0 - g_Roughness);
+#endif
+	color.rgb *= g_Brightness;
+	gl_FragColor = color;
+}
+"#
+
+priv const PARTICLE_VERT: str = r#"
+#include "common.h"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec3 g_OrientationUp;
+uniform vec3 g_OrientationRight;
+uniform vec4 g_RenderVar1;
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+attribute vec4 a_Color;
+attribute vec2 a_TexCoordC2;
+#if SPRITESHEET
+attribute vec4 a_TexCoordVec4C1;
+varying vec4 v_TexCoord;
+varying float v_TexCoordBlend;
+#else
+varying vec2 v_TexCoord;
+#endif
+varying vec4 v_Color;
+#if REFRACT
+varying vec3 v_ScreenCoord;
+varying vec4 v_ScreenTangents;
+#endif
+
+void ComputeParticleTangents(in vec3 rotation, out vec3 right, out vec3 up) {
+	mat3 axes = mat3(cos(rotation.z), sin(rotation.z), 0.0, -sin(rotation.z), cos(rotation.z), 0.0, 0.0, 0.0, 1.0);
+	right = mul(g_OrientationRight, axes);
+	up = mul(g_OrientationUp, axes);
+}
+
+vec3 ComputeParticlePosition(vec2 uvs, float size, vec3 origin, vec3 right, vec3 up) {
+	return origin + (right * (uvs.x - 0.5) - up * (uvs.y - 0.5)) * size;
+}
+
+#if SPRITESHEET
+void ComputeSpriteFrame(float lifetime, out vec4 uvs, out vec2 uvFrameSize, out float frameBlend) {
+	float numFrames = 16.0;
+	float frame = floor(lifetime * numFrames);
+	uvFrameSize = CAST2(0.25);
+	uvs.xy = vec2(frac(frame / 4.0), floor(frame / 4.0) / 4.0);
+	uvs.zw = vec2(frac((frame + 1.0) / 4.0), floor((frame + 1.0) / 4.0) / 4.0);
+	frameBlend = frac(lifetime * numFrames);
+}
+#endif
+
+void main() {
+	vec3 right, up;
+	ComputeParticleTangents(vec3(0.0, 0.0, a_TexCoordC2.x), right, up);
+	vec3 position = ComputeParticlePosition(a_TexCoordVec4.xy, a_TexCoordVec4.w * 0.1, a_Position, right, up);
+	gl_Position = mul(vec4(position, 1.0), g_ModelViewProjectionMatrix);
+#if SPRITESHEET
+	vec4 uvs;
+	vec2 uvFrameSize;
+	ComputeSpriteFrame(frac(a_TexCoordVec4C1.w), uvs, uvFrameSize, v_TexCoordBlend);
+	v_TexCoord.xy = uvs.xy + a_TexCoordVec4.xy * uvFrameSize;
+	v_TexCoord.zw = uvs.zw + a_TexCoordVec4.xy * uvFrameSize;
+#else
+	v_TexCoord = a_TexCoordVec4;
+#endif
+	v_Color = a_Color;
+#if REFRACT
+	v_ScreenCoord = gl_Position.xyw;
+	v_ScreenTangents.xy = mul(vec4(right, 0.0), g_ModelViewProjectionMatrix).xy;
+	v_ScreenTangents.zw = mul(vec4(up, 0.0), g_ModelViewProjectionMatrix);
+#endif
+}
+"#
+
+priv const PARTICLE_FRAG: str = r#"
+// [COMBO] {"combo":"SPRITESHEET","default":0}
+// [COMBO] {"material":"ui_editor_properties_refract","combo":"REFRACT","type":"options","default":0}
+#include "common_fragment.h"
+uniform sampler2D g_Texture0; // {"label":"ui_editor_properties_albedo","default":"particle/halo"}
+uniform sampler2D g_Texture1; // {"label":"ui_editor_properties_normal","format":"normalmap","combo":"REFRACT"}
+uniform sampler2D g_Texture2; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+uniform float g_Overbright; // {"material":"ui_editor_properties_overbright","default":1.0,"range":[0,5]}
+uniform float g_RefractAmount; // {"material":"ui_editor_properties_refract_amount","default":0.05,"range":[-1,1]}
+#if SPRITESHEET
+varying vec4 v_TexCoord;
+varying float v_TexCoordBlend;
+#else
+varying vec2 v_TexCoord;
+#endif
+varying vec4 v_Color;
+#if REFRACT
+varying vec3 v_ScreenCoord;
+varying vec4 v_ScreenTangents;
+#endif
+
+void main() {
+	vec4 color = v_Color * ConvertTexture0Format(texSample2D(g_Texture0, v_TexCoord.xy));
+#if SPRITESHEETBLEND
+	color = mix(color, v_Color * texSample2D(g_Texture0, v_TexCoord.zw), v_TexCoordBlend);
+#endif
+	color.rgb *= g_Overbright;
+#if REFRACT
+	vec2 screen = v_ScreenCoord.xy / v_ScreenCoord.z * vec2(0.5, 0.5) + 0.5;
+#ifdef HLSL
+	screen.y = 1.0 - screen.y;
+#endif
+	vec3 normal = DecompressNormal(texSample2D(g_Texture1, v_TexCoord.xy));
+	screen += v_ScreenTangents.xy * normal.x * g_RefractAmount + v_ScreenTangents.zw * normal.y * g_RefractAmount;
+	color.rgb *= texSample2D(g_Texture2, screen).rgb;
+#endif
+#if ALPHATOCOVERAGE
+	clip(color.a - 0.01);
+#endif
+	gl_FragColor = color;
+}
+"#
+
+priv const SHINE_FRAG: str = r#"
+// [COMBO] {"material":"ui_editor_properties_quality","combo":"SAMPLES","type":"options","default":1}
+#include "common.h"
+#if SAMPLES == 0
+#define SAMPLE_COUNT 15
+#endif
+#if SAMPLES == 1
+#define SAMPLE_COUNT 30
+#endif
+varying vec4 v_TexCoord;
+uniform sampler2D g_Texture0; // {"hidden":true}
+uniform float g_Length; // {"material":"raylength","default":0.5,"range":[0.01, 1]}
+uniform float g_Intensity; // {"material":"rayintensity","default":1,"range":[0.01, 2.0]}
+uniform vec3 g_ColorRays; // {"material":"colorrays","default":"1 1 1","type":"color"}
+uniform vec2 g_Center; // {"material":"center","default":"0.5 0.5","position":true}
+
+void main() {
+	vec4 albedo = CAST4(0.0);
+	vec2 texCoords = v_TexCoord.xy;
+	const float sampleDrop = SAMPLE_COUNT - 1;
+	float sampleIntensity = 1.0;
+	vec2 direction = g_Center - texCoords;
+	direction *= g_Length / sampleDrop;
+	float dist = length(direction);
+	for (int i = 0; i < SAMPLE_COUNT; ++i) {
+		vec4 sample = texSample2D(g_Texture0, texCoords);
+		texCoords += direction;
+		albedo += sample * (i / sampleDrop);
+	}
+	albedo.rgb *= g_ColorRays;
+	albedo.a = greyscale(rgb2hsv(hsv2rgb(albedo.rgb * 0.01)));
+	gl_FragColor = saturate(albedo * g_Intensity * 0.05 + dist);
+}
+"#
+
+priv const BARS_FRAG: str = r#"
+// [COMBO] {"material":"Resolution","combo":"RESOLUTION","type":"options","default":16,"options":{"16":16,"32":32}}
+// [COMBO] {"material":"Shape","combo":"SHAPE","type":"options","default":0}
+uniform sampler2D g_Texture0; // {"hidden":true}
+uniform float g_AudioSpectrum16Left[RESOLUTION];
+uniform float g_AudioSpectrum16Right[RESOLUTION];
+uniform float u_BarCount; // {"material":"Bar Count","int":true,"default":32,"range":[1,200]}
+uniform vec3 u_BarColor; // {"default":"1 1 1","material":"Bar Color","type":"color"}
+varying vec2 v_TexCoord;
+
+void main() {
+	vec4 scene = texSample2D(g_Texture0, v_TexCoord);
+	float shape = abs(v_TexCoord.x - 0.5) * 2;
+	bool isLeft = v_TexCoord.x < 0.5;
+	float frequency = floor(shape * RESOLUTION);
+	uint barFreq1 = frequency % RESOLUTION;
+	uint barFreq2 = (barFreq1 + 1) % RESOLUTION;
+	float volume = isLeft ? lerp(g_AudioSpectrum16Left[barFreq1], g_AudioSpectrum16Left[barFreq2], 0.5) : g_AudioSpectrum16Right[barFreq1];
+	int bar = step(1 - v_TexCoord.y, volume);
+	int barLeft = 1, barRight = 0;
+	barLeft *= isLeft;
+	bar *= max(barLeft, 1 - barRight);
+	bar *= (frac(shape * u_BarCount) < 0.9);
+	vec3 finalColor = u_BarColor * bar;
+	gl_FragColor = vec4(lerp(scene.rgb, finalColor, bar), scene.a);
+}
+"#
+
+priv const SKY_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+varying vec3 v_Dir;
+void main() {
+	gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+	v_Dir = vec3(a_Position.xy * 0.5, 1.0);
+}
+"#
+
+priv const SKY_FRAG: str = r#"
+uniform samplerCube g_Texture0; // {"default":"util/sky"}
+varying vec3 v_Dir;
+void main() {
+	vec3 dir = normalize(v_Dir);
+	gl_FragColor = vec4(texSampleCube(g_Texture0, dir).rgb, 1.0);
+}
+"#

@@ -1,0 +1,167 @@
+namespace gestor
+
+priv fn titles(r: ScanReport) -> Vec<str> { [i.title.clone() for i in r.items] }
+
+priv fn look(inputs: [str], limits: ScanLimits) -> ScanReport needs { std.sys.Fs } { scan(inputs, limits, { _ => {} }) }
+
+test "a scan finds media in folders and skips what is hidden or cannot play" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-scan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        for f in ["b.mp4", "a.gif", "notes.txt", ".hidden.png", ".cache/c.png", "deep/er/d é & i.webp", "page.html"] { write_file("$root/$f", "x")? }
+        let counts: Vec<u64> = []
+        let r = scan([root], ScanLimits {}, { n => counts.push(n) })
+        assert titles(r) == ["a", "b", "page", "d é & i"]
+        assert [i.kind.clone() for i in r.items] == ["GIF", "Video", "Web", "Image"]
+        assert r.items[3].folder == "deep/er"
+        assert !r.item_limit_hit && !r.depth_limit_hit
+        assert counts == [1, 2, 3, 4]
+    }
+}
+
+test "a wallpaper folder is one item" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/scene/project.json", "{\"title\":\"Lighthouse\",\"type\":\"scene\",\"file\":\"scene.json\",\"preview\":\"preview.jpg\"}")?
+        for f in ["scene/preview.jpg", "scene/textures/a.png", "web/index.html", "web/img.png", "vid/loop.mp4", "l2d/m.model3.json", "l2d/tex.png"] { write_file("$root/$f", "x")? }
+        write_file("$root/vid/project.json", "{\"type\":\"video\",\"file\":\"loop.mp4\"}")?
+        let r = look([root.clone()], ScanLimits {})
+        assert ["${i.title}:${i.kind}" for i in r.items] == ["l2d:Live2D", "Lighthouse:Scene", "vid:Video", "web:Web"]
+        assert r.items[1].path == "$root/scene" && r.items[1].preview == .Some("$root/scene/preview.jpg") && r.items[1].media is .None
+        assert r.items[2].media == .Some("$root/vid/loop.mp4")
+    }
+}
+
+test "stray files do not hide a collection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-stray")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        for f in ["s/index.html", "s/a.mp4", "p/preview.jpg", "p/a.mp4", "p/only/preview.png"] { write_file("$root/$f", "x")? }
+        assert look(["$root/s"], ScanLimits {}).items.len() == 2
+        // A still named `preview` is a wallpaper only when it is alone.
+        assert titles(look(["$root/p"], ScanLimits {})) == ["a", "preview"]
+    }
+}
+
+test "dropped files are items, and a project file means its folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-dropped")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        for f in ["x/a.mp4", "y/b.png", "z.txt"] { write_file("$root/$f", "x")? }
+        write_file("$root/proj/project.json", "{\"title\":\"P\",\"type\":\"scene\",\"file\":\"scene.json\"}")?
+        let r = look(["$root/x/a.mp4", "$root/y/b.png", "$root/proj/project.json", "$root/z.txt", "$root/x/a.mp4", "$root/gone"], ScanLimits {})
+        assert titles(r) == ["a", "b", "P"]
+        assert r.items[2].path == "$root/proj"
+    }
+}
+
+test "limits stop a scan and say so" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-limits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        for f in ["0.png", "1.png", "2.png", "3.png", "4.png", "a/b/c/deep.png"] { write_file("$root/$f", "x")? }
+        let few = look([root.clone()], ScanLimits { max_items: 3 })
+        assert few.items.len() == 3 && few.item_limit_hit
+        assert !look([root.clone()], ScanLimits { max_items: 6 }).item_limit_hit
+        let shallow = look([root.clone()], ScanLimits { max_depth: 2 })
+        assert shallow.items.len() == 5 && shallow.depth_limit_hit
+        assert look([root.clone()], ScanLimits { max_dirs: 1 }).dir_limit_hit
+    }
+}
+
+test "links cannot lead a scan out, nor in circles" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-slinks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/out/secret.png", "x")?
+        write_file("$root/t/sub/a.png", "x")?
+        std.sys.Fs.symlink("$root/t", "$root/t/sub/loop")?
+        std.sys.Fs.symlink("$root/t/sub/a.png", "$root/t/again.png")?
+        std.sys.Fs.symlink("$root/out/secret.png", "$root/t/leak.png")?
+        std.sys.Fs.symlink("$root/out", "$root/t/leakdir")?
+        std.sys.Fs.symlink("$root/t/gone", "$root/t/dangling.png")?
+        let r = look(["$root/t"], ScanLimits {})
+        assert titles(r) == ["again", "a"]
+        assert r.skipped_links == 2
+    }
+}
+
+test "programs are never listed nor added" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-programs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        for f in ["setup.exe", "app/a.exe", "app/preview.jpg", "ok.png"] { write_file("$root/$f", "x")? }
+        write_file("$root/app/project.json", "{\"type\":\"Application\",\"file\":\"a.exe\"}")?
+        write_file("$root/disguised/project.json", "{\"type\":\"scene\",\"file\":\"a.EXE\"}")?
+        write_file("$root/preset/project.json", "{\"type\":\"preset\",\"dependency\":\"123\"}")?
+        assert titles(look([root.clone()], ScanLimits {})) == ["ok"]
+        for input in ["app", "app/project.json", "setup.exe"] { assert look(["$root/$input"], ScanLimits {}).items.is_empty() }
+        let s = biblioteca.AppSettings {}
+        assert add_to_library(mut s, ["$root/app", "$root/setup.exe", "$root/gone.png"]) == 0
+        assert add_to_library(mut s, ["$root/ok.png", "$root/ok.png"]) == 1
+        assert s.imported_wallpapers == ["$root/ok.png"]
+    }
+}
+
+test "the library is recognised in any letter case and through links" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-known")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/real/Cat.png", "x")?
+        std.sys.Fs.symlink("$root/real", "$root/alias")?
+        let keys = library_keys(["$root/real/Cat.png"])
+        assert in_library(keys, "$root/real/Cat.png") && in_library(keys, "$root/real/cat.png") && in_library(keys, "$root/alias/Cat.png")
+        assert !in_library(keys, "$root/real/dog.png")
+    }
+}
+
+test "the picker serves only its own files, inside the chosen folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-picker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/t/a.png", "bytes")?
+        write_file("$root/t/p/project.json", "{\"type\":\"scene\",\"file\":\"scene.json\",\"preview\":\"preview.jpg\"}")?
+        write_file("$root/t/p/preview.jpg", "x")?
+        write_file("$root/secret.png", "x")?
+        let s = Server { assets: "/a", thumbs: "/t" }
+        assert s.picker.resolve(0, 0, false) is .None
+        let found = look(["$root/t"], ScanLimits {})
+        let session = s.picker.open(move found.items)
+        assert s.route("browse/$session/0/full", "") is .File { path, .. } && path.ends_with("/t/a.png")
+        assert s.route("browse/$session/0/thumb", "") is .Thumb { .. }
+        for bad in ["$session/0/media", "$session/2/full", "$session/0/other", "$session/0/full/x", "$session/../full", "${session + 1}/0/full", "%2Fetc%2Fpasswd", "/etc/passwd", ""] {
+            assert status_of(s.route("browse/$bad", "")) == 404
+        }
+        assert s.picker.paths(session, [1, 7, 0]).len() == 2
+        assert s.picker.paths(session + 1, [0]).is_empty()
+        // The file is swapped for a link that leaves the folder.
+        std.sys.Fs.remove("$root/t/p/preview.jpg")?
+        std.sys.Fs.symlink("$root/secret.png", "$root/t/p/preview.jpg")?
+        assert s.picker.resolve(session, 1, false) is .None
+        s.picker.close()
+        assert s.picker.resolve(session, 0, false) is .None
+        assert s.picker.open([]) != session
+    }
+}
+
+test "a folder or several files open the picker" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-drop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/a.mp4", "x")?
+        write_file("$root/a.zip", "x")?
+        assert !opens_picker([]) && !opens_picker(["$root/a.mp4"]) && !opens_picker(["$root/a.zip", "$root/a.zip"])
+        assert opens_picker([root.clone()]) && opens_picker(["$root/a.mp4", "$root/a.mp4"]) && opens_picker(["$root/a.mp4", "$root/a.zip"])
+    }
+}

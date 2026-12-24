@@ -1,0 +1,142 @@
+/// The command line of the application.
+namespace gestor
+
+priv const USAGE: str = """
+    usage: gestor [--raiz <folder>] [--recursos <folder>] [--fondo <program>] [--minimizado] [--sin-reanudar] [--segundos <n>]
+      --raiz        data folder; also keeps login items and hotkeys away from the real session
+      --recursos    folder of the interface (assets/)
+      --fondo       program that plays wallpapers
+      --minimizado  start in the menu bar, without a window
+      --sin-reanudar  do not show the saved wallpapers
+      --segundos    end after this many seconds
+      --comprobar   print the version if everything is there
+      --probar      JavaScript file to run once in the page, for tests of the interface
+    """
+
+/// A command line that was understood.
+@derive(Eq, Show)
+pub struct Options {
+    pub root: Option<str> = .None
+    pub assets: Option<str> = .None
+    pub player: Option<str> = .None
+    pub minimized: bool = false
+    pub resume: bool = true
+    pub seconds: Option<u64> = .None
+    pub probe: Option<str> = .None
+    /// The first run after an update.
+    pub updated: bool = false
+    /// Only say the version, once everything that is needed is there.
+    pub probe_only: bool = false
+    /// Run as a helper; see [[run_task]].
+    pub task: bool = false
+}
+
+/// `.None` is a usage error.
+pub fn parse_options(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--minimizado" { o.minimized = true; continue }
+        if name == "--sin-reanudar" { o.resume = false; continue }
+        if name == "--tarea" { o.task = true; continue }
+        if name == "--tras-actualizar" { o.updated = true; continue }
+        if name == "--comprobar" { o.probe_only = true; continue }
+        if i == args.len() || args[i].is_empty() { return .None }
+        let value = args[i].clone()
+        i += 1
+        match name {
+            "--raiz" => o.root = .Some(value),
+            "--recursos" => o.assets = .Some(value),
+            "--fondo" => o.player = .Some(value),
+            "--probar" => o.probe = .Some(value),
+            "--segundos" => o.seconds = .Some(parse_index(value)?),
+            _ => return .None,
+        }
+    }
+    .Some(o)
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, fuentes.steam.WriteCounter } {
+    let .Some(o) = parse_options(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { Bridge, UpdateBridge, Live } {
+        if o.task { run_task() } else if o.probe_only { check_itself(o) } else { run_app(o) }
+    }
+}
+
+/// The folder of the interface: `<name>.app/Contents/{MacOS/<program>,Resources/assets}` unless given.
+priv fn assets_folder(o: Options, program: str) -> str needs { std.sys.Fs } {
+    let assets = (o.assets ?? "").clone()
+    if assets.is_empty() { assets = std.path.join(ancestor(program, 2) ?? "/", "Resources/assets") }
+    real_path(assets) ?? assets
+}
+
+/// What an update asks before it takes the place of the application.
+priv fn check_itself(o: Options) -> u8 needs { Bridge, std.sys.Fs, std.sys.Stdio } {
+    let assets = assets_folder(o, buffer_text(4096, { mut out => Bridge.executable(mut out) }))
+    if !is_file(std.path.join(assets, "index.html")) || languages(assets).is_empty() { return 1 }
+    try {
+        std.sys.Stdio.write_out("$VERSION\n")?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+}
+
+priv fn run_app(o: Options) -> u8 needs { System, Bridge, std.sys.Stdio } {
+    let program = buffer_text(4096, { mut out => Bridge.executable(mut out) })
+    let dir = parent_dir(program) ?? "/"
+    let root = ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    if o.root is .Some(r) {
+        let _ = try std.sys.Fs.make_dir_all(r)
+        let .Some(real) = real_path(r) else {
+            std.sys.Stdio.eprintln("gestor: cannot use the folder $r")
+            return 1
+        }
+        root = real
+        // What the application writes for the session stays in the folder too.
+        home = std.path.join(root, "home")
+    } else if biblioteca.DataPaths.for_user() is .Some(d) {
+        root = d.root.clone()
+        let _ = try std.sys.Fs.make_dir_all(root)
+    } else {
+        std.sys.Stdio.eprintln("gestor: no home folder")
+        return 1
+    }
+    let assets = assets_folder(o, program)
+    if !is_file(std.path.join(assets, "index.html")) {
+        std.sys.Stdio.eprintln("gestor: no interface in $assets")
+        return 1
+    }
+    if !Platform.hold(std.path.join(root, "gestor.lock")) {
+        // Another one runs with this folder: it shows its window.
+        Bridge.app_poke(std.bytes.of_str(APP_ID), std.bytes.of_str(root))
+        return 0
+    }
+    // Before the first window, so that macOS writes in it too.
+    let saved = try { biblioteca.AppSettings.load_or_default(std.path.join(root, "settings.json"))?.language } catch { _ => DEFAULT_LANGUAGE.clone() }
+    Bridge.set_language(std.bytes.of_str(pick_language(saved, languages(assets))))
+    Bridge.app_start(std.bytes.of_str(APP_NAME), std.bytes.of_str(APP_ID), std.bytes.of_str(root))
+    let launch = Launch {
+        root, assets,
+        player: if o.player is .Some(p) { p.clone() } else { std.path.join(dir, "fondo") },
+        program,
+        home,
+        minimized: o.minimized,
+        resume: o.resume,
+        isolated: o.root.is_some(),
+        updated: o.updated,
+        seconds: o.seconds,
+        probe: try { if o.probe is .Some(p) { std.sys.Fs.read_text(p)? } else { "" } } catch { _ => "" },
+    }
+    let app = try { App.start(move launch)? } catch { e => {
+        std.sys.Stdio.eprintln("gestor: $e")
+        return 1
+    } }
+    app.run()
+    Bridge.children_stop_all(3.0)
+    0
+}

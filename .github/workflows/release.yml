@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-*"]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.22
+  BLOOD_SHA256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write # publish the release
+      id-token: write # identify this run to the attestation service
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag is the version of the application
+        run: |
+          version="$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' gestor/name.blood)"
+          if [[ -z "$version" || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::The tag has to be v$version, the VERSION in gestor/name.blood"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install Blood
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          echo "$BLOOD_SHA256  $archive" | shasum -a 256 --check
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Package and sign
+        env:
+          SANGUINA_RELEASE_KEY: ${{ secrets.SANGUINA_RELEASE_KEY }}
+        run: |
+          if [[ -z "$SANGUINA_RELEASE_KEY" ]]; then
+            echo "::error::The secret SANGUINA_RELEASE_KEY is missing"
+            exit 1
+          fi
+          scripts/package.sh "$VERSION" "$RUNNER_TEMP/release"
+
+      - name: Attest where the files were built
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/*
+
+      # GitHub adds the changes since the last release below these notes.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          template="$(cat <<'EOF'
+          ## Install (macOS 15 or later, Apple silicon)
+
+          1. Download `Sanguina-@VERSION@-macos-arm64.dmg`, open it and drag **Sanguina** into **Applications**.
+          2. Open Sanguina. It is not notarized by Apple, so the first time macOS says **"Sanguina" Not Opened**. Click **Done**, not Move to Trash.
+          3. Open **System Settings > Privacy & Security**, scroll down to the message about Sanguina, click **Open Anyway** and confirm.
+
+          Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Sanguina.app`
+
+          Already have Sanguina? It updates itself: **Settings > About > Check for updates**.
+
+          To check a download: `shasum -a 256 --ignore-missing -c SHA256SUMS.txt` and `gh attestation verify Sanguina-@VERSION@-macos-arm64.dmg --repo @REPO@`.
+          EOF
+          )"
+          template="${template//@VERSION@/$VERSION}"
+          printf '%s\n' "${template//@REPO@/$GITHUB_REPOSITORY}" > "$RUNNER_TEMP/notes.md"
+          kind=--latest
+          if [[ "$VERSION" == *-* ]]; then kind=--prerelease; fi
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release/* --repo "$GITHUB_REPOSITORY" --verify-tag "$kind" \
+            --title "Sanguina $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes

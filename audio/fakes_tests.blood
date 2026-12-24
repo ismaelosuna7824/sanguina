@@ -1,0 +1,216 @@
+/// Stand-ins for the services of `host.blood`: tests play the part of macOS through the `*Control`
+/// services, so no test captures, plays or asks anything.
+namespace audio
+
+priv struct FakeTool { args: Vec<str>, state: ToolState = .Running, output: Vec<u8> = [], closed: bool = false }
+priv struct ToolsState { tools: Vec<FakeTool> = [], changed: bool = false, observing: bool = false }
+
+priv service ToolsControl {
+    fn count() -> u64
+    /// What `tool` was asked to run, joined by spaces.
+    fn command(tool: u64) -> str
+    fn closed(tool: u64) -> bool
+    fn finish(tool: u64, output: str, at: f64)
+    fn break_tool(tool: u64)
+    fn post_change()
+    fn observing() -> bool
+}
+
+priv layer FakeTools: Tools, ToolsControl {
+    let state: Shared<Mutex<ToolsState>> = Shared.new_mutex(ToolsState {})
+    fn start(args: [str], timeout: f64, max_bytes: u64, urgent: bool) -> u64 {
+        let _ = (timeout, max_bytes, urgent)
+        let copy: Vec<str> = [a.clone() for a in args]
+        Shared.with_mutex(state, { mut s => s.tools.push(FakeTool { args: copy.clone() }); s.tools.len() })
+    }
+    fn poll(tool: u64, mut output: Vec<u8>) -> ToolState {
+        let (st, out) = Shared.with_mutex(state, { mut s => (s.tools[tool - 1].state, s.tools[tool - 1].output.clone()) })
+        output = move out
+        st
+    }
+    fn close(tool: u64) { Shared.with_mutex(state, { mut s => s.tools[tool - 1].closed = true }) }
+    fn observe_players(on: bool) { Shared.with_mutex(state, { mut s => s.observing = on }) }
+    fn players_changed() -> bool { Shared.with_mutex(state, { mut s => std.mem.replace(mut s.changed, false) }) }
+
+    fn count() -> u64 { Shared.with_mutex(state, { mut s => s.tools.len() }) }
+    fn command(tool: u64) -> str { Shared.with_mutex(state, { mut s => std.text.join(s.tools[tool - 1].args, " ") }) }
+    fn closed(tool: u64) -> bool { Shared.with_mutex(state, { mut s => s.tools[tool - 1].closed }) }
+    fn finish(tool: u64, output: str, at: f64) {
+        let bytes = std.bytes.of_str(output)
+        Shared.with_mutex(state, { mut s =>
+            s.tools[tool - 1].output = bytes.clone()
+            s.tools[tool - 1].state = .Done(at)
+        })
+    }
+    fn break_tool(tool: u64) { Shared.with_mutex(state, { mut s => s.tools[tool - 1].state = .Failed }) }
+    fn post_change() { Shared.with_mutex(state, { mut s => s.changed = true }) }
+    fn observing() -> bool { Shared.with_mutex(state, { mut s => s.observing }) }
+}
+
+priv struct FakeProcess { process: Process, path: str }
+priv struct ProcessesState { names: Vec<str> = [], running: Vec<FakeProcess> = [], scan: Scan = Scan { own: 7, output_device: 70 }, scans: u64 = 0, ready: bool = true }
+
+priv service ProcessesControl {
+    /// The processes `names` reports.
+    fn set_names(names: [str])
+    /// Replaces the processes with output running.
+    fn set_running(object: u32, pid: i32, path: str)
+    fn clear_running()
+    fn set_scan(own: u32, output_device: u32)
+    fn scans() -> u64
+}
+
+priv const OWN_PID: i32 = 500
+
+priv layer FakeProcesses: Processes, ProcessesControl {
+    let state: Shared<Mutex<ProcessesState>> = Shared.new_mutex(ProcessesState {})
+    fn scan() -> u64 { Shared.with_mutex(state, { mut s => s.scans += 1; s.scans }) }
+    fn scanned(number: u64, mut running: Vec<Process>) -> Option<Scan> {
+        let (list, scan, last) = Shared.with_mutex(state, { mut s => ([r.process for r in s.running], s.scan, s.scans) })
+        if number > last { return .None }
+        running = move list
+        .Some(scan)
+    }
+    fn own_pid() -> i32 { OWN_PID }
+    fn path(pid: i32) -> Option<str> {
+        if pid == OWN_PID { return .Some("/work/fondo") }
+        Shared.with_mutex(state, { mut s =>
+            let found: Option<str> = .None
+            for r in s.running { if r.process.pid == pid { found = .Some(r.path.clone()) } }
+            found
+        })
+    }
+    fn bundle_id(app: str) -> Option<str> {
+        if app == "/Applications/Safari.app" { return .Some("com.apple.Safari") }
+        if app == "/Applications/Player.app" { return .Some("com.example.Player") }
+        .None
+    }
+    fn names() -> ProcessNames {
+        Shared.with_mutex(state, { mut s =>
+            let all = std.bytes.Bytes.new()
+            for n in s.names { all.push_str(n); all.push_byte(0) }
+            ProcessNames { zero_ended: std.bytes.Bytes.into_vec(move all) }
+        })
+    }
+
+    fn set_names(names: [str]) {
+        let copy: Vec<str> = [n.clone() for n in names]
+        Shared.with_mutex(state, { mut s => s.names = copy.clone() })
+    }
+    fn set_running(object: u32, pid: i32, path: str) {
+        let p = path.clone()
+        Shared.with_mutex(state, { mut s => s.running.push(FakeProcess { process: Process { object, pid }, path: p.clone() }) })
+    }
+    fn clear_running() { Shared.with_mutex(state, { mut s => s.running.clear() }) }
+    fn set_scan(own: u32, output_device: u32) { Shared.with_mutex(state, { mut s => s.scan = Scan { own, output_device } }) }
+    fn scans() -> u64 { Shared.with_mutex(state, { mut s => s.scans }) }
+}
+
+/// A track is its first byte; an empty file or one that starts with 255 does not decode. Every
+/// track lasts `LENGTH` seconds of the time given to `play_for`.
+@derive(Copy)
+priv struct FakeVoice { id: u64, track: u64, loops: bool, volume: f32, paused: bool, left: f64, broken: bool }
+priv struct VoicesState { tracks: Vec<u8> = [], unloaded: u64 = 0, voices: Vec<FakeVoice> = [], started: Vec<u64> = [], no_output: bool = false }
+
+priv const LENGTH: f64 = 0.1
+
+priv service VoicesControl {
+    fn play_for(seconds: f64)
+    /// The voices that exist: started and not stopped.
+    fn live() -> Vec<u64>
+    fn paused(voice: u64) -> bool
+    fn volume(voice: u64) -> f32
+    fn repeats(voice: u64) -> bool
+    /// The first byte of the file of every voice started so far.
+    fn history() -> Vec<u8>
+    fn unloaded() -> u64
+    /// Whether voices fail to start, as without an output device.
+    fn set_no_output(on: bool)
+}
+
+priv fn voice_at(s: VoicesState, id: u64) -> Option<u64> {
+    for i in 0..s.voices.len() { if s.voices[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv layer FakeVoices: Voices, VoicesControl {
+    let world: Shared<Mutex<VoicesState>> = Shared.new_mutex(VoicesState {})
+    fn load(bytes: [u8]) -> u64 fails { CannotDecode } {
+        if bytes.is_empty() || bytes[0] == 255 { fail CannotDecode { code: 1954115647 } }
+        let first = bytes[0]
+        Shared.with_mutex(world, { mut s => s.tracks.push(first); s.tracks.len() })
+    }
+    fn unload(track: u64) { Shared.with_mutex(world, { mut s => s.unloaded += 1 }); let _ = track }
+    fn start(track: u64, loops: bool, volume: f32, paused: bool) -> u64 {
+        Shared.with_mutex(world, { mut s =>
+            s.started.push(track)
+            let id = s.started.len()
+            s.voices.push(FakeVoice { id, track, loops, volume, paused, left: LENGTH, broken: s.no_output })
+            id
+        })
+    }
+    fn state(voice: u64) -> VoiceState {
+        Shared.with_mutex(world, { mut s =>
+            if voice_at(s, voice) is .Some(i) {
+                if s.voices[i].broken { VoiceState.Failed } else if s.voices[i].left > 0.0 { VoiceState.Sounding } else { VoiceState.Ended }
+            } else { VoiceState.Ended }
+        })
+    }
+    fn set_paused(voice: u64, paused: bool) { Shared.with_mutex(world, { mut s => if voice_at(s, voice) is .Some(i) { s.voices[i].paused = paused } }) }
+    fn set_volume(voice: u64, volume: f32) { Shared.with_mutex(world, { mut s => if voice_at(s, voice) is .Some(i) { s.voices[i].volume = volume } }) }
+    fn stop(voice: u64) { Shared.with_mutex(world, { mut s => s.voices.retain { v => v.id != voice } }) }
+
+    fn play_for(seconds: f64) {
+        Shared.with_mutex(world, { mut s =>
+            for i in 0..s.voices.len() { if !s.voices[i].paused && !s.voices[i].loops { s.voices[i].left -= seconds } }
+        })
+    }
+    fn live() -> Vec<u64> { Shared.with_mutex(world, { mut s => [v.id for v in s.voices] }) }
+    fn paused(voice: u64) -> bool { Shared.with_mutex(world, { mut s => if voice_at(s, voice) is .Some(i) { s.voices[i].paused } else { false } }) }
+    fn volume(voice: u64) -> f32 { Shared.with_mutex(world, { mut s => if voice_at(s, voice) is .Some(i) { s.voices[i].volume } else { -1.0f32 } }) }
+    fn repeats(voice: u64) -> bool { Shared.with_mutex(world, { mut s => if voice_at(s, voice) is .Some(i) { s.voices[i].loops } else { false } }) }
+    fn history() -> Vec<u8> { Shared.with_mutex(world, { mut s => [s.tracks[t - 1] for t in s.started] }) }
+    fn unloaded() -> u64 { Shared.with_mutex(world, { mut s => s.unloaded }) }
+    fn set_no_output(on: bool) { Shared.with_mutex(world, { mut s => s.no_output = on }) }
+}
+
+priv struct FakeTap { ids: Vec<u32>, only: bool, state: TapState = .Opening, samples: Vec<f32> = [], closed: bool = false }
+priv struct TapsState { taps: Vec<FakeTap> = [] }
+
+priv service TapsControl {
+    fn count() -> u64
+    /// The process ids a tap was opened with, and whether it listens only to them.
+    fn opened(tap: u64) -> (Vec<u32>, bool)
+    fn is_open(tap: u64) -> bool
+    fn set_state(tap: u64, state: TapState)
+    /// What the next read returns.
+    fn feed(tap: u64, samples: [f32])
+}
+
+priv layer FakeTaps: Taps, TapsControl {
+    let world: Shared<Mutex<TapsState>> = Shared.new_mutex(TapsState {})
+    fn open_only(ids: [u32]) -> u64 {
+        let copy = ids.to_vec()
+        Shared.with_mutex(world, { mut s => s.taps.push(FakeTap { ids: copy.clone(), only: true }); s.taps.len() })
+    }
+    fn open_all_but(ids: [u32]) -> u64 {
+        let copy = ids.to_vec()
+        Shared.with_mutex(world, { mut s => s.taps.push(FakeTap { ids: copy.clone(), only: false }); s.taps.len() })
+    }
+    fn state(tap: u64) -> TapState { Shared.with_mutex(world, { mut s => s.taps[tap - 1].state }) }
+    fn read(tap: u64, mut into: [f32]) -> u64 {
+        let got = Shared.with_mutex(world, { mut s => std.mem.take(mut s.taps[tap - 1].samples) })
+        for i in 0..got.len() { into[i] = got[i] }
+        got.len()
+    }
+    fn close(tap: u64) { Shared.with_mutex(world, { mut s => s.taps[tap - 1].closed = true }) }
+
+    fn count() -> u64 { Shared.with_mutex(world, { mut s => s.taps.len() }) }
+    fn opened(tap: u64) -> (Vec<u32>, bool) { Shared.with_mutex(world, { mut s => (s.taps[tap - 1].ids.clone(), s.taps[tap - 1].only) }) }
+    fn is_open(tap: u64) -> bool { Shared.with_mutex(world, { mut s => !s.taps[tap - 1].closed }) }
+    fn set_state(tap: u64, state: TapState) { Shared.with_mutex(world, { mut s => s.taps[tap - 1].state = state }) }
+    fn feed(tap: u64, samples: [f32]) {
+        let copy = samples.to_vec()
+        Shared.with_mutex(world, { mut s => s.taps[tap - 1].samples = copy.clone() })
+    }
+}

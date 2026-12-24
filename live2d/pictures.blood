@@ -1,0 +1,120 @@
+/// Pictures: the textures of a model, and the one behind it.
+namespace live2d
+
+/// Largest side that Metal takes.
+priv const MAX_SIDE: u32 = 16_384
+/// Most memory that the textures of a model may take together.
+priv const MAX_TEXTURE_BYTES: u64 = 1_073_741_824
+/// `formatos.TEX_FLAG_CLAMP_UVS`: `grafica` chooses a sampler by the flags of a `.tex`.
+priv const CLAMP_UVS: u32 = 2
+
+priv const PICTURE_CAPS: image.Caps = image.Caps { max_pixels: 268_435_456, max_chunks: 1_000_000 }
+
+/// Decodes a texture, premultiplied, and takes its size from `budget`.
+priv fn read_texture(bytes: [u8], path: str, mut budget: u64) -> image.Image fails { Error } {
+    let header = image.inspect(bytes, PICTURE_CAPS) catch { e => fail Error.Texture { path: path.clone(), why: "$e" } }
+    if header.format != .Png { fail Error.Texture { path: path.clone(), why: "it is not a PNG" } }
+    let size = header.w.to_u64() * header.h.to_u64() * 4
+    if header.w > MAX_SIDE || header.h > MAX_SIDE || size > budget { fail Error.Texture { path: path.clone(), why: "model textures are too large" } }
+    budget -= size
+    let out = decode_png(bytes) catch { e => fail Error.Texture { path: path.clone(), why: "$e" } }
+    premultiply(mut out.pixels)
+    out
+}
+
+/// [[image.png_decode]] stops at 256 MiB, and a texture of 8192x8192 needs a bit more.
+priv fn decode_png(bytes: [u8]) -> image.Image fails { image.Error } {
+    image.png_decode(bytes, PICTURE_CAPS, .Libpng) catch {
+        image.Error.PixelLimit { .. } => decode_large_png(bytes)?
+        e => fail e
+    }
+}
+
+/// Decodes a PNG of 8-bit RGB or RGBA without interlacing, whose header was checked.
+priv fn decode_large_png(bytes: [u8]) -> image.Image fails { image.Error } {
+    let w = std.bytes.load_u32_be(bytes, 16)
+    let h = std.bytes.load_u32_be(bytes, 20)
+    let texel: u64 = match bytes[25] { 2 => 3, 6 => 4, _ => fail image.Error.PixelLimit { w, h } }
+    if bytes[24] != 8 || bytes[28] != 0 { fail image.Error.PixelLimit { w, h } }
+    let stream: Vec<u8> = []
+    let at: u64 = 8
+    while true {
+        if bytes.len() - at < 12 { fail image.Error.Malformed }
+        let len = std.bytes.load_u32_be(bytes, at).to_u64()
+        if bytes.len() - at - 12 < len { fail image.Error.Malformed }
+        let name = bytes[at + 4..at + 8]
+        if std.bytes.eq(name, b"IDAT") { stream.push_bytes(bytes[at + 8..at + 8 + len]) }
+        if std.bytes.eq(name, b"IEND") { break }
+        at += len + 12
+    }
+    let row = w.to_u64() * texel
+    let total = (row + 1) * h.to_u64()
+    let raw: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: total, max_blocks: std.u32.MAX.to_u64(), size_hint: total }
+    let _ = std.compress.deflate.inflate_zlib_into(stream, options, mut raw) catch { _ => fail image.Error.Malformed }
+    if raw.len() != total { fail image.Error.Malformed }
+    for y in 0..h.to_u64() { if !unfilter_row(mut raw, y, row, texel) { fail image.Error.Malformed } }
+    if texel == 4 {
+        // The rows move over the byte that each had for its filter.
+        for y in 0..h.to_u64() { raw.copy_within(y * row, y * (row + 1) + 1, row) }
+        raw.truncate(row * h.to_u64())
+        return image.Image { w, h, pixels: move raw }
+    }
+    let out = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let from = y * (row + 1) + 1 + x * 3
+            out.push_bytes([raw[from], raw[from + 1], raw[from + 2], 255])
+        }
+    }
+    image.Image { w, h, pixels: move out }
+}
+
+/// Undoes the filter of row `y`, whose first byte tells which one it is. False for an unknown one.
+@overflow(wrap)
+priv fn unfilter_row(mut raw: Vec<u8>, y: u64, row: u64, texel: u64) -> bool {
+    let from = y * (row + 1)
+    let kind = raw[from]
+    if kind > 4 { return false }
+    if kind == 0 { return true }
+    for i in 1..=row {
+        let at = from + i
+        let left: u8 = if i > texel { raw[at - texel] } else { 0 }
+        let up: u8 = if y > 0 { raw[at - row - 1] } else { 0 }
+        let corner: u8 = if y > 0 && i > texel { raw[at - row - 1 - texel] } else { 0 }
+        raw[at] = raw[at] + (match kind {
+            1 => left
+            2 => up
+            3 => ((left.to_u16() + up.to_u16()) / 2).to_u8()
+            _ => paeth(left, up, corner)
+        })
+    }
+    true
+}
+
+priv fn paeth(left: u8, up: u8, corner: u8) -> u8 {
+    let p = left.to_i32() + up.to_i32() - corner.to_i32()
+    let a = (p - left.to_i32()).abs()
+    let b = (p - up.to_i32()).abs()
+    let c = (p - corner.to_i32()).abs()
+    if a <= b && a <= c { left } else if b <= c { up } else { corner }
+}
+
+/// Multiplies the color by the alpha, so that filtering leaves no dark or bright edges.
+priv fn premultiply(mut rgba: [u8]) {
+    let at: u64 = 0
+    while at + 4 <= rgba.len() {
+        let a = rgba[at + 3].to_u32()
+        if a != 255 { for c in at..at + 3 { rgba[c] = ((rgba[c].to_u32() * a + 127) / 255).to_u8() } }
+        at += 4
+    }
+}
+
+/// The picture behind the model, reduced to what the GPU takes. `.None` if it cannot be read.
+priv fn read_background(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = try { biblioteca.read_file(path, biblioteca.MAX_ASSET_BYTES)? } catch { std.sys.IoError { .. } => return .None }
+    let out = try { if image.inspect(bytes, PICTURE_CAPS)?.format == .Png { decode_png(bytes)? } else { image.decode(bytes, PICTURE_CAPS)? } } catch { _ => return .None }
+    if std.num.max(out.w, out.h) <= MAX_SIDE { return .Some(out) }
+    let (w, h) = grafica.reduced_size(out.w, out.h, .Some(MAX_SIDE))
+    try { .Some(image.resample(out, w, h, .Bilinear)?) } catch { _ => .None }
+}

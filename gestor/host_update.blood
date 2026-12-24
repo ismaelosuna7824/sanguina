@@ -1,0 +1,92 @@
+/// What the updater asks of macOS, on `host_update.m`.
+namespace gestor
+
+pub extern service UpdateBridge {
+    priv fn update_verified(key: [u8], message: [u8], signature: [u8]) -> i32 = "gestor_update_verified"
+    priv fn update_sha256(path: [u8], mut out: [u8]) -> i32 = "gestor_update_sha256"
+    priv fn update_macos(mut out: [u8]) -> u64 = "gestor_update_macos"
+    priv fn update_swap(a: [u8], b: [u8]) -> i32 = "gestor_update_swap"
+    priv fn update_flush(path: [u8]) -> i32 = "gestor_update_flush"
+    priv fn update_hold(path: [u8]) -> i32 = "gestor_update_hold"
+    priv fn update_release() = "gestor_update_release"
+    priv fn update_relaunch(app: [u8], args: [u8], front: i32) = "gestor_update_relaunch"
+    priv fn update_relaunched() -> i32 = "gestor_update_relaunched"
+    priv fn update_relaunch_end() = "gestor_update_relaunch_end"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Relaunch { Starting, Running, Ended }
+
+pub service Platform default Platform.Live {
+    /// Whether `signature`, DER of ECDSA with SHA-256, is of `message` by the P-256 `key` in hexadecimal.
+    fn verified(key: str, message: [u8], signature: [u8]) -> bool
+    /// In lower case; `.None` for a file that cannot be read, or a link.
+    fn sha256(path: str) -> Option<str>
+    /// The version of macOS, such as `15.2.0`.
+    fn macos() -> str
+    /// Exchanges two entries of one volume in one step; false leaves both where they were.
+    fn swap(a: str, b: str) -> bool
+    /// Waits until the disk has everything that was written.
+    fn flush(path: str) -> bool
+    /// Keeps the file `path` locked until [[Platform.release]]; false when another program has it.
+    fn hold(path: str) -> bool
+    fn release()
+    /// Starts another copy of the application `app`.
+    fn relaunch(app: str, args: [str], front: bool)
+    fn relaunched() -> Relaunch
+    /// Kills what [[Platform.relaunch]] started.
+    fn relaunch_end()
+}
+
+pub layer Platform.Live: Platform needs { UpdateBridge } {
+    fn verified(key: str, message: [u8], signature: [u8]) -> bool {
+        let .Some(raw) = hex_bytes(key) else { return false }
+        UpdateBridge.update_verified(raw, message, signature) != 0
+    }
+    fn sha256(path: str) -> Option<str> {
+        let out: Vec<u8> = Vec.filled(32, 0u8)
+        if UpdateBridge.update_sha256(std.bytes.of_str(path), mut out) == 0 { return .None }
+        .Some(bytes_hex(out))
+    }
+    fn macos() -> str {
+        let out: Vec<u8> = Vec.filled(64, 0u8)
+        let n = UpdateBridge.update_macos(mut out)
+        std.text.from_utf8_lossy(out[0..std.num.min(n, 64)])
+    }
+    fn swap(a: str, b: str) -> bool { UpdateBridge.update_swap(std.bytes.of_str(a), std.bytes.of_str(b)) == 0 }
+    fn flush(path: str) -> bool { UpdateBridge.update_flush(std.bytes.of_str(path)) != 0 }
+    fn hold(path: str) -> bool { UpdateBridge.update_hold(std.bytes.of_str(path)) != 0 }
+    fn release() { UpdateBridge.update_release() }
+    fn relaunch(app: str, args: [str], front: bool) { UpdateBridge.update_relaunch(std.bytes.of_str(app), zero_ended(args), int(front)) }
+    fn relaunched() -> Relaunch {
+        match UpdateBridge.update_relaunched() {
+            0 => .Starting,
+            1 => .Running,
+            _ => .Ended,
+        }
+    }
+    fn relaunch_end() { UpdateBridge.update_relaunch_end() }
+}
+
+priv fn bytes_hex(raw: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in raw {
+        let high = (b >> 4).to_u64()
+        let low = (b & 15).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+priv fn hex_bytes(text: str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        out.push(hex_digit(text.byte(i))? * 16 + hex_digit(text.byte(i + 1))?)
+        i += 2
+    }
+    .Some(out)
+}

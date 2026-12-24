@@ -1,0 +1,129 @@
+namespace gestor
+
+priv fn with_displays(mode: str, main: str, assigned: [str]) -> biblioteca.AppSettings {
+    let s = biblioteca.AppSettings { display_mode: mode.clone(), default_monitor: main.clone() }
+    for key in assigned { s.set_monitor_wallpaper(key, "/w") }
+    s
+}
+
+priv fn own_list(playlist: Option<str>, minutes: Option<u32>) -> biblioteca.MonitorPlaylistConfig {
+    biblioteca.MonitorPlaylistConfig { playlist_id: playlist.clone(), interval_minutes: minutes }
+}
+
+test "a rotation moves on each assigned and connected display" {
+    let s = with_displays("per_monitor", "default", ["1", "2"])
+    assert rotation_targets(s, ["1", "2"]) == ["1", "2"]
+    assert rotation_targets(s, ["1"]) == ["1"]
+    // None of the assigned displays is there: their wallpapers stay as they are.
+    assert rotation_targets(with_displays("per_monitor", "default", ["2"]), ["1"]).is_empty()
+}
+
+test "a rotation keeps one target outside separate displays" {
+    let both = ["1", "2"]
+    assert rotation_targets(with_displays("per_monitor", "default", []), both) == ["default"]
+    assert rotation_targets(with_displays("per_monitor", "default", ["default"]), both) == ["default"]
+    assert rotation_targets(with_displays("per_monitor", "1", ["1", "2"]), both) == ["1"]
+    assert rotation_targets(with_displays("clone", "default", ["default"]), both) == ["default"]
+    assert rotation_targets(with_displays("span", "default", ["default"]), both) == ["default"]
+    // A wallpaper on all displays stays on all of them.
+    assert rotation_targets(with_displays("per_monitor", "1", ["default"]), both) == ["default"]
+    // Nothing chosen yet: the default display decides.
+    assert rotation_targets(with_displays("per_monitor", "1", []), both) == ["1"]
+}
+
+test "a rotation includes a display that shows the former shared wallpaper" {
+    let s = with_displays("per_monitor", "default", ["1"])
+    s.other_monitors = .Some(biblioteca.MonitorWallpaperAssignment { wallpaper_path: "/w" })
+    assert rotation_targets(s, ["1", "2"]) == ["1", "2"]
+}
+
+test "displays with a playlist of their own rotate too" {
+    let s = with_displays("per_monitor", "default", ["default"])
+    s.playlists = [biblioteca.NamedPlaylist { id: "p", name: "P", items: ["w1"] }]
+    s.set_monitor_playlist("1", own_list(.Some("p"), .Some(5)))
+    assert rotation_targets(s, ["1", "2"]) == ["1", "2"]
+    // Cloned displays always show one wallpaper.
+    s.display_mode = "clone"
+    assert rotation_targets(s, ["1", "2"]) == ["default"]
+    let t = with_displays("per_monitor", "1", ["1", "2"])
+    assert rotation_targets(t, ["1", "2"]) == ["1"]
+    t.set_monitor_playlist("2", own_list(.Some(biblioteca.MONITOR_PLAYLIST_ALL), .Some(5)))
+    assert rotation_targets(t, ["1", "2"]) == ["1", "2"]
+}
+
+test "each display has its own list and interval" {
+    let s = with_displays("per_monitor", "default", ["1", "2"])
+    s.playlists = [biblioteca.NamedPlaylist { id: "space", name: "Space", items: ["w1"] }, biblioteca.NamedPlaylist { id: "nature", name: "Nature", items: ["w3"] }]
+    s.active_playlist_id = .Some("space")
+    s.playlist_interval_minutes = 15
+    s.set_monitor_playlist("2", own_list(.Some("nature"), .Some(30)))
+    assert rotation_of(s, "1") == Rotation.Named { id: "space" }
+    assert interval_of(s, "1") == 15
+    assert rotation_of(s, "2") == Rotation.Named { id: "nature" }
+    assert interval_of(s, "2") == 30
+    s.set_monitor_playlist("2", own_list(.Some(biblioteca.MONITOR_PLAYLIST_OFF), .Some(10)))
+    assert rotation_of(s, "2") is .Off
+    assert interval_of(s, "2") == 0
+    s.set_monitor_playlist("2", own_list(.Some(biblioteca.MONITOR_PLAYLIST_ALL), .Some(0)))
+    assert rotation_of(s, "2") is .Everything
+    assert interval_of(s, "2") == 0
+}
+
+test "a rotation is due after a whole interval" {
+    assert !rotation_due(0, 3_600_000_000_000)
+    assert !rotation_due(5, 299_000_000_000)
+    assert rotation_due(5, 300_000_000_000)
+}
+
+test "the next wallpaper is a new one while the list allows it" {
+    let keys: Vec<str> = ["a", "b", "c"]
+    assert pick_next(keys, 0, "a", []) == .Some(1)
+    assert pick_next(keys, 1, "a", [1]) == .Some(2)
+    assert pick_next(keys, 5, "", []) == .Some(2)
+    assert pick_next(keys, std.u64.MAX, "", []) == .Some(0)
+    // The only other one is taken: a duplicate beats not changing.
+    assert pick_next(["a", "b"], 0, "a", [1]) == .Some(1)
+    assert pick_next(["a"], 7, "a", [0]) == .Some(0)
+    assert pick_next([], 0, "a", []) is .None
+}
+
+test "shuffling reaches every place even with a coarse clock" {
+    let ten: Set<u64> = Set.new()
+    let twelve: Set<u64> = Set.new()
+    for i in 0..200 {
+        let _ = ten.insert(shuffled_start(17_000_000_000_000, i) % 10)
+        let _ = twelve.insert(shuffled_start(17_000_000_000_000, i) % 12)
+    }
+    assert ten.len() == 10 && twelve.len() == 12
+}
+
+test "the next playlist goes through each and back to everything" {
+    let ids: Vec<str> = ["a", "b"]
+    assert next_playlist_id(.None, ids) == .Some("a")
+    assert next_playlist_id(.Some("a"), ids) == .Some("b")
+    assert next_playlist_id(.Some("b"), ids) is .None
+    // The active one was deleted.
+    assert next_playlist_id(.Some("gone"), ids) == .Some("a")
+    assert next_playlist_id(.None, []) is .None
+}
+
+test "a choice after a stop is all that comes back" {
+    let s = with_displays("per_monitor", "1", ["1", "2"])
+    s.wallpapers_stopped = true
+    record_assignment(mut s, "2", "/new", ["1", "2"])
+    assert !s.wallpapers_stopped
+    assert s.monitors.keys_cloned() == ["2"]
+    record_assignment(mut s, "1", "/other", ["1", "2"])
+    assert s.monitors.len() == 2
+}
+
+test "a wallpaper that left the library is forgotten everywhere" {
+    let s = with_displays("per_monitor", "1", ["1", "2"])
+    s.monitors.insert("2", biblioteca.MonitorWallpaperAssignment { wallpaper_path: "/X" })
+    s.favorites = ["/x", "/w"]
+    s.playlists = [biblioteca.NamedPlaylist { id: "p", name: "P", items: ["/x", "/w"] }]
+    forget_wallpaper(mut s, "/x")
+    assert s.monitors.keys_cloned() == ["1"]
+    assert s.favorites == ["/w"]
+    assert s.playlists[0].items == ["/w"]
+}

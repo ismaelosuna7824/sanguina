@@ -1,0 +1,150 @@
+/// Which display shows which wallpaper next.
+namespace gestor
+
+/// What a display rotates through.
+@derive(Eq, Show)
+pub enum Rotation {
+    Off
+    /// The whole library, or the favourites when only they rotate.
+    Everything
+    Named { id: str }
+}
+
+pub fn rotation_of(s: biblioteca.AppSettings, display: str) -> Rotation {
+    if s.monitor_playlists.get_view(display) is .Some(own) && own.playlist_id is .Some(id) {
+        if id == biblioteca.MONITOR_PLAYLIST_OFF { return .Off }
+        if id == biblioteca.MONITOR_PLAYLIST_ALL { return .Everything }
+        if playlist_named(s, id).is_some() { return .Named { id: id.clone() } }
+    }
+    if s.active_playlist_id is .Some(id) && playlist_named(s, id).is_some() { return .Named { id: id.clone() } }
+    .Everything
+}
+
+/// The index of the playlist `id`.
+priv fn playlist_named(s: biblioteca.AppSettings, id: str) -> Option<u64> {
+    for i in 0..s.playlists.len() { if s.playlists[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Minutes between two changes of a display; 0 is never.
+pub fn interval_of(s: biblioteca.AppSettings, display: str) -> u32 {
+    if rotation_of(s, display) is .Off { return 0 }
+    if s.monitor_playlists.get_view(display) is .Some(own) && own.interval_minutes is .Some(m) { return m }
+    s.playlist_interval_minutes
+}
+
+/// Whether any display changes by itself.
+pub fn any_rotation(s: biblioteca.AppSettings) -> bool {
+    if s.playlist_interval_minutes > 0 { return true }
+    let found = false
+    s.monitor_playlists.for_each { _, c => if (c.interval_minutes ?? 0) > 0 { found = true } }
+    found
+}
+
+/// Whether a whole interval has passed.
+pub fn rotation_due(minutes: u32, since_ns: u64) -> bool { minutes > 0 && since_ns >= minutes.to_u64() * 60_000_000_000 }
+
+/// The displays that a rotation moves on, each with a wallpaper of its own; [[ALL_DISPLAYS]] when
+/// they show one together. Only `connected` ones: the others keep what they have saved.
+pub fn rotation_targets(s: biblioteca.AppSettings, connected: [str]) -> Vec<str> {
+    let main = s.resolved_default_monitor()
+    let separate = s.display_mode == "per_monitor"
+    let own_lists: Vec<str> = [k.clone() for k in s.monitor_playlists.keys_cloned() if k != ALL_DISPLAYS]
+    let assigned = s.monitors.keys_cloned()
+    // One wallpaper for all displays: rotating only the default one would split it.
+    if assigned.len() == 1 && assigned[0] == ALL_DISPLAYS && (own_lists.is_empty() || !separate) { return [ALL_DISPLAYS] }
+    if !separate { return [main] }
+    let keys: Set<str> = Set.new()
+    if main == ALL_DISPLAYS {
+        for k in assigned { if k != ALL_DISPLAYS { let _ = keys.insert(k.clone()) } }
+        // Displays that still show the wallpaper that was once on all of them.
+        if s.other_monitors.is_some() && !s.monitors.contains(ALL_DISPLAYS) { for k in connected { let _ = keys.insert(k.clone()) } }
+    } else if own_lists.is_empty() {
+        return [main]
+    } else {
+        // The default display is only where a wallpaper goes that names none.
+        let _ = keys.insert(main)
+    }
+    for k in own_lists { let _ = keys.insert(k.clone()) }
+    if !own_lists.is_empty() && (assigned.is_empty() || s.monitors.contains(ALL_DISPLAYS)) { for k in connected { let _ = keys.insert(k.clone()) } }
+    if keys.is_empty() { return [ALL_DISPLAYS] }
+    [c.clone() for c in connected if keys.contains(c)]
+}
+
+/// The first place from `start` on, around the end, that neither shows now nor is taken by another
+/// display. In a list too small for that, one that is taken is better than staying.
+pub fn pick_next(keys: Vec<str>, start: u64, current: str, taken: Vec<u64>) -> Option<u64> {
+    let n = keys.len()
+    if n == 0 { return .None }
+    let first = start % n
+    for i in 0..n {
+        let at = (first + i) % n
+        if keys[at] != current && !taken.contains(at) { return .Some(at) }
+    }
+    for i in 0..n {
+        let at = (first + i) % n
+        if keys[at] != current { return .Some(at) }
+    }
+    .Some(first)
+}
+
+/// SplitMix64 of the time and a counter, for a shuffled start.
+@overflow(wrap)
+pub fn shuffled_start(ticks: u64, count: u64) -> u64 {
+    let z: u64 = ticks + count * 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// The playlists with something to show.
+pub fn filled_playlists(s: biblioteca.AppSettings) -> Vec<str> { [p.id.clone() for p in s.playlists if !p.items.is_empty()] }
+
+/// What comes after `current` among `ids`; `.None` is the whole library.
+pub fn next_playlist_id(current: Option<str>, ids: Vec<str>) -> Option<str> {
+    let at: u64 = 0
+    if current is .Some(c) { for i in 0..ids.len() { if ids[i] == c { at = i + 1 } } }
+    if at < ids.len() { .Some(ids[at].clone()) } else { .None }
+}
+
+/// The places in `library` that `rotation` goes through.
+pub fn rotation_pool(library: Vec<LibraryItem>, s: biblioteca.AppSettings, rotation: Rotation) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match rotation {
+        .Off => {}
+        .Everything => for i in 0..library.len() { if !s.playlist_favorites_only || s.is_favorite(library[i].path) { out.push(i) } }
+        .Named { id } => {
+            let .Some(at) = playlist_named(s, id) else { return out }
+            let wanted: Set<str> = Set.new()
+            for k in s.playlists[at].items { let _ = wanted.insert(k.clone()) }
+            for i in 0..library.len() { if wanted.contains(library[i].norm_key) { out.push(i) } }
+        }
+    }
+    out
+}
+
+/// Saves a choice. After a stop nothing shows, so what is chosen then is all that comes back at the
+/// next start.
+pub fn record_assignment(mut s: biblioteca.AppSettings, display: str, path: str, connected: [str]) {
+    if s.wallpapers_stopped {
+        s.wallpapers_stopped = false
+        s.monitors.clear()
+        s.other_monitors = .None
+    }
+    s.assign_wallpaper(display, path, connected)
+}
+
+/// Takes the wallpaper `norm_key` away from every display.
+pub fn unassign_wallpaper(mut s: biblioteca.AppSettings, norm_key: str) {
+    for k in s.monitors.keys_cloned() {
+        if s.monitors.get_view(k) is .Some(a) && biblioteca.normalize_wallpaper_key(a.wallpaper_path) == norm_key { let _ = s.monitors.remove(k) }
+    }
+    if s.other_monitors is .Some(a) && biblioteca.normalize_wallpaper_key(a.wallpaper_path) == norm_key { s.other_monitors = .None }
+}
+
+/// Removes a wallpaper that left the library from displays, favourites and playlists.
+pub fn forget_wallpaper(mut s: biblioteca.AppSettings, norm_key: str) {
+    s.favorites.retain { k => k != norm_key }
+    for i in 0..s.playlists.len() { s.playlists[i].items.retain { k => k != norm_key } }
+    unassign_wallpaper(mut s, norm_key)
+}

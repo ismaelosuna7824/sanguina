@@ -1,0 +1,249 @@
+/// What the package asks of macOS, as services that tests replace. The `.Live` layers sit on
+/// `audio_mac.m`; none of their calls waits for a slow answer.
+namespace audio
+
+// These mirror the structs of the same name in `audio_mac.m`.
+@repr(C) @derive(Copy)
+priv struct AudioScan { own: u32, output: u32, count: u32, pad: u32 }
+@repr(C) @derive(Copy)
+priv struct AudioTapState { state: i32, step: i32, code: i32, rate: u32 }
+
+/// A process with audio output running, silent or not. `object` is its Core Audio id.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Process { pub object: u32, pub pid: i32 }
+
+pub extern service Bridge {
+    priv fn now() -> f64 = "audio_now"
+    priv fn wait(seconds: f64) = "audio_wait"
+    priv fn scan() -> u64 = "audio_scan"
+    priv fn scanned(number: u64, mut s: AudioScan, mut list: [Process]) -> i32 = "audio_scanned"
+    priv fn own_pid() -> i32 = "audio_own_pid"
+    priv fn process_path(pid: i32, mut out: [u8]) -> u64 = "audio_process_path"
+    priv fn bundle_id(path: [u8], mut out: [u8]) -> u64 = "audio_bundle_id"
+    priv fn process_names(mut out: [u8]) -> u64 = "audio_process_names"
+    priv fn tap_open(ids: [u32], only: i32) -> u64 = "audio_tap_open"
+    priv fn tap_state(tap: u64, mut s: AudioTapState) = "audio_tap_state"
+    priv fn tap_read(tap: u64, mut out: [f32]) -> u64 = "audio_tap_read"
+    priv fn tap_close(tap: u64) = "audio_tap_close"
+    priv fn tool_start(argv: [u8], timeout: f64, max: u64, urgent: i32) -> u64 = "audio_tool_start"
+    priv fn tool_state(tool: u64, mut size: u64, mut ended: f64) -> i32 = "audio_tool_state"
+    priv fn tool_output(tool: u64, mut out: [u8]) -> u64 = "audio_tool_output"
+    priv fn tool_close(tool: u64) = "audio_tool_close"
+    priv fn players_observe(on: i32) = "audio_players_observe"
+    priv fn players_changed() -> i32 = "audio_players_changed"
+    priv fn track_load(bytes: [u8], mut code: i32) -> u64 = "audio_track_load"
+    priv fn track_free(track: u64) = "audio_track_free"
+    priv fn voice_start(track: u64, loops: i32, volume: f32, paused: i32) -> u64 = "audio_voice_start"
+    priv fn voice_state(voice: u64) -> i32 = "audio_voice_state"
+    priv fn voice_pause(voice: u64, paused: i32) = "audio_voice_pause"
+    priv fn voice_volume(voice: u64, volume: f32) = "audio_voice_volume"
+    priv fn voice_stop(voice: u64) = "audio_voice_stop"
+}
+
+priv fn int(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+// ---- processes ---------------------------------------------------------------------------------
+
+/// The answer to a scan. `own` is this process's Core Audio id, 0 while it has none.
+@derive(Copy, Eq, Show)
+pub struct Scan { pub own: u32, pub output_device: u32 }
+
+/// The names of the running processes.
+pub struct ProcessNames { priv zero_ended: Vec<u8> }
+
+pub fn ProcessNames.has(n: ProcessNames, name: str) -> bool {
+    let all = n.zero_ended.view_of()
+    let want = std.bytes.of_str(name)
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), 0)
+        if std.slice.eq(all[at..end], want) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Core Audio's view of the running processes.
+pub service Processes default Processes.Live {
+    /// Starts a scan and returns its number.
+    fn scan() -> u64
+    /// Fills `running` once scan `number` has finished.
+    fn scanned(number: u64, mut running: Vec<Process>) -> Option<Scan>
+    fn own_pid() -> i32
+    fn path(pid: i32) -> Option<str>
+    fn bundle_id(app: str) -> Option<str>
+    fn names() -> ProcessNames
+}
+
+priv const MAX_PROCESSES: u64 = 512
+/// `PROC_PIDPATHINFO_MAXSIZE`.
+priv const MAX_PATH: u64 = 4096
+
+pub layer Processes.Live: Processes needs { Bridge } {
+    fn scan() -> u64 { Bridge.scan() }
+    fn scanned(number: u64, mut running: Vec<Process>) -> Option<Scan> {
+        let s = AudioScan { own: 0, output: 0, count: 0, pad: 0 }
+        let list: Vec<Process> = Vec.filled(MAX_PROCESSES, Process { object: 0, pid: 0 })
+        if Bridge.scanned(number, mut s, mut list) == 0 { return .None }
+        running.clear()
+        for i in 0..s.count.to_u64() { running.push(list[i]) }
+        .Some(Scan { own: s.own, output_device: s.output })
+    }
+    fn own_pid() -> i32 { Bridge.own_pid() }
+    fn path(pid: i32) -> Option<str> {
+        let out: Vec<u8> = Vec.filled(MAX_PATH, 0u8)
+        let n = Bridge.process_path(pid, mut out)
+        if n == 0 { .None } else { .Some(std.text.from_utf8_lossy(out[0..n])) }
+    }
+    fn bundle_id(app: str) -> Option<str> {
+        let out: Vec<u8> = Vec.filled(512, 0u8)
+        let n = Bridge.bundle_id(std.bytes.of_str(app), mut out)
+        if n == 0 { .None } else { .Some(std.text.from_utf8_lossy(out[0..n])) }
+    }
+    fn names() -> ProcessNames {
+        // Names have at most 32 bytes; this holds more processes than macOS allows a user.
+        let out: Vec<u8> = Vec.filled(262_144, 0u8)
+        let n = Bridge.process_names(mut out)
+        out.truncate(n)
+        ProcessNames { zero_ended: move out }
+    }
+}
+
+// ---- process taps ------------------------------------------------------------------------------
+
+/// Which part of opening a tap failed.
+@derive(Copy, Eq, Show)
+pub enum TapStep { System, Tap, Format, Device, Reader, Start }
+
+@derive(Copy, Eq, Show)
+pub enum TapState {
+    Opening
+    Running { rate: u32 }
+    /// `code` is Core Audio's status. `.System` means macOS is older than 14.2.
+    Failed { step: TapStep, code: i32 }
+}
+
+/// Interleaved stereo samples a tap keeps between two reads: eight windows.
+pub const MAX_PENDING: u64 = FFT_SIZE * 8
+
+pub service Taps default Taps.Live {
+    /// Starts listening to the processes with these Core Audio ids.
+    fn open_only(ids: [u32]) -> u64
+    /// Starts listening to everything but the processes with these ids.
+    fn open_all_but(ids: [u32]) -> u64
+    fn state(tap: u64) -> TapState
+    /// Moves the interleaved stereo samples received since the last call to the start of `into`,
+    /// which holds `MAX_PENDING`, and returns how many there are.
+    fn read(tap: u64, mut into: [f32]) -> u64
+    fn close(tap: u64)
+}
+
+pub layer Taps.Live: Taps needs { Bridge } {
+    fn open_only(ids: [u32]) -> u64 { Bridge.tap_open(ids, 1) }
+    fn open_all_but(ids: [u32]) -> u64 { Bridge.tap_open(ids, 0) }
+    fn state(tap: u64) -> TapState {
+        let s = AudioTapState { state: 0, step: 0, code: 0, rate: 0 }
+        Bridge.tap_state(tap, mut s)
+        if s.state == 0 { return .Opening }
+        if s.state == 1 { return .Running(s.rate) }
+        let step: TapStep = match s.step { 1 => .System, 2 => .Tap, 3 => .Format, 4 => .Device, 5 => .Reader, _ => .Start }
+        .Failed { step, code: s.code }
+    }
+    fn read(tap: u64, mut into: [f32]) -> u64 { Bridge.tap_read(tap, mut into) }
+    fn close(tap: u64) { Bridge.tap_close(tap) }
+}
+
+// ---- system tools ------------------------------------------------------------------------------
+
+/// `at` is when it ended, on `clock`.
+@derive(Copy, Show)
+pub enum ToolState { Running, Done { at: f64 }, Failed }
+
+/// Bounded runs of the system tools (`osascript`, `lsof`).
+pub service Tools default Tools.Live {
+    /// Starts `args[0]`. It fails if it exits with an error, writes more than `max_bytes`, or is
+    /// still running after `timeout` seconds, when it is killed.
+    fn start(args: [str], timeout: f64, max_bytes: u64, urgent: bool) -> u64
+    /// Once `.Done`, `output` holds what the tool wrote.
+    fn poll(tool: u64, mut output: Vec<u8>) -> ToolState
+    /// Forgets the tool, killing it if it still runs.
+    fn close(tool: u64)
+    /// Asks to be told when Music or Spotify post a change; needs no permission.
+    fn observe_players(on: bool)
+    /// Whether one did since the last call.
+    fn players_changed() -> bool
+}
+
+pub layer Tools.Live: Tools needs { Bridge } {
+    fn start(args: [str], timeout: f64, max_bytes: u64, urgent: bool) -> u64 {
+        let argv = std.bytes.Bytes.new()
+        for a in args {
+            argv.push_str(a)
+            argv.push_byte(0)
+        }
+        Bridge.tool_start(argv, timeout, max_bytes, int(urgent))
+    }
+    fn poll(tool: u64, mut output: Vec<u8>) -> ToolState {
+        let size: u64 = 0
+        let at: f64 = 0.0
+        let state = Bridge.tool_state(tool, mut size, mut at)
+        if state == 0 { return .Running }
+        if state != 1 { return .Failed }
+        output = Vec.filled(size, 0u8)
+        let _ = Bridge.tool_output(tool, mut output)
+        .Done(at)
+    }
+    fn close(tool: u64) { Bridge.tool_close(tool) }
+    fn observe_players(on: bool) { Bridge.players_observe(int(on)) }
+    fn players_changed() -> bool { Bridge.players_changed() != 0 }
+}
+
+// ---- sounds ------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum VoiceState { Sounding, Ended, Failed }
+
+/// Playback of encoded files. A track is a loaded file; a voice is one playback of it.
+pub service Voices default Voices.Live {
+    /// Fails with AudioToolbox's error code if macOS cannot decode the file.
+    fn load(bytes: [u8]) -> u64 fails { CannotDecode }
+    fn unload(track: u64)
+    fn start(track: u64, loops: bool, volume: f32, paused: bool) -> u64
+    /// A paused voice counts as sounding.
+    fn state(voice: u64) -> VoiceState
+    fn set_paused(voice: u64, paused: bool)
+    fn set_volume(voice: u64, volume: f32)
+    fn stop(voice: u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CannotDecode { pub code: i32 }
+
+pub layer Voices.Live: Voices needs { Bridge } {
+    fn load(bytes: [u8]) -> u64 fails { CannotDecode } {
+        let code: i32 = 0
+        let track = Bridge.track_load(bytes, mut code)
+        if track == 0 { fail CannotDecode { code } }
+        track
+    }
+    fn unload(track: u64) { Bridge.track_free(track) }
+    fn start(track: u64, loops: bool, volume: f32, paused: bool) -> u64 {
+        Bridge.voice_start(track, int(loops), volume, int(paused))
+    }
+    fn state(voice: u64) -> VoiceState {
+        match Bridge.voice_state(voice) { 0 => .Sounding, 1 => .Ended, _ => .Failed }
+    }
+    fn set_paused(voice: u64, paused: bool) { Bridge.voice_pause(voice, int(paused)) }
+    fn set_volume(voice: u64, volume: f32) { Bridge.voice_volume(voice, volume) }
+    fn stop(voice: u64) { Bridge.voice_stop(voice) }
+}
+
+/// Everything above on the real system. Provide it next to `Bridge`.
+pub bundle Live = { Processes.Live, Taps.Live, Tools.Live, Voices.Live }
+
+/// The clock behind every `now` this package takes: seconds, stopped while the Mac sleeps. It is
+/// the one `CACurrentMediaTime` reads.
+pub fn clock() -> f64 needs { Bridge } { Bridge.now() }
+
+/// Runs the main run loop for a while, for programs without a loop of their own.
+pub fn wait(seconds: f64) needs { Bridge } { Bridge.wait(seconds) }

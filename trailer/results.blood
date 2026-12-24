@@ -1,0 +1,40 @@
+/// What the readings of `datos.blood` add up to, and how it is written.
+namespace trailer
+
+@derive(Copy, Eq, Show)
+pub enum Measure { Memory, Cpu, Power }
+
+pub const MEASURES: [Measure; 3] = [.Memory, .Cpu, .Power]
+
+pub fn Reading.of(r: Reading, m: Measure) -> f64 { match m { .Memory => r.memory, .Cpu => r.cpu, .Power => r.power } }
+
+/// The mean of all the cases: first Sanguina, then frame-rust.
+pub fn means(all: [Case], m: Measure) -> (f64, f64) {
+    let ours: f64 = 0.0
+    let theirs: f64 = 0.0
+    for c in all {
+        ours += c.sanguina.of(m)
+        theirs += c.frame_rust.of(m)
+    }
+    let n = std.num.max(all.len(), 1).to_f64()
+    (ours / n, theirs / n)
+}
+
+/// How much of the other's reading ours is, from 0 up.
+pub fn part(c: Case, m: Measure) -> f64 { c.sanguina.of(m) / c.frame_rust.of(m) }
+
+/// `2.1×`, never more than it is.
+pub fn ratio_text(ours: f64, theirs: f64) -> str { "${fixed(std.f64.floor(theirs / ours * 10.0 + 1e-9) / 10.0, 1)}×" }
+
+pub fn fixed(x: f64, decimals: u8) -> str {
+    let out = ""
+    std.text.push_f64(mut out, x, decimals)
+    out
+}
+
+/// A reading with its unit, as in a table: MB have no decimals.
+pub fn reading_text(m: Measure, x: f64) -> str {
+    match m { .Memory => "${fixed(x, 0)} MB", .Cpu => "${fixed(x, 1)} %", .Power => "${fixed(x, 1)} mW" }
+}
+
+pub fn is_tie(c: Case, m: Measure) -> bool { (part(c, m) - 1.0).abs() <= TIE }

@@ -1,0 +1,214 @@
+namespace audio
+
+priv const PLAYER: str = "/Applications/Player.app/Contents/MacOS/Player"
+
+/// A tone loud enough to be heard, as a tap delivers it.
+priv fn sound_samples() -> Vec<f32> { tones(300.0, 300.0, 0.5) }
+
+/// A capture that listens, with one other process playing and its tap running.
+priv fn listening() -> Capture needs { Taps, TapsControl, Processes, ProcessesControl } {
+    ProcessesControl.set_running(11, 900, PLAYER)
+    let c = Capture.new()
+    c.set_listening(true)
+    c.tick(100.0)
+    TapsControl.set_state(1, .Running(48000))
+    c.tick(100.1)
+    c
+}
+
+test "nothing runs until someone listens and another process has output" {
+    provide { FakeTaps, FakeProcesses } {
+        let c = Capture.new()
+        c.tick(1.0)
+        assert c.state() == .Off
+        assert ProcessesControl.scans() == 0
+        c.set_listening(true)
+        c.tick(2.0)
+        assert c.state() == .Idle
+        assert TapsControl.count() == 0
+        // Our own output is no reason to listen.
+        ProcessesControl.set_running(7, OWN_PID, "/work/fondo")
+        c.tick(3.0)
+        assert TapsControl.count() == 0
+        ProcessesControl.set_running(11, 900, PLAYER)
+        c.tick(3.5)
+        assert ProcessesControl.scans() == 2
+        c.tick(4.0)
+        assert c.state() == .Opening
+        // The tap hears everything but this process.
+        assert TapsControl.opened(1) == ([7], false)
+    }
+}
+
+test "sound becomes a spectrum and silence lets it fade" {
+    provide { FakeTaps, FakeProcesses } {
+        let c = listening()
+        assert c.state() == .Listening
+        assert c.spectrum().is_silent()
+        TapsControl.feed(1, sound_samples())
+        c.tick(100.2)
+        let peak = c.spectrum().peak
+        assert peak > 0.3
+        // Too early for another analysis.
+        TapsControl.feed(1, sound_samples())
+        c.tick(100.21)
+        assert c.spectrum().peak == peak
+        c.tick(100.22)
+        let next = c.spectrum().peak
+        assert next != peak
+        c.tick(100.3)
+        assert c.spectrum().peak < next
+        for i in 0u64..120 { c.tick(100.4 + i.to_f64() * 0.01) }
+        assert c.spectrum().is_silent()
+    }
+}
+
+test "pausing or losing the last listener releases the tap at once" {
+    provide { FakeTaps, FakeProcesses } {
+        let c = listening()
+        TapsControl.feed(1, sound_samples())
+        c.tick(100.2)
+        c.set_paused(true)
+        assert !TapsControl.is_open(1)
+        assert c.state() == .Off
+        assert c.spectrum().is_silent()
+        let scans = ProcessesControl.scans()
+        c.tick(150.0)
+        assert ProcessesControl.scans() == scans
+        c.set_paused(false)
+        c.tick(150.1)
+        assert TapsControl.count() == 2
+        c.set_listening(false)
+        assert !TapsControl.is_open(2)
+        assert c.state() == .Off
+    }
+}
+
+test "the tap closes when the others stop, and reopens for another output or our own sound" {
+    provide { FakeTaps, FakeProcesses } {
+        let c = listening()
+        ProcessesControl.set_scan(7, 71)
+        c.tick(101.1)
+        assert !TapsControl.is_open(1)
+        assert TapsControl.count() == 2
+        // This process got its Core Audio id only now: it must be left out from here on.
+        ProcessesControl.set_scan(8, 71)
+        c.tick(102.2)
+        assert TapsControl.opened(3) == ([8], false)
+        ProcessesControl.clear_running()
+        c.tick(103.3)
+        assert !TapsControl.is_open(3)
+        assert c.state() == .Idle
+        assert TapsControl.count() == 3
+    }
+}
+
+test "zeros for ten seconds mean a missing permission, then only short probes" {
+    provide { FakeTaps, FakeProcesses } {
+        let c = listening()
+        let now: f64 = 100.2
+        while now < 109.0 {
+            TapsControl.feed(1, [0.0, 0.0, 0.0, 0.0])
+            c.tick(now)
+            now += 0.1
+        }
+        assert c.state() == .Listening
+        while now < 113.0 {
+            c.tick(now)
+            now += 0.1
+        }
+        assert c.state() == .Blocked
+        assert !TapsControl.is_open(1)
+        assert TapsControl.count() == 1
+
+        // Half a minute later it is tried for two seconds, still without permission.
+        while TapsControl.count() == 1 {
+            c.tick(now)
+            now += 0.1
+        }
+        assert now > 141.0
+        assert now < 145.0
+        TapsControl.set_state(2, .Running(48000))
+        c.tick(now)
+        c.tick(now + 1.9)
+        assert TapsControl.is_open(2)
+        c.tick(now + 2.1)
+        assert !TapsControl.is_open(2)
+        assert c.state() == .Blocked
+
+        // The permission was granted: a probe that hears sound goes on as a normal tap.
+        now += 40.0
+        c.tick(now)
+        TapsControl.set_state(3, .Running(48000))
+        TapsControl.feed(3, sound_samples())
+        c.tick(now + 0.1)
+        assert c.state() == .Listening
+        c.tick(now + 5.0)
+        assert TapsControl.is_open(3)
+        assert c.spectrum().peak > 0.0
+    }
+}
+
+test "silence is no sign of a missing permission without another app, or after a sound" {
+    provide { FakeTaps, FakeProcesses } {
+        ProcessesControl.set_running(12, 901, "/System/Library/WebKit/com.apple.WebKit.GPU")
+        let c = Capture.new()
+        c.set_listening(true)
+        c.tick(100.0)
+        TapsControl.set_state(1, .Running(48000))
+        for i in 0u64..200 { c.tick(100.1 + i.to_f64() * 0.1) }
+        // It may be our own web wallpaper that is silent.
+        assert c.state() == .Listening
+        TapsControl.feed(1, sound_samples())
+        c.tick(121.0)
+        ProcessesControl.set_running(11, 900, PLAYER)
+        for i in 0u64..200 { c.tick(121.1 + i.to_f64() * 0.1) }
+        assert c.state() == .Listening
+    }
+}
+
+test "a tap that cannot be opened is a state, tried again less and less" {
+    provide { FakeTaps, FakeProcesses } {
+        ProcessesControl.set_running(11, 900, PLAYER)
+        let c = Capture.new()
+        c.set_listening(true)
+        let opened: Vec<f64> = []
+        for i in 0u64..2000 {
+            let now = i.to_f64() * 0.1
+            let before = TapsControl.count()
+            c.tick(now)
+            if TapsControl.count() > before {
+                opened.push(now)
+                TapsControl.set_state(before + 1, .Failed { step: .Tap, code: -50 })
+            }
+        }
+        assert c.state() == .Failed { step: .Tap, code: -50 }
+        // About 5, 10, 20, 40 and 60 seconds apart.
+        assert opened.len() == 6
+        assert opened[1] - opened[0] < 7.0
+        assert opened[5] - opened[4] > 59.0
+    }
+}
+
+test "a macOS without taps is asked once" {
+    provide { FakeTaps, FakeProcesses } {
+        ProcessesControl.set_running(11, 900, PLAYER)
+        let c = Capture.new()
+        c.set_listening(true)
+        c.tick(0.0)
+        TapsControl.set_state(1, .Failed { step: .System, code: 0 })
+        for i in 1u64..1000 { c.tick(i.to_f64()) }
+        assert TapsControl.count() == 1
+        assert c.state() == .Failed { step: .System, code: 0 }
+    }
+}
+
+test "the analysis follows the frame interval within bounds" {
+    let c = Capture.new()
+    c.set_frame_interval(0.033)
+    assert c.interval == 0.033
+    c.set_frame_interval(0.004)
+    assert c.interval == MIN_ANALYSIS
+    c.set_frame_interval(1.0)
+    assert c.interval == MAX_ANALYSIS
+}

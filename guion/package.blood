@@ -1,0 +1,13 @@
+/// `guion`: SceneScript, the JavaScript of Wallpaper Engine scenes, on JavaScriptCore.
+Package {
+    name: "guion"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["guion_*"]
+        macos: Link {
+            c_sources: ["host_mac.c"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+            frameworks: ["CoreFoundation", "JavaScriptCore"]
+        }
+    }
+}

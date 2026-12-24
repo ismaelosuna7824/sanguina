@@ -1,0 +1,14 @@
+{
+  "title": "Constellation Mesh",
+  "type": "web",
+  "file": "index.html",
+  "preview": "preview.svg",
+  "tags": ["Technology", "Abstract", "Sci-Fi"],
+  "general": {
+    "properties": {
+      "schemecolor": { "order": 0, "text": "Node & Line Color", "type": "color", "value": "0.22 0.74 0.97" },
+      "nodes": { "order": 1, "text": "Node Count", "type": "slider", "min": 25, "max": 120, "step": 5, "value": 65 },
+      "speed": { "order": 2, "text": "Motion Speed", "type": "slider", "min": 0.2, "max": 2.5, "step": 0.1, "value": 0.9 }
+    }
+  }
+}

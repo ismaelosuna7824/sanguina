@@ -1,0 +1,169 @@
+/// Frames as bytes. Recording only writes numbers down; the bridge reads them all in one call, and
+/// checks them before the first one reaches Metal.
+namespace grafica
+
+// The commands, as 32-bit words: an operation and its arguments. Mirrors gpu_mac.m.
+priv const C_BEGIN: u32 = 1
+priv const C_END: u32 = 2
+priv const C_VIEWPORT: u32 = 3
+priv const C_SCISSOR: u32 = 4
+priv const C_PIPELINE: u32 = 5
+priv const C_TEXTURE: u32 = 6
+priv const C_SAMPLER: u32 = 7
+priv const C_UNIFORMS: u32 = 8
+priv const C_BYTES: u32 = 9
+priv const C_BUFFER: u32 = 10
+priv const C_INDICES: u32 = 11
+priv const C_INDEX_BUFFER: u32 = 12
+priv const C_DRAW: u32 = 13
+priv const C_DRAW_INDEXED: u32 = 14
+priv const C_COPY: u32 = 15
+priv const C_MIPS: u32 = 16
+
+/// What Metal wants uniform blocks to start at.
+priv const ALIGNMENT: u64 = 32
+/// Smallest uniform block.
+priv const MIN_UNIFORMS: u64 = 16
+
+/// A frame being recorded. Keep it: once it has grown, recording allocates nothing.
+pub struct Frame {
+    priv commands: std.bytes.Bytes
+    /// Uniforms, vertices and indices, which the commands point into.
+    priv data: std.bytes.Bytes
+}
+
+@derive(Copy, Show)
+pub enum Load { Keep, Clear { r: f32, g: f32, b: f32, a: f32 }, DontCare }
+@derive(Copy, Show)
+pub enum DepthLoad { Keep, Clear { depth: f32 }, DontCare }
+
+@derive(Copy)
+pub struct Pass {
+    /// A target, or a layer.
+    pub color: Texture
+    pub load: Load = .Keep
+    /// A `Depth32f` target of the same size.
+    pub depth: Texture = Texture.NONE
+    pub depth_load: DepthLoad = .Keep
+    /// Whether a later pass reads the depth.
+    pub keep_depth: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Vertex, Fragment, Both }
+
+@derive(Copy, Eq, Show)
+pub struct Submitted {
+    pub draws: u32
+    /// Draws whose pipeline is still compiling, or failed.
+    pub skipped_draws: u32
+    /// False when a layer had no drawable: its passes were left out.
+    pub presented: bool
+}
+
+pub fn Frame.new() -> Frame { Frame { commands: std.bytes.Bytes.new(), data: std.bytes.Bytes.new() } }
+
+/// Empties the frame and keeps its memory.
+pub fn Frame.clear(mut f: Frame) {
+    f.commands.clear()
+    f.data.clear()
+}
+
+@inline
+priv fn put(mut f: Frame, words: [u32]) { for w in words { f.commands.push_u32_le(w) } }
+
+/// Makes room for a block of data and returns where it starts.
+@inline
+priv fn align(mut f: Frame) -> u32 {
+    let at = (f.data.len() + ALIGNMENT - 1) & ~(ALIGNMENT - 1)
+    f.data.resize(at, 0)
+    at.to_u32()
+}
+
+priv fn stage_code(s: Stage) -> u32 { match s { .Vertex => 0, .Fragment => 1, .Both => 2 } }
+
+pub fn Frame.begin_pass(mut f: Frame, p: Pass) {
+    let (load, r, g, b, a): (u32, f32, f32, f32, f32) = match p.load {
+        .Keep => (0, 0.0, 0.0, 0.0, 0.0)
+        .Clear { r, g, b, a } => (1, r, g, b, a)
+        .DontCare => (2, 0.0, 0.0, 0.0, 0.0)
+    }
+    let (depth_load, depth): (u32, f32) = match p.depth_load { .Keep => (0, 0.0), .Clear { depth } => (1, depth), .DontCare => (2, 0.0) }
+    put(mut f, [C_BEGIN, p.color.id, load, std.f32.to_bits(r), std.f32.to_bits(g), std.f32.to_bits(b), std.f32.to_bits(a)
+        p.depth.id, depth_load, std.f32.to_bits(depth), flag(p.keep_depth)])
+}
+
+pub fn Frame.end_pass(mut f: Frame) { put(mut f, [C_END]) }
+
+/// The whole target unless set.
+pub fn Frame.set_viewport(mut f: Frame, x: u32, y: u32, width: u32, height: u32) { put(mut f, [C_VIEWPORT, x, y, width, height]) }
+
+/// Must lie inside the target.
+pub fn Frame.set_scissor(mut f: Frame, x: u32, y: u32, width: u32, height: u32) { put(mut f, [C_SCISSOR, x, y, width, height]) }
+
+pub fn Frame.set_pipeline(mut f: Frame, p: Pipeline) { put(mut f, [C_PIPELINE, p.id]) }
+
+/// Binds a texture with its own sampler.
+pub fn Frame.set_texture(mut f: Frame, stage: Stage, index: u32, t: Texture) { put(mut f, [C_TEXTURE, stage_code(stage), index, t.id]) }
+
+/// Reads the texture of the slot with another sampler, until the slot gets another texture.
+pub fn Frame.set_sampler(mut f: Frame, stage: Stage, index: u32, s: Sampler) { put(mut f, [C_SAMPLER, stage_code(stage), index, s.id]) }
+
+pub fn Frame.set_uniforms(mut f: Frame, stage: Stage, bytes: [u8]) {
+    let at = align(mut f)
+    f.data.push_bytes(bytes)
+    if bytes.len() < MIN_UNIFORMS { f.data.resize(at.to_u64() + MIN_UNIFORMS, 0) }
+    put(mut f, [C_UNIFORMS, stage_code(stage), at, std.num.max(bytes.len(), MIN_UNIFORMS).to_u32()])
+}
+
+pub fn Frame.set_vertices(mut f: Frame, bytes: [u8]) { stream_bytes(mut f, 0, bytes) }
+pub fn Frame.set_instances(mut f: Frame, bytes: [u8]) { stream_bytes(mut f, 1, bytes) }
+
+priv fn stream_bytes(mut f: Frame, stream: u32, bytes: [u8]) {
+    let at = align(mut f)
+    f.data.push_bytes(bytes)
+    put(mut f, [C_BYTES, stream, at, bytes.len().to_u32()])
+}
+
+pub fn Frame.set_vertex_buffer(mut f: Frame, b: Buffer, offset: u64) { stream_buffer(mut f, 0, b, offset) }
+pub fn Frame.set_instance_buffer(mut f: Frame, b: Buffer, offset: u64) { stream_buffer(mut f, 1, b, offset) }
+
+priv fn stream_buffer(mut f: Frame, stream: u32, b: Buffer, offset: u64) {
+    // An offset that does not fit in the word is as wrong as the largest one.
+    put(mut f, [C_BUFFER, stream, b.id, std.num.min(offset, std.u32.MAX.to_u64()).to_u32()])
+}
+
+pub fn Frame.set_indices(mut f: Frame, indices: [u16]) {
+    let at = align(mut f)
+    for i in indices { f.data.push_u16_le(i) }
+    put(mut f, [C_INDICES, at, indices.len().to_u32()])
+}
+
+pub fn Frame.set_index_buffer(mut f: Frame, b: Buffer) { put(mut f, [C_INDEX_BUFFER, b.id]) }
+
+/// Triangles from the first `vertices` vertices.
+pub fn Frame.draw(mut f: Frame, vertices: u32, instances: u32) { f.draw_range(0, vertices, 0, instances) }
+
+pub fn Frame.draw_range(mut f: Frame, first_vertex: u32, vertices: u32, first_instance: u32, instances: u32) {
+    put(mut f, [C_DRAW, first_vertex, vertices, first_instance, instances])
+}
+
+pub fn Frame.draw_indexed(mut f: Frame, first_index: u32, indices: u32, base_vertex: u32, instances: u32) {
+    put(mut f, [C_DRAW_INDEXED, first_index, indices, base_vertex, instances])
+}
+
+/// Copies the top left area that both textures have. Only between passes.
+pub fn Frame.copy_texture(mut f: Frame, from: Texture, to: Texture) { put(mut f, [C_COPY, from.id, to.id]) }
+
+/// Fills the smaller levels from the largest one. Only between passes.
+pub fn Frame.generate_mipmaps(mut f: Frame, t: Texture) { put(mut f, [C_MIPS, t.id]) }
+
+/// Sends the frame to the GPU and empties it. A frame with a mistake does nothing at all. Waits for
+/// the oldest frame when two are on their way.
+pub fn Gpu.submit(mut g: Gpu, mut f: Frame) -> Submitted needs { Metal } fails { Error } {
+    let r = GraficaResult { index: 0, draws: 0, skipped: 0, presented: 0 }
+    let status = Metal.submit(g.host, f.commands, f.data, mut r)
+    f.clear()
+    if status < 0 { fail Error.BadCommand { index: r.index.to_u64(), why: message(g.host) } }
+    Submitted { draws: r.draws, skipped_draws: r.skipped, presented: r.presented != 0 }
+}

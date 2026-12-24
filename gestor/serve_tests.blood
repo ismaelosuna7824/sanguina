@@ -1,0 +1,68 @@
+namespace gestor
+
+priv fn status_of(r: Reply) -> u32 {
+    match r {
+        .Refused { status } => status,
+        _ => 200,
+    }
+}
+
+test "the page gets the interface and nothing else" {
+    provide { std.sys.MemFs } {
+        let s = Server { assets: "/assets", thumbs: "/t", language: "es" }
+        assert s.route("", "") == Reply.File { path: "/assets/index.html", mime: "text/html; charset=utf-8", cache: "no-store" }
+        assert s.route("app.js", "") is .File { path, .. } && path == "/assets/app.js"
+        assert s.route("fonts/anton.woff2", "") is .File { mime, .. } && mime == "font/woff2"
+        assert s.route("i18n/es.json", "") is .File { .. }
+        // Only the language in use.
+        assert status_of(s.route("i18n/tr.json", "")) == 404
+        assert status_of(s.route("i18n/../app.js", "")) == 404
+        assert s.route("catalog/bokeh-drift/preview.svg", "") is .File { .. }
+        for bad in ["../app.js", "/etc/passwd", "%2e%2e/app.js", "catalog/x/preview.svg", "catalog/bokeh-drift/index.html", "tray.png", "nope"] { assert status_of(s.route(bad, "")) == 404 }
+    }
+}
+
+test "pictures are found by key alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/a.png", "x")?
+        write_file("$root/a.mp4", "x")?
+        let s = Server { assets: "/assets", thumbs: "/t" }
+        s.previews.insert("wp_a", "$root/a.png")
+        s.previews.insert("wp_v", "$root/a.mp4")
+        s.previews.insert("wp_g", "$root/gone.png")
+        assert s.route("preview/wp_a", "") == Reply.File { path: "$root/a.png", mime: "image/png", cache: "no-store" }
+        assert s.route("preview/wp%5Fa", "v=1") is .File { cache, .. } && cache.contains("immutable")
+        assert s.route("preview/wp_a", "mode=thumb&v=1") is .Thumb { cached, .. } && cached.starts_with("/t/wp_a_1_") && cached.ends_with(".jpg")
+        // A video is always shown as a still.
+        assert s.route("preview/wp_v", "") is .Thumb { .. }
+        assert status_of(s.route("preview/wp_g", "")) == 404
+        assert status_of(s.route("preview/other", "")) == 404
+        for bad in ["preview/", "preview/..", "preview/a%2Fb", "preview/a%5Cb", "preview/%2e%2e"] { assert status_of(s.route(bad, "")) == 400 }
+    }
+}
+
+test "an SVG is sent as it is, small, and unable to run anything" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-svg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/a.SVG", "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")?
+        write_file("$root/big.svg", "x".repeat(2_097_153))?
+        let s = Server { assets: ASSETS, thumbs: "/t" }
+        s.previews.insert("wp_a", "$root/a.SVG")
+        s.previews.insert("wp_b", "$root/big.svg")
+        for (address, query) in [("preview/wp_a", ""), ("preview/wp_a", "mode=thumb&v=1"), ("catalog/bokeh-drift/preview.svg", "")] {
+            assert s.route(address, query) is .File { mime, .. } && file_policy(mime) == "default-src 'none'; style-src 'unsafe-inline'; sandbox" && max_bytes(mime) == 2_097_152
+        }
+        assert status_of(s.route("preview/wp_b", "mode=thumb")) == 404 && status_of(s.route("preview/wp_b", "")) == 404
+        assert file_policy("image/png") == "" && file_policy("text/html; charset=utf-8") == ""
+    }
+}
+
+test "image types and percent signs" {
+    assert image_mime("/a.JPG") == "image/jpeg" && image_mime("/a.svg") == "image/svg+xml" && image_mime("/a.exe") == "application/octet-stream"
+    assert std.text.from_utf8_lossy(percent_decode("a%20b%zz%4")) == "a b%zz%4"
+}

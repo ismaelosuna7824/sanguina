@@ -1,0 +1,631 @@
+namespace formatos
+
+struct TestBone { parent: i32, bind: [f32; 16], pose: [f32; 16] }
+
+struct TestClip {
+    id: u32,
+    name: str,
+    mode: str,
+    fps: f32,
+    frame_count: u32,
+    tracks: Vec<Vec<MdlBoneKeyframe>>,
+}
+
+fn at_xyz(x: f32, y: f32, z: f32) -> [f32; 16] {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0]
+}
+
+fn resting_bone(parent: i32) -> TestBone {
+    TestBone { parent, bind: at_xyz(0.0, 0.0, 0.0), pose: at_xyz(0.0, 0.0, 0.0) }
+}
+
+fn flat_vertex(position: [f32; 3], tex_coord: [f32; 2]) -> MdlVertex {
+    MdlVertex {
+        position,
+        normal: [0.0, 0.0, 1.0],
+        tangent: [1.0, 0.0, 0.0, 1.0],
+        tex_coord,
+        tex_coord_extra: [0.0, 0.0],
+        blend_indices: [0; 4],
+        blend_weights: [1.0, 0.0, 0.0, 0.0],
+    }
+}
+
+fn keyframe(position: [f32; 3], turn: f32) -> MdlBoneKeyframe {
+    MdlBoneKeyframe { position, rotation: [0.0, 0.0, turn], scale: [1.0; 3] }
+}
+
+fn push_f32s(mut out: Vec<u8>, values: [f32]) {
+    for value in values { out.push_u32_le(std.f32.to_bits(value)) }
+}
+
+fn push_u16s(mut out: Vec<u8>, values: [u16]) {
+    for value in values { out.push_u16_le(value) }
+}
+
+/// Stores the end of the file so far in the field at `field`.
+fn close_section(mut out: Vec<u8>, field: u64) {
+    out.put_u32_le(field, out.len().to_u32())
+}
+
+/// Builds an `MDLV0019` puppet with `MDLS0002`, `MDLA0005` if there are clips, and a last NUL.
+fn build_puppet(material: str, vertices: [MdlVertex], indices: [u16], bones: [TestBone], clips: [TestClip]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let flags = MDL_VFLAG_POSITION | MDL_VFLAG_NORMAL | MDL_VFLAG_TANGENT4 | MDL_VFLAG_BLEND_INDICES
+        | MDL_VFLAG_BLEND_WEIGHTS | MDL_VFLAG_TEXCOORD
+    out.push_bytes(b"MDLV0019\0")
+    out.push_u32_le(flags)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    out.push_str(material)
+    out.push(0)
+    out.push_u32_le(0)
+    push_f32s(mut out, [0.0f32; 6])
+    out.push_u32_le(flags)
+    out.push_u32_le(vertices.len().to_u32() * 80)
+    for v in vertices {
+        push_f32s(mut out, v.position)
+        push_f32s(mut out, v.normal)
+        push_f32s(mut out, v.tangent)
+        for index in v.blend_indices { out.push_u32_le(index) }
+        push_f32s(mut out, v.blend_weights)
+        push_f32s(mut out, v.tex_coord)
+    }
+    out.push_u32_le(indices.len().to_u32() * 2)
+    push_u16s(mut out, indices)
+
+    out.push_bytes(b"MDLS0002\0")
+    let mdls_end = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(bones.len().to_u32())
+    for bone in bones { push_bone(mut out, "", bone.parent, bone.bind) }
+    out.push_bytes([0, 0, 1])
+    for bone in bones { push_f32s(mut out, bone.pose) }
+    close_section(mut out, mdls_end)
+
+    if clips.len() > 0 {
+        out.push_bytes(b"MDLA0005\0")
+        let mdla_end = out.len()
+        out.push_u32_le(0)
+        out.push_u32_le(clips.len().to_u32())
+        for clip in clips {
+            out.push_u32_le(clip.id)
+            out.push_u32_le(0)
+            out.push_str(clip.name)
+            out.push(0)
+            out.push_str(clip.mode)
+            out.push(0)
+            push_f32s(mut out, [clip.fps])
+            out.push_u32_le(clip.frame_count)
+            out.push_u32_le(0)
+            out.push_u32_le(clip.tracks.len().to_u32())
+            for track in clip.tracks {
+                out.push_u32_le(0)
+                out.push_u32_le(track.len().to_u32() * 36)
+                for k in track {
+                    push_f32s(mut out, k.position)
+                    push_f32s(mut out, k.rotation)
+                    push_f32s(mut out, k.scale)
+                }
+            }
+            out.push_u32_le(0)
+            out.push_bytes([0u8; 30])
+        }
+        close_section(mut out, mdla_end)
+    }
+    out.push(0)
+    out
+}
+
+fn push_bone(mut out: Vec<u8>, name: str, parent: i32, bind: [f32; 16]) {
+    out.push_str(name)
+    out.push(0)
+    out.push_u32_le(1)
+    out.push_u32_le(parent.to_u32())
+    out.push_u32_le(64)
+    push_f32s(mut out, bind)
+    out.push_bytes(b"{}\0")
+}
+
+/// A puppet with one vertex, one triangle and no clips, without its last NUL.
+fn small_puppet(bones: [TestBone]) -> Vec<u8> {
+    let out = build_puppet("materials/test.json", [flat_vertex([0.0; 3], [0.0; 2])], [0, 0, 0], bones, [])
+    let _ = out.try_pop()
+    out
+}
+
+fn mdl_error(bytes: [u8]) -> str {
+    try { let _ = MdlFile.from_bytes(bytes)?; "" } catch { e => "$e" }
+}
+
+fn clip_ids(clips: [MdlAnimation]) -> Vec<u32> { [clip.id for clip in clips] }
+
+fn close_to(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.00001 }
+
+test "mdl round trips a skinned puppet with skeleton and animation" {
+    let first = flat_vertex([-10.0, 10.0, 0.0], [0.0, 0.0])
+    first.blend_indices = [0, 1, 0, 0]
+    first.blend_weights = [0.75, 0.25, 0.0, 0.0]
+    let second = flat_vertex([10.0, 10.0, 0.0], [1.0, 0.0])
+    second.blend_indices = [1, 0, 0, 0]
+    let vertices = [first, second, flat_vertex([0.0, -10.0, 0.0], [0.5, 1.0])]
+    let bones: Vec<TestBone> = [
+        TestBone { parent: -1, bind: at_xyz(-50.0, 0.0, 0.0), pose: at_xyz(10.0, 0.0, 0.0) },
+        TestBone { parent: 0, bind: at_xyz(-20.0, 5.0, 0.0), pose: at_xyz(15.0, 5.0, 0.0) },
+    ]
+    let a = keyframe([10.0, 0.0, 0.0], 0.0)
+    let b = keyframe([15.0, 5.0, 0.0], 0.1)
+    let clips: Vec<TestClip> = [TestClip { id: 42, name: "Idle", mode: "mirror", fps: 30.0, frame_count: 1, tracks: [[a, a], [b, b]] }]
+    let mdl = MdlFile.from_bytes(build_puppet("materials/puppet.json", vertices, [0, 1, 2], bones, clips))?
+
+    assert mdl.mdlv_version == 19
+    assert mdl.submeshes.len() == 1
+    let .Some(mesh) = mdl.primary_submesh() else { assert false; return }
+    assert mesh.is_skinned()
+    assert mesh.material_path == "materials/puppet.json"
+    assert mesh.vertices.len() == 3
+    for i in 0u64..3 { assert mesh.vertices[i] == vertices[i] }
+    assert mesh.indices == [0u16, 1, 2]
+    assert mesh.morph_slots.len() == 0
+
+    let .Some(skeleton) = mdl.skeleton else { assert false; return }
+    assert skeleton.mdls_version == 2
+    assert skeleton.bones.len() == 2
+    assert skeleton.bones[0].parent == -1 && skeleton.bones[1].parent == 0
+    assert skeleton.bones[0].constraints_json == "{}"
+    assert skeleton.bones[0].bind_local_matrix == at_xyz(-50.0, 0.0, 0.0)
+    let .Some(poses) = skeleton.default_local_poses else { assert false; return }
+    assert poses[0] == at_xyz(10.0, 0.0, 0.0) && poses[1] == at_xyz(15.0, 5.0, 0.0)
+
+    assert mdl.animations.len() == 1
+    let clip = mdl.animations[0]
+    assert clip.id == 42 && clip.name == "Idle" && clip.mode == .Mirror
+    assert clip.fps == 30.0 && clip.frame_count == 1
+    assert clip.bone_tracks.len() == 2
+    assert clip.bone_tracks[1].len() == 2
+    assert clip.bone_tracks[1][0] == b
+}
+
+test "mdl rejects unknown vertex flags and bad magics" {
+    assert mdl_error(b"BADMAGIC\0").starts_with("Unsupported .mdl MDLV magic")
+    assert mdl_error(b"MDLV00x9\0").starts_with("Unsupported .mdl MDLV magic")
+    let out: Vec<u8> = []
+    out.push_bytes(b"MDLV0019\0")
+    for _ in 0..3 { out.push_u32_le(1) }
+    out.push_bytes(b"mat.json\0")
+    out.push_bytes([0u8; 28])
+    out.push_u32_le(0x1001)
+    let unknown = try { let _ = MdlFile.from_bytes(out)?; 0 } catch {
+        Error.UnsupportedMdlVertexFlags { unknown_bits, .. } => unknown_bits,
+        _ => 0,
+    }
+    assert unknown == 0x1000
+}
+
+test "mdl reads MDLV0014 and an MDLV0023 model with two submeshes" {
+    let flags = MDL_VFLAG_POSITION | MDL_VFLAG_NORMAL | MDL_VFLAG_TANGENT4 | MDL_VFLAG_TEXCOORD
+    let old: Vec<u8> = []
+    old.push_bytes(b"MDLV0014\0")
+    old.push_u32_le(flags)
+    old.push_u32_le(2)
+    old.push_u32_le(1)
+    old.push_bytes(b"materials/primary.json\0materials/alt_skin.json\0")
+    old.push_u32_le(0)
+    old.push_u32_le(3 * 48)
+    for x in [0.0f32, 1.0, 2.0] {
+        push_f32s(mut old, [x, 1.0, -2.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5, 0.25])
+    }
+    old.push_u32_le(6)
+    push_u16s(mut old, [0, 1, 2])
+    old.push(0)
+    let mdl = MdlFile.from_bytes(old)?
+    assert mdl.mdlv_version == 14
+    assert mdl.submeshes.len() == 1
+    let mesh = mdl.submeshes[0]
+    assert mesh.material_path == "materials/primary.json"
+    assert mesh.vertices.len() == 3
+    assert mesh.vertices[2].position == [2.0f32, 1.0, -2.0]
+    assert mesh.vertices[2].normal == [0.0f32, 1.0, 0.0]
+    assert mesh.vertices[2].tex_coord == [0.5f32, 0.25]
+    assert mesh.vertices[2].blend_weights == [1.0f32, 0.0, 0.0, 0.0]
+    assert mesh.indices == [0u16, 1, 2]
+    assert !mesh.is_skinned()
+
+    let new: Vec<u8> = []
+    new.push_bytes(b"MDLV0023\0")
+    new.push_u32_le(flags)
+    new.push_u32_le(1)
+    new.push_u32_le(2)
+    for material in ["materials/head.json", "materials/headphones.json"] {
+        new.push_str(material)
+        new.push(0)
+        new.push_u32_le(0)
+        push_f32s(mut new, [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0])
+        new.push_u32_le(flags)
+        new.push_u32_le(3 * 48)
+        for _ in 0..3 { push_f32s(mut new, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]) }
+        new.push_u32_le(6)
+        push_u16s(mut new, [0, 1, 2])
+        new.push_bytes([0u8; 6])
+    }
+    new.push(0)
+    let two = MdlFile.from_bytes(new)?
+    assert two.mdlv_version == 23
+    assert two.submeshes.len() == 2
+    assert two.submeshes[0].material_path == "materials/head.json"
+    assert two.submeshes[1].material_path == "materials/headphones.json"
+    assert two.submeshes[1].aabb_min == [-1.0f32, -1.0, -1.0]
+    assert two.submeshes[1].aabb_max == [1.0f32, 1.0, 1.0]
+}
+
+test "mdl reads an MDLV0023 puppet with morph positions and finds its skeleton" {
+    let flags = MDL_VFLAG_POSITION4 | MDL_VFLAG_NORMAL | MDL_VFLAG_TANGENT4 | MDL_VFLAG_BLEND_INDICES
+        | MDL_VFLAG_BLEND_WEIGHTS | MDL_VFLAG_TEXCOORD
+    assert flags == 0x0181_000e
+    let out: Vec<u8> = []
+    out.push_bytes(b"MDLV0023\0")
+    out.push_u32_le(flags)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    out.push_bytes(b"materials/sl_puppet.json\0")
+    out.push_u32_le(0)
+    push_f32s(mut out, [0.0f32; 6])
+    out.push_u32_le(flags)
+    out.push_u32_le(3 * 84)
+    for x in [0.0f32, 10.0, 20.0] {
+        push_f32s(mut out, [x, 5.0, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0])
+        out.push_bytes([0u8; 16])
+        push_f32s(mut out, [1.0, 0.0, 0.0, 0.0, 0.25, 0.75])
+    }
+    out.push_u32_le(6)
+    push_u16s(mut out, [0, 1, 2])
+    // A table of variable length lies before the skeleton.
+    out.push_bytes([0xabu8; 37])
+    out.push_bytes(b"MDLS0002\0")
+    let end = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    push_bone(mut out, "root", -1, at_xyz(12.0, -4.0, 0.0))
+    out.push_bytes([0, 0, 0])
+    close_section(mut out, end)
+    out.push(0)
+
+    let mdl = MdlFile.from_bytes(out)?
+    assert mdl.mdlv_version == 23
+    let .Some(mesh) = mdl.primary_submesh() else { assert false; return }
+    assert mesh.is_skinned()
+    assert mesh.vertices.len() == 3
+    assert mesh.vertices[2].position == [20.0f32, 5.0, -1.0]
+    assert mesh.vertices[2].tex_coord == [0.25f32, 0.75]
+    assert mesh.morph_slots.len() == 3
+    let .Some(skeleton) = mdl.skeleton else { assert false; return }
+    assert skeleton.bones.len() == 1
+    assert skeleton.bones[0].name == "root"
+    assert skeleton.bones[0].bind_local_matrix[12] == 12.0
+    assert skeleton.default_local_poses is .None
+}
+
+test "mdl reads the controllers of limbs and the bones that a clip leaves out" {
+    let out = build_puppet("materials/test.json", [], [], [resting_bone(-1)], [])
+    let .Some(skeleton_at) = find_next_mdl_section(out, 0) else { assert false; return }
+    out.truncate(skeleton_at)
+    out.push_bytes(b"MDLS0002\0")
+    let mdls_end = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(2)
+    for parent in [-1i32, 0] { push_bone(mut out, "", parent, at_xyz(3.0, 0.0, 0.0)) }
+    out.push_u16_le(2)
+    for controller in [(1u32, 5.0f32), (0, 7.0)] {
+        out.push(0)
+        out.push_u32_le(1)
+        out.push_u32_le(controller.0)
+        push_f32s(mut out, at_xyz(controller.1, 0.0, 0.0))
+    }
+    out.push(1)
+    push_f32s(mut out, at_xyz(11.0, 0.0, 0.0))
+    push_f32s(mut out, at_xyz(12.0, 0.0, 0.0))
+    close_section(mut out, mdls_end)
+
+    out.push_bytes(b"MDLA0005\0")
+    let mdla_end = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(2)
+    for id in [21u32, 22] {
+        out.push_u32_le(id)
+        out.push_u32_le(0)
+        out.push_bytes(b"Sway\0loop\0")
+        push_f32s(mut out, [30.0])
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le(2)
+        for track in [(1u32, 11.0f32), (0, 13.0), (1, 5.0), (0, 8.0)] {
+            out.push_u32_le(track.0)
+            out.push_u32_le(36)
+            push_f32s(mut out, [track.1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        }
+        out.push_u32_le(0)
+        out.push_bytes([0u8; 30])
+    }
+    close_section(mut out, mdla_end)
+    out.push(0)
+
+    let mdl = MdlFile.from_bytes(out)?
+    let .Some(skeleton) = mdl.skeleton else { assert false; return }
+    assert skeleton.controllers.len() == 2
+    assert skeleton.controllers[0] == MdlController { bone: 1, kind: .Orientation, bind_matrix: at_xyz(5.0, 0.0, 0.0) }
+    assert skeleton.controllers[1] == MdlController { bone: 1, kind: .Target, bind_matrix: at_xyz(7.0, 0.0, 0.0) }
+    let .Some(poses) = skeleton.default_local_poses else { assert false; return }
+    assert poses[1][12] == 12.0
+    // The second clip is only found if the tracks of the controllers are read too.
+    assert clip_ids(mdl.animations) == [21u32, 22]
+    let clip = mdl.animations[1]
+    assert clip.bone_tracks.len() == 2
+    assert clip.excluded_bones == [true, false]
+    assert clip.controller_tracks.len() == 2
+    assert clip.controller_tracks[0].excluded && clip.controller_tracks[0].keyframes[0].position[0] == 5.0
+    assert !clip.controller_tracks[1].excluded && clip.controller_tracks[1].keyframes[0].position[0] == 8.0
+}
+
+test "mdl reads MDLA0006 clips with opacity, morphs and extra tracks" {
+    let out = small_puppet([resting_bone(-1)])
+    out.push_bytes(b"MDLA0006\0")
+    let end = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(2)
+    for full in [true, false] {
+        out.push_u32_le(if full { 1678 } else { 2078 })
+        out.push_u32_le(0)
+        out.push_str(if full { "h" } else { "act" })
+        out.push(0)
+        out.push_bytes(b"loop\0")
+        push_f32s(mut out, [30.0])
+        for field in [1u32, 0, 1, 0, 72] { out.push_u32_le(field) }
+        push_f32s(mut out, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        push_f32s(mut out, [5.0, 0.0, 0.0, 0.0, 0.0, 0.2, 1.0, 1.0, 1.0])
+        out.push_u32_le(1)
+        out.push_u32_le(0)
+        out.push_u32_le(8)
+        push_f32s(mut out, [0.5, 1.5])
+        out.push(1)
+        out.push_u32_le(0)
+        out.push_u32_le(8)
+        push_f32s(mut out, [1.0, if full { 0.7 } else { 0.25 }])
+        out.push(if full { 1 } else { 0 })
+        if full {
+            out.push_u32_le(1)
+            out.push_u32_le(0x1234_5678)
+            push_u16s(mut out, [1, 0])
+            out.push_u32_le(8)
+            push_f32s(mut out, [0.0, 1.0])
+        }
+        out.push_bytes([0u8; 24])
+        out.push(if full { 1 } else { 0 })
+        if full {
+            out.push_u32_le(0)
+            out.push_u32_le(8)
+            out.push_bytes([0u8; 8])
+        }
+        out.push_u32_le(0)
+    }
+    close_section(mut out, end)
+    out.push(0)
+
+    let mdl = MdlFile.from_bytes(out)?
+    assert clip_ids(mdl.animations) == [1678u32, 2078]
+    let first = mdl.animations[0]
+    assert first.extra_tracks.len() == 1 && first.extra_tracks[0] == [0.5f32, 1.5]
+    assert first.bone_alpha_tracks.len() == 1
+    assert first.bone_alpha_tracks[0] == [1.0f32, 0.7]
+    assert first.morph_tracks.len() == 1
+    assert first.morph_tracks[0].hash == 0x1234_5678 && first.morph_tracks[0].target == 0
+    assert first.morph_tracks[0].weights == [0.0f32, 1.0]
+    assert mdl.animations[1].bone_alpha_tracks[0] == [1.0f32, 0.25]
+    assert mdl.animations[1].morph_tracks.len() == 0
+}
+
+test "mdl reads MDAT0001 attachments" {
+    let out = small_puppet([resting_bone(-1), resting_bone(0)])
+    out.push_bytes(b"MDAT0001\0")
+    let end = out.len()
+    out.push_u32_le(0)
+    out.push_u16_le(2)
+    out.push_u16_le(0)
+    out.push_bytes(b"Attachment\0")
+    push_f32s(mut out, at_xyz(-0.15, -0.1, 0.0))
+    out.push_u16_le(1)
+    out.push_bytes(b"head\0")
+    push_f32s(mut out, at_xyz(-32.5, 116.4, 0.0))
+    close_section(mut out, end)
+    out.push(0)
+
+    let mdl = MdlFile.from_bytes(out)?
+    assert mdl.attachments.len() == 2
+    assert mdl.attachments[0].bone_index == 0 && mdl.attachments[0].name == "Attachment"
+    assert close_to(mdl.attachments[0].local_matrix[12], -0.15)
+    assert mdl.attachments[1].bone_index == 1 && mdl.attachments[1].name == "head"
+    assert close_to(mdl.attachments[1].local_matrix[12], -32.5)
+    assert close_to(mdl.attachments[1].local_matrix[13], 116.4)
+}
+
+fn section_at(bytes: [u8], tag: [u8]) -> u64 { std.bytes.find(bytes, 0, bytes.len(), tag) }
+
+/// Rewrites a puppet with two equal clips as an older version.
+fn as_older_version(bytes: [u8], repeats_flags: bool, mdla: u8, trailer: u64) -> Vec<u8> {
+    let path_end = std.bytes.find_byte(bytes, 21, bytes.len(), 0)
+    let mesh = path_end + 1 + 4
+    let out: Vec<u8> = bytes[..mesh].to_vec()
+    out[6] = '1'
+    out[7] = if repeats_flags { '6' } else { '4' }
+    // The bounds and, before MDLV0016, the vertex flags are missing.
+    let dropped: u64 = if repeats_flags { 24 } else { 28 }
+    out.push_bytes(bytes[mesh + dropped..])
+    for tag in ["MDLS", "MDLA"] {
+        let field = section_at(out, tag) + 9
+        let end = std.bytes.load_u32_le(out, field) - dropped.to_u32()
+        out.put_u32_le(field, end)
+    }
+
+    // Replaces the 30-byte trailer of each clip.
+    let at = section_at(out, b"MDLA")
+    let end = std.bytes.load_u32_le(out, at + 9).to_u64()
+    let clip = (end - at - 17) / 2
+    let old: Vec<u8> = out.view_of()[..at + 17].to_vec()
+    for i in 0u64..2 {
+        let start = at + 17 + i * clip
+        old.push_bytes(out.view_of()[start..start + clip - 30 + trailer])
+    }
+    old[at + 7] = '0' + mdla
+    close_section(mut old, at + 9)
+    old.push_bytes(out.view_of()[end..])
+    old
+}
+
+test "mdl reads older puppets with all their animations" {
+    let clips: Vec<TestClip> = []
+    for id in [7u32, 9] {
+        let k = keyframe([id.to_f32(), 0.0, 0.0], 0.0)
+        clips.push(TestClip { id, name: "a", mode: "loop", fps: 30.0, frame_count: 1, tracks: [[k, k]] })
+    }
+    let v = flat_vertex([1.0, 2.0, 0.0], [0.25, 0.75])
+    let bytes = build_puppet("materials/a.json", [v, v, v], [0, 1, 2], [resting_bone(-1)], clips)
+    for old in [(true, 3u8, 5u64), (true, 4, 6), (false, 2, 0)] {
+        let mdl = MdlFile.from_bytes(as_older_version(bytes, old.0, old.1, old.2))?
+        assert mdl.submeshes[0].vertices.len() == 3
+        assert mdl.submeshes[0].vertices[0].tex_coord == [0.25f32, 0.75]
+        assert clip_ids(mdl.animations) == [7u32, 9]
+    }
+}
+
+/// An `MDLA0006` section with clips that move one, two and one morph targets.
+fn morph_clips() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"MDLA0006\0")
+    out.push_u32_le(0)
+    out.push_u32_le(3)
+    let targets: Vec<Vec<u16>> = [[0], [1, 2], [0]]
+    for i in 0u64..3 {
+        out.push_u32_le(5 + i.to_u32())
+        out.push_u32_le(0)
+        out.push_bytes(b"clip\0loop\0")
+        push_f32s(mut out, [30.0])
+        out.push_u32_le(1)
+        out.push_bytes([0u8; 12])
+        out.push_bytes([0, 1])
+        out.push_u32_le(1)
+        out.push_u32_le(0x4323_062a)
+        out.push_u16_le(targets[i].len().to_u16())
+        for target in targets[i] {
+            out.push_u16_le(target)
+            out.push_u32_le(8)
+            out.push_bytes([0u8; 8])
+        }
+        out.push_bytes([0u8; 29])
+    }
+    close_section(mut out, 9)
+    out
+}
+
+test "mdl keeps clips with several morph targets in step" {
+    let bytes = morph_clips()
+    let clips: Vec<MdlAnimation> = []
+    let r = std.bytes.Reader.new(bytes)
+    parse_mdla_section(mut r, 0, mut clips)?
+    assert clip_ids(clips) == [5u32, 6, 7]
+    assert clips[1].morph_tracks.len() == 2 && clips[1].morph_tracks[1].target == 2
+
+    // A damaged last clip leaves the others usable.
+    let some: Vec<MdlAnimation> = []
+    let cut = std.bytes.Reader.new(bytes.view_of()[..bytes.len() - 60])
+    let whole = try { parse_mdla_section(mut cut, 0, mut some)?; true } catch { _ => false }
+    assert !whole
+    assert clip_ids(some) == [5u32, 6]
+}
+
+test "mdl reads morph targets and the vertices that use them" {
+    let out: Vec<u8> = []
+    out.push_bytes(b"MDMP0001\0")
+    out.push_u32_le(0)
+    out.push_u16_le(1)
+    out.push_u32_le(0x4323_062a)
+    out.push_u32_le(127)
+    out.push_bytes([0u8; 8])
+    out.push_bytes(b"Blink\0")
+    out.push_u32_le(12)
+    push_u16s(mut out, [0, 0, 0, 0x7fff, 0x8001, 0])
+    out.push_u32_le(4)
+    out.push_bytes([0xff, 0x7f, 0xff, 0x7f])
+    let r = std.bytes.Reader.new(out)
+    let morphs = parse_mdmp_section(mut r)?
+    assert r.remaining() == 0
+    assert morphs.hash == 0x4323_062a
+    assert morphs.targets.len() == 1 && morphs.targets[0].name == "Blink"
+    assert morphs.targets[0].offsets.len() == 2
+    assert morphs.targets[0].offsets[0] == [0.0f32, 0.0, 0.0]
+    assert morphs.targets[0].offsets[1] == [127.0f32, -127.0, 0.0]
+
+    // Entries are counted from 1. 0 marks a vertex that no target moves, and other values are not entries.
+    let vertices: Vec<u8> = []
+    for w in [0.0f32, 2.0, 1.5, -1.0, std.f32.NAN, std.f32.INFINITY] { push_f32s(mut vertices, [5.0, 6.0, 0.0, w]) }
+    let slots = unpack_morph_slots(vertices, MDL_VFLAG_POSITION4, 16)
+    assert slots.len() == 1
+    assert slots[0] == MdlMorphSlot { vertex: 1, slot: 1 }
+}
+
+test "mdl finds the submesh after second positions and parts" {
+    let positions: Vec<u8> = [1, 1, 0, 0, 0, 12, 0, 0, 0]
+    positions.push_bytes([7u8; 12])
+    let parts: Vec<u8> = [1, 16, 0, 0, 0]
+    parts.push_bytes([7u8; 16])
+    // Version, whether it has second positions and parts, and the length of the zeros after them.
+    for shape in [("0019", false, false, 0u64), ("0021", true, true, 0), ("0021", false, true, 0), ("0023", true, true, 4), ("0023", false, false, 4)] {
+        let out: Vec<u8> = []
+        out.push_str("MDLV${shape.0}")
+        out.push(0)
+        out.push_u32_le(MDL_VFLAG_POSITION)
+        out.push_u32_le(1)
+        out.push_u32_le(2)
+        for material in ["materials/base.json", "materials/channels.json"] {
+            out.push_str(material)
+            out.push_bytes([0u8; 29])
+            out.push_u32_le(MDL_VFLAG_POSITION)
+            out.push_u32_le(12)
+            out.push_bytes([0u8; 12])
+            out.push_u32_le(2)
+            out.push_u16_le(0)
+            if material == "materials/base.json" && shape.0 != "0019" {
+                if shape.1 { out.push_bytes(positions) } else { out.push(0) }
+                if shape.2 { out.push_bytes(parts) } else { out.push(0) }
+                for _ in 0..shape.3 { out.push(0) }
+            }
+        }
+        let mdl = MdlFile.from_bytes(out)?
+        assert mdl.submeshes.len() == 2
+        assert mdl.submeshes[1].material_path == "materials/channels.json"
+    }
+}
+
+test "mdl rejects counts and lengths beyond the caps" {
+    let good = small_puppet([resting_bone(-1)])
+    let bones_at = section_at(good, b"MDLS") + 13
+    let vertices_at: u64 = 21 + 20 + 4 + 24 + 4
+    let indices_at = vertices_at + 4 + 80
+    for bad in [(13u64, 257u32), (17, 257), (vertices_at, 67_108_944), (vertices_at, 81), (indices_at, 5), (indices_at, 0x0100_0002), (bones_at, 1025), (bones_at - 4, 0xffff_fff0)] {
+        let bytes = good.clone()
+        bytes.put_u32_le(bad.0, bad.1)
+        assert mdl_error(bytes) != ""
+    }
+    for cut in 0..section_at(good, b"MDLS") { assert mdl_error(good.view_of()[..cut]) != "" }
+    // Anything after the meshes may be cut without a trap.
+    for cut in section_at(good, b"MDLS")..good.len() { let _ = mdl_error(good.view_of()[..cut]) }
+}
+
+test "mdl skips a tag without the rest of its magic" {
+    let out = small_puppet([resting_bone(-1)])
+    // No NUL within the longest magic, so reading it consumes nothing.
+    out.push_bytes(b"MDLAxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    let end = out.len() + 9
+    out.push_bytes(morph_clips())
+    close_section(mut out, end)
+    let mdl = MdlFile.from_bytes(out)?
+    assert clip_ids(mdl.animations) == [5u32, 6, 7]
+}

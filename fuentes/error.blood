@@ -1,0 +1,33 @@
+/// `fuentes`: online wallpaper sources ([[fuentes.search]], [[fuentes.download]]), the Steam
+/// Workshop listing (`fuentes.workshop`) and Steam downloads (`fuentes.steam`).
+namespace fuentes
+
+/// Why an online request, a download or a Steam job failed. `why` is a complete sentence for the
+/// user.
+@derive(Eq, Show)
+pub enum Error {
+    /// The caller asked to stop.
+    Cancelled
+    /// An input, link or host that is not allowed.
+    Refused { why: str }
+    /// The server or the transfer failed.
+    Network { why: str }
+    /// The answer is larger than its limit.
+    TooLarge { why: str }
+    /// The answer is not what the source sends.
+    Malformed { why: str }
+    /// A file or a local program failed.
+    Local { why: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Cancelled => "cancelled",
+        .Refused { why } | .Network { why } | .TooLarge { why } | .Malformed { why } | .Local { why } => why.clone(),
+    }
+}
+
+/// `what` and the reason of a file or process failure.
+pub fn Error.local(what: str, e: std.sys.IoError) -> Error {
+    .Local { why: "$what: ${e.kind.message()} (${e.path})" }
+}

@@ -1,0 +1,17 @@
+namespace fuentes
+
+test "commands are read and bad usage is refused" {
+    assert parse_command(["buscar", "nasa"]) == .Some(.Search { source: "nasa", text: "", page: 1 })
+    assert parse_command(["buscar", "steam", "night", "city", "--pagina", "3"]) == .Some(.Search { source: "steam", text: "night city", page: 3 })
+    assert parse_command(["bajar", "--raiz", "/r", "wallhaven", "ab"]) == .Some(.Download { source: "wallhaven", what: "ab", root: "/r" })
+    assert parse_command(["steam-bajar", "42", "--raiz", "/r"]) == .Some(.SteamItem { id: "42", root: "/r" })
+    assert parse_command(["steam-entrar", "--raiz", "/r"]) == .Some(.SteamSignIn { root: "/r" })
+    assert parse_command(["steam-escenas", "--raiz", "/r"]) == .Some(.SteamAssets { root: "/r" })
+    for bad in [
+        "", "buscar", "buscar bing", "buscar nasa --pagina", "buscar nasa --pagina 0", "buscar nasa --pagina x",
+        "buscar nasa --pagina 4294967296", "buscar nasa --otro", "bajar nasa id", "bajar steam 42 --raiz /r",
+        "bajar nasa --raiz /r", "steam-entrar", "steam-bajar --raiz /r", "steam-escenas x --raiz /r", "otro --raiz /r",
+    ] {
+        assert parse_command(if bad.is_empty() { [] } else { bad.split(" ") }) == .None
+    }
+}

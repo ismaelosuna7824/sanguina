@@ -1,0 +1,124 @@
+/// Fonts: opened by macOS, measured from their own tables.
+namespace grafica
+
+@derive(Copy)
+priv struct FontEntry { font: Font, units: f32, ascent: i16, descent: i16, line_gap: i16 }
+
+/// Where macOS keeps its fonts.
+priv const FONT_FOLDERS: [str; 3] = ["/System/Library/Fonts/Supplemental/", "/System/Library/Fonts/", "/Library/Fonts/"]
+/// Instead of a font that is nowhere.
+priv const DEFAULT_FONTS: [str; 2] = ["Arial.ttf", "Geneva.ttf"]
+/// For characters that a font lacks: Chinese, Japanese and Korean, and most symbols.
+priv const FALLBACK_FONTS: [str; 5] = [
+    "/System/Library/Fonts/Hiragino Sans GB.ttc"
+    "/System/Library/Fonts/STHeiti Medium.ttc"
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc"
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+    "/System/Library/Fonts/Supplemental/Songti.ttc"
+]
+
+/// A font from the bytes of its file: TrueType, OpenType, or the first of a collection.
+pub fn Gpu.font(mut g: Gpu, bytes: [u8]) -> Font needs { Metal } fails { Error } {
+    let id = Metal.font(g.host, bytes)
+    if id == 0 { fail Error.Font { why: message(g.host) } }
+    keep_font(mut g, id)
+}
+
+/// The system font whose file has the name at the end of `path`, or else Arial or Geneva.
+pub fn Gpu.system_font(mut g: Gpu, path: str) -> Font needs { Metal } fails { Error } {
+    for name in [file_name(path), DEFAULT_FONTS[0], DEFAULT_FONTS[1]] {
+        if name.is_empty() || name == ".." { continue }
+        for folder in FONT_FOLDERS {
+            if open_font(mut g, "$folder$name") is .Some(font) { return font }
+        }
+    }
+    fail Error.Font { why: "neither `$path` nor a system font can be opened" }
+}
+
+pub fn Gpu.free_font(mut g: Gpu, f: Font) needs { Metal } {
+    let .Some(i) = font_at(g, f) else { return }
+    let _ = g.fonts.try_remove(i)
+    Metal.free(g.host, f.id)
+}
+
+/// Scenes come from Windows, so both slashes separate folders.
+priv fn file_name(path: str) -> view str {
+    let from = path.len()
+    while from > 0 && path.byte(from - 1) != '/' && path.byte(from - 1) != '\\' { from -= 1 }
+    path[from..path.len()]
+}
+
+priv fn open_font(mut g: Gpu, path: str) -> Option<Font> needs { Metal } {
+    let id = Metal.font_file(g.host, path)
+    if id == 0 { .None } else { .Some(keep_font(mut g, id)) }
+}
+
+/// The font for what others lack, opened the first time.
+priv fn fallback_font(mut g: Gpu) -> Option<Font> needs { Metal } {
+    if g.fallback is .Some(f) { return if f.is_none() { .None } else { .Some(f) } }
+    let found = Font.NONE
+    for path in FALLBACK_FONTS {
+        if open_font(mut g, path) is .Some(f) {
+            found = f
+            break
+        }
+    }
+    g.fallback = .Some(found)
+    if found.is_none() { .None } else { .Some(found) }
+}
+
+priv fn font_at(g: Gpu, f: Font) -> Option<u64> { g.fonts.view_of().find_index { e => e.font == f } }
+
+priv const TAG_HEAD: u32 = 0x68656164
+priv const TAG_HHEA: u32 = 0x68686561
+priv const TAG_OS2: u32 = 0x4f532f32
+
+/// The start of a table, with zeros where the table is shorter.
+priv fn table_start(host: u64, id: u32, tag: u32) -> Vec<u8> needs { Metal } {
+    let out = Vec.zeroed_u8(80)
+    let _ = Metal.font_table(host, id, tag, mut out)
+    out
+}
+
+priv fn i16_at(b: [u8], at: u64) -> i16 { std.bytes.load_u16_be(b, at).to_i16() }
+
+priv fn keep_font(mut g: Gpu, id: u32) -> Font needs { Metal } {
+    let head = table_start(g.host, id, TAG_HEAD)
+    let e = vertical_metrics(table_start(g.host, id, TAG_HHEA), table_start(g.host, id, TAG_OS2))
+    let units = std.bytes.load_u16_be(head, 18)
+    let font = Font { id }
+    g.fonts.push(FontEntry { font, units: if units == 0 { 1000.0 } else { units.to_f32() }, ascent: e.0, descent: e.1, line_gap: e.2 })
+    font
+}
+
+/// Ascent, descent and line gap in font units, from the table that ttf-parser would choose.
+priv fn vertical_metrics(hhea: [u8], os2: [u8]) -> (i16, i16, i16) {
+    let typographic = (i16_at(os2, 68), i16_at(os2, 70), i16_at(os2, 72))
+    // Version 4 introduced the flag that prefers these.
+    if std.bytes.load_u16_be(os2, 0) >= 4 && std.bytes.load_u16_be(os2, 62) & 0x80 != 0 { return typographic }
+    let ascent = i16_at(hhea, 4)
+    let descent = i16_at(hhea, 6)
+    let gap = if ascent == 0 || descent == 0 { typographic.2 } else { i16_at(hhea, 8) }
+    if ascent == 0 { ascent = if typographic.0 != 0 { typographic.0 } else { i16_at(os2, 74) } }
+    if descent == 0 {
+        let below = std.bytes.load_u16_be(os2, 76).to_i32()
+        descent = if typographic.1 != 0 { typographic.1 } else { (-below).to_i16() }
+    }
+    (ascent, descent, gap)
+}
+
+priv fn line_metrics(g: Gpu, f: Font, px: f32) -> LineMetrics {
+    let .Some(i) = font_at(g, f) else { return LineMetrics { ascent: 0.0, descent: 0.0, height: 0.0 } }
+    let e = g.fonts[i]
+    let scale = px / e.units
+    let ascent = e.ascent.to_f32() * scale
+    let descent = e.descent.to_f32() * scale
+    LineMetrics { ascent, descent, height: ascent - descent + e.line_gap.to_f32() * scale }
+}
+
+/// Glyph and measures of each character.
+priv fn glyphs_of(g: Gpu, f: Font, px: f32, chars: [u32]) -> Vec<GraficaGlyph> needs { Metal } {
+    let out: Vec<GraficaGlyph> = Vec.filled(chars.len(), GraficaGlyph { glyph: 0, advance: 0.0, x: 0.0, y: 0.0, width: 0.0, height: 0.0 })
+    let _ = Metal.glyphs(g.host, f.id, px, chars, mut out)
+    out
+}

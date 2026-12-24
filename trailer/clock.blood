@@ -1,0 +1,92 @@
+/// When everything happens, in seconds, and how it moves. A beat of the music is half a second and every cut falls on
+/// one, so that picture and sound share these numbers.
+namespace trailer
+
+pub const FPS: u32 = 60
+pub const DURATION: f64 = 33.0
+pub const BEAT: f64 = 0.5
+
+/// The stamp of the first shot.
+pub const HOOK_STAMP: f64 = 0.5
+/// The four kinds of wallpaper, one every `KIND_LENGTH`.
+pub const WHAT: f64 = 2.5
+pub const KIND_LENGTH: f64 = 1.5
+/// The application: its window comes in, the pointer presses Discover, a result, and the button.
+pub const USE: f64 = 8.5
+pub const PRESS_DISCOVER: f64 = 10.0
+pub const PRESS_RESULT: f64 = 11.5
+pub const PRESS_APPLY: f64 = 13.0
+pub const APPLIED: f64 = 14.5
+/// The camera goes back before the wallpaper changes, so that the change is seen whole.
+pub const PULL_BACK: f64 = 13.8
+pub const WINDOW_LEAVES: f64 = 15.5
+/// Another window covers the desktop.
+pub const PAUSE: f64 = 16.5
+pub const COVERED: f64 = 18.0
+/// Four results, and when each one begins.
+pub const RESULTS: [f64; 4] = [20.0, 22.5, 25.0, 27.5]
+/// Seconds after each one that its ratio lands.
+pub const RATIO_LANDS: f64 = 0.25
+pub const END: f64 = 29.0
+pub const END_STAMP: f64 = 30.0
+
+@derive(Copy, Eq, Show)
+pub enum Shot { Hook, What, Use, Pause, Results, End }
+
+/// The shot at `t` and when it begins and ends.
+pub fn shot_at(t: f64) -> (Shot, f64, f64) {
+    if t < WHAT { return (.Hook, 0.0, WHAT) }
+    if t < USE { return (.What, WHAT, USE) }
+    if t < PAUSE { return (.Use, USE, PAUSE) }
+    if t < RESULTS[0] { return (.Pause, PAUSE, RESULTS[0]) }
+    if t < END { return (.Results, RESULTS[0], END) }
+    (.End, END, DURATION)
+}
+
+pub fn total_frames() -> u64 { std.f64.round(DURATION * FPS.to_f64()).to_u64() }
+
+/// The frame that a time falls in; the last one for later times.
+pub fn frame_at(t: f64) -> u64 {
+    std.num.min(std.f64.floor(std.f64.max(t, 0.0) * FPS.to_f64() + 1e-6).to_u64(), total_frames() - 1)
+}
+
+pub fn time_of(frame: u64) -> f64 { frame.to_f64() / FPS.to_f64() }
+
+// ---- movement ----------------------------------------------------------------------------------
+
+/// A large thing that travels.
+pub const TRAVEL: motion.Spring = motion.Spring { duration: 0.62, bounce: 0.0 }
+/// Something small that arrives with weight.
+pub const LAND: motion.Spring = motion.Spring { duration: 0.34, bounce: 0.22 }
+pub const QUICK: motion.Spring = motion.Spring { duration: 0.26, bounce: 0.0 }
+/// The camera.
+pub const LENS: motion.Spring = motion.Spring { duration: 0.9, bounce: 0.0 }
+/// A hand with a mouse.
+pub const HAND: motion.Spring = motion.Spring { duration: 0.72, bounce: 0.0 }
+
+/// A value that leaves `from` for `to` at the second `at`.
+pub fn go(t: f64, at: f64, from: f32, to: f32, s: motion.Spring) -> f32 { motion.sample(s, from, 0.0, to, (t - at).to_f32()).x }
+
+/// From 0 to 1 at the second `at`.
+pub fn rise(t: f64, at: f64, s: motion.Spring) -> f32 { go(t, at, 0.0, 1.0, s) }
+
+/// Where a value is told to go, and when.
+@derive(Copy)
+pub struct Key { pub at: f64, pub to: f32 }
+
+/// A value that starts at the first key and heads for each of the others in turn, without ever losing its speed.
+pub fn follow(t: f64, keys: [Key], s: motion.Spring) -> f32 {
+    let leg = motion.segment(s, keys[0].to, 0.0, keys[0].to)
+    let begun = keys[0].at
+    for k in keys {
+        if t < k.at { break }
+        leg = motion.retarget_at(s, leg, (k.at - begun).to_f32(), k.to)
+        begun = k.at
+    }
+    motion.pose(leg, (t - begun).to_f32()).x
+}
+
+/// 0 before `at`, 1 `length` seconds later, and a straight line between them.
+pub fn ramp(t: f64, at: f64, length: f64) -> f32 { std.f64.clamp((t - at) / length, 0.0, 1.0).to_f32() }
+
+pub fn mix(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }

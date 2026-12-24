@@ -1,0 +1,402 @@
+/// What the scene and its scripts tell each other.
+namespace guion
+
+/// Separates a layer's name from the number that tells it apart from others with the same name.
+pub const LAYER_KEY_SEPARATOR: str = "\u{1}"
+
+/// Value of a scripted property. Its kind decides what the script gets, and what counts as a result.
+@derive(Eq, Show)
+pub enum Value {
+    /// Opacity, volume, size…
+    Float(f32)
+    /// `visible`.
+    Bool(bool)
+    /// `text`.
+    Str(str)
+    Vec2([f32; 2])
+    /// A point, angles or a color.
+    Vec3([f32; 3])
+}
+
+/// A compiled script, in the [[Engine]] that made it.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScriptHandle { priv id: u64 }
+
+/// An effect whose visibility is controlled by a script, in the [[Engine]] that made it.
+@derive(Copy, Eq, Show)
+pub struct EffectHandle { priv id: u64 }
+
+/// What a script is attached to. Decides its `thisObject`, and which timeline `getAnimation()`
+/// returns when called without a name.
+pub struct Target {
+    /// [[Timeline]]`.owner` of the object.
+    pub owner: str = ""
+    /// Property the script computes.
+    pub property: str = ""
+    /// The effect whose visibility it controls.
+    pub effect: Option<EffectHandle> = .None
+}
+
+/// A script of the scene, as text.
+pub struct Script {
+    /// How reports call it, such as `Clock.text`.
+    pub label: str
+    pub source: str
+    /// `scriptproperties` of the scene, with the choices of the user still as references.
+    pub properties: Option<std.json.Value> = .None
+    /// Value of the property without the script.
+    pub initial: Value
+    pub layer: Layer
+    pub target: Target = Target {}
+}
+
+/// A script that is ready, and the value that its `init()` left in the property.
+pub struct Compiled { pub script: ScriptHandle, pub value: Value }
+
+/// What scripts see of a layer as `thisLayer`.
+pub struct Layer {
+    /// Unique name. Scripts see the part before [[LAYER_KEY_SEPARATOR]].
+    pub name: str = ""
+    pub origin: [f32; 3] = [0.0, 0.0, 0.0]
+    pub scale: [f32; 3] = [1.0, 1.0, 1.0]
+    pub angles: [f32; 3] = [0.0, 0.0, 0.0]
+    pub alpha: f32 = 1.0
+    pub visible: bool = true
+    pub color: [f32; 3] = [1.0, 1.0, 1.0]
+    pub text: str = ""
+    /// Point of the layer that sits on its origin, such as `bottom`.
+    pub alignment: Option<str> = .None
+    /// Whether it gets the events of the cursor.
+    pub solid: bool = true
+    /// Its effects, if they are known.
+    pub effects: Option<Vec<Effect>> = .None
+}
+
+pub struct Effect { pub name: str, pub visible: bool }
+
+/// Timeline animation that scripts can play, pause and move with `getAnimation()`.
+pub struct Timeline {
+    /// Object it belongs to: the unique name of a layer, or the key of one of its effects.
+    pub owner: str
+    /// Unique name of the layer it is in.
+    pub layer: str
+    /// Property it animates.
+    pub property: str
+    /// Name given in the editor, if any.
+    pub name: str
+    /// Frames per second.
+    pub fps: f32
+    /// Frames until it ends or repeats.
+    pub length: f32
+    pub mode: Playback
+    /// Whether it waits for a script.
+    pub starts_paused: bool = false
+    /// Number of the timeline it is linked to, or its own.
+    pub leader: u64
+    /// Events that scripts are told of (`animationEvent()`).
+    pub events: Vec<TimelineEvent> = []
+}
+
+pub struct TimelineEvent { pub frame: f32, pub name: str }
+
+/// What an animation does when it ends.
+@derive(Copy, Eq, Show)
+pub enum Playback { Loop, Mirror, Single }
+
+/// A layer with a puppet, for `thisLayer.getAnimationLayer()`.
+pub struct Puppet {
+    /// Unique name of the layer.
+    pub layer: str
+    pub bones: Vec<Bone> = []
+    /// Animations that the puppet has.
+    pub clips: Vec<Clip> = []
+    /// Animation layers of the scene that play them.
+    pub animations: Vec<AnimationLayer> = []
+}
+
+pub struct Bone { pub name: str, pub parent: i32 }
+
+/// An animation of a puppet.
+pub struct Clip {
+    pub id: u32
+    pub name: str
+    /// Frames per second.
+    pub fps: f32
+    /// Frames until it ends or repeats.
+    pub length: f32
+    pub mode: Playback
+}
+
+/// An animation layer as the scene describes it.
+pub struct AnimationLayer {
+    /// Number of the entry of `animationlayers`.
+    pub source: u64
+    /// [[Clip]]`.id` of what it plays.
+    pub clip: u32
+    /// Name given in the editor.
+    pub name: str
+    /// Speed, relative to the one of the clip.
+    pub rate: f32
+    /// How much it counts, up to 1.
+    pub blend: f32
+    /// Whether it is applied and advances.
+    pub visible: bool
+    /// Whether it adds to the layers before it instead of replacing them.
+    pub additive: bool
+}
+
+/// Where the bones of a puppet are in a frame, for `thisLayer.getBoneTransform()`.
+pub struct Pose {
+    /// Unique name of the layer.
+    pub layer: str
+    /// Column-major transform of the layer in the scene.
+    pub place: [f32; 16]
+    /// Transform of each bone from its parent.
+    pub bones: Vec<[f32; 16]>
+}
+
+/// How an animation layer plays, once a script has changed any of them.
+@derive(Copy, Eq, Show)
+pub struct Animation {
+    /// [[AnimationLayer]]`.source`, unless a script added it.
+    pub source: Option<u64>
+    /// [[Clip]]`.id` of what it plays.
+    pub clip: u32
+    /// Whether it adds to the layers before it instead of replacing them.
+    pub additive: bool
+    /// Whether a script controls it. If not, it goes on as the scene says.
+    pub controlled: bool
+    /// Whether it is applied.
+    pub visible: bool
+    /// How much it counts, if a script decides it.
+    pub blend: Option<f32>
+    /// Frame where it was at `since`, before wrapping it to the length.
+    pub frame: f32
+    /// Frames that it advances in a second.
+    pub speed: f32
+    /// Time of the scene in seconds.
+    pub since: f32
+    /// Whether it ends at the last frame, whatever its clip says.
+    pub once: bool
+    /// Seconds that it takes to appear and to vanish.
+    pub fades: [f32; 2]
+}
+
+/// How the layers of a scene follow the cursor.
+@derive(Copy, Eq, Show)
+pub struct Parallax {
+    /// Whether they move at all.
+    pub enabled: bool = false
+    /// How much they move.
+    pub amount: f32 = 0.0
+    /// Seconds that they lag behind.
+    pub delay: f32 = 0.0
+    /// How much of the movement is due to the cursor.
+    pub mouse_influence: f32 = 0.0
+}
+
+/// The static camera of a scene: its view while no camera layer is active.
+///
+/// In a 2D scene `eye` is how far the view is from the center of the scene.
+@derive(Copy, Eq, Show)
+pub struct Camera {
+    pub eye: [f32; 3]
+    /// Point the camera looks at.
+    pub center: [f32; 3]
+    /// Direction that points upwards from the camera.
+    pub up: [f32; 3]
+    /// Relative zoom of a 2D scene.
+    pub zoom: f32
+}
+
+/// Properties of a layer that scripts have changed.
+@derive(Eq)
+pub struct LayerChanges {
+    /// New position relative to the parent layer.
+    pub origin: Option<[f32; 3]> = .None
+    pub scale: Option<[f32; 3]> = .None
+    /// New Euler angles in degrees.
+    pub angles: Option<[f32; 3]> = .None
+    pub alpha: Option<f32> = .None
+    /// New visibility of the layer itself.
+    pub visible: Option<bool> = .None
+    pub color: Option<[f32; 3]> = .None
+    pub text: Option<str> = .None
+    /// Frame of the texture animation to show.
+    pub tex_frame: Option<u64> = .None
+    pub alignment: Option<str> = .None
+    /// Whether it gets the events of the cursor from now on.
+    pub solid: Option<bool> = .None
+    /// Whether each effect is shown.
+    pub effects: Option<Vec<bool>> = .None
+    /// The animation layers of its puppet, in the order they are applied.
+    pub animations: Option<Vec<Animation>> = .None
+}
+
+/// Adds later changes, which count more than these.
+pub fn LayerChanges.update(mut c: LayerChanges, move newer: LayerChanges) {
+    let LayerChanges { origin, scale, angles, alpha, visible, color, text, tex_frame, alignment, solid, effects, animations } = move newer
+    if origin.is_some() { c.origin = origin }
+    if scale.is_some() { c.scale = scale }
+    if angles.is_some() { c.angles = angles }
+    if alpha.is_some() { c.alpha = alpha }
+    if visible.is_some() { c.visible = visible }
+    if color.is_some() { c.color = color }
+    if text.is_some() { c.text = move text }
+    if tex_frame.is_some() { c.tex_frame = tex_frame }
+    if alignment.is_some() { c.alignment = move alignment }
+    if solid.is_some() { c.solid = solid }
+    if effects.is_some() { c.effects = move effects }
+    if animations.is_some() { c.animations = move animations }
+}
+
+/// What scripts changed in a layer.
+@derive(Eq)
+pub struct ChangedLayer {
+    /// Unique name.
+    pub layer: str
+    pub changes: LayerChanges
+}
+
+/// Layers that scripts create, destroy and move.
+@derive(Eq, Show)
+pub enum LayerOp {
+    /// A new layer, with the path of its model or particle system.
+    Create { name: str, asset: str }
+    Destroy { name: str }
+    /// Moves a layer to a place in the drawing order.
+    Sort { name: str, index: u64 }
+}
+
+/// What a script asked a sound layer to do.
+@derive(Eq, Show)
+pub enum SoundOp {
+    Play { layer: str }
+    Stop { layer: str }
+    Pause { layer: str }
+    /// From 0 to 1.
+    Volume { layer: str, volume: f32 }
+}
+
+/// What scripts did to the scene, in the order they did it.
+pub struct SceneOps {
+    pub layers: Vec<LayerOp> = []
+    pub sounds: Vec<SoundOp> = []
+    /// The static camera, if a script changed it.
+    pub camera: Option<Camera> = .None
+    /// The parallax of the scene, if a script changed it.
+    pub parallax: Option<Parallax> = .None
+    /// Every layer whose bones scripts have read, if there are new ones. [[Pose]] says where the
+    /// bones are.
+    pub read_puppets: Option<Vec<str>> = .None
+}
+
+/// What the cursor does to a layer.
+@derive(Copy, Eq, Show)
+pub enum CursorEvent {
+    /// The button is pressed over it.
+    Down
+    /// The button is released over it, or was pressed over it.
+    Up
+    /// The button is pressed and released over it.
+    Click
+    /// The cursor moves over it, or anywhere while the button that was pressed over it is down.
+    Move
+    /// The cursor enters its bounds.
+    Enter
+    /// The cursor leaves its bounds.
+    Leave
+}
+
+/// What scripts call it.
+priv fn handler_name(e: CursorEvent) -> str {
+    match e {
+        .Down => "cursorDown"
+        .Up => "cursorUp"
+        .Click => "cursorClick"
+        .Move => "cursorMove"
+        .Enter => "cursorEnter"
+        .Leave => "cursorLeave"
+    }
+}
+
+/// A layer that a cursor event is for.
+pub struct CursorHit {
+    /// Unique name of the layer.
+    pub layer: str
+    /// Position of the cursor from the top left corner of the layer, in its own units.
+    pub local: [f32; 2]
+}
+
+/// Size of a layer, for `thisLayer.size`.
+pub struct LayerSize { pub layer: str, pub size: [f32; 2] }
+
+/// Bands that a [[Spectrum]] has for each side.
+pub const BANDS: u64 = 64
+
+/// How loud each band of the system audio is, from low to high.
+pub struct Spectrum {
+    pub left: [f32; 64] = [0.0; 64]
+    pub right: [f32; 64] = [0.0; 64]
+    /// The loudest band of both sides.
+    pub peak: f32 = 0.0
+}
+
+pub fn Spectrum.is_silent(s: Spectrum) -> bool { s.peak < 0.0001 }
+
+@derive(Copy, Eq, Show)
+pub enum MediaState { Stopped, Playing, Paused }
+
+/// What another app is playing.
+pub struct Media {
+    pub title: str = ""
+    pub artist: str = ""
+    pub subtitle: str = ""
+    pub album_title: str = ""
+    pub album_artist: str = ""
+    pub state: MediaState = .Stopped
+    /// Seconds.
+    pub position: f64 = 0.0
+    /// Seconds.
+    pub duration: f64 = 0.0
+    pub cover: Option<Cover> = .None
+}
+
+/// The picture of an album. Scripts only get its colors.
+@derive(Eq, Show)
+pub struct Cover {
+    /// Tells it apart from other covers.
+    pub id: u64
+    pub primary: [f32; 3] = [0.0, 0.0, 0.0]
+    pub secondary: [f32; 3] = [0.0, 0.0, 0.0]
+    pub tertiary: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Readable over `primary`.
+    pub text: [f32; 3] = [0.0, 0.0, 0.0]
+    pub high_contrast: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+/// A script to run in a frame. A script never sees what the host did with the results of the ones
+/// before it in the same frame.
+pub enum Step {
+    /// `update()` of a property, with the value it has now.
+    Property { script: ScriptHandle, current: Value }
+    /// The script of the visibility of an effect. Its result is a [[Value]]`.Bool`.
+    Effect { script: ScriptHandle, effect: EffectHandle }
+}
+
+/// What the scripts of a frame did.
+pub struct Frame {
+    /// New value of each step, in order.
+    pub values: Vec<Value>
+    /// The layers that changed, once each.
+    pub changes: Vec<ChangedLayer>
+    pub ops: SceneOps
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The process of the scripts could not start.
+    Start { message: str }
+    /// A script could not be read, or failed when it started.
+    Script { label: str, message: str }
+}

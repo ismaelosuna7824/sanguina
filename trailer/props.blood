@@ -1,0 +1,66 @@
+/// The real interface of Sanguina: captures of its window, and where its parts are in them.
+namespace trailer
+
+/// The window in points, and the size of its captures in pixels.
+pub const WINDOW: [f32; 2] = [1200.0, 720.0]
+priv const CAPTURE: (u32, u32) = (2400, 1440)
+
+// x, y, width and height in points, measured in the page itself when it was captured (`rects.json`).
+pub const TAB_DISCOVER: [f32; 4] = [300.5, 52.2, 76.8, 25.0]
+pub const FIRST_RESULT: [f32; 4] = [24.0, 184.3, 247.7, 139.3]
+pub const APPLY_BUTTON: [f32; 4] = [861.0, 405.9, 306.0, 38.0]
+
+pub struct Props {
+    pub installed: grafica.Texture
+    pub results: grafica.Texture
+    pub selected: grafica.Texture
+    /// The same download, a little further in each.
+    pub downloading: Vec<grafica.Texture>
+    pub applied: grafica.Texture
+    /// Such as `MacBook Pro, Apple M4 Pro, macOS 27.2.1`.
+    pub machine: str
+}
+
+priv const MAX_DOWNLOADING: u64 = 99
+
+pub fn Props.open(mut g: grafica.Gpu, material: Option<str>) -> Props needs { grafica.Metal, Mac, std.sys.Fs } fails { grafica.Error, MacError, std.sys.IoError } {
+    let machine = machine_text()
+    let .Some(folder) = material else {
+        let gray = g.solid([40, 40, 40, 255])?
+        return Props { installed: gray, results: gray, selected: gray, downloading: [gray], applied: gray, machine }
+    }
+    let downloading: Vec<grafica.Texture> = []
+    for i in 1..=MAX_DOWNLOADING {
+        let path = "$folder/app/downloading-${two_digits(i)}.png"
+        if !std.sys.Fs.exists(path)? { break }
+        downloading.push(open_capture(mut g, path)?)
+    }
+    if downloading.is_empty() { fail MacError { why: "there are no captures of the download in $folder/app" } }
+    Props {
+        installed: open_capture(mut g, "$folder/app/installed.png")?, results: open_capture(mut g, "$folder/app/discover.png")?
+        selected: open_capture(mut g, "$folder/app/selected.png")?, applied: open_capture(mut g, "$folder/app/applied.png")?
+        downloading, machine
+    }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn open_capture(mut g: grafica.Gpu, path: str) -> grafica.Texture needs { grafica.Metal, Mac } fails { grafica.Error, MacError } {
+    let (w, h) = CAPTURE
+    let out = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    check(Mac.picture(path, w, h, mut out))?
+    g.load_rgba_mipmapped(w, h, out, 0)?
+}
+
+/// What the window shows at `t`.
+pub fn Props.window_at(p: Props, t: f64) -> grafica.Texture {
+    if t < PRESS_DISCOVER { return p.installed }
+    if t < PRESS_RESULT { return p.results }
+    if t < PRESS_APPLY + 0.1 { return p.selected }
+    if t < APPLIED {
+        let n = p.downloading.len()
+        let done = ramp(t, PRESS_APPLY + 0.1, APPLIED - PRESS_APPLY - 0.1)
+        return p.downloading[std.num.min((done * n.to_f32()).to_u64(), n - 1)]
+    }
+    p.applied
+}

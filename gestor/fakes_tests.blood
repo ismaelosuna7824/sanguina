@@ -1,0 +1,184 @@
+/// Stand-ins for the services of `host.blood`: a test plays the part of the programs and of macOS
+/// through the `*Control` services, so none starts a process or shows a window.
+namespace gestor
+
+priv struct FakeChild { argv: Vec<str>, sent: Vec<str> = [], lines: Vec<str> = [], ending: Option<Ending> = .None, stopped: bool = false }
+priv struct ChildrenState { all: Vec<FakeChild> = [], broken: bool = false }
+
+priv service ChildrenControl {
+    /// How many were ever started; the children are 1, 2, ...
+    fn started() -> u64
+    fn argv(child: u64) -> Vec<str>
+    fn sent(child: u64) -> Vec<str>
+    fn stopped(child: u64) -> bool
+    fn say(child: u64, line: str)
+    fn finish(child: u64, ok: bool, why: str)
+    /// Makes every later start fail.
+    fn break_starts()
+}
+
+priv layer FakeChildren: Children, ChildrenControl {
+    let state: Shared<Mutex<ChildrenState>> = Shared.new_mutex(ChildrenState {})
+    fn start(argv: [str], log: str) -> u64 fails { CannotStart } {
+        let _ = log
+        let copy: Vec<str> = [a.clone() for a in argv]
+        let n = Shared.with_mutex(state, { mut s =>
+            if !s.broken { s.all.push(FakeChild { argv: copy.clone() }) }
+            if s.broken { 0 } else { s.all.len() }
+        })
+        if n == 0 { fail CannotStart { program: argv[0].clone() } }
+        n
+    }
+    fn send(child: u64, text: str) { Shared.with_mutex(state, { mut s => s.all[child - 1].sent.push(text.clone()) }) }
+    fn line(child: u64) -> Option<str> {
+        Shared.with_mutex(state, { mut s => if s.all[child - 1].lines.is_empty() { Option<str>.None } else { .Some(s.all[child - 1].lines.remove(0) ?? "") } })
+    }
+    fn ended(child: u64) -> Option<Ending> { Shared.with_mutex(state, { mut s => s.all[child - 1].ending.clone() }) }
+    fn pid(child: u64) -> i32 { 1000 + child.to_i32() }
+    fn memory(child: u64) -> u64 { let _ = child; 10_485_760 }
+    fn stop(child: u64) { Shared.with_mutex(state, { mut s => s.all[child - 1].stopped = true }) }
+
+    fn started() -> u64 { Shared.with_mutex(state, { mut s => s.all.len() }) }
+    fn argv(child: u64) -> Vec<str> { Shared.with_mutex(state, { mut s => s.all[child - 1].argv.clone() }) }
+    fn sent(child: u64) -> Vec<str> { Shared.with_mutex(state, { mut s => s.all[child - 1].sent.clone() }) }
+    fn stopped(child: u64) -> bool { Shared.with_mutex(state, { mut s => s.all[child - 1].stopped }) }
+    fn say(child: u64, line: str) { Shared.with_mutex(state, { mut s => s.all[child - 1].lines.push(line.clone()) }) }
+    fn finish(child: u64, ok: bool, why: str) { Shared.with_mutex(state, { mut s => s.all[child - 1].ending = .Some(Ending { ok, why: why.clone() }) }) }
+    fn break_starts() { Shared.with_mutex(state, { mut s => s.broken = true }) }
+}
+
+/// The value at `path`, names and places in lists separated by dots; null when there is none.
+priv fn at(v: std.json.Value, path: str) -> std.json.Value {
+    let here = v.clone()
+    for name in std.text.split_views(path, ".") {
+        let next: std.json.Value = .Null
+        if here.is_array() { if here.at_view(parse_index(name.to_owned()) ?? 0) is .Some(x) { next = x.to_owned() } }
+        else if here.get_view(name) is .Some(x) { next = x.to_owned() }
+        here = next
+    }
+    here
+}
+
+priv fn pass_ms(ms: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.TestControl.advance(std.time.Duration { ns: ms.to_i64() * 1_000_000 })
+}
+
+priv struct DesktopState {
+    scripts: Vec<str> = [],
+    open: bool = false,
+    language: str = "",
+    menu: Vec<str> = [],
+    displays: Vec<str> = ["1"],
+    picks: Vec<u64> = [],
+    opened: Vec<str> = [],
+    hotkeys: u64 = 0,
+    refuse_hotkeys: bool = false,
+}
+
+priv service DesktopControl {
+    /// Everything the page was told since the last call.
+    fn take_scripts() -> str
+    fn menu() -> Vec<str>
+    fn plug(displays: [str])
+    /// Of what macOS writes itself.
+    fn language() -> str
+    /// The number of the last panel, 0 without one.
+    fn last_pick() -> u64
+    fn opened() -> Vec<str>
+    /// How often hotkeys were turned on.
+    fn hotkeys() -> u64
+    fn refuse_hotkeys()
+}
+
+priv layer FakeDesktop: Desktop, DesktopControl {
+    let state: Shared<Mutex<DesktopState>> = Shared.new_mutex(DesktopState {})
+    fn wait(seconds: f64) { let _ = seconds }
+    /// Tests hand what happens to the application themselves.
+    fn next() -> Option<Happened> { .None }
+    fn open_window(title: str) { let _ = title; Shared.with_mutex(state, { mut s => s.open = true }) }
+    fn close_window() { Shared.with_mutex(state, { mut s => s.open = false }) }
+    fn window_open() -> bool { Shared.with_mutex(state, { mut s => s.open }) }
+    fn window_visible() -> bool { Shared.with_mutex(state, { mut s => s.open }) }
+    fn run_script(js: str) { Shared.with_mutex(state, { mut s => s.scripts.push(js.clone()) }) }
+    fn answer(request: u64, reply: Reply) { let _ = (request, reply is .File { .. }) }
+    fn set_menu(items: [MenuItem], tip: str, paused: bool) {
+        let _ = paused
+        let list: Vec<str> = [i.id.clone() for i in items]
+        list.push(tip.clone())
+        Shared.with_mutex(state, { mut s => s.menu = list.clone() })
+    }
+    fn set_main_menu(titles: [str]) { let _ = titles }
+    fn set_hotkeys(on: bool) -> bool {
+        Shared.with_mutex(state, { mut s =>
+            if on { s.hotkeys += 1 }
+            !on || !s.refuse_hotkeys
+        })
+    }
+    fn pick(tag: u64, kind: PickKind, title: str, button: str, extensions: [str]) {
+        let _ = (kind is .Folder, title.len(), button.len(), extensions.len())
+        Shared.with_mutex(state, { mut s => s.picks.push(tag) })
+    }
+    fn displays() -> Vec<Display> {
+        let ids = Shared.with_mutex(state, { mut s => s.displays.clone() })
+        [Display { id: id.clone(), x: 0, y: 0, width: 100, height: 50, pixel_width: 200, pixel_height: 100, primary: id == "1" } for id in ids]
+    }
+    fn set_language(code: str) { Shared.with_mutex(state, { mut s => s.language = code.clone() }) }
+    fn language() -> str { Shared.with_mutex(state, { mut s => s.language.clone() }) }
+    fn running_apps() -> Vec<RunningApp> { [] }
+    fn open_url(url: str) -> bool { Shared.with_mutex(state, { mut s => s.opened.push(url.clone()) }); true }
+    fn open_folder(path: str) -> bool { Shared.with_mutex(state, { mut s => s.opened.push(path.clone()) }); true }
+
+    fn take_scripts() -> str { Shared.with_mutex(state, { mut s => std.text.join(std.mem.take(mut s.scripts), "\n") }) }
+    fn menu() -> Vec<str> { Shared.with_mutex(state, { mut s => s.menu.clone() }) }
+    fn plug(displays: [str]) {
+        let list: Vec<str> = [d.clone() for d in displays]
+        Shared.with_mutex(state, { mut s => s.displays = list.clone() })
+    }
+    fn last_pick() -> u64 { Shared.with_mutex(state, { mut s => if s.picks.is_empty() { 0 } else { s.picks[s.picks.len() - 1] } }) }
+    fn opened() -> Vec<str> { Shared.with_mutex(state, { mut s => s.opened.clone() }) }
+    fn hotkeys() -> u64 { Shared.with_mutex(state, { mut s => s.hotkeys }) }
+    fn refuse_hotkeys() { Shared.with_mutex(state, { mut s => s.refuse_hotkeys = true }) }
+}
+
+priv struct PlatformState { swaps: Vec<str> = [], started: Vec<str> = [], next: Relaunch = .Starting, held: bool = true, stuck: bool = false }
+
+priv service PlatformControl {
+    /// What changed places, as `a|b`.
+    fn swaps() -> Vec<str>
+    /// How the new application was last started.
+    fn relaunch_args() -> Vec<str>
+    fn becomes(next: Relaunch)
+    fn holding() -> bool
+    /// Makes every later change of places fail.
+    fn break_swaps()
+}
+
+priv layer FakePlatform: Platform, PlatformControl {
+    let state: Shared<Mutex<PlatformState>> = Shared.new_mutex(PlatformState {})
+    fn verified(key: str, message: [u8], signature: [u8]) -> bool { !key.is_empty() && !message.is_empty() && !signature.is_empty() }
+    fn sha256(path: str) -> Option<str> { let _ = path; .None }
+    fn macos() -> str { "15.0.0" }
+    fn swap(a: str, b: str) -> bool {
+        Shared.with_mutex(state, { mut s =>
+            if !s.stuck { s.swaps.push("$a|$b") }
+            !s.stuck
+        })
+    }
+    fn flush(path: str) -> bool { let _ = path; true }
+    fn hold(path: str) -> bool { let _ = path; Shared.with_mutex(state, { mut s => s.held = true }); true }
+    fn release() { Shared.with_mutex(state, { mut s => s.held = false }) }
+    fn relaunch(app: str, args: [str], front: bool) {
+        let _ = app
+        let _ = front
+        let copy: Vec<str> = [a.clone() for a in args]
+        Shared.with_mutex(state, { mut s => s.started = copy.clone() })
+    }
+    fn relaunched() -> Relaunch { Shared.with_mutex(state, { mut s => s.next }) }
+    fn relaunch_end() { Shared.with_mutex(state, { mut s => s.next = .Ended }) }
+
+    fn swaps() -> Vec<str> { Shared.with_mutex(state, { mut s => s.swaps.clone() }) }
+    fn relaunch_args() -> Vec<str> { Shared.with_mutex(state, { mut s => s.started.clone() }) }
+    fn becomes(next: Relaunch) { Shared.with_mutex(state, { mut s => s.next = next }) }
+    fn holding() -> bool { Shared.with_mutex(state, { mut s => s.held }) }
+    fn break_swaps() { Shared.with_mutex(state, { mut s => s.stuck = true }) }
+}

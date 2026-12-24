@@ -1,0 +1,2 @@
+"NSAudioCaptureUsageDescription" = "@NAME@ escucha el sonido del Mac para que los fondos se muevan con él. No se graba ni se envía nada.";
+"NSAppleEventsUsageDescription" = "@NAME@ lee la canción actual de tu reproductor de música o navegador para que los fondos puedan mostrarla.";

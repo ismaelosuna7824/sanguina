@@ -1,0 +1,10 @@
+/// `simulacion`: the CPU side of moving scenes: timelines, puppet skeletons and particles.
+Package {
+    name: "simulacion"
+    version: "0.1.0"
+    caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "formatos" }
+        Dep { name: "biblioteca", caps: [.Fs, .Env] }
+    ]
+}

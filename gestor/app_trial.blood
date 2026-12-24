@@ -1,0 +1,273 @@
+/// Trying a wallpaper on the desktop: see `trial.blood` for the rules.
+namespace gestor
+
+/// The one wallpaper that is tried, or still downloads for that.
+struct Trial {
+    id: u64,
+    /// The path, or the item of Discover, to recognise a second click.
+    what: str,
+    title: str,
+    target: str,
+    playing: Option<TrialPlay> = .None,
+}
+
+struct TrialPlay {
+    path: str,
+    /// The folder of the trial that holds it, and where keeping it moves it.
+    download: Option<(str, str)>,
+    before: Snapshot,
+    started: u64,
+    deadline: u64,
+}
+
+fn Trial.is_playing(t: Trial) -> bool { t.playing.is_some() }
+
+fn App.trial_playing(a: App) -> bool { a.trial is .Some(t) && t.is_playing() }
+
+/// A new number and the folder that goes with it.
+fn App.next_trial(mut a: App) -> (u64, str) {
+    a.last_trial += 1
+    (a.last_trial, std.path.join(a.trial_root(), "${a.last_trial}"))
+}
+
+fn App.try_failed(mut a: App, title: str, why: str) needs { System } {
+    a.say_error("toast.tryFailed", [("title", title.clone()), ("error", why.clone())])
+}
+
+fn App.try_wallpaper(mut a: App, path: str, title: Option<str>, display: Option<str>) needs { System } {
+    let target = a.target(display)
+    let name = title ?? a.title_of(path)
+    if !exists(path) {
+        a.try_failed(name, "`$path` is missing")
+        return
+    }
+    let (id, _) = a.next_trial()
+    a.start_trial(id, path, name, target, path, .None)
+}
+
+/// The library's wallpaper with the id `id`: its path and title.
+fn App.library_entry(a: App, id: str) -> Option<(str, str)> {
+    for i in a.library { if i.id == id { return .Some((i.path.clone(), i.title.clone())) } }
+    .None
+}
+
+fn App.try_catalog(mut a: App, id: str) needs { System } {
+    if a.library_entry(id) is .Some(own) {
+        a.try_wallpaper(own.0, .Some(own.1), .Some(ALL_DISPLAYS))
+        return
+    }
+    let title = id.clone()
+    for c in a.catalog { if c.id == id { title = c.title.clone() } }
+    let (number, dir) = a.next_trial()
+    let failed = ""
+    let path = ""
+    try {
+        prepare_trial_root(a.trial_root())?
+        path = install_catalog_item(a.launch.assets, dir, id)?
+    } catch {
+        TrialError { why } => failed = why
+        e => failed = e.message()
+    }
+    if !failed.is_empty() {
+        a.doomed.push(dir)
+        a.try_failed(title, failed)
+        return
+    }
+    a.start_trial(number, id, title, ALL_DISPLAYS, path, .Some((dir, a.data.catalog())))
+}
+
+fn App.try_external(mut a: App, item: fuentes.Item) needs { System } {
+    // Wallsflow gives programs only a short preview.
+    if item.source == "wallsflow" { return }
+    if a.library_entry(item.id) is .Some(own) {
+        a.try_wallpaper(own.0, .Some(own.1), .None)
+        return
+    }
+    let target = a.settings.resolved_default_monitor()
+    if a.trial is .Some(t) && t.what == item.id && t.target == target { return }
+    a.end_trial()
+    let (id, dir) = a.next_trial()
+    try { prepare_trial_root(a.trial_root())? } catch { TrialError { why } => {
+        a.try_failed(item.title, why)
+        return
+    } }
+    if !a.start_task(.Download { item: item.clone(), into: dir }, .TrialDownload { id, item: item.id.clone() }) { return }
+    a.trial = .Some(Trial { id, what: item.id.clone(), title: item.title.clone(), target })
+    a.push_trial()
+}
+
+/// Plays `path` on `target` without saving it, in place of what is being tried.
+fn App.start_trial(mut a: App, id: u64, what: str, title: str, target: str, path: str, download: Option<(str, str)>) needs { System } {
+    let now_trying: Option<(str, str)> = .None
+    if a.trial is .Some(t) { now_trying = .Some((t.what.clone(), t.target.clone())) }
+    let now = std.sys.Clock.now()
+    let inherited: Option<(Snapshot, u64)> = .None
+    match plan_trial(now_trying, (what.clone(), target.clone())) {
+        .Fresh => {}
+        .Ignore => {
+            if download is .Some(d) { a.doomed.push(d.0.clone()) }
+            return
+        }
+        .GoBackFirst => a.end_trial(),
+        .Replace => if a.trial_playing() {
+            if move std.mem.replace(mut a.trial, .None) is .Some(old) && old.playing is .Some(p) {
+                inherited = .Some((p.before.clone(), p.started))
+                if p.download is .Some(d) { a.doomed.push(d.0.clone()) }
+            }
+        } else { a.end_trial() },
+    }
+    let before = a.sup.snapshot()
+    let started = now
+    if inherited is .Some(old) {
+        before = old.0.clone()
+        started = old.1
+    } else if already_shows(before, path, target, a.display_ids()) {
+        if download is .Some(d) { a.doomed.push(d.0.clone()) }
+        a.say_info("toast.tryAlreadyPlaying", [("title", title.clone())])
+        return
+    }
+    let failed: Option<str> = .None
+    try { a.sup.apply(target, path, title, a.settings)? } catch { CannotStart { program } => failed = .Some("cannot start `$program`") }
+    a.trial = .Some(Trial {
+        id, what: what.clone(), title: title.clone(), target: target.clone(),
+        playing: .Some(TrialPlay { path: path.clone(), download: download.clone(), before, started, deadline: now + TRY_NS }),
+    })
+    if failed is .Some(why) {
+        a.fail_trial(why)
+        return
+    }
+    a.sync_menu()
+    a.show(.None)
+}
+
+/// Ends the trial and goes back to what ran before.
+fn App.end_trial(mut a: App) needs { System } { a.close_trial(true) }
+
+/// Ends the trial for a caller that replaces or stops everything.
+fn App.drop_trial(mut a: App) needs { System } { a.close_trial(false) }
+
+/// Makes way for a wallpaper that `display` is about to get.
+fn App.yield_trial(mut a: App, display: str) needs { System } { a.close_trial(display != ALL_DISPLAYS) }
+
+/// Ends the trial if it, or what it goes back to, uses the wallpaper `norm_key`.
+fn App.end_trial_using(mut a: App, norm_key: str) needs { System } {
+    let uses = false
+    if a.trial is .Some(t) && t.playing is .Some(p) {
+        uses = biblioteca.normalize_wallpaper_key(p.path) == norm_key
+        for (_, path, _) in p.before.slots { if biblioteca.normalize_wallpaper_key(path) == norm_key { uses = true } }
+    }
+    if uses { a.end_trial() }
+}
+
+fn App.close_trial(mut a: App, go_back: bool) needs { System } {
+    let .Some(t) = move std.mem.replace(mut a.trial, .None) else { return }
+    if t.playing is .Some(p) {
+        if go_back {
+            // The time spent trying does not count for the next change of a playlist.
+            let now = std.sys.Clock.now()
+            for key in a.changed_at.keys_cloned() { a.changed_at.insert(key.clone(), std.num.min((a.changed_at.get_cloned(key) ?? now) + (now - p.started), now)) }
+            let before = p.before.clone()
+            before.paused = before.paused || a.sup.paused()
+            a.sup.restore(before, a.settings)
+            let _ = a.sup.take_ready_titles()
+            a.sync_menu()
+        }
+        if p.download is .Some(d) { a.doomed.push(d.0.clone()) }
+    } else {
+        a.stop_tasks({ j => j is .TrialDownload { .. } })
+        a.doomed.push(std.path.join(a.trial_root(), "${t.id}"))
+        a.push_download_done(t.what, false)
+    }
+    a.push_trial()
+}
+
+fn App.fail_trial(mut a: App, why: str) needs { System } {
+    let title = if a.trial is .Some(t) { t.title.clone() } else { "" }
+    a.end_trial()
+    a.try_failed(title, why)
+}
+
+fn App.go_back(mut a: App, id: u64) needs { System } {
+    if a.trial is .Some(t) && t.id == id {
+        a.end_trial()
+        a.show(.None)
+    }
+}
+
+/// Saves the tried wallpaper; a download moves into the library.
+fn App.keep_trial(mut a: App, id: u64) needs { System } {
+    let .Some(t) = a.trial else { return }
+    if t.id != id || !t.is_playing() { return }
+    let (title, target) = (t.title.clone(), t.target.clone())
+    let path = ""
+    let download: Option<(str, str)> = .None
+    if t.playing is .Some(p) {
+        path = p.path.clone()
+        download = p.download.clone()
+    }
+    if download is .Some(d) {
+        try { path = move_into_library(path, d.1)? } catch { TrialError { why } => {
+            // The trial goes on, so that there is time to make room and try again.
+            a.say_error("toast.tryKeepFailed", [("title", title.clone()), ("error", why.clone())])
+            return
+        } }
+        a.doomed.push(d.0.clone())
+        a.rescan()
+    }
+    a.trial = .None
+    a.restart_rotation(target)
+    record_assignment(mut a.settings, target, path, a.display_ids())
+    a.save()
+    let failed: Option<str> = .None
+    if download is .Some(_) {
+        // The process moves over to the wallpaper's place in the library.
+        try { a.sup.apply(target, path, title, a.settings)? } catch { CannotStart { program } => failed = .Some("cannot start `$program`") }
+    }
+    let _ = a.sup.take_ready_titles()
+    a.sync_menu()
+    if failed is .Some(why) { a.show(.Some(Toast.error(why))) } else { a.say_ok("toast.applied", [("title", title.clone())]) }
+}
+
+/// The countdown, and a process that failed.
+fn App.tick_trial(mut a: App, changed: bool) needs { System } {
+    let .Some(t) = a.trial else { return }
+    let .Some(p) = t.playing else { return }
+    let (title, path) = (t.title.clone(), p.path.clone())
+    if std.sys.Clock.now() >= p.deadline {
+        a.end_trial()
+        a.say_info("toast.tryTimedOut", [("title", title.clone())])
+        return
+    }
+    if a.sup.paused() { return }
+    if !a.sup.has_live(path) {
+        a.fail_trial(if a.sup.error() is .Some(c) { a.texts.complaint(c) } else { a.texts.get("toast.tryNotStarted") })
+    } else if changed {
+        let _ = a.sup.take_ready_titles()
+        a.show(.None)
+    }
+}
+
+/// Deletes finished trial folders once the processes that read them are gone.
+fn App.delete_doomed(mut a: App) needs { System } {
+    if a.doomed.is_empty() || a.sup.settling() { return }
+    let root = a.trial_root()
+    let left: Vec<str> = []
+    for dir in std.mem.take(mut a.doomed) {
+        if exists(dir) && (try remove_in_root(root, dir)) is .Err(_) { left.push(dir.clone()) }
+    }
+    a.doomed = left
+}
+
+/// Shows or hides the bar of the trial.
+fn App.push_trial(a: App) needs { Desktop, std.sys.Clock } {
+    let .Some(t) = a.trial else {
+        a.push("__frameReceiveTrial", "null")
+        return
+    }
+    let view = UiTrial { id: t.id, title: t.title.clone(), downloading: .Some(t.what.clone()), seconds_left: 0 }
+    if t.playing is .Some(p) {
+        view.downloading = .None
+        view.seconds_left = seconds_left(p.deadline, std.sys.Clock.now())
+    }
+    a.push("__frameReceiveTrial", std.json.encode(view))
+}

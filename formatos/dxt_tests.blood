@@ -1,0 +1,75 @@
+namespace formatos
+
+fn all_pixels(rgba: [u8], want: [u8; 4]) -> bool {
+    let at: u64 = 0
+    while at < rgba.len() {
+        if !std.bytes.eq(rgba[at..at + 4], want) { return false }
+        at += 4
+    }
+    true
+}
+
+test "dxt1 decodes a solid block" {
+    // Red in c0, blue in c1, and every pixel selects c0.
+    let rgba = decode_dxt1([0x00, 0xf8, 0x1f, 0x00, 0, 0, 0, 0], 4, 4)?
+    assert rgba.len() == 64
+    assert all_pixels(rgba, [255, 0, 0, 255])
+}
+
+test "dxt5 decodes an interpolated alpha block" {
+    // a0 = 200, a1 = 100, and every index selects a0.
+    let rgba = decode_dxt5([200, 100, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0], 4, 4)?
+    assert rgba.len() == 64
+    assert all_pixels(rgba, [255, 255, 255, 200])
+}
+
+test "dxt3 decodes an explicit alpha block" {
+    let rgba = decode_dxt3([0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0xe0, 0x07, 0, 0, 0, 0, 0, 0], 4, 4)?
+    assert rgba.len() == 64
+    assert all_pixels(rgba, [0, 255, 0, 0x88])
+}
+
+test "dxt1 interpolates colors and has a transparent mode" {
+    // Codes 0, 1, 2, 3 in the first row.
+    let four = decode_dxt1([0x00, 0xf8, 0x1f, 0x00, 0xe4, 0, 0, 0], 4, 4)?
+    assert std.bytes.eq(four.view_of()[..16], [255, 0, 0, 255, 0, 0, 255, 255, 170, 0, 85, 255, 85, 0, 170, 255])
+    let three = decode_dxt1([0x1f, 0x00, 0x00, 0xf8, 0xe4, 0, 0, 0], 4, 4)?
+    assert std.bytes.eq(three.view_of()[..16], [0, 0, 255, 255, 255, 0, 0, 255, 127, 0, 127, 255, 0, 0, 0, 0])
+    // BC2 and BC3 have no transparent mode, whatever the order of the colors.
+    let opaque = decode_dxt3([255, 255, 255, 255, 255, 255, 255, 255, 0x1f, 0x00, 0x00, 0xf8, 0xe4, 0, 0, 0], 4, 4)?
+    assert std.bytes.eq(opaque.view_of()[..16], [0, 0, 255, 255, 255, 0, 0, 255, 85, 0, 170, 255, 170, 0, 85, 255])
+}
+
+test "dxt5 interpolates both alpha tables" {
+    // Indices 0 to 7 in the first two rows: 0o76543210 in 24 bits.
+    let eight = decode_dxt5([210, 0, 0x88, 0xc6, 0xfa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4, 4)?
+    let six = decode_dxt5([0, 200, 0x88, 0xc6, 0xfa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4, 4)?
+    let want_eight = [210u8, 0, 180, 150, 120, 90, 60, 30]
+    let want_six = [0u8, 200, 40, 80, 120, 160, 0, 255]
+    for i in 0u64..8 {
+        assert eight[i * 4 + 3] == want_eight[i]
+        assert six[i * 4 + 3] == want_six[i]
+    }
+}
+
+test "dxt decodes sizes that are not whole blocks and rejects short data" {
+    let red = [0x00u8, 0xf8, 0, 0, 0, 0, 0, 0]
+    let blue = [0x1fu8, 0x00, 0, 0, 0, 0, 0, 0]
+    let data: Vec<u8> = []
+    data.push_bytes(red)
+    data.push_bytes(blue)
+    let rgba = decode_dxt1(data, 5, 3)?
+    assert rgba.len() == 60
+    for y in 0u64..3 {
+        assert all_pixels(rgba.view_of()[y * 20..y * 20 + 16], [255, 0, 0, 255])
+        assert all_pixels(rgba.view_of()[y * 20 + 16..y * 20 + 20], [0, 0, 255, 255])
+    }
+    for size in [(9u32, 4u32), (4, 9), (std.u32.MAX, std.u32.MAX)] {
+        let short = try { let _ = decode_dxt1(data, size.0, size.1)?; false } catch {
+            Error.OutOfBounds { .. } => true,
+            _ => false,
+        }
+        assert short
+    }
+    assert decode_dxt5([], std.u32.MAX, 0)?.len() == 0
+}

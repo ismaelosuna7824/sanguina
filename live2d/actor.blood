@@ -1,0 +1,215 @@
+/// A model with a life of its own: idle motions now and then, blinking, breathing, looking at the
+/// cursor and reacting to taps. Everything but the drawing.
+namespace live2d
+
+/// Longest time that a frame moves the model.
+priv const MAX_STEP_SECONDS: f32 = 0.1
+
+/// A motion that `model3.json` names, with the fades that it gives it.
+@derive(Copy)
+priv struct Gesture { motion: u64, fade_in: f32, fade_out: f32 }
+
+priv struct Actor {
+    model: Model,
+    motions: Vec<Motion>,
+    idle: Vec<Gesture>,
+    taps: Vec<Gesture>,
+    /// Group of each tap, in lower case.
+    tap_groups: Vec<str>,
+    expressions: Vec<Expression>,
+    expression_names: Vec<str>,
+    /// Parts of the pose, which decide by themselves how they fade.
+    posed: Vec<u64>,
+    blinks: Vec<u64>,
+    breaths: Vec<Breath>,
+    look: LookAt,
+    blink: EyeBlink = EyeBlink { interval: 4.2, closing: 0.09, closed: 0.05, opening: 0.14 },
+    breath_seconds: f64 = 0.0,
+    queue: MotionQueue = MotionQueue {},
+    faces: FaceStack = FaceStack {},
+    next_idle: u64 = 0,
+    next_tap: u64 = 0,
+    /// Seconds until the next idle motion.
+    rest: f32 = 1.5,
+    /// Left, bottom, right and top of what is seen in the default pose, with some air around.
+    frame: [f32; 4],
+}
+
+/// Reads the model whose `model3.json` is at `path`, all but its textures, whose names it returns.
+priv fn read_actor(path: str) -> (Actor, Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let folder = folder_of(path)
+    let source = biblioteca.read_inside_dir(folder, path, MAX_FILE_BYTES) catch { e => fail Error.File { path: path.clone(), why: "${e.kind}" } }
+    let manifest = read_manifest(source)?
+    let moc = read_moc(read_inner(folder, manifest.moc)?)?
+    let physics = Physics { strands: [], fps: 0.0 }
+    if manifest.physics is .Some(name) { physics = read_physics(read_inner(folder, name)?, index_of_ids(moc.parameter_ids))? }
+    let pose: Option<PoseFile> = if manifest.pose is .Some(name) { .Some(read_pose(read_inner(folder, name)?)?) } else { .None }
+    let model = new_model(move moc, manifest, pose)?
+    model.physics = move physics
+
+    // A motion or an expression that cannot be read is left out.
+    let motions: Vec<Motion> = []
+    let idle: Vec<Gesture> = []
+    let taps: Vec<Gesture> = []
+    let tap_groups: Vec<str> = []
+    for group in manifest.motions {
+        let is_idle = std.text.eq_ignore_ascii_case(group.name, "idle")
+        for r in group.motions {
+            let motion = try { read_motion(read_inner(folder, r.file)?, model)? } catch { _ => continue }
+            let g = gesture_of(motions.len(), motion, r)
+            motions.push(move motion)
+            if is_idle { idle.push(g) } else {
+                taps.push(g)
+                tap_groups.push(std.text.ascii_lower_str(group.name))
+            }
+        }
+    }
+    let expressions: Vec<Expression> = []
+    let expression_names: Vec<str> = []
+    for r in manifest.expressions {
+        let e = try { read_expression(read_inner(folder, r.file)?, model.parameter_index)? } catch { _ => continue }
+        expressions.push(move e)
+        expression_names.push(r.name.clone())
+    }
+
+    let a = Actor {
+        posed: if pose is .Some(p) { posed_parts(p, model.part_index) } else { [] }
+        blinks: parameter_group(model, "EyeBlink"), breaths: default_breaths(model), look: default_look(model)
+        model: move model, motions: move motions, idle: move idle, taps: move taps, tap_groups: move tap_groups
+        expressions: move expressions, expression_names: move expression_names, frame: [0.0, 0.0, 0.0, 0.0]
+    }
+    settle_physics(mut a.model.physics, a.model.moc.parameters, mut a.model.values)
+    move_actor(mut a, 0.0)
+    apply_pose(mut a.model, 0.0)
+    let _ = make_meshes(mut a.model)
+    // The versions of an arm that the pose hides must not make room for themselves.
+    settle_pose(mut a, 10.0)
+    let _ = make_meshes(mut a.model)
+    a.frame = frame_of(a.model)
+    (a, manifest.textures.clone())
+}
+
+/// Fades that leave most of a short motion at its full strength, and never cut.
+priv fn gesture_of(index: u64, m: Motion, r: MotionReference) -> Gesture {
+    let most = std.f32.min(std.f32.max(m.duration, 0.1) * 0.28, 0.55)
+    Gesture {
+        motion: index
+        fade_in: std.f32.max(std.f32.min(r.fade_in ?? m.fade_in, most), std.f32.min(0.18, most))
+        fade_out: std.f32.max(std.f32.min(r.fade_out ?? m.fade_out, most), std.f32.min(0.22, most))
+    }
+}
+
+priv fn play_gesture(mut a: Actor, g: Gesture, priority: MotionPriority) {
+    let _ = play_motion(mut a.queue, Playback { motion: g.motion, looping: false, loop_fade_in: false, fade_in: g.fade_in, fade_out: g.fade_out }, priority)
+}
+
+/// The box around the visible meshes, or around the canvas if there are none.
+priv fn frame_of(m: Model) -> [f32; 4] {
+    let b: [f32; 4] = [std.f32.MAX, std.f32.MAX, std.f32.MIN, std.f32.MIN]
+    for i in 0..m.meshes.len() {
+        if m.meshes[i].opacity <= 0.01 { continue }
+        for v in m.vertices.view_of()[m.firsts[i]..m.firsts[i] + m.moc.meshes.items[i].vertices] {
+            if !v[0].is_finite() || !v[1].is_finite() { continue }
+            b = [std.f32.min(b[0], v[0]), std.f32.min(b[1], v[1]), std.f32.max(b[2], v[0]), std.f32.max(b[3], v[1])]
+        }
+    }
+    if b[2] > b[0] + 1e-3 && b[3] > b[1] + 1e-3 {
+        let x = (b[2] - b[0]) * 0.08
+        let y = (b[3] - b[1]) * 0.08
+        return [b[0] - x, b[1] - y, b[2] + x, b[3] + y]
+    }
+    let c = m.moc.canvas
+    let fits = c.pixels_per_unit.is_finite() && c.pixels_per_unit > 1e-4
+    let w: f32 = if fits { std.f32.max(c.width / c.pixels_per_unit, 0.5) } else { 2.0 }
+    let h: f32 = if fits { std.f32.max(c.height / c.pixels_per_unit, 0.5) } else { 2.0 }
+    [-w * 0.5, -h * 0.5, w * 0.5, h * 0.5]
+}
+
+/// Looks at a point of the picture, from 0 to 1 and from its top left corner.
+priv fn look_at(mut a: Actor, at: [f32; 2]) {
+    if at[0].is_finite() && at[1].is_finite() { a.look.target = [unit(at[0]) * 2.0 - 1.0, 1.0 - unit(at[1]) * 2.0] }
+}
+
+/// Reacts to a tap at a point of the model: with the motion for the hit area that is there, or the
+/// next one if it has none. A model without hit areas reacts all over.
+priv fn tap_actor(mut a: Actor, at: [f32; 2]) {
+    if a.taps.is_empty() { return }
+    let chosen: Option<u64> = .None
+    if hit_test(a.model, at) is .Some(name) {
+        let area = std.text.ascii_lower_str(name.to_owned())
+        for i in 0..a.taps.len() {
+            if a.tap_groups[i].contains(area) {
+                chosen = .Some(i)
+                break
+            }
+        }
+    } else if a.model.has_hit_areas {
+        return
+    } else {
+        let hit = false
+        for i in 0..a.model.meshes.len() { if a.model.meshes[i].opacity > 0.05 && mesh_contains(a.model, i, at) { hit = true } }
+        if !hit { return }
+    }
+    let index = chosen ?? a.next_tap % a.taps.len()
+    if chosen.is_none() { a.next_tap += 1 }
+    let g = a.taps[index]
+    play_gesture(mut a, g, .Normal)
+    a.rest = 3.5
+}
+
+/// Shows an expression of the model by its name until another one, or none.
+priv fn express(mut a: Actor, name: Option<str>) -> bool {
+    let .Some(wanted) = name else {
+        clear_faces(mut a.faces, a.expressions)
+        return true
+    }
+    for i in 0..a.expression_names.len() {
+        if a.expression_names[i] == wanted {
+            show_face(mut a.faces, a.expressions, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Moves everything by some seconds, and makes the meshes. When they cannot be made, the model stays
+/// as it was.
+priv fn step_actor(mut a: Actor, seconds: f32) {
+    let step: f32 = if seconds.is_finite() { limit(seconds, 0.0, MAX_STEP_SECONDS) } else { 0.0 }
+    // Idle motions play once, with some rest between them.
+    if !a.idle.is_empty() && is_resting(a.queue) {
+        a.rest -= step
+        if a.rest <= 0.0 {
+            let g = a.idle[a.next_idle % a.idle.len()]
+            a.next_idle += 1
+            play_gesture(mut a, g, .Idle)
+            a.rest = if a.motions[g.motion].duration < 3.0 { 4.5 } else { 1.2 }
+        }
+    }
+    move_actor(mut a, step)
+    settle_pose(mut a, step)
+    let _ = make_meshes(mut a.model)
+}
+
+/// Works out the parameters again from the default ones.
+priv fn move_actor(mut a: Actor, seconds: f32) {
+    reset_values(mut a.model)
+    tick_motions(mut a.queue, a.motions, seconds)
+    apply_motions(a.queue, a.motions, mut a.model)
+    let open = next_blink(mut a.blink, seconds)
+    for p in a.blinks { if !motions_move(a.queue, a.motions, p) { set_value(mut a.model, p, open) } }
+    tick_faces(mut a.faces, a.expressions, seconds)
+    apply_faces(mut a.faces, a.expressions, mut a.model)
+    a.breath_seconds += seconds.to_f64()
+    breathe(a.breaths, a.breath_seconds, mut a.model)
+    look(mut a.look, seconds, mut a.model)
+    step_physics(mut a.model.physics, a.model.moc.parameters, mut a.model.values, seconds)
+}
+
+/// Fades the parts of the pose. A motion only chooses among them: if its own fade counted too, they
+/// would be seen through.
+priv fn settle_pose(mut a: Actor, seconds: f32) {
+    for p in a.posed { choose_part(mut a.model, p, if (a.model.choices[p] ?? 1.0) >= 0.5 { 1.0 } else { 0.0 }) }
+    apply_pose(mut a.model, seconds)
+    for p in a.posed { choose_part(mut a.model, p, 1.0) }
+}

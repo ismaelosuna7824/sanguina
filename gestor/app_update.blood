@@ -1,0 +1,237 @@
+/// The application changes itself for a newer one: it asks for a release, shows it, and on the user's
+/// word a helper prepares it. Then the two change places, the new one is started, and this one goes
+/// on showing the wallpaper until the new one says that it works. If it does not, they change back.
+namespace gestor
+
+priv const DAY_NS: u64 = 86_400_000_000_000
+priv const HOUR_NS: u64 = 3_600_000_000_000
+/// After this without a sign the new application counts as broken.
+priv const START_LIMIT_NS: u64 = 60_000_000_000
+/// When the last question to GitHub was, in the settings' own store.
+priv const CHECKED: str = "update_checked_at"
+
+/// What the page shows about updates.
+priv enum Phase { Idle, Checking, Newest, Available, Working, Restarting, Failed }
+
+pub struct Updates {
+    priv phase: Phase = .Idle,
+    pub offer: Option<Offer> = .None,
+    priv stage: str = "",
+    priv done: u64 = 0,
+    priv total: u64 = 0,
+    priv error: Option<UpdateError> = .None,
+    /// The user asked, so a failure is told.
+    priv asked: bool = false,
+    /// When to ask by itself; 0 for never.
+    priv next_check: u64 = 0,
+    /// When the new application was started.
+    priv restarted_at: u64 = 0,
+    priv had_window: bool = false,
+    /// This run has shown that it works.
+    priv settled: bool = false,
+    /// When what the last update left goes; 0 for nothing to do.
+    priv clean_at: u64 = 0,
+}
+
+/// Where the new application says that it works.
+fn App.start_sign(a: App) -> str { std.path.join(a.launch.root, "cache/update/started") }
+
+fn App.lock_path(a: App) -> str { std.path.join(a.launch.root, "gestor.lock") }
+
+/// Plans the first question of this run.
+fn App.plan_check(mut a: App) needs { std.sys.Clock } {
+    a.updates.next_check = 0
+    if a.launch.isolated || !a.settings.check_for_updates || Place.of(a.launch.program) is .None { return }
+    let now = std.sys.Clock.wall().ns.to_u64()
+    let last = if a.settings.unknown_fields.get_view(CHECKED) is .Some(v) { (v.as_u64() ?? 0) * 1_000_000_000 } else { 0 }
+    // A clock that was set back does not stop the questions.
+    let wait = if last > now || now - last >= DAY_NS { 0 } else { DAY_NS - (now - last) }
+    // Starting comes first.
+    a.updates.next_check = std.sys.Clock.now() + std.num.max(wait, 30_000_000_000)
+}
+
+/// Asks GitHub, unless something is under way.
+fn App.check_update(mut a: App, asked: bool) needs { System } {
+    a.updates.next_check = if a.settings.check_for_updates && !a.launch.isolated { std.sys.Clock.now() + HOUR_NS } else { 0 }
+    if a.updates.phase is .Checking | .Working | .Restarting || (!asked && a.tasks.len() >= MAX_TASKS) { return }
+    let task = Task.CheckUpdate { prereleases: a.settings.include_prereleases, folder: std.path.join(a.launch.root, "cache/update") }
+    if !a.start_task(task, .Update) { return }
+    a.updates.asked = asked
+    // What was found before stays on the page while a quiet question runs.
+    if asked {
+        a.updates.phase = .Checking
+        a.updates.error = .None
+        a.push_update()
+    }
+}
+
+/// The user wants the offered version.
+fn App.install_update(mut a: App) needs { System } {
+    if a.updates.phase is .Checking | .Working | .Restarting { return }
+    let .Some(offer) = a.updates.offer else { return }
+    if !a.start_task(.PrepareUpdate { version: offer.version.clone(), program: a.launch.program.clone() }, .Update) { return }
+    a.updates.asked = true
+    a.updates.phase = .Working
+    a.updates.stage = "connecting"
+    a.updates.done = 0
+    a.updates.total = offer.size
+    a.updates.error = .None
+    a.push_update()
+}
+
+fn App.cancel_update(mut a: App) needs { System } {
+    if !(a.updates.phase is .Checking | .Working) { return }
+    a.stop_tasks({ j => j is .Update })
+    if Place.of(a.launch.program) is .Some(p) { p.clear() }
+    a.updates.phase = if a.updates.offer.is_some() { .Available } else { .Idle }
+    a.push_update()
+}
+
+/// What the helper said last.
+fn App.update_said(mut a: App, e: TaskEvent) needs { System } {
+    match e {
+        .UpdateChecked { offer } => {
+            let _ = a.settings.unknown_fields.insert(CHECKED.clone(), std.json.Value.from_i64(std.sys.Clock.wall().ns / 1_000_000_000))
+            a.save()
+            if a.updates.next_check != 0 { a.updates.next_check = std.sys.Clock.now() + DAY_NS }
+            a.updates.offer = offer.clone()
+            a.updates.phase = if offer.is_some() { .Available } else if a.updates.asked { .Newest } else { .Idle }
+        }
+        .UpdateReady => {
+            a.hand_over()
+            return
+        }
+        .UpdateFailed { error } => {
+            a.log("update: ${error.code} ${error.detail}")
+            // A question that nobody asked fails without a word; the next one is in an hour.
+            if !a.updates.asked { return }
+            a.updates.error = .Some(error.clone())
+            a.updates.phase = .Failed
+        }
+        _ => a.updates.phase = if a.updates.offer.is_some() { .Available } else { .Idle },
+    }
+    a.push_update()
+}
+
+fn App.update_step(mut a: App, stage: str, done: u64, total: u64) needs { System } {
+    if !(a.updates.phase is .Working) { return }
+    a.updates.stage = stage.clone()
+    a.updates.done = done
+    a.updates.total = total
+    a.push_update()
+}
+
+/// Puts the prepared application in the place of this one and starts it.
+fn App.hand_over(mut a: App) needs { System } {
+    let .Some(place) = Place.of(a.launch.program) else { return }
+    a.save()
+    let _ = try std.sys.Fs.remove(a.start_sign())
+    a.updates.had_window = Desktop.window_open()
+    // From here on the interface's files belong to the other version.
+    Desktop.close_window()
+    a.page_ready = false
+    if !Platform.swap(place.app, place.staged()) {
+        place.clear()
+        a.update_failed(UpdateError { code: "swap" })
+        return
+    }
+    let _ = Platform.flush(place.work)
+    a.updates.phase = .Restarting
+    a.updates.restarted_at = std.sys.Clock.now()
+    Platform.release()
+    let args: Vec<str> = ["--tras-actualizar"]
+    if !a.updates.had_window { args.push("--minimizado") }
+    if a.launch.isolated {
+        args.push("--raiz")
+        args.push(a.launch.root.clone())
+    }
+    Platform.relaunch(place.app, args, a.updates.had_window)
+}
+
+/// Shows the window, unless the new version is about to show its own.
+fn App.open_window(a: App) needs { Desktop } { if !(a.updates.phase is .Restarting) { Desktop.open_window(APP_NAME) } }
+
+/// Tells of a failure once the window is back.
+fn App.update_failed(mut a: App, why: UpdateError) needs { System } {
+    a.log("update: ${why.code} ${why.detail}")
+    a.updates.phase = .Failed
+    a.updates.error = .Some(why.clone())
+    a.startup_toast = .Some(Toast.error(a.texts.with("update.error.${why.code}", [("detail", why.detail.clone())])))
+    if a.updates.had_window { Desktop.open_window(APP_NAME) }
+}
+
+/// Watches the new application: it takes over, or this one returns to its place.
+fn App.watch_restart(mut a: App) needs { System } {
+    let version = if a.updates.offer is .Some(o) { o.version.clone() } else { "" }
+    let sign = try { std.sys.Fs.read_text(a.start_sign())? } catch { _ => "" }
+    if trim(sign) == version {
+        a.running = false
+        return
+    }
+    if !(Platform.relaunched() is .Ended) && std.sys.Clock.now() < a.updates.restarted_at + START_LIMIT_NS { return }
+    Platform.relaunch_end()
+    let .Some(place) = Place.of(a.launch.program) else { return }
+    if Platform.swap(place.app, place.staged()) {
+        let _ = Platform.flush(place.work)
+        place.clear()
+    }
+    let _ = Platform.hold(a.lock_path())
+    a.update_failed(UpdateError { code: "went_back", detail: version })
+}
+
+/// Once this run has shown that it works, says so to the application that it replaces, and later
+/// deletes what the update left.
+fn App.settle(mut a: App, now: u64) needs { System } {
+    if a.updates.clean_at != 0 && now >= a.updates.clean_at {
+        a.updates.clean_at = 0
+        if Place.of(a.launch.program) is .Some(p) { p.clear() }
+        let _ = try std.sys.Fs.remove(a.start_sign())
+    }
+    if a.updates.settled || now < a.started_at + 3_000_000_000 { return }
+    // The wallpaper is on the desktop, or will not be.
+    if a.sup.settling() && now < a.started_at + 20_000_000_000 { return }
+    a.updates.settled = true
+    if a.launch.updated {
+        let _ = try std.sys.write_text(a.start_sign(), VERSION)
+        a.say_ok("update.done", [("version", VERSION.clone())])
+    }
+    // The old one still runs from there for a moment.
+    a.updates.clean_at = now + 15_000_000_000
+}
+
+/// What is due about updates.
+fn App.tick_update(mut a: App, now: u64) needs { System } {
+    if a.updates.phase is .Restarting { return a.watch_restart() }
+    a.settle(now)
+    if a.updates.next_check != 0 && now >= a.updates.next_check { a.check_update(false) }
+}
+
+/// How long nothing about updates is due, in seconds.
+fn App.update_patience(a: App, now: u64) -> f64 {
+    if a.updates.phase is .Restarting { return 0.25 }
+    let at = a.started_at + 3_000_000_000
+    if a.updates.settled { at = a.updates.clean_at } else if now >= at { return 0.5 }
+    if at == 0 { return 60.0 }
+    if at > now { (at - now).to_f64() / 1.0e9 + 0.01 } else { 0.0 }
+}
+
+fn App.push_update(a: App) needs { Desktop } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("phase", match a.updates.phase {
+        .Idle => "idle",
+        .Checking => "checking",
+        .Newest => "newest",
+        .Available => "available",
+        .Working => "working",
+        .Restarting => "restarting",
+        .Failed => "failed",
+    })
+    w.field("offer", a.updates.offer)
+    w.field_str("stage", a.updates.stage)
+    w.field_u64("done", a.updates.done)
+    w.field_u64("total", a.updates.total)
+    w.field_opt("error", if a.updates.error is .Some(e) { .Some(a.texts.with("update.error.${e.code}", [("detail", e.detail.clone())])) } else { .None })
+    w.end_object()
+    a.push("__frameReceiveUpdate", w.finish())
+}

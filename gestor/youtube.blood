@@ -1,0 +1,498 @@
+/// Imports a YouTube video with the user's own `yt-dlp`. The program is never included, installed or
+/// updated. Of the address that the user pastes only the eleven characters of the video's id are
+/// used, and every run of the tool is told to ignore its configuration, plugins and cookies.
+namespace gestor
+
+priv const SECOND_NS: u64 = 1_000_000_000
+priv const VERSION_TIMEOUT_NS: u64 = 8 * SECOND_NS
+priv const PROBE_TIMEOUT_NS: u64 = 25 * SECOND_NS
+priv const DOWNLOAD_TIMEOUT_NS: u64 = 600 * SECOND_NS
+priv const MAX_METADATA_BYTES: u64 = 8_388_608
+priv const MAX_NOTES_BYTES: u64 = 65_536
+priv const MAX_THUMB_BYTES: u64 = 8_388_608
+priv const PROGRESS_PREFIX: str = "gestor-yt:"
+priv const PROGRESS_TEMPLATE: str = "download:gestor-yt:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
+
+/// `why` is a sentence for the user.
+@derive(Eq, Show)
+pub struct YoutubeError { pub why: str }
+
+@derive(Eq, Show)
+pub struct YoutubeVideo {
+    pub id: str
+    /// Rebuilt from the id.
+    pub url: str
+    /// Its folder in the downloads. Ids differ in letter case, which macOS file names ignore, so it
+    /// ends in a hash.
+    pub folder: str
+}
+
+/// Which tools are there.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolStatus {
+    pub ytdlp_installed: bool = false
+    pub ytdlp_version: Option<str> = .None
+    pub ytdlp_path: Option<str> = .None
+    pub ffmpeg_installed: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct YoutubePreview {
+    pub video_id: str
+    pub canonical_url: str
+    pub title: str
+    pub channel: str
+    /// `.None` for a live stream.
+    pub duration_secs: Option<u64>
+    pub is_live: bool
+    pub thumbnail_url: str
+    /// 0 when unknown.
+    pub max_height: u64
+    /// It was imported before.
+    pub has_existing: bool
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct YoutubeProgress {
+    pub video_id: str
+    /// `probing`, `downloading`, `merging` or `saving`.
+    pub stage: str
+    pub percent: u64 = 0
+    pub downloaded_bytes: u64 = 0
+    /// 0 when unknown.
+    pub total_bytes: u64 = 0
+    pub speed: str = ""
+    pub eta: str = ""
+    pub message: str = ""
+}
+
+/// A video that was imported.
+@derive(Eq, Show, std.Json)
+pub struct YoutubeImport {
+    pub dir: str
+    pub video_id: str
+    pub title: str
+    /// Sound was asked for without `ffmpeg`, so a file with both in lower quality was taken.
+    pub audio_fallback: bool
+}
+
+// ---- addresses -----------------------------------------------------------------------------------
+
+/// Reads the address of a video. Only `https` links to YouTube's own hosts pass.
+pub fn parse_youtube_url(raw: str) -> YoutubeVideo fails { YoutubeError } {
+    for b in std.bytes.of_str(raw) { if b < 0x20 || b == 0x7f || b == '\\' { fail YoutubeError { why: "URL contains invalid characters." } } }
+    let url = trim(raw).to_owned()
+    if url.is_empty() { fail YoutubeError { why: "Paste a YouTube video URL first." } }
+    if url.len() > 2048 { fail YoutubeError { why: "URL is too long." } }
+    if url.contains(" ") { fail YoutubeError { why: "URL contains invalid characters." } }
+    if !url.starts_with("https://") { fail YoutubeError { why: "Only https:// YouTube URLs are supported." } }
+    let rest: str = url["https://".len()..].clone()
+    let end = rest.len()
+    for i in 0..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { end = i; break } }
+    let host = std.text.ascii_lower_str(rest[..end].clone())
+    // `@` and `:` never match a known host.
+    let short = host == "youtu.be"
+    if !short && host != "youtube.com" && host != "www.youtube.com" && host != "m.youtube.com" && host != "music.youtube.com" && host != "www.youtube-nocookie.com" {
+        fail YoutubeError { why: "Unsupported host. Paste a link from youtube.com or youtu.be." }
+    }
+    let tail: str = before(rest[end..].clone(), "#")
+    let path = before(tail, "?")
+    let query = if path.len() < tail.len() { tail[path.len() + 1..].clone() } else { "" }
+    let id = ""
+    if short {
+        id = segment(path, 1)
+    } else if path == "/watch" || path == "/watch/" {
+        for pair in std.text.split_views(query, "&") {
+            if !pair.starts_with("v=") { continue }
+            if !id.is_empty() { fail YoutubeError { why: "YouTube URL contains multiple video IDs." } }
+            id = pair[2..].clone()
+        }
+    } else if path.starts_with("/shorts/") || path.starts_with("/embed/") || path.starts_with("/live/") {
+        id = segment(path, 2)
+    } else if path == "/playlist" {
+        fail YoutubeError { why: "Playlists are not supported. Paste a single YouTube video URL." }
+    } else {
+        fail YoutubeError { why: "Unsupported YouTube link format. Paste a video watch, shorts, live, or youtu.be link." }
+    }
+    if !is_video_id(id) { fail YoutubeError { why: "Invalid YouTube video ID (expected 11 characters)." } }
+    YoutubeVideo { url: "https://www.youtube.com/watch?v=$id", folder: youtube_folder(id), id }
+}
+
+/// `s` up to the first `mark`.
+priv fn before(s: str, mark: str) -> str {
+    let at = s.find(mark) catch { std.NotFound => return s.clone() }
+    s[..at].clone()
+}
+
+/// The `n`th part of a path, 0 being what is before the first `/`.
+priv fn segment(path: str, n: u64) -> str {
+    let parts = std.text.split_views(path, "/")
+    if n < parts.len() { parts[n].to_owned() } else { "" }
+}
+
+pub fn is_video_id(id: str) -> bool {
+    if id.len() != 11 { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+pub fn youtube_folder(id: str) -> str { "yt-${std.text.ascii_lower_str(id)}-${hex16(fnv1a(id))[8..].clone()}" }
+
+// ---- what to download ------------------------------------------------------------------------------
+
+/// The height that a quality of the page stands for; 1080 for anything unknown.
+pub fn quality_height(raw: str) -> u32 {
+    match std.text.ascii_lower_str(trim(raw).to_owned()) {
+        "720" | "720p" => 720,
+        "1440" | "1440p" | "2k" => 1440,
+        "2160" | "2160p" | "4k" => 2160,
+        _ => 1080,
+    }
+}
+
+priv fn quality_label(height: u32) -> str { if height == 2160 { "4K" } else { "${height}p" } }
+
+/// The formats to ask for, and whether sound has to come from a file that holds both.
+pub fn format_selector(h: u32, audio: bool, ffmpeg: bool) -> (str, bool) {
+    if !audio {
+        // YouTube has no H.264 above 1080p: asking for it first would lower a 4K request.
+        if h > 1080 { return ("bv*[height<=$h][vcodec!^=av01]/bv*[height<=$h]/b[height<=$h]", false) }
+        return ("bv*[height<=$h][ext=mp4][vcodec^=avc1]/bv*[height<=$h][ext=mp4]/bv*[height<=$h]/b[height<=$h]", false)
+    }
+    if !ffmpeg { return ("b[height<=$h][ext=mp4]/b[height<=$h]/b", true) }
+    if h > 1080 { return ("bv*[height<=$h][vcodec!^=av01]+ba[ext=m4a]/bv*[height<=$h][vcodec!^=av01]+ba/bv*[height<=$h]+ba/b[height<=$h]", false) }
+    ("bv*[height<=$h][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=$h][ext=mp4]+ba[ext=m4a]/b[height<=$h][ext=mp4]/bv*[height<=$h]+ba/b[height<=$h]", false)
+}
+
+// ---- the tools --------------------------------------------------------------------------------------
+
+/// Finds a program: beside our own, in the absolute folders of `PATH`, and where Homebrew and pip
+/// put programs, which an application started by the system does not have in its `PATH`.
+pub fn find_tool(name: str, own_dir: Option<str>, path: str, home: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if own_dir is .Some(d) { dirs.push(d.clone()) }
+    for d in std.text.split_views(path, ":") { dirs.push(d.to_owned()) }
+    dirs.push("/opt/homebrew/bin")
+    dirs.push("/usr/local/bin")
+    if home is .Some(h) { dirs.push(std.path.join(h, ".local/bin")) }
+    for d in dirs {
+        if !d.starts_with("/") || d.contains("/../") || d.ends_with("/..") { continue }
+        let file = std.path.join(d, name)
+        if is_file(file) { return .Some(file) }
+    }
+    .None
+}
+
+/// The tools that an import uses.
+pub struct Tools {
+    pub ytdlp: Option<str>,
+    pub ffmpeg: Option<str>,
+}
+
+pub fn Tools.find(own_dir: Option<str>) -> Tools needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let home = std.sys.Env.var("HOME")
+    // The user may name another copy.
+    let chosen = std.sys.Env.var("FONDO_YTDLP")
+    let ytdlp: Option<str> = .None
+    if chosen is .Some(c) { if c.starts_with("/") && is_file(c) { ytdlp = .Some(c.clone()) } }
+    else { ytdlp = find_tool("yt-dlp", own_dir, path, home) }
+    Tools { ytdlp, ffmpeg: find_tool("ffmpeg", own_dir, path, home) }
+}
+
+/// Runs the tool until it ends. `on_line` gets each line it writes, and all of them together, up to
+/// `max_out` bytes, are the result.
+priv fn run_ytdlp(
+    program: str,
+    args: [str],
+    cwd: str,
+    timeout_ns: u64,
+    max_out: u64,
+    cancelled: || -> bool,
+    on_line: |str| -> (),
+) -> str needs { std.sys.Process, std.sys.Clock } fails { YoutubeError } {
+    // Python would run code that these name.
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["-u", "PYTHONPATH", "-u", "PYTHONHOME", "-u", "PYTHONSTARTUP", program.clone()]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { e => fail YoutubeError { why: "Failed to start yt-dlp: $e" } }
+    child.close_stdin()
+    let start = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    let notes = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let open = true
+    while open {
+        if cancelled() {
+            child.abort()
+            fail YoutubeError { why: "cancelled" }
+        }
+        if std.sys.Clock.now() - start > timeout_ns {
+            child.abort()
+            fail YoutubeError { why: "yt-dlp timed out. Check your connection and retry." }
+        }
+        chunk.clear()
+        open = pipe_open(try child.read_stdout_within(mut chunk, 100_000_000))
+        for b in chunk.view_of() {
+            if b == '\n' {
+                on_line(std.text.from_utf8_lossy(line))
+                line.clear()
+            } else if line.len() < 8192 { line.push_byte(b) }
+        }
+        if out.len() + chunk.len() <= max_out { out.push_bytes(chunk) } else if max_out > 0 {
+            child.abort()
+            fail YoutubeError { why: "yt-dlp answered too much." }
+        }
+        chunk.clear()
+        let _ = try child.read_stderr_within(mut chunk, 0)
+        if notes.len() + chunk.len() <= MAX_NOTES_BYTES { notes.push_bytes(chunk) }
+    }
+    chunk.clear()
+    let _ = try child.read_stderr_within(mut chunk, 200_000_000)
+    if notes.len() + chunk.len() <= MAX_NOTES_BYTES { notes.push_bytes(chunk) }
+    let status = try { child.wait()? } catch { e => fail YoutubeError { why: "Failed waiting for yt-dlp: $e" } }
+    if !(status is .Code { code } && code == 0) { fail YoutubeError { why: explain_ytdlp_error(std.text.from_utf8_lossy(notes)) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether a pipe can still bring something: it is not at its end and not broken.
+priv fn pipe_open(read: Result<u64, std.sys.IoError>) -> bool {
+    match read {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind == .TimedOut,
+    }
+}
+
+priv fn hardened_args() -> Vec<str> {
+    [
+        "--ignore-config", "--no-plugin-dirs", "--no-exec", "--no-playlist", "--use-extractors", "youtube", "--no-cookies",
+        "--no-cache-dir", "--no-warnings", "--socket-timeout", "15", "--retries", "2",
+    ]
+}
+
+/// A message for the user from what the tool wrote to stderr.
+pub fn explain_ytdlp_error(notes: str) -> str {
+    let last = ""
+    for l in std.text.split_views(notes, "\n") {
+        let t = trim(l).to_owned()
+        if t.starts_with("ERROR:") || (!t.is_empty() && !last.starts_with("ERROR:")) { last = t }
+    }
+    let low = std.text.ascii_lower_str(last)
+    if low.contains("private video") { return "This video is private and cannot be imported." }
+    if low.contains("video unavailable") || low.contains("removed") { return "This YouTube video is unavailable or has been removed." }
+    if low.contains("confirm your age") { return "Age-restricted videos require sign-in and are not supported." }
+    if low.contains("sign in to confirm") || low.contains("bot") { return "YouTube requested bot verification. Try again later or update yt-dlp." }
+    if last.is_empty() { return "yt-dlp failed. Make sure yt-dlp is up to date and the URL is accessible." }
+    one_line(if last.starts_with("ERROR:") { last["ERROR:".len()..].clone() } else { last }, 220)
+}
+
+/// `raw` without control characters, at most `most` characters.
+pub fn one_line(raw: str, most: u64) -> str {
+    let clean: Vec<u8> = [if b < 0x20 || b == 0x7f { 32u8 } else { b } for b in std.bytes.of_str(raw)]
+    let text = trim(std.text.from_utf8_lossy(clean)).to_owned()
+    let count: u64 = 0
+    let keep: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        count += 1
+        if count == most { keep = at }
+        at += 1
+        while at < text.len() && !std.text.is_char_boundary(text, at) { at += 1 }
+    }
+    if count <= most { text } else { "${text[..keep]}…" }
+}
+
+// ---- answers ------------------------------------------------------------------------------------------
+
+/// Reads a line of [[PROGRESS_TEMPLATE]].
+pub fn parse_ytdlp_progress(line: str, id: str) -> Option<YoutubeProgress> {
+    let text = trim(line).to_owned()
+    if !text.starts_with(PROGRESS_PREFIX) { return .None }
+    let payload: str = text[PROGRESS_PREFIX.len()..].clone()
+    let parts: Vec<str> = [p.to_owned() for p in std.text.split_views(payload, "|")]
+    if parts.len() < 6 { return .None }
+    let done = whole_number(parts[0]) ?? 0
+    let total = whole_number(parts[1]) ?? whole_number(parts[2]) ?? 0
+    let percent: u64 = 0
+    let shown = trim(parts[3].replace("%", "")).to_owned()
+    if whole_number(shown) is .Some(n) { percent = std.num.min(n, 99) }
+    else if total > 0 { percent = std.num.min((done.to_f64() / total.to_f64() * 100.0).to_u64(), 99) }
+    .Some(YoutubeProgress {
+        video_id: id.clone(),
+        stage: "downloading",
+        percent,
+        downloaded_bytes: done,
+        total_bytes: total,
+        speed: metric(parts[4]),
+        eta: metric(parts[5]),
+        message: "Downloading video…",
+    })
+}
+
+/// A number that may have decimals, rounded down.
+priv fn whole_number(raw: str) -> Option<u64> {
+    let n = try { std.num.parse_f64(trim(raw).to_owned())? } catch { _ => return .None }
+    if !(n >= 0.0 && n < 9.0e15) { return .None }
+    .Some(n.to_u64())
+}
+
+priv fn metric(raw: str) -> str {
+    let t = one_line(raw, 32)
+    if t == "NA" || t == "Unknown" || t == "None" { "" } else { t }
+}
+
+/// Reads the answer to `--dump-single-json`.
+pub fn parse_ytdlp_metadata(json: str, video: YoutubeVideo, has_existing: bool) -> YoutubePreview fails { YoutubeError } {
+    let v = try { std.json.Value.parse(json)? } catch { std.json.Bad { .. } => fail YoutubeError { why: "Failed to read yt-dlp metadata." } }
+    let title = one_line(text_at(v, "title") ?? "", 180)
+    let height: u64 = if v.get_view("height") is .Some(h) { h.as_u64() ?? 0 } else { 0 }
+    if v.get_view("formats") is .Some(formats) && formats.is_array() {
+        for i in 0..formats.len() { if formats.at_view(i) is .Some(f) && f.get_view("height") is .Some(h) { height = std.num.max(height, h.as_u64() ?? 0) } }
+    }
+    let duration: Option<u64> = .None
+    if v.get_view("duration") is .Some(d) && d.as_f64() is .Some(s) && s >= 0.0 && s < 1.0e9 { duration = .Some(s.to_u64()) }
+    YoutubePreview {
+        video_id: video.id.clone(),
+        canonical_url: video.url.clone(),
+        title: if title.is_empty() { "YouTube (${video.id})" } else { title },
+        channel: one_line(text_at(v, "channel") ?? text_at(v, "uploader") ?? "", 120),
+        duration_secs: duration,
+        is_live: if v.get_view("is_live") is .Some(l) { l.as_bool() ?? false } else { false },
+        thumbnail_url: thumbnail_url(video.id),
+        max_height: std.num.min(height, 100_000),
+        has_existing,
+    }
+}
+
+priv fn text_at(v: std.json.Value, name: str) -> Option<str> {
+    let .Some(x) = v.get_view(name) else { return .None }
+    x.as_str()
+}
+
+priv fn thumbnail_url(id: str) -> str { "https://i.ytimg.com/vi/$id/hqdefault.jpg" }
+
+// ---- the three jobs ----------------------------------------------------------------------------------
+
+pub fn youtube_tools(tools: Tools, tmp: str) -> ToolStatus needs { std.sys.Process, std.sys.Clock } {
+    let .Some(program) = tools.ytdlp else { return ToolStatus { ffmpeg_installed: tools.ffmpeg.is_some() } }
+    let version = try { one_line(run_ytdlp(program, ["--ignore-config", "--version"], tmp, VERSION_TIMEOUT_NS, 4096, || false, { _ => {} })?, 64) } catch { YoutubeError { .. } => "" }
+    ToolStatus {
+        ytdlp_installed: true,
+        ytdlp_version: if version.is_empty() { .None } else { .Some(version) },
+        ytdlp_path: .Some(program.clone()),
+        ffmpeg_installed: tools.ffmpeg.is_some(),
+    }
+}
+
+pub const NO_YTDLP: str = "yt-dlp is not installed. Install it yourself, for example with `brew install yt-dlp`, then click Recheck Tools."
+
+pub fn youtube_preview(raw_url: str, tools: Tools, downloads: str, tmp: str, cancelled: || -> bool) -> YoutubePreview needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { YoutubeError } {
+    let video = parse_youtube_url(raw_url)?
+    let .Some(program) = tools.ytdlp else { fail YoutubeError { why: NO_YTDLP } }
+    let args = hardened_args()
+    for a in ["--dump-single-json", "--skip-download", "--", video.url.clone()] { args.push(a.clone()) }
+    let json = run_ytdlp(program, args, tmp, PROBE_TIMEOUT_NS, MAX_METADATA_BYTES, cancelled, { _ => {} })?
+    parse_ytdlp_metadata(json, video, is_file(std.path.join(downloads, "${video.folder}/project.json")))?
+}
+
+/// Downloads a video into its folder of `downloads`, with a picture and a `project.json`.
+pub fn youtube_import(
+    raw_url: str,
+    height: u32,
+    audio: bool,
+    tools: Tools,
+    downloads: str,
+    tmp: str,
+    cancelled: || -> bool,
+    on_progress: |YoutubeProgress| -> (),
+) -> YoutubeImport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { YoutubeError } {
+    let video = parse_youtube_url(raw_url)?
+    on_progress(YoutubeProgress { video_id: video.id.clone(), stage: "probing", message: "Fetching video info…" })
+    let info = youtube_preview(raw_url, tools, downloads, tmp, cancelled)?
+    if info.is_live { fail YoutubeError { why: "Livestreams cannot be downloaded as a local file. Paste a regular YouTube video URL." } }
+    let dir = std.path.join(downloads, video.folder)
+    let stage = std.path.join(dir, ".partial")
+    remove_quietly(stage)
+    try {
+        try { std.sys.Fs.make_dir_all(stage)? } catch { e => fail YoutubeError { why: "Failed to create download folder: $e" } }
+        let (formats, fallback) = format_selector(height, audio, tools.ffmpeg.is_some())
+        let args = hardened_args()
+        for a in ["-f", formats, "--max-filesize", "500M", "--no-part", "--newline", "--progress", "--progress-template", PROGRESS_TEMPLATE, "-o", "media.%(ext)s"] { args.push(a.clone()) }
+        if audio && tools.ffmpeg is .Some(f) {
+            args.push("--ffmpeg-location")
+            args.push(f.clone())
+        }
+        args.push("--")
+        args.push(video.url.clone())
+        on_progress(YoutubeProgress { video_id: video.id.clone(), stage: "downloading", message: "Downloading (${quality_label(height)})…" })
+        let _ = run_ytdlp(tools.ytdlp ?? "", args, stage, DOWNLOAD_TIMEOUT_NS, 0, cancelled, { line =>
+            if parse_ytdlp_progress(line, video.id) is .Some(p) { on_progress(p) }
+            else if line.contains("[Merger]") { on_progress(YoutubeProgress { video_id: video.id.clone(), stage: "merging", percent: 99, message: "Merging video & audio…" }) }
+        })?
+        on_progress(YoutubeProgress { video_id: video.id.clone(), stage: "saving", percent: 100, message: "Saving wallpaper & thumbnail…" })
+        let media = finish_import(dir, stage)?
+        // Without a picture the library takes one from the video.
+        let picture = save_thumbnail(dir, video.id, cancelled)
+        let about: Vec<str> = []
+        if !info.channel.is_empty() { about.push("Channel: ${info.channel}") }
+        about.push("Quality: ${quality_label(height)}")
+        about.push("Source: ${video.url}")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("title", info.title)
+        w.field_str("type", "video")
+        w.field_str("file", media)
+        if picture { w.field_str("preview", "preview.jpg") }
+        w.field_str("description", std.text.join(about, " · "))
+        w.field_str("contentrating", "Everyone")
+        w.field("tags", ["YouTube"].to_vec())
+        w.field_str("workshopid", video.folder)
+        w.end_object()
+        try { std.sys.write_text(std.path.join(dir, "project.json"), w.finish())? } catch { e => fail YoutubeError { why: "Failed to save project.json: $e" } }
+        remove_quietly(stage)
+        YoutubeImport { dir, video_id: video.id, title: info.title, audio_fallback: fallback }
+    } catch {
+        YoutubeError { why } => {
+            remove_quietly(stage)
+            // Only when nothing of an earlier import is there.
+            let _ = try std.sys.Fs.remove(dir)
+            fail YoutubeError { why }
+        }
+    }
+}
+
+/// Moves the downloaded file to its place and removes one of another format; returns its name.
+priv fn finish_import(dir: str, stage: str) -> str needs { std.sys.Fs } fails { YoutubeError } {
+    try {
+        let found: Option<str> = .None
+        for e in std.sys.Fs.list(stage)? {
+            let name = std.text.ascii_lower_str(e.name)
+            if e.kind is .File && name.starts_with("media.") && !name.ends_with(".part") && !name.ends_with(".ytdl") && !name.ends_with(".temp") { found = .Some(e.name.clone()) }
+        }
+        let .Some(file) = found else { fail YoutubeError { why: "yt-dlp finished, but no video file was produced (it may exceed the 500 MB safety cap)." } }
+        let ext = extension(file)
+        let media = "wallpaper.${if is_video(file) { ext } else { "mp4" }}"
+        std.sys.Fs.rename(std.path.join(stage, file), std.path.join(dir, media))?
+        for e in std.sys.Fs.list(dir)? {
+            if e.kind is .File && e.name.starts_with("wallpaper.") && e.name != media { std.sys.Fs.remove(std.path.join(dir, e.name))? }
+        }
+        media
+    } catch {
+        YoutubeError { why } => fail YoutubeError { why }
+        e => fail YoutubeError { why: "Failed to save the video: $e" }
+    }
+}
+
+/// Saves the video's own picture as `preview.jpg`; returns whether that worked.
+priv fn save_thumbnail(dir: str, id: str, cancelled: || -> bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let body = try { fuentes.curl.get(thumbnail_url(id), MAX_THUMB_BYTES, 20, cancelled)? } catch { _ => return false }
+    if !fuentes.is_media(body.bytes) || fuentes.is_video(body.bytes) { return false }
+    try { std.sys.Fs.write(std.path.join(dir, "preview.jpg"), body.bytes.view_of().to_vec())?; true } catch { std.sys.IoError { .. } => false }
+}

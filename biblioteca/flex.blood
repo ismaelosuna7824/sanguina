@@ -1,0 +1,338 @@
+/// Tolerant readers for the fields of Wallpaper Engine files.
+///
+/// The editor, its old versions and community tools write one field as different JSON types: `50`,
+/// `"50.0"`, `"32.0 32.0"`, `{"user": "...", "value": 50}`, or `null` for an empty list. The
+/// `flex_*` readers accept them all; the `strict_*` readers fail, for fields where another type
+/// means the whole object is not what it claims to be.
+namespace biblioteca
+
+/// The bounds of the first word of `s` from byte `at`, split at Unicode whitespace;
+/// `(s.len(), s.len())` when none is left.
+priv fn next_word(s: str, at: u64) -> (u64, u64) {
+    let start: Option<u64> = .None
+    let i = at
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        if std.text.is_whitespace(c.c) {
+            if start is .Some(from) { return (from, i) }
+        } else if start is .None {
+            start = .Some(i)
+        }
+        i += c.len
+    }
+    (start ?? s.len(), s.len())
+}
+
+/// `s` without Unicode whitespace at its ends (`std.text.trim_view` only knows ASCII).
+priv fn trim(s: str) -> view str {
+    let (from, _) = next_word(s, 0)
+    let to = s.len()
+    while to > from {
+        let before = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, before).c) { break }
+        to = before
+    }
+    s[from..to]
+}
+
+/// `s` trimmed and in ASCII lower case, for names that are compared ignoring case.
+priv fn folded(s: str) -> str { std.text.ascii_lower_str(trim(s).to_owned()) }
+
+priv fn first_word(s: str) -> view str {
+    let (from, to) = next_word(s, 0)
+    s[from..to]
+}
+
+/// Reads `"960 540 0"`.
+pub fn parse_vec3_str(s: str) -> Option<[f32; 3]> {
+    let out: [f32; 3] = [0.0; 3]
+    let at: u64 = 0
+    for i in 0..3 {
+        let (from, to) = next_word(s, at)
+        out[i] = word_f32(s[from..to])?
+        at = to
+    }
+    .Some(out)
+}
+
+/// Reads `"1920 1080"`; more words are ignored.
+pub fn parse_vec2_str(s: str) -> Option<[f32; 2]> {
+    let out: [f32; 2] = [0.0; 2]
+    let at: u64 = 0
+    for i in 0..2 {
+        let (from, to) = next_word(s, at)
+        out[i] = word_f32(s[from..to])?
+        at = to
+    }
+    .Some(out)
+}
+
+priv fn word_f32(s: str) -> Option<f32> {
+    try { .Some(std.num.parse_f32(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn word_f64(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The value inside `{"user": "...", "value": ...}`, or `v` itself.
+priv fn unwrap_bound(v: std.json.Value) -> view std.json.Value {
+    if v.get_view("value") is .Some(inner) { inner } else { v }
+}
+
+/// A number, the first number in a string, or a bool as 0 or 1.
+priv fn flex_f64(v: std.json.Value) -> Option<f64> {
+    match unwrap_bound(v) {
+        .Number { .. } => unwrap_bound(v).as_f64(),
+        .Str { value } => word_f64(first_word(value)),
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 }),
+        .Null | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn flex_f32(v: std.json.Value) -> Option<f32> {
+    match unwrap_bound(v) {
+        // Straight from the text: going through `f64` first would round twice.
+        .Str { value } => word_f32(first_word(value)),
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+            let .Some(x) = flex_f64(v) else { return .None }
+            .Some(x.to_f32())
+        }
+    }
+}
+
+/// A number or numeric string that is not a bool.
+priv fn flex_number(v: std.json.Value) -> Option<f64> {
+    if unwrap_bound(v).is_bool() { .None } else { flex_f64(v) }
+}
+
+priv fn flex_u64(v: std.json.Value) -> Option<u64> {
+    if unwrap_bound(v).as_u64() is .Some(n) { return .Some(n) }
+    let .Some(x) = flex_number(v) else { return .None }
+    if x >= 0.0 { .Some(std.f64.round(x).to_u64()) } else { .None }
+}
+
+priv fn flex_u32(v: std.json.Value) -> Option<u32> {
+    let .Some(n) = flex_u64(v) else { return .None }
+    .Some(std.num.min(n, std.u32.MAX.to_u64()).to_u32())
+}
+
+priv fn flex_i32(v: std.json.Value) -> Option<i32> {
+    let .Some(x) = flex_number(v) else { return .None }
+    .Some(std.f64.round(x).to_i32())
+}
+
+priv fn flex_bool(v: std.json.Value) -> Option<bool> {
+    match unwrap_bound(v) {
+        .Bool { value } => .Some(value),
+        .Number { .. } => {
+            let .Some(x) = flex_f64(v) else { return .None }
+            .Some(x != 0.0)
+        }
+        .Str { value } => match folded(value) {
+            "true" | "1" | "yes" | "on" => .Some(true),
+            "false" | "0" | "no" | "off" | "" => .Some(false),
+            _ => .None,
+        },
+        .Null | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn flex_opt_str(move v: std.json.Value) -> Option<str> {
+    match move v {
+        .Str { value } => .Some(value),
+        .Number { value } => .Some(number_text(value.text)),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        .Null | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn flex_str(move v: std.json.Value) -> str { flex_opt_str(move v) ?? "" }
+
+priv fn vec_of(move items: buf<std.json.Value>) -> Vec<std.json.Value> { Vec { items } }
+
+/// The strings of a list, or a single string; other entries are left out.
+priv fn flex_strs(move v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match move v {
+        .List { items } => for item in move vec_of(move items) {
+            if move item is .Str { value } { out.push(value) }
+        }
+        .Str { value } => if !value.is_empty() { out.push(value) }
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => {}
+    }
+    out
+}
+
+/// Texture slots: anything that is not a name leaves its slot empty, so the later ones keep theirs.
+priv fn flex_slots(move v: std.json.Value) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    if move v is .List { items } {
+        for item in move vec_of(move items) {
+            out.push(match move item {
+                .Str { value } => if value.is_empty() { .None } else { .Some(value) },
+                _ => .None,
+            })
+        }
+    }
+    out
+}
+
+/// Reads one value of a document; fails when it cannot be this type at all.
+pub trait FromValue {
+    fn from_value(move v: std.json.Value) -> Self fails { JsonError };
+}
+
+impl FromValue for std.json.Value {
+    fn from_value(move v: std.json.Value) -> std.json.Value fails { JsonError } { move v }
+}
+
+impl FromValue for str {
+    fn from_value(move v: std.json.Value) -> str fails { JsonError } { strict_str(move v, "string")? }
+}
+
+/// Reads each entry on its own, so one that is malformed or from a future version is left out
+/// instead of failing the document. A lone object counts as a list of one.
+priv fn flex_list<T: FromValue>(move v: std.json.Value) -> Vec<T> {
+    let out: Vec<T> = []
+    let items: Vec<std.json.Value> = []
+    match move v {
+        .List { items: list } => { items = Vec { items: list } }
+        other => items.push(move other),
+    }
+    for item in move items {
+        let read = try T.from_value(move item)
+        if move read is .Ok(x) { out.push(x) }
+    }
+    out
+}
+
+/// The entries of an object that can be read; empty for anything else.
+priv fn flex_map<T: FromValue>(move v: std.json.Value) -> std.BTreeMap<str, T> {
+    let out: std.BTreeMap<str, T> = std.BTreeMap.new()
+    if move v is .Object { keys, values } {
+        let names = Vec { items: keys }
+        let i: u64 = 0
+        for item in move vec_of(move values) {
+            let read = try T.from_value(move item)
+            if move read is .Ok(x) { out.insert(names[i].clone(), x) }
+            i += 1
+        }
+    }
+    out
+}
+
+/// A present value, or `.None` for `null`.
+priv fn opt_value(move v: std.json.Value) -> Option<std.json.Value> {
+    if v.is_null() { .None } else { .Some(move v) }
+}
+
+/// The members of one object, taken apart.
+priv struct Members {
+    names: Vec<str>,
+    values: Vec<std.json.Value>,
+}
+
+/// The members of the object `v`; `what` names it in the error.
+priv fn members(move v: std.json.Value, what: str) -> Members fails { JsonError } {
+    match move v {
+        .Object { keys, values } => Members { names: Vec { items: keys }, values: Vec { items: values } },
+        _ => fail JsonError.Mismatch { field: what.clone(), expected: "an object" },
+    }
+}
+
+/// [[members]] for the types that may also be written as a list of their fields in `order`, as
+/// `"general": []` is by some tools.
+priv fn members_or_list(move v: std.json.Value, what: str, order: [str]) -> Members fails { JsonError } {
+    match move v {
+        .List { items } => {
+            let values = Vec { items }
+            if values.len() > order.len() {
+                fail JsonError.Mismatch { field: what.clone(), expected: "an object" }
+            }
+            Members { names: order[..values.len()].to_vec(), values }
+        }
+        other => members(move other, what)?,
+    }
+}
+
+priv fn strict_u64(v: std.json.Value, field: str) -> u64 fails { JsonError } {
+    let .Some(n) = v.as_u64() else {
+        fail JsonError.Mismatch { field: field.clone(), expected: "a whole number that is not negative" }
+    }
+    n
+}
+
+priv fn strict_opt_u64(v: std.json.Value, field: str) -> Option<u64> fails { JsonError } {
+    if v.is_null() { .None } else { .Some(strict_u64(v, field)?) }
+}
+
+priv fn strict_u32(v: std.json.Value, field: str) -> u32 fails { JsonError } {
+    let n = strict_u64(v, field)?
+    if n > std.u32.MAX.to_u64() {
+        fail JsonError.Mismatch { field: field.clone(), expected: "a number up to 4294967295" }
+    }
+    n.to_u32()
+}
+
+priv fn strict_u8(v: std.json.Value, field: str) -> u8 fails { JsonError } {
+    let n = strict_u64(v, field)?
+    if n > 255 { fail JsonError.Mismatch { field: field.clone(), expected: "a number up to 255" } }
+    n.to_u8()
+}
+
+priv fn strict_f32(v: std.json.Value, field: str) -> f32 fails { JsonError } {
+    let .Some(x) = v.as_f64() else { fail JsonError.Mismatch { field: field.clone(), expected: "a number" } }
+    x.to_f32()
+}
+
+priv fn strict_bool(v: std.json.Value, field: str) -> bool fails { JsonError } {
+    let .Some(x) = v.as_bool() else { fail JsonError.Mismatch { field: field.clone(), expected: "true or false" } }
+    x
+}
+
+priv fn strict_opt_bool(v: std.json.Value, field: str) -> Option<bool> fails { JsonError } {
+    if v.is_null() { .None } else { .Some(strict_bool(v, field)?) }
+}
+
+priv fn strict_str(move v: std.json.Value, field: str) -> str fails { JsonError } {
+    match move v {
+        .Str { value } => value,
+        _ => fail JsonError.Mismatch { field: field.clone(), expected: "a string" },
+    }
+}
+
+priv fn strict_opt_str(move v: std.json.Value, field: str) -> Option<str> fails { JsonError } {
+    if v.is_null() { .None } else { .Some(strict_str(move v, field)?) }
+}
+
+priv fn strict_list<T: FromValue>(move v: std.json.Value, field: str) -> Vec<T> fails { JsonError } {
+    let out: Vec<T> = []
+    let .List { items } = move v else { fail JsonError.Mismatch { field: field.clone(), expected: "a list" } }
+    for item in move vec_of(move items) { out.push(T.from_value(move item)?) }
+    out
+}
+
+priv fn strict_map<T: FromValue>(move v: std.json.Value, field: str) -> std.BTreeMap<str, T> fails { JsonError } {
+    let m = members(move v, field)?
+    let out: std.BTreeMap<str, T> = std.BTreeMap.new()
+    let i: u64 = 0
+    for item in move m.values {
+        out.insert(m.names[i].clone(), T.from_value(move item)?)
+        i += 1
+    }
+    out
+}
+
+/// A JSON number in one spelling per value: `1.50` and `15e-1` both read `1.5`, `1e2` reads
+/// `100.0`, and whole numbers keep their digits.
+priv fn number_text(text: str) -> str {
+    // `-0`, and whole numbers too long for 64 bits, are floats.
+    let whole = try { let _ = std.num.parse_i64(text)?; true } catch { std.Malformed { .. } | std.Overflow { .. } => false }
+    let whole = whole || try { let _ = std.num.parse_u64(text)?; true } catch { std.Malformed { .. } | std.Overflow { .. } => false }
+    if whole && text != "-0" { return text.clone() }
+    let .Some(x) = word_f64(text) else { return text.clone() }
+    let out = ""
+    out.push_f64_shortest(x)
+    out
+}

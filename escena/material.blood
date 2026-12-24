@@ -1,0 +1,220 @@
+/// Materials: their shaders, switches and constants.
+namespace escena
+
+/// First of the four `.tex` flags that mark the painted channels of a packed mask.
+priv const FLAG_FIRST_COMPONENT: u32 = 0x10_0000
+
+/// What is only needed while a scene loads.
+struct Load {
+    pool: TargetPool = TargetPool {}
+    /// Size of the display, reduced by the quality, if it is known.
+    viewport: Option<(u32, u32)> = .None
+    /// Longest side of the images of effects.
+    max_target: u32
+    /// Of the image of the scene, or of the target if there is none.
+    scene_format: grafica.Format
+    timelines: TimelineNumbers = TimelineNumbers {}
+    /// Whether some script changes the color or the opacity of layers.
+    scripts_tint: bool = false
+    zoom_moves: bool = false
+    /// Zoom that the scene has once its opening is over.
+    resting_zoom: f32 = 1.0
+    particle_density: f32 = 1.0
+    /// Field of view of particles in a flat scene, in degrees.
+    particle_fov: f32 = 50.0
+    has_fog: bool = false
+    /// Whether something has to be done to the finished image of the scene.
+    has_bloom: bool = false
+    adjusts_color: bool = false
+    /// The object that is drawn last.
+    last_drawn: Option<u64> = .None
+    /// Whether that one draws straight to the target.
+    draws_to_final: bool = false
+    /// Shaders that Metal refused in an earlier attempt at the same scene.
+    broken: std.BTreeSet<u64> = std.BTreeSet.new()
+    /// Translated shaders by their text and switches.
+    shaders: std.BTreeMap<u64, traductor.Shader> = std.BTreeMap.new()
+}
+
+/// Translates a shader, once for each set of switches.
+fn Load.translate(mut l: Load, a: Assets, name: str, text: ShaderText, combos: std.BTreeMap<str, i64>) -> traductor.Shader needs { std.sys.Fs } fails { Error } {
+    let id = std.bytes.Bytes.with_capacity(text.vertex.len() + text.fragment.len() + 256)
+    id.push_str(text.vertex)
+    id.push_byte(0)
+    id.push_str(text.fragment)
+    combos.for_each() { k, v =>
+        id.push_byte(0)
+        id.push_str(k)
+        id.push_byte('=')
+        id.push_i64(v)
+    }
+    let key = std.hash.xxh64(id, 0)
+    if l.shaders.get_cloned(key) is .Some(known) { return known }
+    let vertex = traductor.Source { name: "$name.vert", text: text.vertex.clone() }
+    let fragment = traductor.Source { name: "$name.frag", text: text.fragment.clone() }
+    let out = try { traductor.translate(vertex, fragment, combos, { path => a.read_include(path) })? } catch {
+        e => fail Error.Shader { message: "${e.shader}:${e.line}: ${e.message}" }
+    }
+    l.shaders.insert(key, out.clone())
+    out
+}
+
+/// [[Load.translate]] for a shader of ours, with nothing to include.
+fn Load.translate_own(mut l: Load, a: Assets, vertex: str, fragment: str, combos: std.BTreeMap<str, i64>) -> traductor.Shader needs { std.sys.Fs } fails { Error } {
+    l.translate(a, "built-in", ShaderText { vertex: vertex.clone(), fragment: fragment.clone() }, combos)?
+}
+
+/// The shader of a material, once its problems are solved.
+priv struct MaterialShader {
+    shader: traductor.Shader
+    /// Whether it is the one of the material, and not ours in its place.
+    is_own: bool
+    /// Whether it places the layer. If not, it draws to the whole target.
+    places_layer: bool
+}
+
+/// Whether `main` of a vertex shader uses the matrix of the layer, instead of writing the position of
+/// each vertex as it is.
+priv fn places_layer(vertex: str) -> bool {
+    let at = vertex.find("void main") ?? return true
+    let body: view str = vertex[at..]
+    body.contains("g_ModelViewProjectionMatrix") || body.contains("M_MVP")
+}
+
+priv fn upper_combos(combos: std.BTreeMap<str, std.json.Value>, props: std.BTreeMap<str, std.json.Value>) -> std.BTreeMap<str, i64> {
+    let out: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    combos.for_each() { k, v => out.insert(std.text.ascii_upper_str(k), combo_of(v, props)) }
+    out
+}
+
+priv fn set_if_missing(mut combos: std.BTreeMap<str, i64>, name: str, value: i64) {
+    if !combos.contains(name) { combos.insert(name.clone(), value) }
+}
+
+/// Turns on the switches of the texture slots that a material fills. Packed masks (metallic,
+/// roughness, reflection, emissive) only turn on the channels that their file marks as painted.
+priv fn enable_texture_combos(mut combos: std.BTreeMap<str, i64>, annotations: [traductor.SamplerAnnotation], slots: [Option<str>], flags: [u32]) {
+    for a in annotations {
+        if a.slot >= slots.len() { continue }
+        let is_bound = if slots[a.slot] is .Some(name) { !name.is_empty() } else { false }
+        if !is_bound || !a.is_enabled(combos) { continue }
+        if a.combo is .Some(name) { set_if_missing(mut combos, std.text.ascii_upper_str(name), 1) }
+        let painted: u32 = if a.slot < flags.len() { flags[a.slot] } else { 0 }
+        for c in 0..std.num.min(a.component_combos.len(), 4) {
+            if a.component_combos[c] is .Some(name) && painted & (FLAG_FIRST_COMPONENT << c.to_u32()) != 0 {
+                set_if_missing(mut combos, std.text.ascii_upper_str(name), 1)
+            }
+        }
+    }
+}
+
+/// The shader of a flat material. Ours takes its place if it is missing or broken.
+fn Scene.material_shader(mut s: Scene, g: grafica.Gpu, mut l: Load, a: Assets, props: std.BTreeMap<str, std.json.Value>, m: biblioteca.MaterialPass, textures: [grafica.Texture], is_offscreen: bool) -> MaterialShader needs { std.sys.Fs } fails { Error } {
+    let combos = upper_combos(m.combos, props)
+    set_if_missing(mut combos, "LIGHTING", 0)
+    set_if_missing(mut combos, "REFLECTION", 0)
+    combos.insert("BLENDMODE", 0)
+    if m.shader is .Some(name) {
+        if a.read_shader(name) is .Some(text) {
+            let flags = [if g.info(t) is .Some(i) { i.flags } else { 0 } for t in textures]
+            enable_texture_combos(mut combos, traductor.sampler_annotations(text.vertex, text.fragment), m.textures, flags)
+            // Reflections on a layer need a copy of the scene behind it.
+            combos.insert("REFLECTION", 0)
+            // Lights the image where the layer is in the scene, but draws it over its own target.
+            if is_offscreen && (combos.get_cloned("LIGHTING") ?? 0) != 0 { combos.insert("PRELIGHTING", 1) }
+            let translated = try l.translate(a, name, text, combos)
+            match translated {
+                .Ok(shader) => {
+                    if !l.is_broken(shader) { return MaterialShader { shader: shader.clone(), is_own: true, places_layer: places_layer(text.vertex) } }
+                    s.report.problem("shader `$name`: Metal does not compile it; drawn as a plain image")
+                }
+                .Err(e) => s.report.problem("$e; drawn as a plain image")
+            }
+        } else {
+            s.report.problem("shader `$name` not found; drawn as a plain image")
+        }
+    }
+    MaterialShader { shader: l.translate_own(a, SPRITE_VERT, SPRITE_FRAG, combos)?, is_own: false, places_layer: true }
+}
+
+/// Whether an earlier attempt found that Metal does not compile a shader.
+fn Load.is_broken(l: Load, shader: traductor.Shader) -> bool { l.broken.contains(std.hash.xxh64(shader.msl, 0)) }
+
+/// The constants of a material: the choices of the user, and then its own values.
+priv fn material_constants(m: biblioteca.MaterialPass, props: std.BTreeMap<str, std.json.Value>) -> std.BTreeMap<str, std.json.Value> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    apply_user_values(m.usershadervalues, props, mut out)
+    m.constantshadervalues.for_each() { k, v => out.insert(k.clone(), resolved(v, props)) }
+    out
+}
+
+/// `usershadervalues` is `{ "<property>": "<constant>" }`. Some community materials have it the other
+/// way around.
+priv fn apply_user_values(values: std.BTreeMap<str, str>, props: std.BTreeMap<str, std.json.Value>, mut out: std.BTreeMap<str, std.json.Value>) {
+    values.for_each() { k, v =>
+        if props.get_view(k) is .Some(x) { out.insert(v.clone(), x.to_owned()) }
+        else if props.get_view(v) is .Some(x) { out.insert(k.clone(), x.to_owned()) }
+    }
+}
+
+/// How a pass of a material is drawn.
+priv struct MaterialUse {
+    textures: Vec<grafica.Texture>
+    pages: Vec<grafica.Texture> = []
+    blend: grafica.Blend = grafica.Blend.REPLACE
+    depth: Option<grafica.Depth> = .None
+    target: Target
+    /// Instead of the quad that its shader needs.
+    geometry: Option<Geometry> = .None
+}
+
+/// Colors that a material writes: `alphawriting` can leave the alpha alone.
+priv fn write_mask_of(m: biblioteca.MaterialPass) -> u8 { if is_word(m.alphawriting, "disabled") { 7 } else { 15 } }
+
+/// Builds the pass of a flat material.
+fn Scene.material_pass(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, props: std.BTreeMap<str, std.json.Value>, m: biblioteca.MaterialPass, move use: MaterialUse) -> Pass needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    let is_offscreen = use.target is .Image { .. }
+    let found = s.material_shader(g, mut l, a, props, m, use.textures, is_offscreen)?
+    if found.is_own { s.report.shaders += 1 } else { s.report.fallback_shaders += 1 }
+    let MaterialShader { shader, places_layer: places, .. } = move found
+    let MaterialUse { textures, pages, blend, depth, target, geometry } = move use
+    s.build_pass(mut g, l, PassSpec {
+        shader: move shader, textures: move textures, pages: move pages
+        constants: material_constants(m, props)
+        animated: animated_constants(m.constantshadervalues, "", TimelineNumbers {}, props)
+        format: if is_offscreen { grafica.Format.Rgba8 } else { l.scene_format }
+        blend, write_mask: write_mask_of(m), depth, culls: m.cullmode == .Some("normal")
+        geometry: geometry ?? (if places { Geometry.Quad } else { Geometry.Full }), target
+    })?
+}
+
+/// Reads the first pass of a material file.
+priv fn read_material(a: Assets, path: str) -> Option<biblioteca.MaterialPass> needs { std.sys.Fs } {
+    let .Some(text) = a.read_text(path) else { return .None }
+    first_pass(text)
+}
+
+priv fn first_pass(text: str) -> Option<biblioteca.MaterialPass> {
+    let read = try biblioteca.MaterialDefinition.parse(text)
+    let .Ok(m) = read else { return .None }
+    if m.passes.is_empty() { .None } else { .Some(m.passes[0].clone()) }
+}
+
+priv fn read_model(a: Assets, path: Option<str>) -> Option<biblioteca.ModelDefinition> needs { std.sys.Fs } {
+    let .Some(name) = path else { return .None }
+    let .Some(text) = a.read_text(name) else { return .None }
+    (try biblioteca.ModelDefinition.parse(text)).ok()
+}
+
+/// The model and the material of an image layer. A missing material is an empty one.
+priv fn model_and_material(o: biblioteca.SceneObject, a: Assets) -> (Option<biblioteca.ModelDefinition>, biblioteca.MaterialPass) needs { std.sys.Fs } {
+    let model = read_model(a, o.image)
+    let path: Option<str> = if model is .Some(m) && m.material is .Some(name) { .Some(name.clone()) } else { o.sprite.clone() }
+    let material: Option<biblioteca.MaterialPass> = if path is .Some(name) { read_material(a, name) } else { .None }
+    (move model, material ?? biblioteca.MaterialPass {})
+}
+
+/// How a layer that is part of the scene is tested against the meshes. It never hides others.
+fn Scene.depth_test(s: Scene, compare: grafica.Compare) -> Option<grafica.Depth> {
+    if s.stage.has_depth { .Some(grafica.Depth { compare, write: false }) } else { .None }
+}

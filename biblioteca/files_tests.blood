@@ -1,0 +1,78 @@
+namespace biblioteca
+
+priv fn kind_of(r: std.Result<std.bytes.Bytes, std.sys.IoError>) -> Option<std.sys.IoKind> {
+    match r {
+        .Err(e) => .Some(e.kind),
+        .Ok(_) => .None,
+    }
+}
+
+test "reads regular files up to the limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let path = "$dir/a.json"
+        put(path, "abcd")?
+        assert read_file(path, 4)?.to_str()? == "abcd"
+        assert read_text_file(path, 4)? == "abcd"
+        assert (try read_file(path, 3)).is_err()
+        std.sys.Fs.write(path, [0xff])?
+        let is_malformed = try { let _ = read_text_file(path, 4)?; false } catch {
+            std.Malformed { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert is_malformed
+        assert (try read_file(dir, 4)).is_err()
+        assert (try read_file("$dir/none", 4)).is_err()
+        assert (try read_file("/dev/zero", 1024)).is_err()
+    }
+}
+
+test "a file is opened only inside the folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("open-inside")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/item"
+        put("$root/secret.tex", "secret")?
+        // Its name starts like the folder's.
+        put("$root/item2/b.tex", "secret")?
+        put("$dir/sub/a.tex", "inside")?
+        std.sys.Fs.symlink("$dir/sub/a.tex", "$dir/in.tex")?
+        std.sys.Fs.symlink("$root/secret.tex", "$dir/out.tex")?
+        std.sys.Fs.symlink(root, "$dir/up")?
+
+        assert read_inside_dir(dir, "$dir/sub/a.tex", 100)?.to_str()? == "inside"
+        assert read_inside_dir(dir, "$dir/in.tex", 100)?.to_str()? == "inside"
+        for out in ["out.tex", "up/secret.tex", "../item2/b.tex"] {
+            assert kind_of(try read_inside_dir(dir, "$dir/$out", 100)) == .Some(.Denied)
+            assert !is_inside_dir(dir, "$dir/$out")
+        }
+        assert kind_of(try read_inside_dir(dir, "$dir/missing.tex", 100)) == .Some(.NotFound)
+        assert !is_inside_dir(dir, "$dir/missing.tex")
+        assert is_inside_dir(dir, "$dir/in.tex")
+
+        // A swap between the check and the read: the opened file is the one outside, while the path,
+        // checked afterwards, is a plain file inside.
+        let swapped = try check_opened(dir, "$dir/sub/a.tex", std.sys.Fs.lstat("$root/secret.tex")?)
+        assert swapped is .Err(e) && e.kind is .Denied
+        assert (try check_opened(dir, "$dir/sub/a.tex", std.sys.Fs.lstat("$dir/sub/a.tex")?)).is_ok()
+    }
+}
+
+test "a root that cannot be resolved refuses only symlinks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("open-unresolved")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        put("$root/a.tex", "a")?
+        std.sys.Fs.symlink("$root/a.tex", "$root/link.tex")?
+        let gone = "$root/gone"
+        let opened = std.sys.Fs.lstat("$root/a.tex")?
+        assert (try check_opened(gone, "$root/a.tex", opened)).is_ok()
+        assert (try check_opened(gone, "$root/link.tex", opened)).is_err()
+        assert is_inside_dir(gone, "$root/a.tex")
+        assert !is_inside_dir(gone, "$root/link.tex")
+    }
+}

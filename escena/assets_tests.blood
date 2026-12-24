@@ -1,0 +1,61 @@
+/// Where the files of a scene are looked for, and where they never are.
+namespace escena
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "names from a wallpaper stay inside its folders" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("escena")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        for file in ["blur.vert", "blur.frag", "sub/common.h"] { put("$root/we/effects/blur/shaders/$file", "in")? }
+        for file in ["out.vert", "out.frag", "out.h", "out.pkg"] { put("$root/$file", "out")? }
+        put("$root/scene/scene.json", "{}")?
+        let a = Assets.open("$root/scene", .Some("$root/we"), no_props())?
+        assert a.read_shader("blur") is .Some(_)
+        assert a.read_include("sub/common.h") == .Some("in") && a.read_include("sub\\common.h") == .Some("in")
+        for name in ["../../../../out", "..\\..\\..\\..\\out", "$root/out"] {
+            assert a.read_shader(name) is .None && a.read_include("$name.h") is .None && !a.has_own_shader(name) && !a.contains("$name.h")
+        }
+    }
+}
+
+test "the package that the project names is opened" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("escena")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let f = Files {}
+        f.text("gifscene.json", "{\"objects\":[]}")
+        std.sys.Fs.write("$root/Mixed Case.pkg", f.packed())?
+        put("$root/../out.pkg", "x")?
+        // One that is not there, or is somewhere else, gives way to the only one of the folder.
+        for file in ["Mixed Case.pkg", "Mixed Case.json", "../out.pkg", "gifscene.json"] {
+            put("$root/project.json", "{\"type\":\"scene\",\"file\":\"$file\"}")?
+            assert find_package(root) == .Some("$root/Mixed Case.pkg")
+        }
+        assert Assets.open(root, .None, no_props())?.read_scene() == .Some("{\"objects\":[]}")
+        std.sys.Fs.remove("$root/../out.pkg")?
+    }
+}
+
+test "a package is read whatever the case, and nothing outside of it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Files {}
+        f.text("scene.json", "{\"objects\":[]}")
+        f.text("materials/bg.tex", "TEXDATA")
+        f.text("models/Layer Name .json", "{}")
+        f.text("materials/Layer Name .tex", "SPACED")
+        let a = f.assets()?
+        assert a.read_text("scene.json") == .Some("{\"objects\":[]}") && a.read_text("SCENE.JSON") == .Some("{\"objects\":[]}")
+        assert a.find_texture("bg") == .Some("materials/bg.tex")
+        assert a.find_texture("missing") is .None && a.find_texture("../secret") is .None
+        assert a.read("../secret.txt") is .None && a.read("C:/Windows/win.ini") is .None
+        // Names keep the spaces at their end.
+        assert a.read_text("models/Layer Name .json") is .Some(_)
+        assert a.find_texture("Layer Name ") == .Some("materials/Layer Name .tex")
+    }
+}

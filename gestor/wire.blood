@@ -1,0 +1,243 @@
+/// What the manager and a wallpaper process say to each other: one JSON object per line, described
+/// in `PROTOCOL.md`.
+namespace gestor
+
+/// Everything a wallpaper process has to know, apart from the file it plays.
+pub struct WorkerConfig {
+    pub volume: f64
+    pub muted: bool
+    pub paused: bool
+    /// The user's choices, as a JSON object.
+    pub properties: str
+    /// The other settings, as the members of a JSON object.
+    pub rest: str
+}
+
+/// `.None` is the usual fit.
+priv fn fit_name(alignment: str) -> str {
+    match alignment {
+        "contain" => "fit",
+        "stretch" => "stretch",
+        "center" => "center",
+        _ => "fill",
+    }
+}
+
+priv fn percent(n: u8) -> f64 { n.to_f64() / 100.0 }
+
+/// What decides the settings of one process, beside the user's own.
+pub struct WorkerPlace {
+    /// `default` for all displays, or the id of one.
+    pub display: str
+    /// Another process already plays the sound of the same wallpaper.
+    pub quiet: bool = false
+    pub paused: bool = false
+    /// Wallpaper Engine's `assets/`, when the user has them.
+    pub we_assets: Option<str> = .None
+}
+
+/// The library's settings have no field for this one; they keep it with those they do not know.
+priv const LISTEN: str = "listen_to_system"
+
+/// Whether wallpapers may hear the system's sound and read the current track. Off until the user
+/// asks for it, because macOS then shows permission dialogs.
+pub fn may_listen(settings: biblioteca.AppSettings) -> bool { settings.unknown_fields.get_view(LISTEN) is .Some(.Bool(true)) }
+
+pub fn set_listen(mut settings: biblioteca.AppSettings, on: bool) {
+    let _ = settings.unknown_fields.insert(LISTEN.clone(), .Bool(on))
+}
+
+/// How much of the desktop other windows have to cover before the wallpaper pauses, in percent.
+priv const PAUSE_HIDDEN: str = "pause_hidden_percent"
+
+/// One of the choices of the page: 80, 95 or 100.
+pub fn pause_hidden(settings: biblioteca.AppSettings) -> u64 {
+    if settings.unknown_fields.get_view(PAUSE_HIDDEN) is .Some(v) && v.as_u64() is .Some(n) && (n == 80 || n == 100) { n } else { 95 }
+}
+
+pub fn set_pause_hidden(mut settings: biblioteca.AppSettings, percent: u8) {
+    let _ = settings.unknown_fields.insert(PAUSE_HIDDEN.clone(), std.json.Value.from_i64(percent.to_i64()))
+}
+
+/// The arguments of `fondo` for the wallpaper at `path`.
+pub fn worker_args(settings: biblioteca.AppSettings, path: str, place: WorkerPlace) -> Vec<str> {
+    let look = settings.display_override_for_path(path)
+    let (volume, muted) = settings.effective_audio_for_path(path)
+    let sound = if muted || place.quiet { 0.0 } else { percent(volume) }
+    let out: Vec<str> = [
+        path.clone(),
+        "modo=${fit_name(look.alignment)}",
+        "fps=${std.num.min(settings.target_fps, 120)}",
+        "escala=${percent(settings.render_scale_percent)}",
+        "volumen=$sound",
+        "velocidad=${look.playback_speed}",
+    ]
+    if place.we_assets is .Some(assets) { out.push("recursos=$assets") }
+    out.push("escuchar=${if may_listen(settings) { "si" } else { "no" }}")
+    if look.flip_x || look.flip_y { out.push("espejo=${if look.flip_x { "x" } else { "" }}${if look.flip_y { "y" } else { "" }}") }
+    out
+}
+
+/// The complete settings of the process that shows `path`.
+pub fn worker_config(settings: biblioteca.AppSettings, path: str, place: WorkerPlace) -> WorkerConfig {
+    let look = settings.display_override_for_path(path)
+    let audio = settings.audio_override_for_path(path)
+    let (volume, muted) = settings.effective_audio_for_path(path)
+    let properties = std.json.Writer.new()
+    write_values(mut properties, settings.property_overrides_for_path(path))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("pantalla", if place.display == "default" { "todas" } else { place.display.clone() })
+    w.field_str("disposicion", match settings.display_mode {
+        "clone" => "clon",
+        "span" => "extendido",
+        _ => "cada_una",
+    })
+    w.field_str("modo", fit_name(look.alignment))
+    w.field_f32("velocidad", look.playback_speed)
+    w.field_bool("espejo_x", look.flip_x)
+    w.field_bool("espejo_y", look.flip_y)
+    w.key("color")
+    w.begin_object()
+    w.field_f32("saturacion", look.saturation)
+    w.field_f32("tono", look.hue)
+    w.field_f32("brillo", look.brightness)
+    w.field_f32("contraste", look.contrast)
+    w.field_f32("gamma", look.gamma)
+    w.end_object()
+    w.field_u64("fps", settings.target_fps.to_u64())
+    w.field_f64("escala", percent(settings.render_scale_percent))
+    w.key("calidad")
+    w.begin_object()
+    w.field_str("nivel", settings.quality_preset)
+    w.field_f64("particulas", percent(settings.particle_density_percent))
+    w.field_bool("bloom", settings.bloom_enabled)
+    w.field_str("sombras", settings.shadow_quality)
+    w.field_bool("reflejos", settings.reflections_enabled)
+    w.field_bool("oclusion", settings.ssao_enabled)
+    w.end_object()
+    w.key("pausar")
+    w.begin_object()
+    w.field_bool("pantalla_completa", settings.pause_on_fullscreen)
+    w.field_bool("maximizada", settings.pause_on_maximized)
+    w.field_bool("bajo_consumo", settings.pause_on_battery_saver)
+    w.field_bool("bateria", settings.pause_on_battery)
+    w.field_u64("tapado", pause_hidden(settings))
+    w.end_object()
+    w.key("reglas")
+    w.begin_array()
+    for r in settings.app_rules {
+        w.begin_object()
+        w.field_str("app", r.exe_name)
+        w.field_str("accion", rule_action_name(r.action))
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("liberar_en_pausa", settings.pause_free_memory)
+    w.field_bool("silenciar_con_otro_audio", settings.mute_on_other_audio)
+    w.field_bool("escuchar", may_listen(settings))
+    w.field_str("idioma", settings.language)
+    w.field_u64("ocultar_iconos_min", settings.hide_desktop_icons_minutes.to_u64())
+    w.field_bool("un_solo_video", settings.single_decode_clone)
+    w.key("web")
+    w.begin_object()
+    w.field_bool("redirecciones", settings.allow_web_redirects)
+    w.field_bool("puntero", settings.allow_web_pointer_input)
+    w.end_object()
+    w.field_opt("recursos_we", place.we_assets)
+    w.field_opt("musica", audio.music_path)
+    w.key("reproductor")
+    w.begin_object()
+    w.field_str("fuente", settings.music.source_filter)
+    w.field_bool("espectro", settings.music.visualizer_enabled)
+    w.field_str("estilo_espectro", settings.music.visualizer_style)
+    w.field_str("fondo", settings.music.backdrop_style)
+    w.field_bool("caratula", settings.music.show_album_art)
+    w.field_bool("datos", settings.music.show_track_info)
+    w.field_bool("progreso", settings.music.show_progress)
+    w.field_bool("sin_navegadores", settings.music.exclude_browsers)
+    w.field_bool("controles", settings.music.show_controls)
+    w.end_object()
+    w.end_object()
+    WorkerConfig {
+        volume: percent(volume),
+        muted: muted || place.quiet,
+        paused: place.paused,
+        properties: properties.finish(),
+        rest: w.finish(),
+    }
+}
+
+pub fn rule_action_name(a: biblioteca.AppRuleAction) -> str {
+    match a {
+        .Pause => "pause",
+        .KeepRunning => "keep_running",
+        .Mute => "mute",
+    }
+}
+
+/// `values` as a JSON object.
+pub fn write_values(mut w: std.json.Writer, values: std.BTreeMap<str, std.json.Value>) {
+    w.begin_object()
+    values.for_each { name, v => w.field(name, v) }
+    w.end_object()
+}
+
+/// The first line of a process: everything at once.
+pub fn WorkerConfig.full_line(c: WorkerConfig) -> str {
+    // `rest` is an object with members, so the other fields go before them.
+    "{\"op\":\"ajustes\",\"version\":1,\"volumen\":${c.volume},\"silencio\":${c.muted},\"pausado\":${c.paused},\"propiedades\":${c.properties},${c.rest[1..]}"
+}
+
+/// The lines that take a process from `old` to `c`; none when nothing changed.
+pub fn WorkerConfig.changes(c: WorkerConfig, old: WorkerConfig) -> Vec<str> {
+    if c.rest != old.rest { return [c.full_line()] }
+    let out: Vec<str> = []
+    if c.properties != old.properties { out.push("{\"op\":\"propiedades\",\"valores\":${c.properties}}") }
+    if c.volume != old.volume { out.push("{\"op\":\"volumen\",\"valor\":${c.volume}}") }
+    if c.muted != old.muted { out.push("{\"op\":\"silencio\",\"activo\":${c.muted}}") }
+    if c.paused != old.paused { out.push("{\"op\":\"pausa\",\"activa\":${c.paused}}") }
+    out
+}
+
+/// What a wallpaper process reports.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "evento", rename_all: "snake_case")
+pub enum WorkerEvent {
+    /// It reads its input; one that never says so only knows its arguments.
+    Hola
+    /// The first frame is on the desktop.
+    Listo
+    /// The last change needs a new process.
+    NoAplicado
+    /// Shown to the user when the process then ends.
+    Error { codigo: str = "", mensaje: str = "", detalle: str = "" }
+}
+
+/// Why a wallpaper process failed.
+@derive(Eq, Show)
+pub struct Complaint {
+    /// Stable name of the reason, empty when the process gave none.
+    pub code: str = ""
+    /// In English.
+    pub message: str = ""
+    /// The file or name that it is about.
+    pub detail: str = ""
+}
+
+/// `c` in the language of `t`: by its code when there is a text for it.
+pub fn Texts.complaint(t: Texts, c: Complaint) -> str {
+    let key = "worker.${c.code}"
+    if !c.code.is_empty() && t.has(key) {
+        let text = t.with(key, [("detail", c.detail.clone())])
+        // Nothing is left behind the colon without a detail.
+        if c.detail.is_empty() && text.ends_with(": ") { return text[..text.len() - 2].clone() }
+        return text
+    }
+    t.explain(c.message)
+}
+
+/// Reads one line of a process; `.None` for anything else it prints.
+pub fn WorkerEvent.parse(line: str) -> Option<WorkerEvent> {
+    try { .Some(std.json.decode<WorkerEvent>(line)?) } catch { _ => .None }
+}

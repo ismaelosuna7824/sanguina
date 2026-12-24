@@ -1,0 +1,88 @@
+/// `model3.json`: the files of a model, and what its parameters and meshes are for.
+namespace live2d
+
+priv const MODEL3: str = "model3.json"
+
+@derive(Eq, Show)
+priv struct MotionReference { file: str, fade_in: Option<f32>, fade_out: Option<f32> }
+
+@derive(Eq, Show)
+priv struct MotionGroup { name: str, motions: Vec<MotionReference> }
+
+@derive(Eq, Show)
+priv struct ExpressionReference { name: str, file: str }
+
+/// Ids that something, such as eye blinking, moves together.
+@derive(Eq, Show)
+priv struct IdGroup { target: str, name: str, ids: Vec<str> }
+
+/// A mesh that reacts to taps.
+@derive(Eq, Show)
+priv struct HitArea { id: str, name: str }
+
+/// Paths are as written: relative to the file, and untrusted.
+priv struct Manifest {
+    moc: str,
+    textures: Vec<str>,
+    physics: Option<str>,
+    pose: Option<str>,
+    /// By name.
+    motions: Vec<MotionGroup>,
+    expressions: Vec<ExpressionReference>,
+    groups: Vec<IdGroup>,
+    hit_areas: Vec<HitArea>,
+}
+
+priv fn read_manifest(source: [u8]) -> Manifest fails { Error } {
+    let doc = parse_json(source, MODEL3)?
+    let root = doc.root()
+    check_version(root, MODEL3)?
+    let files = need_object(root, "FileReferences", MODEL3)?
+    let textures = need(files, "Textures", MODEL3)?
+    if !textures.is_array() { fail wrong(MODEL3, "`Textures` is not an array") }
+
+    // The groups go by name, and the last of two with the same one counts.
+    let by_name: std.BTreeMap<str, Vec<MotionReference>> = std.BTreeMap.new()
+    if optional(files, "Motions") is .Some(motions) {
+        if !motions.is_object() { fail wrong(MODEL3, "`Motions` is not an object") }
+        let it = motions.fields()
+        while it.next(motions) is .Some(group) {
+            if !group.value.is_array() { fail wrong(MODEL3, "a motion group is not an array") }
+            let list: Vec<MotionReference> = []
+            let each = group.value.elems()
+            while each.next(group.value) is .Some(m) {
+                list.push(MotionReference {
+                    file: need_str(m, "File", MODEL3)?, fade_in: optional_seconds(m, "FadeInTime", MODEL3)?, fade_out: optional_seconds(m, "FadeOutTime", MODEL3)?
+                })
+            }
+            by_name.insert(group.key_str(), move list)
+        }
+    }
+    let motions: Vec<MotionGroup> = []
+    by_name.for_each { name, list => motions.push(MotionGroup { name: name.clone(), motions: list.clone() }) }
+
+    let expressions: Vec<ExpressionReference> = []
+    if optional_list(files, "Expressions", MODEL3)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(e) { expressions.push(ExpressionReference { name: need_str(e, "Name", MODEL3)?, file: need_str(e, "File", MODEL3)? }) }
+    }
+    let groups: Vec<IdGroup> = []
+    if optional_list(root, "Groups", MODEL3)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(g) {
+            let own = need(g, "Ids", MODEL3)?
+            if !own.is_array() { fail wrong(MODEL3, "`Ids` is not an array") }
+            groups.push(IdGroup { target: need_str(g, "Target", MODEL3)?, name: need_str(g, "Name", MODEL3)?, ids: strings(own, "Ids", MODEL3)? })
+        }
+    }
+    let hit_areas: Vec<HitArea> = []
+    if optional_list(root, "HitAreas", MODEL3)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(h) { hit_areas.push(HitArea { id: need_str(h, "Id", MODEL3)?, name: need_str(h, "Name", MODEL3)? }) }
+    }
+    Manifest {
+        moc: need_str(files, "Moc", MODEL3)?, textures: strings(textures, "Textures", MODEL3)?
+        physics: optional_str(files, "Physics", MODEL3)?, pose: optional_str(files, "Pose", MODEL3)?
+        motions: move motions, expressions: move expressions, groups: move groups, hit_areas: move hit_areas
+    }
+}

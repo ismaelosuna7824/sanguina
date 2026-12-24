@@ -1,0 +1,111 @@
+namespace fuentes.workshop
+
+test "builds an encoded browse address" {
+    let q = Query { search: "cyberpunk cat", wallpaper_type: "Scene", required_tags: ["3840 x 2160", "Anime"], page: 2 }
+    let url = search_url(q)
+    assert url.starts_with("https://steamcommunity.com/workshop/browse/?appid=431960&browsesort=trend&")
+    assert url.contains("&p=2&")
+    assert url.contains("searchtext=cyberpunk%20cat")
+    assert url.contains("requiredtags%5B%5D=Scene")
+    assert url.contains("requiredtags%5B%5D=Everyone")
+    assert url.contains("requiredtags%5B%5D=3840%20x%202160")
+    assert url.contains("requiredtags%5B%5D=Anime")
+    assert !url.contains("excludedtags")
+    q.hide_anime = true
+    q.age_rating = "All"
+    q.sort = "bad&sort"
+    let other = search_url(q)
+    assert other.contains("excludedtags%5B%5D=Anime")
+    assert !other.contains("requiredtags%5B%5D=Anime")
+    assert !other.contains("requiredtags%5B%5D=All")
+    assert other.contains("browsesort=trend&")
+}
+
+test "parses the listing escaped inside the page" {
+    let sample = r#"window.__SSR = "{\"eresult\":1,\"current_page\":1,\"total_pages\":50,\"total_count\":1500,\"results\":[{\"publishedfileid\":\"3085606089\",\"title\":\"Stray \\\"}\\\" Feline\",\"short_description\":\"Cat in rain\",\"preview_url\":\"https://images.steamusercontent.com/ugc/1/2/\",\"file_size\":\"41943040\",\"subscriptions\":9500,\"tags\":[{\"tag\":\"Scene\",\"display_name\":\"Scene\"},{\"tag\":\"2560 x 1440\",\"display_name\":\"2560 x 1440\"},{\"tag\":\"Everyone\",\"display_name\":\"Everyone\"}]},{\"publishedfileid\":\"9999999999\",\"title\":\"Anime Test\",\"short_description\":\"Test\",\"preview_url\":\"\",\"file_size\":\"1000\",\"subscriptions\":10,\"tags\":[{\"tag\":\"Scene\",\"display_name\":\"Scene\"},{\"tag\":\"Anime\",\"display_name\":\"Anime\"}]}]}";"#
+    let installed: Set<str> = Set.new()
+    let _ = installed.insert("3085606089")
+    let page = parse_html(sample, Query { hide_anime: true }, installed)?
+    assert page.total_count == 1500
+    assert page.total_pages == 50
+    assert page.items.len() == 1
+    let item = page.items[0]
+    assert item.title == "Stray \"}\" Feline"
+    assert item.wallpaper_type == "Scene"
+    assert item.resolution == .Some("2560 x 1440")
+    assert item.file_size_bytes == 41943040
+    assert item.tags == ["Everyone"]
+    assert item.installed
+    assert item.preview_url.starts_with("https://images.steamusercontent.com/ugc/1/2/?imw=512")
+    assert parse_html(sample, Query {}, installed)?.items.len() == 2
+}
+
+test "parses a plain listing and refuses a page without one" {
+    let page = parse_html("x {\"eresult\":1,\"results\":[{\"publishedfileid\":\"7\",\"title\":\"a } b\"}]} y", Query { page: 3 }, Set.new())?
+    assert page.page == 3
+    assert page.items[0].title == "a } b"
+    for bad in ["", "<html>", "{\"eresult\":1,", "{\"eresult\":1,\"results\":[", r#"{\"eresult\":1,\"#] {
+        let got = try { parse_html(bad, Query {}, Set.new())?.page; "" } catch { e => e.message() }
+        assert got == "Steam Workshop listing format was not found in response"
+    }
+}
+
+test "finds a workshop id in digits and links" {
+    assert id_in_search("3493548690") == .Some("3493548690")
+    assert id_in_search("https://steamcommunity.com/sharedfiles/filedetails/?id=3493548690&searchtext=foo") == .Some("3493548690")
+    assert id_in_search("steam://url/CommunityFilePage/3493548690") == .Some("3493548690")
+    assert id_in_search("cyberpunk 2077") == .None
+    assert id_in_search("4k") == .None
+    assert id_in_search("") == .None
+}
+
+test "parses the details of one item" {
+    let sample = r#"{"response":{"result":1,"resultcount":1,"publishedfiledetails":[{"publishedfileid":"3493548690","result":1,"consumer_app_id":431960,"title":"Nikke cinderella","description":"Test desc","preview_url":"https://images.steamusercontent.com/ugc/1/2/","file_size":"10228307","subscriptions":8956,"tags":[{"tag":"Wallpaper"},{"tag":"Scene"},{"tag":"3840 x 2160"},{"tag":"Anime"}]}]}}"#
+    let installed: Set<str> = Set.new()
+    let _ = installed.insert("3493548690")
+    let page = parse_details(sample, installed)?
+    assert page.total_count == 1
+    assert page.items.len() == 1
+    let item = page.items[0]
+    assert item.id == "3493548690"
+    assert item.title == "Nikke cinderella"
+    assert item.wallpaper_type == "Scene"
+    assert item.resolution == .Some("3840 x 2160")
+    assert item.tags == ["Anime"]
+    assert item.installed
+    assert parse_details(sample.replace("\"result\":1,\"consumer", "\"result\":9,\"consumer"), installed)?.items.is_empty()
+    let got = try { parse_details(sample.replace("431960", "730"), installed)?.page; "" } catch { e => e.message() }
+    assert got == "Workshop ID is not a Wallpaper Engine item (AppID 730)"
+}
+
+test "only steam and https links are opened" {
+    provide { std.sys.Process.Test } {
+        for link in ["file:///etc/passwd", "-a Terminal", "http://a.b/", ""] {
+            let refused = try { open_link(link)?; false } catch { fuentes.Error.Refused { .. } => true, _ => false }
+            assert refused
+        }
+        let refused = try { open_in_steam("1/../2")?; false } catch { fuentes.Error.Refused { .. } => true, _ => false }
+        assert refused
+    }
+}
+
+test "the watcher reports new subscriptions, downloads and complete items once" {
+    provide { std.sys.MemFs } {
+        let content = "/ws/content/431960"
+        let manifest = "/ws/appworkshop_431960.acf"
+        std.sys.Fs.make_dir_all(content)?
+        std.sys.write_text(manifest, "\"AppWorkshop\"\n{\n\t\"WorkshopItemDetails\"\n\t{\n\t\t\"1001\"\n\t\t{\n\t\t\t\"manifest\"\t\"1\"\n\t\t}\n\t}\n}\n")?
+        let w = Watcher.new(content)
+        assert w.poll_subscribed().is_empty()
+        std.sys.write_text(manifest, "\"AppWorkshop\"\n{\n\t\"WorkshopItemDetails\"\n\t{\n\t\t\"1001\"\n\t\t{\n\t\t\t\"manifest\"\t\"1\"\n\t\t}\n\t\t\"2002\"\n\t\t{\n\t\t\t\"manifest\"\t\"2\"\n\t\t}\n\t}\n}\n")?
+        assert w.poll_subscribed() == ["2002"]
+        assert w.poll_subscribed().is_empty()
+        std.sys.Fs.make_dir_all("/ws/downloads/431960/2002")?
+        assert w.poll_downloading() == ["2002"]
+        std.sys.Fs.make_dir_all("$content/2002")?
+        assert w.poll_ready().is_empty()
+        std.sys.write_text("$content/2002/project.json", "{}")?
+        assert w.poll_ready() == ["2002"]
+        assert w.poll_ready().is_empty()
+    }
+}

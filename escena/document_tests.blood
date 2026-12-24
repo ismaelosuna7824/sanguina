@@ -1,0 +1,244 @@
+/// What scenes mean, without drawing anything.
+namespace escena
+
+fn object_of(json: str) -> biblioteca.SceneObject fails { Error } { Doc.new("{\"objects\":[$json]}", no_props())?.scene.objects[0].clone() }
+
+fn doc_of(scene: str, move props: std.BTreeMap<str, std.json.Value>) -> Doc fails { Error } { Doc.new(scene, move props)? }
+
+fn no_props() -> std.BTreeMap<str, std.json.Value> { std.BTreeMap.new() }
+
+test "the largest image gives the size of a scene without one" {
+    assert largest_size([[64.0, 64.0], [1920.0, 1080.0]]) == .Some((1920, 1080))
+    assert largest_size([[0.0, 5.0], [std.f32.NAN, 9.0]]) == .None
+    assert largest_size([]) == .None
+}
+
+test "options of the user reach the constants that a material names" {
+    let props = no_props()
+    props.insert("schemecolor", .Str { value: "1 0.2 0.05" })
+    props.insert("bgcolor", .Str { value: "0.1 0.05 0.0" })
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    names.insert("schemecolor", "tint")
+    // Some materials have it the other way around.
+    names.insert("tint2", "bgcolor")
+    let out = no_props()
+    apply_user_values(names, props, mut out)
+    assert out.get_view("tint") is .Some(v) && v.as_str() == .Some("1 0.2 0.05")
+    assert out.get_view("tint2") is .Some(w) && w.as_str() == .Some("0.1 0.05 0.0")
+}
+
+test "only the switch of a material animates its texture" {
+    for (name, value, is_on) in [("SPRITESHEET", 1i64, true), ("spritesheet", 1, true), ("SPRITESHEET", 0, false), ("VERSION", 2, false)] {
+        let combos = no_props()
+        combos.insert(name.clone(), std.json.Value.from_i64(value))
+        assert animates_texture(combos, no_props()) == is_on
+    }
+    assert !animates_texture(no_props(), no_props())
+}
+
+test "masks turn on only the channels that are painted" {
+    let annotations = traductor.sampler_annotations("", r#"
+uniform sampler2D g_Texture1; // {"combo":"NORMALMAP","requireany":true,"require":{"LIGHTING":1,"REFLECTION":1}}
+uniform sampler2D g_Texture2; // {"combo":"PBRMASKS","components":[{"combo":"METALLIC_MAP"},{"combo":"ROUGHNESS_MAP"},{"combo":"REFLECTION_MAP"},{"combo":"EMISSIVE_MAP"}],"requireany":true,"require":{"LIGHTING":1,"REFLECTION":1}}
+"#)
+    let slots: Vec<Option<str>> = [.Some("a"), .Some("n"), .Some("m")]
+    // Roughness and emissive.
+    let flags: Vec<u32> = [0, 0, FLAG_FIRST_COMPONENT << 1 | FLAG_FIRST_COMPONENT << 3]
+    let lit: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    lit.insert("LIGHTING", 1)
+    enable_texture_combos(mut lit, annotations, slots, flags)
+    assert lit.keys_cloned() == ["EMISSIVE_MAP", "LIGHTING", "NORMALMAP", "PBRMASKS", "ROUGHNESS_MAP"]
+    let dark: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    dark.insert("LIGHTING", 0)
+    enable_texture_combos(mut dark, annotations, slots, flags)
+    assert dark.len() == 1
+}
+
+test "an animation goes over its pages" {
+    let sheet = grafica.SpriteSheet {
+        frames: [page_frame(0, 0.0, 0.0), page_frame(1, 512.0, 256.0)], frame_size: [512.0, 256.0], total_duration: 1.0, pages: [], page_sizes: [(1024, 512), (1024, 512)]
+    }
+    let d = DrawValues { mvp: IDENTITY, effect_mvp: IDENTITY, model: IDENTITY, vp: IDENTITY, viewport: [1.0, 1.0], texel_viewport: [1.0, 1.0] }
+    assert place_frame(sheet, .None, 0.1, mut d) == 0
+    assert d.frame_offset == [0.0, 0.0] && d.frame_axes == [0.5, 0.0, 0.0, 0.5]
+    assert place_frame(sheet, .None, 1.6, mut d) == 1
+    assert d.frame_offset == [0.5, 0.5] && d.frame_axes == [0.5, 0.0, 0.0, 0.5]
+    assert place_frame(sheet, .Some(900), 0.0, mut d) == 1
+}
+
+fn page_frame(page: u32, x: f32, y: f32) -> formatos.TexSpriteFrame {
+    formatos.TexSpriteFrame { image_id: page, frame_time: 0.5, x, y, width: 512.0, width_y: 0.0, height_x: 0.0, height: 256.0 }
+}
+
+test "finds the scripts that assign a property" {
+    for source in ["thisLayer.alpha = 1", "layer.alpha=v", "l.alpha *= 0.5"] { assert script_assigns(source, ".alpha") }
+    for source in ["if (layer.alpha == 1)", "let a = l.alpha;", "l.alphabet = 1", ""] { assert !script_assigns(source, ".alpha") }
+}
+
+test "layers that repeat a name get their own" {
+    let d = doc_of(r#"{"general":{},"objects":[{"name":"Spiral"},{},{"name":"Spiral"},{"name":"Bars"}]}"#, no_props())?
+    assert [o.name.clone() for o in d.scene.objects] == ["Spiral", "\u{1}1", "Spiral\u{1}2", "Bars"]
+}
+
+test "a composition layer covers the scene only if it is as large and in its place" {
+    let of = r#""image":"models/util/composelayer.json""#
+    // Workshop 3848788178: scaled down to an audio bar.
+    assert !covers_scene(object_of("{$of,\"size\":\"1920 1080\",\"scale\":\"0.10610 0.72040 0.62471\"}")?, (1672, 941))
+    assert covers_scene(object_of("{$of,\"size\":\"1920 1080\",\"scale\":\"1.0 1.0 1.0\"}")?, (1920, 1080))
+    for place in [
+        r#""size":"2000 2000","scale":"0.67263 0.67263 0.67263""#, r#""size":"1280 720","origin":"640 180 0""#
+        r#""size":"1280 720","angles":"0 0 0.5""#, r#""size":"1280 720","parent":4"#
+    ] { assert !covers_scene(object_of("{$of,$place}")?, (1280, 720)) }
+}
+
+test "blend modes choose a state or a shader" {
+    for (name, mode) in [("screen", 1i64), ("multiply", 1), ("lighten", 1), ("darken", 2), ("translucent", 0), ("additive", 0)] { assert alpha_output_mode(name) == mode }
+    assert layer_blending(.Some(31), .Some("translucent")) == "additive"
+    assert layer_blending(.Some(8), .None) == "additive"
+    assert layer_blending(.Some(0), .Some("translucent")) == "translucent"
+    let mode = "\"name\":\"L\",\"size\":\"100 100\""
+    let cases: Vec<(str, i32, Option<i32>)> = [
+        ("models/spiral.json", 11, .Some(11)), ("models/spiral.json", 2, .None), ("models/spiral.json", 0, .None)
+        // A composition over everything would replace the scene, whatever the mode.
+        ("models/util/composelayer.json", 2, .Some(2)), ("models/util/composelayer.json", 0, .None)
+    ]
+    for (image, number, expected) in cases {
+        assert shader_blend_mode(object_of("{$mode,\"image\":\"$image\",\"colorBlendMode\":$number}")?, (100, 100)) == expected
+    }
+}
+
+test "a layer without an origin is at the center, and a child on its parent" {
+    let d = doc_of(r#"{"objects":[{"id":1,"name":"root"},{"id":2,"parent":1,"attachment":"A","name":"child"}]}"#, no_props())?
+    d.canvas = (3840, 2160)
+    assert d.default_origin(0) == [1920.0, 1080.0, 0.0]
+    assert d.default_origin(1) == [0.0, 0.0, 0.0]
+}
+
+test "a layer that others sample is prepared before its first user" {
+    let scene = r#"{"objects":[
+        {"id":1,"name":"body","image":"a.json","effects":[{"file":"effects/blend/effect.json","visible":{"user":"v2","value":false},
+         "passes":[{"textures":[null,"_rt_imageLayerComposite_2_a","_rt_imageLayerComposite_1_a"]}]}]},
+        {"id":2,"name":"outfit","image":"b.json","visible":false,"effects":[{"file":"effects/blend/effect.json","passes":[{"textures":[null,"_rt_imageLayerComposite_3_a"]}]}]},
+        {"id":3,"name":"extra","image":"c.json","visible":false}]}"#
+    let props = no_props()
+    props.insert("v2", .Bool { value: true })
+    let d = doc_of(scene, props)?
+    assert d.sources.len() == 2
+    assert d.sources.get_view(0) is .Some(a) && a.key == "_rt_we_composite_3"
+    assert d.sources.get_view(1) is .Some(b) && b.key == "_rt_we_composite_2" && b.layer == "outfit"
+    // Scripts must not see the copies.
+    assert [o.name.clone() for o in d.scene.objects][2..].to_vec() == ["body", "outfit", "extra"]
+    let slots: view Vec<Option<str>> = d.scene.objects[2].effects[0].passes[0].textures
+    assert slots[1] == .Some("_rt_we_composite_2")
+    // A layer that samples itself goes on reading its own pass before.
+    assert slots[2] == .Some("_rt_imageLayerComposite_1_a")
+    // Nothing is prepared while the switch is off.
+    let off = no_props()
+    off.insert("v2", .Bool { value: false })
+    let e = doc_of(scene, off)?
+    assert (e.scene.objects.len(), e.sources.len()) == (3, 0)
+}
+
+test "layers that sample each other end" {
+    let d = doc_of(r#"{"objects":[
+        {"id":1,"name":"a","image":"a.json","effects":[{"file":"e","passes":[{"textures":["_rt_imageLayerComposite_2_a"]}]}]},
+        {"id":2,"name":"b","image":"b.json","effects":[{"file":"e","passes":[{"textures":["_rt_imageLayerComposite_1_a"]}]}]}]}"#, no_props())?
+    assert d.scene.objects.len() == 2 + d.sources.len() && d.sources.len() <= 2
+}
+
+test "finds the assets that scripts create layers from" {
+    let d = doc_of(joined([
+        r#"{"objects":[{"name":"Bars","visible":"#, scripted("export let __workshopId = '42';\nthisScene.createLayer('models/bar.json');", "true")
+        r#"},{"name":"Bars","visible":"#, scripted("let coin = engine.registerAsset( \"particles/coin.json\" ); thisScene.createLayer(coin);", "true"), "}]}"
+    ]), no_props())?
+    let found = script_assets(d.scene.objects, { path => path == "models/workshop/42/bar.json" })
+    assert [a.name.clone() for a in found] == ["models/bar.json", "particles/coin.json"]
+    assert [a.path.clone() for a in found] == ["models/workshop/42/bar.json", "particles/coin.json"]
+}
+
+test "the alignment moves the center of the quad" {
+    assert alignment_pivot(.None) == [0.0, 0.0]
+    assert alignment_pivot(.Some("bottom")) == [0.0, 0.5]
+    assert alignment_pivot(.Some("top right")) == [-0.5, -0.5]
+}
+
+test "the images of effects follow their size on screen" {
+    // A layer of 2048 units on a screen that shows eight of them in each pixel.
+    let f = FittedSize.new(2048.0 * EFFECT_DETAIL, (2048, 1024), (64, 2048), 0.125)
+    assert f.size().drawn == (512, 256) && f.size().nominal == .Some((2048, 1024))
+    // Too small a change.
+    assert !f.follow(0.13, 10.0)
+    // It grows at once, with some margin, and shrinks once it has not needed the size for a while.
+    assert f.follow(0.25, 10.1) && f.size().drawn == (1152, 576)
+    assert !f.follow(0.125, 10.2)
+    assert f.follow(0.125, 13.0) && f.size().drawn == (1024, 512)
+    assert f.follow(0.125, 16.0) && f.size().drawn == (512, 256)
+    // Never larger than the image itself, nor so small that nothing is left.
+    assert f.follow(100.0, 17.0) && f.size().drawn == (2048, 1024)
+    assert !f.follow(0.0, 18.0)
+    assert f.follow(0.0, 30.0) || f.follow(0.0, 40.0)
+    assert f.size().drawn == (64, 32)
+}
+
+test "a mesh needs the detail of its most stretched part" {
+    let vertices: Vec<formatos.MdlVertex> = []
+    // The same triangle, from a piece of the image as large as it is and from one of half its size.
+    for size in [0.1f32, 0.05] {
+        for (x, y) in [(0.0f32, 0.0f32), (10.0, 0.0), (0.0, 10.0)] { vertices.push(skinned(x, y, x / 10.0 * size, y / 10.0 * size)) }
+    }
+    let mesh = formatos.MdlSubmesh {
+        material_path: "", submesh_kind: 0, aabb_min: [0.0; 3], aabb_max: [0.0; 3], vertex_flags: 0, vertices, indices: [0, 1, 2], morph_slots: []
+    }
+    assert std.f32.abs(mesh_stretch(mesh, [100.0, 100.0]) - 1.0) < 1e-3
+    mesh.indices = [0, 1, 2, 3, 4, 5]
+    assert std.f32.abs(mesh_stretch(mesh, [100.0, 100.0]) - 2.0) < 1e-3
+    // Triangles without vertices do not count.
+    mesh.indices = [0, 1, 6, 7]
+    assert mesh_indices(mesh).is_empty()
+}
+
+fn animated_layer(options: str) -> biblioteca.SceneObject fails { Error } {
+    object_of(joined([
+        r#"{"name":"Layer","alpha":{"animation":{"c0":[{"frame":0,"value":0},{"frame":10,"value":1}],"options":{"fps":10,"length":10,"mode":"single","#, options.clone()
+        r#"}},"value":0.7},"origin":{"animation":{"c0":[{"frame":0,"value":5},{"frame":10,"value":9}],"options":{"fps":10,"length":10,"mode":"single","startpaused":true}},"value":"1 2 3"}}"#
+    ]))?
+}
+
+/// Opacity and place of a layer at half a second, and its opacity right after a script changed it.
+fn after_timelines(o: biblioteca.SceneObject, numbers: TimelineNumbers, frames: Option<[f32]>) -> (f32, f32, f32) {
+    let s = LayerState { alpha: 0.7, origin: [1.0, 2.0, 3.0] }
+    let tweens = layer_tweens(o, "Layer", numbers, s)
+    s.step(mut tweens, 0.5, frames)
+    let (alpha, x) = (s.alpha, s.origin[0])
+    s.alpha = 0.3
+    s.step(mut tweens, 0.6, frames)
+    (alpha, x, s.alpha)
+}
+
+test "paused timelines wait on their first frame" {
+    let running = after_timelines(animated_layer(r#""name":"Fade""#)?, TimelineNumbers {}, .None)
+    assert std.f32.abs(running.0 - 0.5) < 1e-4 && running.1 == 5.0 && std.f32.abs(running.2 - 0.6) < 1e-4
+    // At rest it does not undo what a script writes.
+    assert after_timelines(animated_layer(r#""startpaused":true"#)?, TimelineNumbers {}, .None) == (0.0, 5.0, 0.3)
+    // A linked timeline waits with the one it follows.
+    let linked = animated_layer(r#""parent":{"key":"origin"}"#)?
+    assert after_timelines(linked, TimelineNumbers {}, .None) == (0.0, 5.0, 0.3)
+
+    // Scripts only number timelines when one of them asks.
+    assert script_timelines([linked.clone()]).is_empty()
+    linked.text = object_of(r#"{"text":{"script":"thisLayer.getAnimation('origin')"}}"#)?.text.clone()
+    let numbered = script_timelines([linked.clone()])
+    assert [t.property.clone() for t in numbered] == ["alpha", "origin"]
+    let numbers = TimelineNumbers.new(numbered)
+    assert after_timelines(linked, numbers, .None) == (0.7, 1.0, 0.3)
+    let played: Vec<f32> = [10.0, 10.0]
+    assert after_timelines(linked, numbers, .Some(played)) == (1.0, 9.0, 0.3)
+}
+
+test "the command understands its arguments" {
+    let r = parse_request(["scene", "--tamano", "640x360", "--tiempo", "1.5", "--salida", "a.png", "--puntero", "0.25,0.5"]) ?? return
+    assert r.path == "scene" && r.size == (640, 360) && r.time == 1.5 && r.output == "a.png" && r.pointer == .Some([0.25, 0.5])
+    for line in ["scene", "a b --salida c", "a --salida", "a --salida b --tamano 0x9", "a --salida b --tiempo nan", "a --salida b --otro"] {
+        assert parse_request(line.split(" ")) is .None
+    }
+}

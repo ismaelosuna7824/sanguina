@@ -1,0 +1,6 @@
+/// `biblioteca`: project.json, the wallpaper library on disk, Steam paths and settings.
+Package {
+    name: "biblioteca"
+    version: "0.1.0"
+    caps: [.Fs, .Env]
+}

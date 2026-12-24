@@ -1,0 +1,239 @@
+/// The spectrum of everything the Mac plays, from a Core Audio process tap. Ported from
+/// frame-rust's `macos/capture.rs`, whose thread is a state machine here: `Capture.tick` never waits.
+///
+/// The tap leaves this process out. It exists only while someone listens, the wallpaper is not
+/// paused and another process has audio output running. Without the audio recording permission
+/// macOS reports no error and delivers zeros, so a long silence while another app plays reads as
+/// `.Blocked`; the tap then only opens for a short probe now and then.
+namespace audio
+
+/// How often the running processes and the default output are looked at.
+priv const OUTPUT_CHECK: f64 = 1.0
+priv const BLOCKED_AFTER: f64 = 10.0
+/// While the input looks blocked, the tap is opened this often to check again ...
+priv const BLOCKED_RETRY: f64 = 30.0
+/// ... for this long.
+priv const BLOCKED_PROBE: f64 = 2.0
+priv const MIN_ANALYSIS: f64 = 0.016
+priv const MAX_ANALYSIS: f64 = 0.1
+/// Between analyses of silence, unless the frame interval is longer.
+priv const SILENT_ANALYSIS: f64 = 0.05
+/// A frame may come this early and still get its analysis.
+priv const JITTER: f64 = 0.004
+/// The first wait after a tap could not be opened; it doubles up to a minute.
+priv const OPEN_RETRY: f64 = 5.0
+
+/// `WKWebView` plays page audio in this service, whichever app hosts it.
+priv const WEBKIT_GPU: str = "com.apple.WebKit.GPU"
+
+@derive(Copy, Eq, Show)
+pub enum CaptureState {
+    /// Paused, or nobody listens. Nothing runs.
+    Off
+    /// No other process has audio output running, so there is no tap.
+    Idle
+    Opening
+    Listening
+    /// Only zeros have arrived although another app has had output running for ten seconds: most
+    /// likely the audio recording permission is missing. An app that plays silence looks the same.
+    Blocked
+    /// The tap could not be opened. It is tried again, except with `.System`: macOS is too old.
+    Failed { step: TapStep, code: i32 }
+}
+
+@derive(Copy)
+priv struct Failure { step: TapStep, code: i32 }
+
+pub struct Capture {
+    priv listening: bool = false
+    priv paused: bool = false
+    priv interval: f64 = MIN_ANALYSIS
+    priv spectrum: Spectrum = Spectrum.silent()
+    priv was_silent: bool = true
+
+    priv scan: Option<u64> = .None
+    priv next_check: f64 = 0.0
+    priv running: Vec<Process> = []
+    /// The scan the tap was opened for; another one means opening it again.
+    priv opened_for: Scan = Scan { own: 0, output_device: 0 }
+
+    priv tap: Option<u64> = .None
+    /// Set once the tap runs.
+    priv analyzer: Option<Analyzer> = .None
+    priv samples: Vec<f32> = []
+    priv next_analysis: f64 = 0.0
+
+    priv blocked: bool = false
+    priv blocked_since: Option<f64> = .None
+    priv probe_end: Option<f64> = .None
+    priv heard: bool = false
+    /// Since when another app has had output running without a sound arriving.
+    priv silent_since: Option<f64> = .None
+    priv failure: Option<Failure> = .None
+    priv failures: Backoff = Backoff {}
+}
+
+/// Listens to nothing until `set_listening`.
+pub fn Capture.new() -> Capture { Capture {} }
+
+/// The latest reading; silent whenever no tap runs.
+pub fn Capture.spectrum(c: Capture) -> Spectrum { c.spectrum }
+
+pub fn Capture.state(c: Capture) -> CaptureState {
+    if !c.active() { return .Off }
+    if c.blocked { return .Blocked }
+    if c.failure is .Some(f) { return .Failed { step: f.step, code: f.code } }
+    if c.tap is .None { return .Idle }
+    if c.analyzer is .None { .Opening } else { .Listening }
+}
+
+priv fn Capture.active(c: Capture) -> bool { c.listening && !c.paused }
+
+/// Whether anyone wants the spectrum, such as a page that registered an audio listener.
+pub fn Capture.set_listening(mut c: Capture, on: bool) needs { Taps } {
+    c.listening = on
+    c.switched()
+}
+
+/// Releases the tap while the wallpaper is paused.
+pub fn Capture.set_paused(mut c: Capture, paused: bool) needs { Taps } {
+    c.paused = paused
+    c.switched()
+}
+
+priv fn Capture.switched(mut c: Capture) needs { Taps } {
+    if c.active() { return }
+    c.close()
+    c.scan = .None
+    c.next_check = 0.0
+    c.silent_since = .None
+}
+
+/// Analyzes once per frame of this many seconds, within 16 to 100 ms.
+pub fn Capture.set_frame_interval(mut c: Capture, frame: f64) { c.interval = std.f64.clamp(frame, MIN_ANALYSIS, MAX_ANALYSIS) }
+
+/// Moves the work along; call it on every pass of the main loop, at least once per frame.
+pub fn Capture.tick(mut c: Capture, now: f64) needs { Taps, Processes } {
+    if !c.active() { return }
+    if c.scan is .None && now >= c.next_check {
+        c.scan = .Some(Processes.scan())
+        c.next_check = now + OUTPUT_CHECK
+    }
+    if c.scan is .Some(number) {
+        if Processes.scanned(number, mut c.running) is .Some(s) {
+            c.scan = .None
+            c.check(s, now)
+        }
+    }
+    if c.tap is .Some(tap) { c.listen(tap, now) }
+}
+
+/// Opens or closes the tap after a look at the running processes.
+priv fn Capture.check(mut c: Capture, s: Scan, now: f64) needs { Taps, Processes } {
+    let own = Processes.own_pid()
+    let output = false
+    for p in c.running { if p.pid != own { output = true } }
+    if c.tap.is_some() {
+        if output && s == c.opened_for {
+            if c.analyzer.is_some() && c.probe_end is .None && c.stays_silent(now) {
+                c.blocked = true
+                c.close_blocked(now)
+            }
+            return
+        }
+        c.close()
+    }
+    let wait_over = if c.blocked_since is .Some(at) { now - at >= BLOCKED_RETRY } else { due(c.failures, now) }
+    if !output || !wait_over {
+        // Only an unbroken silence counts.
+        c.silent_since = .None
+        return
+    }
+    let ours: Vec<u32> = if s.own == 0 { [] } else { [s.own] }
+    c.tap = .Some(Taps.open_all_but(ours))
+    c.opened_for = s
+}
+
+/// Whether another app has had output running for a while and nothing was ever heard. WebKit's
+/// service does not count: it may be playing our own web wallpaper.
+priv fn Capture.stays_silent(mut c: Capture, now: f64) -> bool needs { Processes } {
+    if c.heard { return false }
+    let ours = executable_name(Processes.own_pid())
+    let other = false
+    for p in c.running {
+        let name = executable_name(p.pid)
+        if name.is_some() && name != ours && name != .Some(WEBKIT_GPU) { other = true }
+    }
+    if !other {
+        c.silent_since = .None
+        return false
+    }
+    let since = c.silent_since ?? now
+    c.silent_since = .Some(since)
+    now - since >= BLOCKED_AFTER
+}
+
+/// Reads the tap and updates the spectrum.
+priv fn Capture.listen(mut c: Capture, tap: u64, now: f64) needs { Taps } {
+    if c.analyzer is .None {
+        match Taps.state(tap) {
+            .Opening => { return }
+            .Failed { step, code } => {
+                c.close()
+                c.failure = .Some(Failure { step, code })
+                record(mut c.failures, false, 0.0, OPEN_RETRY / 2.0, now)
+                if step is .System { c.failures.next = std.f64.INFINITY }
+                return
+            }
+            .Running(rate) => {
+                c.analyzer = .Some(Analyzer.new(rate))
+                c.failure = .None
+                c.failures = Backoff {}
+                c.probe_end = if c.blocked_since is .Some(_) { .Some(now + BLOCKED_PROBE) } else { .None }
+                c.was_silent = true
+                c.next_analysis = now
+            }
+        }
+    }
+    if c.probe_end is .Some(end) {
+        if now >= end {
+            c.close_blocked(now)
+            return
+        }
+    }
+    if now + JITTER < c.next_analysis { return }
+    if c.samples.is_empty() { c.samples = Vec.filled(MAX_PENDING, 0.0f32) }
+    let n = Taps.read(tap, mut c.samples)
+    // An idle or denied tap delivers zeros: they need no FFT.
+    let sound = for x in c.samples[0..n] { if x != 0.0 { break true } } else { false }
+    let taken = std.mem.replace(mut c.analyzer, .None)
+    let .Some(a) = move taken else { return }
+    if sound {
+        c.heard = true
+        c.blocked = false
+        c.blocked_since = .None
+        c.probe_end = .None
+        a.push(c.samples[0..n])
+        c.spectrum = a.analyze()
+        c.was_silent = c.spectrum.is_silent()
+    } else if !c.was_silent {
+        c.spectrum = a.decay()
+        c.was_silent = c.spectrum.is_silent()
+    }
+    c.analyzer = .Some(move a)
+    c.next_analysis = now + (if c.was_silent { std.f64.max(c.interval, SILENT_ANALYSIS) } else { c.interval })
+}
+
+priv fn Capture.close(mut c: Capture) needs { Taps } {
+    if c.tap is .Some(tap) { Taps.close(tap) }
+    c.tap = .None
+    c.analyzer = .None
+    c.probe_end = .None
+    c.spectrum = Spectrum.silent()
+    c.was_silent = true
+}
+
+priv fn Capture.close_blocked(mut c: Capture, now: f64) needs { Taps } {
+    c.close()
+    c.blocked_since = .Some(now)
+}

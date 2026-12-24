@@ -1,0 +1,556 @@
+/// What each request of the page does.
+namespace gestor
+
+pub fn App.handle(mut a: App, request: UiRequest) needs { System } {
+    match request {
+        .Bootstrap => {
+            a.page_ready = true
+            a.show(std.mem.replace(mut a.startup_toast, .None))
+            a.look_at_workshop()
+            let probe = std.mem.take(mut a.launch.probe)
+            if !probe.is_empty() { Desktop.run_script(probe) }
+        }
+        .SetLanguage { language } => {
+            a.settings.language = language.clone()
+            a.settings.sanitize()
+            a.sync_language()
+            a.save()
+            a.sup.update(a.settings)
+            a.say_again()
+        }
+        .CheckUpdate => a.check_update(true),
+        .InstallUpdate => a.install_update(),
+        .CancelUpdate => a.cancel_update(),
+        .OpenReleasePage => { let _ = Desktop.open_url(release_page(if a.updates.offer is .Some(o) { o.version.clone() } else { "" })) }
+        .RefreshLibrary => {
+            a.rescan()
+            a.say_ok("toast.libraryRefreshed", [("count", "${a.library.len()}")])
+        }
+        .OpenDisplaySettings => if !Desktop.open_url("x-apple.systempreferences:com.apple.Displays-Settings.extension") {
+            a.say_error("toast.displaySettingsFailed", [("error", "")])
+        },
+        .ApplyWallpaper { path, title, monitor_key } => {
+            let name = title ?? a.title_of(path)
+            if !exists(path) {
+                a.say_error("toast.folderNotFound", [("path", path.clone())])
+                return
+            }
+            if a.choose(a.target(monitor_key), path, name) is .Some(why) { a.show(.Some(Toast.error(why))) }
+            else { a.say_info("toast.starting", [("title", name.clone())]) }
+        }
+        .StopWallpaper => {
+            a.drop_trial()
+            a.sup.stop()
+            // Remembered, or the next start would bring the wallpaper back.
+            a.settings.wallpapers_stopped = true
+            a.save()
+            a.sync_menu()
+            a.say_info("toast.wallpaperStopped", [])
+        }
+        .TogglePause => a.command("pause"),
+        .ToggleMute => a.command("mute"),
+        .ReloadWallpaper => a.command("reload"),
+        .SaveWallpaperProperties { path, overrides, apply_now } => {
+            let .Some(values) = object_members(overrides) else {
+                a.log("refused properties that are no object")
+                return
+            }
+            a.settings.set_property_overrides_for_path(path, values)
+            a.after_wallpaper_change(apply_now, "toast.propertiesSaved")
+        }
+        .ResetWallpaperProperties { path, apply_now } => {
+            a.settings.set_property_overrides_for_path(path, std.BTreeMap.new())
+            a.after_wallpaper_change(apply_now, "toast.propertiesReset")
+        }
+        .SaveWallpaperAudio { path, muted, volume, apply_now } => {
+            a.settings.set_audio_override_for_path(path, muted, volume)
+            if muted { a.after_wallpaper_change(apply_now, "toast.wallpaperAudioMuted") }
+            else if volume is .Some(v) {
+                a.save()
+                if apply_now ?? true { a.sup.update(a.settings) }
+                a.say_ok("toast.wallpaperAudioVolume", [("volume", "$v")])
+            } else { a.after_wallpaper_change(apply_now, "toast.wallpaperAudioEnabled") }
+        }
+        .PickWallpaperMusic { path } => a.pick(.Music, path, .File, a.texts.get("dialog.musicTitle"), ["mp3", "ogg", "wav", "flac"]),
+        .ClearWallpaperMusic { path } => a.set_music(path, .None),
+        .SaveWallpaperDisplay { path, alignment, playback_speed, saturation, hue, brightness, contrast, gamma, flip_x, flip_y, apply_now } => {
+            let look = a.settings.display_override_for_path(path)
+            look.alignment = alignment.clone()
+            look.playback_speed = playback_speed
+            if saturation is .Some(v) { look.saturation = v }
+            if hue is .Some(v) { look.hue = v }
+            if brightness is .Some(v) { look.brightness = v }
+            if contrast is .Some(v) { look.contrast = v }
+            if gamma is .Some(v) { look.gamma = v }
+            if flip_x is .Some(v) { look.flip_x = v }
+            if flip_y is .Some(v) { look.flip_y = v }
+            a.settings.set_full_display_override_for_path(path, move look)
+            a.after_wallpaper_change(apply_now, "toast.displaySaved")
+        }
+        .SetDisplayMode { mode } => a.set_display_mode(mode),
+        .SetDefaultMonitor { monitor_key } => {
+            a.end_trial()
+            a.move_default(monitor_key)
+            a.save()
+            a.sync_menu()
+            let main = a.settings.resolved_default_monitor()
+            let label = if main == ALL_DISPLAYS { a.texts.get("displays.allDisplays") } else { a.display_label(main) }
+            a.say_ok("toast.defaultDisplay", [("label", label.clone())])
+        }
+        .SaveAppRules { rules } => {
+            let .Some(list) = app_rules(rules) else {
+                a.log("refused a rule with an unknown action")
+                return
+            }
+            a.settings.app_rules = list
+            a.settings.sanitize()
+            a.save()
+            a.sup.update(a.settings)
+            let count = a.settings.app_rules.len()
+            if count == 1 { a.say_ok("toast.appRulesSavedOne", [("count", "1")]) }
+            else { a.say_ok("toast.appRulesSavedMany", [("count", "$count")]) }
+        }
+        .SavePlaylists { playlists, active_playlist_id } => {
+            a.settings.playlists = [biblioteca.NamedPlaylist { id: p.id.clone(), name: p.name.clone(), items: p.items.clone() } for p in playlists]
+            a.settings.active_playlist_id = active_playlist_id.clone()
+            a.settings.sanitize()
+            a.save()
+            a.sync_menu()
+            a.say_ok("toast.playlistsUpdated", [])
+        }
+        .NextWallpaper => a.advance_all(),
+        .NextWallpaperForMonitor { monitor_key } => {
+            let target = trim(monitor_key).to_owned()
+            if target.is_empty() { return }
+            a.changed_at.insert(target.clone(), std.sys.Clock.now())
+            a.advance([target], true)
+        }
+        .SetMonitorPlaylist { monitor_key, playlist_id, interval_minutes } => {
+            let key = trim(monitor_key).to_owned()
+            if key.is_empty() { return }
+            a.settings.set_monitor_playlist(key, biblioteca.MonitorPlaylistConfig { playlist_id: playlist_id.clone(), interval_minutes })
+            a.changed_at.insert(key, std.sys.Clock.now())
+            a.rotation_check = 0
+            a.save()
+            a.say_ok("toast.displayPlaylistUpdated", [])
+        }
+        .DeleteDownloadedWallpaper { path } => a.delete_wallpaper(path),
+        .HideWallpaper { path } => {
+            let key = biblioteca.normalize_wallpaper_key(path)
+            a.end_trial_using(key)
+            let _ = a.sup.stop_wallpaper(key, a.settings)
+            let _ = a.settings.hide_wallpaper(path)
+            unassign_wallpaper(mut a.settings, key)
+            a.save()
+            a.rescan()
+            a.sync_menu()
+            a.say_info("toast.hiddenFromLibrary", [])
+        }
+        .RestoreHiddenWallpapers => {
+            let count = a.settings.clear_hidden_wallpapers()
+            a.save()
+            a.rescan()
+            a.say_ok("toast.restoredHidden", [("count", "$count")])
+        }
+        .SaveSettings { form } => a.save_settings_form(form),
+        .CompleteOnboarding { form } => {
+            form.apply(mut a.settings)
+            let failed: Option<str> = .None
+            if form.start_with_windows is .Some(on) { failed = a.set_start_with_session(on) }
+            a.save()
+            a.sup.update(a.settings)
+            if failed is .Some(why) {
+                a.show(.Some(Toast.error(why)))
+                return
+            }
+            let preset = a.settings.quality_preset.clone()
+            a.say_ok("toast.setupComplete", [("preset", a.texts.get("preset.$preset")), ("fps", "${a.settings.target_fps}")])
+        }
+        .SetAutostart { enabled } => {
+            if a.set_start_with_session(enabled) is .Some(why) {
+                a.show(.Some(Toast.error(why)))
+                return
+            }
+            a.save()
+            if enabled { a.say_ok("toast.autostartEnabled", []) } else { a.say_ok("toast.autostartDisabled", []) }
+        }
+        .DismissWorkshopNotice => {
+            a.settings.workshop_notice_dismissed = true
+            a.save()
+            a.show(.None)
+        }
+        .FetchExternalSource { query } => {
+            let _ = a.start_task(
+                .SearchExternal { search: ExternalQuery { request: query.request, query: query.query.clone() }, installed: a.installed_ids() },
+                .External { source: query.query.source.clone(), request: query.request },
+            )
+        }
+        .FetchWorkshop { query } => {
+            let _ = a.start_task(
+                .SearchWorkshop { search: WorkshopQuery { request: query.request, query: query.query.clone() }, installed: a.installed_ids() },
+                .Workshop { query: query.query.clone(), request: query.request },
+            )
+        }
+        .DownloadExternalWallpaper { item, apply } => a.download(item, apply),
+        .TryWallpaper { path, title, monitor_key } => a.try_wallpaper(path, title, monitor_key),
+        .TryExternalWallpaper { item } => a.try_external(item),
+        .TryCatalogItem { id } => a.try_catalog(id),
+        .TryKeep { id } => a.keep_trial(id),
+        .TryGoBack { id } => a.go_back(id),
+        .ToggleFavorite { path } => {
+            let on = a.settings.toggle_favorite(path)
+            a.save()
+            if on { a.say_info("toast.addedFavorite", []) } else { a.say_info("toast.removedFavorite", []) }
+        }
+        .BrowseFolder { target } => {
+            if target == "weAssets" { a.pick(.Assets, "", .Folder, a.texts.get("dialog.selectWeAssets"), []) }
+            else if target == "extraDir" { a.pick(.LibraryFolder, "", .Folder, a.texts.get("dialog.selectLibraryFolder"), []) }
+        }
+        .ImportWallpaperFile => a.pick(.ImportFile, "", .File, a.texts.get("dialog.importFileTitle"), IMPORT_EXTENSIONS),
+        .ImportWallpaperFolder => a.pick(.ImportFolder, "", .Folder, a.texts.get("dialog.importFolder"), []),
+        .RemoveImported { path } => {
+            let key = biblioteca.normalize_wallpaper_key(path)
+            if !a.settings.remove_imported_wallpaper(path) { return }
+            a.end_trial_using(key)
+            let _ = a.sup.stop_wallpaper(key, a.settings)
+            forget_wallpaper(mut a.settings, key)
+            a.save()
+            a.rescan()
+            a.sync_menu()
+            a.say_info("toast.removedImported", [])
+        }
+        .OpenSteamWorkshop { id } => {
+            try {
+                fuentes.workshop.open_in_steam(id)?
+                a.say_info("toast.openedSteamClient", [])
+            } catch { e => a.show(.Some(Toast.error(e.message()))) }
+        }
+        .OpenSteamWorkshopBrowser { id } => {
+            try {
+                fuentes.workshop.open_in_browser(id)?
+                a.say_info("toast.openedWorkshopBrowser", [])
+            } catch { e => a.show(.Some(Toast.error(e.message()))) }
+        }
+        .ListRunningApps => a.push("__frameReceiveRunningApps", running_apps_json(Desktop.running_apps())),
+        .SteamStatus => a.push_steam(),
+        .SteamSignIn => a.start_steam(.SignIn),
+        .SteamSignOut => {
+            a.sign_out_steam()
+            a.push_steam()
+        }
+        .WorkshopDownload { id_or_link } => {
+            let id = try { fuentes.steam.parse_workshop_id(id_or_link)? } catch { e => {
+                a.show(.Some(Toast.error(e.message())))
+                return
+            } }
+            a.start_steam(.Workshop { id })
+        }
+        .WeFilesDownload => a.start_steam(.WeFiles),
+        .SteamCancel => {
+            a.steam.cancel()
+            a.stop_steam_if_asked()
+            a.push_steam()
+        }
+        .SetToggle { setting, value } => a.set_toggle(setting, value),
+        .InstallCatalogItem { id, apply } => a.install_catalog(id, apply),
+        .OpenExternalUrl { url } => {
+            try { fuentes.workshop.open_link(url)? } catch { e => a.show(.Some(Toast.error(e.message()))) }
+        }
+        .OpenLogsFolder => { let _ = Desktop.open_folder(std.path.join(a.launch.root, "logs")) }
+        .CheckYtdlp => { let _ = a.start_task(.YoutubeTools { own_dir: a.program_dir() }, .Tools) }
+        .ProbeYouTubeUrl { url } => {
+            // An answer to an earlier address would replace the new one.
+            a.stop_tasks({ j => j is .Preview })
+            let _ = a.start_task(.YoutubePreview { url: url.clone(), own_dir: a.program_dir(), downloads: a.data.downloads() }, .Preview)
+        }
+        .DownloadYouTubeWallpaper { url, quality, include_audio, apply } => {
+            if a.has_task({ j => j is .Youtube { .. } }) {
+                a.say_info("yt.toast.downloadInProgress", [])
+                return
+            }
+            let _ = a.start_task(
+                .YoutubeImport { url: url.clone(), height: quality_height(quality), audio: include_audio, own_dir: a.program_dir(), downloads: a.data.downloads() },
+                .Youtube { apply },
+            )
+        }
+        .CancelYouTubeTask => {
+            a.stop_tasks({ j => j is .Preview })
+            for t in [r.child for r in a.tasks if r.job is .Youtube { .. }] {
+                let apply = false
+                a.forget_task(t)
+                a.task_failed(.Youtube { apply }, "cancelled")
+            }
+        }
+        .SaveMusicSettings { music, apply_if_active } => {
+            a.settings.music = music.to_config(a.settings.music)
+            a.save()
+            if apply_if_active { a.sup.update(a.settings) }
+            a.show(.None)
+        }
+        .ApplyMusicWallpaper { monitor_key, music } => {
+            let dir = try { biblioteca.ensure_music_wallpaper_dir(a.data)? } catch { e => {
+                a.show(.Some(Toast.error("$e")))
+                return
+            } }
+            if music is .Some(m) { a.settings.music = m.to_config(a.settings.music) }
+            if a.choose(a.target(monitor_key), dir, a.texts.get("music.wallpaperTitle")) is .Some(why) { a.show(.Some(Toast.error(why))) }
+            else { a.say_ok("toast.musicApplied", []) }
+        }
+        .OpenFolder { path } => {
+            let dir = if is_dir(path) { path.clone() } else if is_file(path) { parent_dir(path) ?? "" } else { "" }
+            if dir.is_empty() || !Desktop.open_folder(dir) { a.say_error("toast.folderNotFound", [("path", path.clone())]) }
+        }
+        .Picker { action } => match action {
+            .Choose => a.pick(.Browse, "", .Folder, a.texts.get("picker.dialogTitle"), []),
+            .Close => {
+                a.close_picker()
+                a.push("__framePicker", "{\"state\":\"closed\"}")
+            }
+            .Add { session, ids } => a.add_picked(session, ids),
+        }
+    }
+}
+
+priv const IMPORT_EXTENSIONS: [str; 19] = [
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "gif", "png", "jpg", "jpeg", "webp", "bmp", "html", "htm", "pkg", "json", "zip", "7z",
+]
+
+fn App.program_dir(a: App) -> str { parent_dir(a.launch.program) ?? "/" }
+
+fn App.display_label(a: App, id: str) -> str {
+    for i in 0..a.displays.len() { if a.displays[i].id == id { return a.texts.with("monitor.displayName", [("number", "${i + 1}")]) } }
+    id.clone()
+}
+
+/// Saves a change of one wallpaper and brings it to its processes.
+fn App.after_wallpaper_change(mut a: App, apply_now: Option<bool>, key: str) needs { System } {
+    a.save()
+    if apply_now ?? true { a.sup.update(a.settings) }
+    a.say_ok(key, [])
+}
+
+fn App.set_music(mut a: App, wallpaper: str, music: Option<str>) needs { System } {
+    a.settings.set_wallpaper_music(wallpaper, music)
+    a.save()
+    a.sup.update(a.settings)
+    a.show(.None)
+}
+
+/// Asks for a file or folder; [[App.picked]] gets the answer. `about` is kept for it.
+fn App.pick(mut a: App, what: Picking, about: str, kind: PickKind, title: str, extensions: [str]) needs { Desktop } {
+    a.last_pick += 1
+    a.picks.insert(a.last_pick, (what, about.clone()))
+    Desktop.pick(a.last_pick, kind, title, a.texts.get("dialog.choose"), extensions)
+}
+
+fn App.picked(mut a: App, tag: u64, paths: Vec<str>) needs { System } {
+    let .Some(asked) = a.picks.remove(tag) else { return }
+    if paths.is_empty() { return }
+    let path = paths[0].clone()
+    match asked.0 {
+        .Assets | .LibraryFolder => {
+            if asked.0 == .Assets { a.settings.we_assets_override = .Some(path.clone()) }
+            else if !a.settings.extra_library_dirs.contains(path) { a.settings.extra_library_dirs.push(path.clone()) }
+            a.save()
+            a.rescan()
+            a.sup.update(a.settings)
+            a.say_ok("toast.selectedPath", [("path", path.clone())])
+        }
+        .ImportFile => {
+            if !is_supported_archive(path) && !is_importable_file(path) {
+                a.say_error("toast.importUnsupported", [("name", file_name(path))])
+                return
+            }
+            a.import_paths([path])
+        }
+        .ImportFolder => a.import_paths([path]),
+        .Browse => a.start_scan([path.clone()], path),
+        .Music => if is_file(path) { a.set_music(asked.1, .Some(path)) },
+    }
+}
+
+fn App.set_display_mode(mut a: App, mode: str) needs { System } {
+    a.end_trial()
+    a.settings.display_mode = mode.clone()
+    a.settings.sanitize()
+    let now = a.settings.display_mode.clone()
+    // Cloned and spanned displays show one wallpaper together.
+    if now != "per_monitor" && a.sup.active_path() is .Some(path) && !a.sup.keys().contains(ALL_DISPLAYS) {
+        if a.choose(ALL_DISPLAYS, path, a.title_of(path)) is .Some(why) {
+            a.show(.Some(Toast.error(why)))
+            return
+        }
+    } else {
+        a.sup.update(a.settings)
+    }
+    a.save()
+    a.sync_menu()
+    let label = match now {
+        "span" => a.texts.get("displayMode.span"),
+        "clone" => a.texts.get("displayMode.clone"),
+        _ => a.texts.get("displayMode.perMonitor"),
+    }
+    a.say_ok("toast.displayMode", [("mode", label.clone())])
+}
+
+/// Makes `display` the default one. What the old default showed moves there; leaving "all displays"
+/// only changes where the next wallpaper goes.
+fn App.move_default(mut a: App, display: str) needs { System } {
+    let old = a.settings.resolved_default_monitor()
+    a.settings.default_monitor = display.clone()
+    a.settings.sanitize()
+    let new = a.settings.resolved_default_monitor()
+    if old == new || old == ALL_DISPLAYS || a.settings.display_mode != "per_monitor" { return }
+    let .Some(shown) = a.settings.monitors.get_view(old) else { return }
+    let path = shown.wallpaper_path.clone()
+    if !exists(path) { return }
+    if new != ALL_DISPLAYS {
+        let _ = a.settings.monitors.remove(old)
+        a.sup.stop_display(old, a.settings)
+    }
+    let stopped = a.settings.wallpapers_stopped
+    record_assignment(mut a.settings, new, path, a.display_ids())
+    if stopped {
+        a.settings.wallpapers_stopped = true
+        return
+    }
+    try { a.sup.apply(new, path, a.title_of(path), a.settings)? } catch { CannotStart { program } => a.log("cannot start `$program`") }
+}
+
+fn App.save_settings_form(mut a: App, form: SettingsForm) needs { System } {
+    let old = a.settings.clone()
+    let new_main = trim(form.default_monitor ?? old.resolved_default_monitor()).to_owned()
+    if (form.display_mode ?? old.display_mode.clone()) != old.display_mode || new_main != old.resolved_default_monitor() { a.end_trial() }
+    form.apply(mut a.settings)
+    a.move_default(new_main)
+    let failed: Option<str> = .None
+    if form.start_with_windows is .Some(on) { failed = a.set_start_with_session(on) }
+    if a.settings.playlist_interval_minutes != old.playlist_interval_minutes {
+        // The form always sends the interval; only a change starts it again.
+        for key in a.changed_at.keys_cloned() {
+            let own = a.settings.monitor_playlists.get_view(key) is .Some(c) && c.interval_minutes.is_some()
+            if !own { let _ = a.changed_at.remove(key) }
+        }
+    }
+    a.rotation_check = 0
+    a.sync_language()
+    a.sync_hotkeys()
+    a.save()
+    if a.settings.extra_library_dirs != old.extra_library_dirs || a.settings.we_assets_override != old.we_assets_override { a.rescan() }
+    if a.settings.display_mode != old.display_mode {
+        let mode = a.settings.display_mode.clone()
+        if mode != "per_monitor" && a.sup.active_path() is .Some(path) && !a.sup.keys().contains(ALL_DISPLAYS) { let _ = a.choose(ALL_DISPLAYS, path, a.title_of(path)) }
+    }
+    if a.settings.check_for_updates != old.check_for_updates { a.plan_check() }
+    a.sup.update(a.settings)
+    a.sync_menu()
+    if failed is .Some(why) { a.show(.Some(Toast.error(why))) }
+    else if form.auto { a.show(.None) }
+    else { a.say_ok("toast.settingsSaved", []) }
+}
+
+/// Turns starting with the session on or off; the result is an error message.
+fn App.set_start_with_session(mut a: App, on: bool) -> Option<str> needs { std.sys.Fs } {
+    if on == a.settings.start_with_windows && !on { return .None }
+    if a.launch.home.is_empty() { return .Some("no home folder") }
+    try { set_autostart(a.launch.home, a.launch.program, on)? } catch { AutostartError { why } => return .Some(why) }
+    a.settings.start_with_windows = on
+    .None
+}
+
+/// Saves a switch at once. The page shows the new value already, so on failure it gets the old one.
+fn App.set_toggle(mut a: App, setting: ToggleSetting, value: bool) needs { System } {
+    let old = a.settings.clone()
+    let failed: Option<str> = .None
+    match setting {
+        .CloseToTray => a.settings.close_to_tray = value,
+        .GlobalHotkeys => {
+            a.settings.global_hotkeys_enabled = value
+            a.sync_hotkeys()
+            if value && !a.hotkeys_on && !a.launch.isolated { failed = .Some(a.texts.get("toast.hotkeysFailed")) }
+        }
+    }
+    if failed is .None { try { a.settings.save(a.data.settings())? } catch { e => failed = .Some("$e") } }
+    let .Some(why) = failed else { return }
+    a.settings = old
+    a.sync_hotkeys()
+    let (name, now) = if setting == .CloseToTray { ("closeToTray", a.settings.close_to_tray) } else { ("globalHotkeys", a.settings.global_hotkeys_enabled) }
+    if a.page_ready { Desktop.run_script("window.__frameToggleFailed && window.__frameToggleFailed(\"$name\",$now,${std.json.encode(why)});") }
+}
+
+fn App.delete_wallpaper(mut a: App, path: str) needs { System } {
+    if !DeletionRules.new(a.settings, a.data).allows(path) {
+        a.say_error("toast.deleteNotAllowed", [])
+        return
+    }
+    let key = biblioteca.normalize_wallpaper_key(path)
+    let title = a.title_of(path)
+    a.end_trial_using(key)
+    let stopped = a.sup.stop_wallpaper(key, a.settings)
+    let failed: Option<str> = .None
+    try { std.sys.Fs.remove_tree(path)? } catch { e => failed = .Some("$e") }
+    if failed is .Some(why) {
+        a.rescan()
+        // What is left decides: a wallpaper that is still whole plays on.
+        for i in a.library { if i.norm_key == key { for d in stopped { let _ = try a.sup.apply(d, path, title, a.settings) } } }
+        a.sync_menu()
+        a.say_error("toast.deleteFailed", [("error", why.clone())])
+        return
+    }
+    let _ = a.settings.remove_imported_wallpaper(path)
+    forget_wallpaper(mut a.settings, key)
+    a.save()
+    a.rescan()
+    a.sync_menu()
+    a.say_ok("toast.deletedFromDisk", [])
+}
+
+fn App.install_catalog(mut a: App, id: str, apply: bool) needs { System } {
+    let dir = try { install_catalog_item(a.launch.assets, a.data.catalog(), id)? } catch { e => {
+        a.show(.Some(Toast.error(e.message())))
+        return
+    } }
+    a.rescan()
+    let title = a.title_of(dir)
+    if !apply { a.say_ok("toast.installed", [("title", title.clone())]) }
+    else if a.choose(ALL_DISPLAYS, dir, title) is .Some(why) { a.say_error("toast.installedLaunchFailed", [("title", title.clone()), ("error", why.clone())]) }
+    else { a.say_ok("toast.installedApplied", [("title", title.clone())]) }
+}
+
+/// Looks for what Steam brought while the window was closed.
+fn App.look_at_workshop(mut a: App) needs { System } {
+    let .Some(w) = move std.mem.replace(mut a.watcher, .None) else { return }
+    let subscribed = w.poll_subscribed()
+    let downloading = w.poll_downloading()
+    let ready = w.poll_ready()
+    a.watcher = .Some(w)
+    if !ready.is_empty() {
+        a.rescan()
+        if ready.len() == 1 {
+            let title = if a.library_entry(ready[0]) is .Some(e) { e.1.clone() } else { ready[0].clone() }
+            a.say_ok("toast.workshopReadyTitle", [("title", title.clone())])
+        } else { a.say_ok("toast.workshopReadyCount", [("count", "${ready.len()}")]) }
+    } else if !downloading.is_empty() {
+        a.say_info("toast.steamDownloading", [("id", downloading[0].clone())])
+    } else if !subscribed.is_empty() {
+        a.say_info("toast.steamSubscriptionDetected", [("id", subscribed[0].clone())])
+    }
+}
+
+/// The running applications, by name and without repeats.
+pub fn running_apps_json(apps: Vec<RunningApp>) -> str {
+    let list = apps.clone()
+    list.sort_by { x, y => std.text.ascii_lower_str(x.name).cmp(std.text.ascii_lower_str(y.name)).then(x.bundle_id.cmp(y.bundle_id)) }
+    let seen: Set<str> = Set.new()
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for app in list {
+        if trim(app.bundle_id).is_empty() || !seen.insert(std.text.ascii_lower_str(app.bundle_id)) { continue }
+        w.begin_object()
+        w.field_str("name", if trim(app.name).is_empty() { app.bundle_id.clone() } else { app.name.clone() })
+        w.field_str("bundleId", app.bundle_id)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}

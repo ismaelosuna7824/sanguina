@@ -1,0 +1,109 @@
+/// How different two pictures are, to check what is rendered against captures.
+namespace grafica
+
+/// Differences of the color channels, from 0 to 255. Alpha does not count.
+@derive(Copy, Show)
+pub struct Comparison {
+    pub width: u32
+    pub height: u32
+    pub mae: f64
+    pub rmse: f64
+    /// Infinite when the pictures are equal.
+    pub psnr_db: f64
+    /// Structural similarity, 1 when equal.
+    pub ssim: f64
+    /// What 99 of 100 channels do not exceed.
+    pub p99: u8
+    pub max: u8
+}
+
+/// Compares two RGBA8 pictures of the same size.
+pub fn compare_rgba(width: u32, height: u32, reference: [u8], candidate: [u8]) -> Comparison fails { Error } {
+    let texels = width.to_u64() * height.to_u64()
+    if texels == 0 { fail Error.Texture { why: "there is nothing to compare" } }
+    if reference.len() != texels * 4 || candidate.len() != texels * 4 {
+        fail Error.Texture { why: "the pictures are not ${width}x${height}" }
+    }
+    let sum: u64 = 0
+    let squares: u64 = 0
+    let counts: [u64; 256] = [0; 256]
+    for i in 0..texels * 4 {
+        if i % 4 == 3 { continue }
+        let d = difference(reference[i], candidate[i]).to_u64()
+        sum += d
+        squares += d * d
+        counts[d] += 1
+    }
+    let channels = texels * 3
+    let rmse = std.f64.sqrt(squares.to_f64() / channels.to_f64())
+    let p99: u8 = 0
+    let max: u8 = 0
+    let seen: u64 = 0
+    let rank = (channels * 99 + 99) / 100
+    for v in 0u64..256 {
+        if seen < rank { p99 = v.to_u8() }
+        seen += counts[v]
+        if counts[v] > 0 { max = v.to_u8() }
+    }
+    Comparison {
+        width, height, mae: sum.to_f64() / channels.to_f64(), rmse, p99, max
+        psnr_db: if squares == 0 { std.f64.INFINITY } else { 20.0 * std.f64.log10(255.0 / rmse) }
+        ssim: similarity(width.to_u64(), height.to_u64(), reference, candidate)
+    }
+}
+
+/// The differences of the color channels, four times stronger, as an opaque picture.
+pub fn difference_rgba(reference: [u8], candidate: [u8]) -> Vec<u8> {
+    let n = std.num.min(reference.len(), candidate.len())
+    let out = Vec.with_capacity_u8(n)
+    for i in 0..n {
+        out.push_byte(if i % 4 == 3 { 255 } else { std.num.min(difference(reference[i], candidate[i]).to_u32() * 4, 255).to_u8() })
+    }
+    out
+}
+
+priv fn difference(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+priv fn luma(p: [u8], at: u64) -> f64 { 0.2126 * p[at].to_f64() + 0.7152 * p[at + 1].to_f64() + 0.0722 * p[at + 2].to_f64() }
+
+/// Mean SSIM of the luminance, in blocks of 8x8.
+priv fn similarity(width: u64, height: u64, a: [u8], b: [u8]) -> f64 {
+    let c1: f64 = 6.5025
+    let c2: f64 = 58.5225
+    let total: f64 = 0.0
+    let blocks: f64 = 0.0
+    let top: u64 = 0
+    while top < height {
+        let left: u64 = 0
+        while left < width {
+            let sum_a: f64 = 0.0
+            let sum_b: f64 = 0.0
+            let sum_aa: f64 = 0.0
+            let sum_bb: f64 = 0.0
+            let sum_ab: f64 = 0.0
+            let n: f64 = 0.0
+            for y in top..std.num.min(top + 8, height) {
+                for x in left..std.num.min(left + 8, width) {
+                    let la = luma(a, (y * width + x) * 4)
+                    let lb = luma(b, (y * width + x) * 4)
+                    sum_a += la
+                    sum_b += lb
+                    sum_aa += la * la
+                    sum_bb += lb * lb
+                    sum_ab += la * lb
+                    n += 1.0
+                }
+            }
+            let ma = sum_a / n
+            let mb = sum_b / n
+            let va = std.f64.max(sum_aa / n - ma * ma, 0.0)
+            let vb = std.f64.max(sum_bb / n - mb * mb, 0.0)
+            let cov = sum_ab / n - ma * mb
+            total += ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
+            blocks += 1.0
+            left += 8
+        }
+        top += 8
+    }
+    total / blocks
+}

@@ -1,0 +1,495 @@
+/// Textures: `.tex` files, RGBA8 pixels, targets and the samplers that read them.
+namespace grafica
+
+@derive(Copy, Eq, Show)
+pub enum Format { Rgba8, Bgra8, R8, Rg8, Rgba16f, Depth32f, Bc1, Bc2, Bc3 }
+
+priv fn format_code(f: Format) -> u32 {
+    match f { .Rgba8 => 0, .Bgra8 => 1, .R8 => 2, .Rg8 => 3, .Rgba16f => 4, .Depth32f => 5, .Bc1 => 6, .Bc2 => 7, .Bc3 => 8 }
+}
+
+/// What the renderer has to know about a texture. Sizes are (width, height).
+@derive(Copy, Eq, Show)
+pub struct TextureInfo {
+    /// Size in the GPU.
+    pub texture_size: (u32, u32)
+    /// Slices of a 3D texture, which only fits in a 3D slot of a shader. 1 for the others.
+    pub depth: u32
+    /// Size of the visible picture.
+    pub image_size: (u32, u32)
+    /// Size before any reduction, for layers that take their size from the texture.
+    pub natural_size: (u32, u32)
+    /// Size that shaders take it to have, if it is not the real one.
+    pub shader_size: Option<(u32, u32)>
+    /// `.tex` header flags. Bits 20 to 23 tell which channels of a packed mask were painted.
+    pub flags: u32
+    /// Part of the texture that the picture takes, to crop the padding.
+    pub uv_scale: [f32; 2]
+    pub format: Format
+    pub is_bc: bool
+    /// Pixel format in the `.tex` header, 0 for anything else.
+    pub we_format_id: u32
+    pub levels: u32
+    pub sampler: Sampler
+}
+
+/// `g_TextureNResolution`: texture width and height, then image width and height.
+pub fn TextureInfo.resolution(i: TextureInfo) -> [f32; 4] {
+    let (texture, image) = match i.shader_size {
+        .Some(size) => (size, size),
+        .None => (i.texture_size, i.image_size),
+    }
+    [texture.0.to_f32(), texture.1.to_f32(), image.0.to_f32(), image.1.to_f32()]
+}
+
+/// `g_TextureNTexel`: size of a texel, then of the texture.
+pub fn TextureInfo.texel(i: TextureInfo) -> [f32; 4] {
+    let size = i.shader_size ?? i.texture_size
+    let w = std.num.max(size.0, 1).to_f32()
+    let h = std.num.max(size.1, 1).to_f32()
+    [1.0 / w, 1.0 / h, w, h]
+}
+
+// ---- samplers ----------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SamplerDesc { pub linear: bool = true, pub mip_linear: bool = true, pub repeat: bool = false }
+
+pub const SamplerDesc.CLAMP: SamplerDesc = SamplerDesc { linear: true, mip_linear: true, repeat: false }
+pub const SamplerDesc.REPEAT: SamplerDesc = SamplerDesc { linear: true, mip_linear: true, repeat: true }
+pub const SamplerDesc.NEAREST_CLAMP: SamplerDesc = SamplerDesc { linear: false, mip_linear: false, repeat: false }
+pub const SamplerDesc.TEXT: SamplerDesc = SamplerDesc { linear: true, mip_linear: false, repeat: false }
+
+pub fn SamplerDesc.from_tex_flags(flags: u32) -> SamplerDesc {
+    let smooth = flags & formatos.TEX_FLAG_NO_INTERPOLATION == 0
+    SamplerDesc { linear: smooth, mip_linear: smooth, repeat: flags & formatos.TEX_FLAG_CLAMP_UVS == 0 }
+}
+
+/// Cached for the life of the `Gpu`: there is nothing to free.
+pub fn Gpu.sampler(mut g: Gpu, d: SamplerDesc) -> Sampler needs { Metal } {
+    for s in g.samplers { if s.0 == d { return s.1 } }
+    let made = Sampler { id: Metal.sampler(g.host, flag(d.linear), flag(d.mip_linear), flag(d.repeat)) }
+    g.samplers.push((d, made))
+    made
+}
+
+// ---- what is known about each ------------------------------------------------------------------
+
+/// `id` is 0 while the slot has no texture.
+priv struct TextureEntry { id: u32, info: TextureInfo }
+
+/// `None` for a handle that is not alive.
+pub fn Gpu.info(g: Gpu, t: Texture) -> Option<TextureInfo> {
+    let at = slot_of(t.id)
+    if t.id == 0 || at >= g.textures.len() || g.textures[at].id != t.id { return .None }
+    .Some(g.textures[at].info)
+}
+
+pub fn Gpu.set_shader_size(mut g: Gpu, t: Texture, size: Option<(u32, u32)>) {
+    if g.info(t).is_some() { g.textures[slot_of(t.id)].info.shader_size = size }
+}
+
+pub fn Gpu.set_natural_size(mut g: Gpu, t: Texture, size: (u32, u32)) {
+    if g.info(t).is_some() { g.textures[slot_of(t.id)].info.natural_size = size }
+}
+
+/// Its memory goes when the frames that use it end. Freeing a dead handle does nothing.
+pub fn Gpu.free_texture(mut g: Gpu, t: Texture) needs { Metal } {
+    if g.info(t).is_none() { return }
+    g.textures[slot_of(t.id)].id = 0
+    Metal.free(g.host, t.id)
+}
+
+priv fn plain_info(width: u32, height: u32, format: Format, flags: u32, sampler: Sampler) -> TextureInfo {
+    TextureInfo {
+        texture_size: (width, height), depth: 1, image_size: (width, height), natural_size: (width, height)
+        shader_size: .None, flags, uv_scale: [1.0, 1.0], format
+        is_bc: format is .Bc1 | .Bc2 | .Bc3, we_format_id: 0, levels: 1, sampler
+    }
+}
+
+/// Makes the texture that `info` describes, still without pixels.
+priv fn make_texture(mut g: Gpu, info: TextureInfo, is_target: bool) -> Texture needs { Metal } fails { Error } {
+    make_texture_as(mut g, info, is_target, false)?
+}
+
+priv fn make_texture_as(mut g: Gpu, info: TextureInfo, is_target: bool, is_compact: bool) -> Texture needs { Metal } fails { Error } {
+    let (width, height) = info.texture_size
+    let id = Metal.texture(g.host, GraficaTexture { format: format_code(info.format), width, height, depth: info.depth, levels: info.levels, target: flag(is_target), compact: flag(is_compact), sampler: info.sampler.id })
+    if id == 0 { fail Error.Texture { why: message(g.host) } }
+    g.remember(id, info)
+}
+
+priv fn Gpu.remember(mut g: Gpu, id: u32, info: TextureInfo) -> Texture {
+    let at = slot_of(id)
+    for _ in g.textures.len()..at + 1 { g.textures.push(TextureEntry { id: 0, info }) }
+    g.textures[at] = TextureEntry { id, info }
+    Texture { id }
+}
+
+/// Fills a level. A texture that cannot be filled is freed.
+priv fn fill_level(mut g: Gpu, t: Texture, level: u32, bytes: [u8]) needs { Metal } fails { Error } {
+    if Metal.texture_write(g.host, t.id, level, bytes) < 0 {
+        let why = message(g.host)
+        g.free_texture(t)
+        fail Error.Texture { why }
+    }
+}
+
+// ---- pixels ------------------------------------------------------------------------------------
+
+priv fn check_size(width: u32, height: u32) fails { Error } {
+    if std.num.max(width, height) > MAX_SIDE {
+        fail Error.Texture { why: "a ${width}x${height} texture is larger than the GPU limit of $MAX_SIDE" }
+    }
+}
+
+/// An `Rgba8` texture. `flags` are those of a `.tex`, and choose the sampler.
+pub fn Gpu.load_rgba(mut g: Gpu, width: u32, height: u32, rgba: [u8], flags: u32) -> Texture needs { Metal } fails { Error } {
+    upload_rgba(mut g, width, height, rgba, flags, 1)?
+}
+
+/// Like [[Gpu.load_rgba]] with mipmaps, for pictures shown much smaller than they are.
+pub fn Gpu.load_rgba_mipmapped(mut g: Gpu, width: u32, height: u32, rgba: [u8], flags: u32) -> Texture needs { Metal } fails { Error } {
+    let t = upload_rgba(mut g, width, height, rgba, flags, full_chain(width, height))?
+    let _ = Metal.mipmaps(g.host, t.id)
+    t
+}
+
+/// Levels down to 1x1.
+priv fn full_chain(width: u32, height: u32) -> u32 {
+    let side = std.num.max(width, height)
+    let levels: u32 = 1
+    while side > 1 {
+        side = side / 2
+        levels += 1
+    }
+    levels
+}
+
+priv fn upload_rgba(mut g: Gpu, width: u32, height: u32, rgba: [u8], flags: u32, levels: u32) -> Texture needs { Metal } fails { Error } {
+    if width == 0 || height == 0 { fail Error.Texture { why: "the texture has no pixels" } }
+    check_size(width, height)?
+    let need = width.to_u64() * height.to_u64() * 4
+    if rgba.len() < need { fail Error.Texture { why: "${rgba.len()} bytes are too few for ${width}x${height} pixels" } }
+    let sampler = g.sampler(SamplerDesc.from_tex_flags(flags))
+    let t = make_texture(mut g, TextureInfo { levels, ..plain_info(width, height, .Rgba8, flags, sampler) }, false)?
+    fill_level(mut g, t, 0, rgba[0..need])?
+    t
+}
+
+/// A single texel, for slots without a texture.
+pub fn Gpu.solid(mut g: Gpu, rgba: [u8; 4]) -> Texture needs { Metal } fails { Error } { g.load_rgba(1, 1, rgba, 0)? }
+
+/// White that fades to transparent at the edges: particles without a texture.
+pub fn Gpu.soft_glow(mut g: Gpu, size: u32) -> Texture needs { Metal } fails { Error } {
+    let side = std.num.clamp(size, 16, 256)
+    g.load_rgba(side, side, glow_pixels(side), formatos.TEX_FLAG_CLAMP_UVS)?
+}
+
+priv fn glow_pixels(side: u32) -> Vec<u8> {
+    let half = side.to_f32() * 0.5
+    let edge = std.f32.exp(-4.5)
+    let norm = 1.0 / (1.0 - edge)
+    let out = Vec.with_capacity_u8(side.to_u64() * side.to_u64() * 4)
+    for y in 0..side {
+        let dy = (y.to_f32() + 0.5 - half) / half
+        for x in 0..side {
+            let dx = (x.to_f32() + 0.5 - half) / half
+            let r2 = dx * dx + dy * dy
+            let alpha: f32 = if r2 >= 1.0 { 0.0 } else { std.f32.clamp((std.f32.exp(-4.5 * r2) - edge) * norm, 0.0, 1.0) }
+            out.push_bytes([255, 255, 255])
+            out.push_byte(std.f32.round(alpha * 255.0).to_u8())
+        }
+    }
+    out
+}
+
+/// Replaces the pixels of an `Rgba8` texture. Frames already submitted still show the ones before.
+pub fn Gpu.write_rgba(mut g: Gpu, t: Texture, rgba: [u8]) needs { Metal } fails { Error } {
+    let .Some(info) = g.info(t) else { fail Error.BadHandle { what: "texture" } }
+    if info.format != .Rgba8 { fail Error.BadHandle { what: "the texture is not Rgba8" } }
+    if Metal.texture_write(g.host, t.id, 0, rgba) < 0 { fail Error.Texture { why: message(g.host) } }
+}
+
+// ---- `.tex` files --------------------------------------------------------------------------------
+
+/// Format of the pixels in the file, if the GPU can read it.
+priv fn gpu_format(f: formatos.TexFormat) -> Option<Format> {
+    match f {
+        .Rgba8888 => .Some(.Rgba8)
+        .Dxt1 => .Some(.Bc1)
+        .Dxt3 => .Some(.Bc2)
+        .Dxt5 => .Some(.Bc3)
+        .Rg88 => .Some(.Rg8)
+        .R8 => .Some(.R8)
+        .Unsupported { .. } => .None
+    }
+}
+
+priv fn level_bytes(f: Format, width: u32, height: u32) -> u64 {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let blocks = ((w + 3) / 4) * ((h + 3) / 4)
+    match f {
+        .Bc1 => blocks * 8
+        .Bc2 | .Bc3 => blocks * 16
+        .R8 => w * h
+        .Rg8 => w * h * 2
+        .Rgba8 | .Bgra8 | .Depth32f => w * h * 4
+        .Rgba16f => w * h * 8
+    }
+}
+
+/// How many of the mipmaps form a chain that the GPU takes: each half the size of the one before, and
+/// complete. Flat block formats stop when a side is no longer a whole number of blocks; the 3D ones are
+/// decoded.
+priv fn usable_levels(mips: [formatos.TexMipmap], f: Format) -> u32 {
+    let is_bc = f is .Bc1 | .Bc2 | .Bc3
+    let first = mips[0]
+    let count = std.num.min(mips.len(), full_chain(std.num.max(first.width, first.depth), first.height).to_u64()).to_u32()
+    for level in 0..count {
+        let m = mips[level.to_u64()]
+        let w = std.num.max(m.width, 1)
+        let h = std.num.max(m.height, 1)
+        if w != std.num.max(first.width >> level, 1) || h != std.num.max(first.height >> level, 1) { return level }
+        if m.depth != std.num.max(first.depth >> level, 1) { return level }
+        if is_bc && first.depth == 1 && (w % 4 != 0 || h % 4 != 0) { return level }
+        if m.data.len() < level_bytes(f, w, h) * m.depth.to_u64() { return level }
+    }
+    count
+}
+
+/// Uploads image `image` of a `.tex`, or the first one if there is no such image. Pixels in a GPU
+/// format go as they are, with their mipmaps; the others are decoded, and reduced to `max_dim` on
+/// the longest side unless they are the pages of an animation. A file with several slices becomes a 3D
+/// texture, whole, clamped and with linear filtering whatever its flags say.
+pub fn Gpu.load_tex(mut g: Gpu, tex: formatos.TexFile, image: u64, max_dim: Option<u32>) -> Texture needs { Metal } fails { Error } {
+    if tex.is_video_mp4 { fail Error.Texture { why: "the texture is a video" } }
+    if tex.images.len() == 0 { fail Error.Texture { why: "the texture has no images" } }
+    let at: u64 = if image < tex.images.len() { image } else { 0 }
+    let mips: [formatos.TexMipmap] = tex.images[at].mipmaps
+    if mips.len() == 0 { fail Error.Texture { why: "the texture has no mipmaps" } }
+    if mips[0].depth == 0 { fail Error.Texture { why: "the texture has no pixels" } }
+    if mips[0].depth > 1 { return load_volume(mut g, tex, at)? }
+    let flags = tex.header.flags_raw
+    if tex.free_image_format < 0 {
+        let width = mips[0].width
+        let height = mips[0].height
+        if width == 0 || height == 0 { fail Error.Texture { why: "the texture has no pixels" } }
+        check_size(width, height)?
+        if gpu_format(tex.header.format) is .Some(format) {
+            let levels = usable_levels(mips, format)
+            if levels > 0 {
+                let image_size = (std.num.clamp(tex.header.image_width, 1, width), std.num.clamp(tex.header.image_height, 1, height))
+                let sampler = g.sampler(SamplerDesc.from_tex_flags(flags))
+                let t = make_texture(mut g, TextureInfo {
+                    image_size, natural_size: image_size, levels, we_format_id: tex.header.format.raw_id()
+                    uv_scale: [image_size.0.to_f32() / width.to_f32(), image_size.1.to_f32() / height.to_f32()]
+                    ..plain_info(width, height, format, flags, sampler)
+                }, false)?
+                for level in 0..levels {
+                    let m = mips[level.to_u64()]
+                    fill_level(mut g, t, level, m.data.view_range(0, level_bytes(format, std.num.max(m.width, 1), std.num.max(m.height, 1))))?
+                }
+                return t
+            }
+        }
+    }
+    let decoded = tex.decode_rgba(at) catch { e => fail Error.Texture { why: "$e" } }
+    let size = (decoded.width, decoded.height)
+    let need = size.0.to_u64() * size.1.to_u64() * 4
+    if need == 0 || decoded.pixels.len() < need { fail Error.Texture { why: "the texture has no pixels" } }
+    let max = max_dim ?? std.u32.MAX
+    if tex.spritesheet.is_none() && std.num.max(size.0, size.1) > max {
+        let to = reduced_size(size.0, size.1, .Some(max))
+        check_size(to.0, to.1)?
+        let small = shrink_picture(decoded.pixels, size.0, size.1, to.0, to.1)
+        let t = g.load_rgba(to.0, to.1, small, flags)?
+        g.set_natural_size(t, size)
+        return t
+    }
+    g.load_rgba(size.0, size.1, decoded.pixels, flags)?
+}
+
+/// Uploads the slices of a 3D texture, such as a color table. Block formats are decoded, since not every
+/// GPU has them in 3D.
+priv fn load_volume(mut g: Gpu, tex: formatos.TexFile, at: u64) -> Texture needs { Metal } fails { Error } {
+    let mips: [formatos.TexMipmap] = tex.images[at].mipmaps
+    let first = mips[0]
+    let (width, height, depth) = (first.width, first.height, first.depth)
+    if width == 0 || height == 0 { fail Error.Texture { why: "the texture has no pixels" } }
+    // The sides come first: their product then fits.
+    if std.num.max(std.num.max(width, height), depth) > MAX_VOLUME_SIDE || level_bytes(.Rgba8, width, height) * depth.to_u64() > MAX_VOLUME_BYTES {
+        fail Error.Texture { why: "a ${width}x${height}x${depth} texture is larger than the limit for 3D ones" }
+    }
+    let sampler = g.sampler(SamplerDesc.CLAMP)
+    let base = TextureInfo { depth, we_format_id: tex.header.format.raw_id(), ..plain_info(width, height, .Rgba8, tex.header.flags_raw, sampler) }
+    if tex.free_image_format < 0 {
+        if gpu_format(tex.header.format) is .Some(format) {
+            let levels = usable_levels(mips, format)
+            if levels > 0 {
+                let is_bc = format is .Bc1 | .Bc2 | .Bc3
+                let flat: Vec<Vec<u8>> = []
+                if is_bc { for level in 0..levels { flat.push(decoded_slices(mips[level.to_u64()], format) catch { e => fail Error.Texture { why: "$e" } }) } }
+                let t = make_texture(mut g, TextureInfo { levels, format: if is_bc { .Rgba8 } else { format }, ..base }, false)?
+                for level in 0..levels {
+                    let m = mips[level.to_u64()]
+                    if is_bc {
+                        fill_level(mut g, t, level, flat[level.to_u64()])?
+                    } else {
+                        let size = level_bytes(format, std.num.max(m.width, 1), std.num.max(m.height, 1)) * m.depth.to_u64()
+                        fill_level(mut g, t, level, m.data.view_range(0, size))?
+                    }
+                }
+                return t
+            }
+        }
+    }
+    let picture = tex.decode_rgba(at) catch { e => fail Error.Texture { why: "$e" } }
+    // The picture has the slices one below the other.
+    if picture.width != width || picture.depth != depth || picture.height != height * depth {
+        fail Error.Texture { why: "the picture does not have $depth slices of ${width}x${height}" }
+    }
+    let t = make_texture(mut g, TextureInfo { we_format_id: 0, ..base }, false)?
+    fill_level(mut g, t, 0, picture.pixels)?
+    t
+}
+
+/// RGBA8 slices of a complete level in blocks.
+priv fn decoded_slices(m: formatos.TexMipmap, format: Format) -> Vec<u8> fails { formatos.Error } {
+    let w = std.num.max(m.width, 1)
+    let h = std.num.max(m.height, 1)
+    let size = level_bytes(format, w, h)
+    let out = Vec.with_capacity_u8(level_bytes(.Rgba8, w, h) * m.depth.to_u64())
+    for z in 0..m.depth.to_u64() {
+        let slice = m.data.view_range(z * size, (z + 1) * size)
+        out.push_bytes(match format {
+            .Bc1 => formatos.decode_dxt1(slice, w, h)?
+            .Bc2 => formatos.decode_dxt3(slice, w, h)?
+            _ => formatos.decode_dxt5(slice, w, h)?
+        })
+    }
+    out
+}
+
+/// `width`x`height` reduced to `max_dim` on its longest side, never enlarged.
+pub fn reduced_size(width: u32, height: u32, max_dim: Option<u32>) -> (u32, u32) {
+    let w = std.num.max(width, 1)
+    let h = std.num.max(height, 1)
+    let .Some(max) = max_dim else { return (w, h) }
+    let scale = std.f32.min(std.num.max(max, 1).to_f32() / std.num.max(w, h).to_f32(), 1.0)
+    (std.num.max(std.f32.round(w.to_f32() * scale).to_u32(), 1), std.num.max(std.f32.round(h.to_f32() * scale).to_u32(), 1))
+}
+
+/// One name for the paths that differ in slashes, a leading `/` or ASCII case.
+pub fn texture_cache_key(path: str) -> str {
+    let p = std.text.ascii_lower_str(path.trim().replace("\\", "/"))
+    let from: u64 = 0
+    while from < p.len() && p.byte(from) == '/' { from += 1 }
+    p[from..p.len()].clone()
+}
+
+// ---- targets -----------------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct TargetDesc {
+    pub width: u32
+    pub height: u32
+    pub format: Format = .Rgba8
+    pub shader_size: Option<(u32, u32)> = .None
+    pub sampler: SamplerDesc = SamplerDesc.CLAMP
+    /// A whole chain of mipmaps, which [[Frame.generate_mipmaps]] fills.
+    pub mipmaps: bool = false
+    /// Lets the GPU keep the colors in half the memory, slightly changed. Only large color targets
+    /// without mipmaps do, on an M2 or later; the others stay exact.
+    pub compact: bool = false
+}
+
+/// Pixels from which [[TargetDesc]]`.compact` counts: a smaller target would save too little.
+priv const MIN_COMPACT_PIXELS: u64 = 250_000
+
+priv fn is_compact(d: TargetDesc) -> bool {
+    d.compact && !d.mipmaps && d.format != .Depth32f && d.width.to_u64() * d.height.to_u64() >= MIN_COMPACT_PIXELS
+}
+
+/// A texture that passes draw to, full of zeros. Sides of 0 become 1.
+pub fn Gpu.target(mut g: Gpu, d: TargetDesc) -> Texture needs { Metal } fails { Error } {
+    let width = std.num.max(d.width, 1)
+    let height = std.num.max(d.height, 1)
+    check_size(width, height)?
+    let sampler = g.sampler(d.sampler)
+    let levels = if d.mipmaps { full_chain(width, height) } else { 1 }
+    make_texture_as(mut g, TextureInfo { shader_size: d.shader_size, levels, ..plain_info(width, height, d.format, 0, sampler) }, true, is_compact(d))?
+}
+
+/// Rows of RGBA8 pixels of a texture with any 8-bit color format, the slices of a 3D one after each
+/// other. Waits for the GPU.
+pub fn Gpu.read_rgba(mut g: Gpu, t: Texture) -> Vec<u8> needs { Metal } fails { Error } {
+    let .Some(info) = g.info(t) else { fail Error.BadHandle { what: "texture" } }
+    let (width, height) = info.texture_size
+    let raw = Vec.zeroed_u8(level_bytes(info.format, width, height) * info.depth.to_u64())
+    let texel: u64 = match info.format {
+        .Rgba8 | .Bgra8 => 4
+        .Rg8 => 2
+        .R8 => 1
+        _ => fail Error.Texture { why: "only 8-bit textures can be read back" }
+    }
+    if Metal.read(g.host, t.id, mut raw) < 0 { fail Error.Texture { why: message(g.host) } }
+    if info.format == .Rgba8 { return raw }
+    let out = Vec.with_capacity_u8(raw.len() / texel * 4)
+    let at: u64 = 0
+    while at < raw.len() {
+        match info.format {
+            .Bgra8 => out.push_bytes([raw[at + 2], raw[at + 1], raw[at], raw[at + 3]])
+            .Rg8 => out.push_bytes([raw[at], raw[at + 1], 0, 255])
+            _ => out.push_bytes([raw[at], 0, 0, 255])
+        }
+        at += texel
+    }
+    out
+}
+
+// ---- layers ------------------------------------------------------------------------------------
+
+pub const Gpu.LAYER_FORMAT: Format = .Bgra8
+
+/// The drawable of a `CAMetalLayer`, as the color target of a pass. `layer` is a pointer that must
+/// outlive the handle; [[Gpu.submit]] presents what was drawn.
+pub fn Gpu.attach_layer(mut g: Gpu, layer: u64, width: u32, height: u32) -> Texture needs { Metal } fails { Error } {
+    let id = Metal.layer(g.host, layer, width, height)
+    if id == 0 { fail Error.Layer { why: message(g.host) } }
+    let sampler = g.sampler(SamplerDesc.CLAMP)
+    g.remember(id, plain_info(width, height, .Bgra8, 0, sampler))
+}
+
+pub fn Gpu.resize_layer(mut g: Gpu, t: Texture, width: u32, height: u32) needs { Metal } fails { Error } {
+    if Metal.layer_resize(g.host, t.id, width, height) < 0 { fail Error.Layer { why: message(g.host) } }
+    let .Some(info) = g.info(t) else { return }
+    g.textures[slot_of(t.id)].info = plain_info(width, height, .Bgra8, 0, info.sampler)
+}
+
+// ---- buffers -----------------------------------------------------------------------------------
+
+/// Vertex or instance data that rarely changes.
+pub fn Gpu.vertex_buffer(mut g: Gpu, bytes: [u8]) -> Buffer needs { Metal } fails { Error } { make_buffer(g.host, bytes, false)? }
+
+/// Its indices never change, so draws only compare the largest one with the vertices.
+pub fn Gpu.index_buffer(mut g: Gpu, indices: [u16]) -> Buffer needs { Metal } fails { Error } {
+    let bytes = Vec.with_capacity_u8(indices.len() * 2)
+    for i in indices { bytes.push_u16_le(i) }
+    make_buffer(g.host, bytes, true)?
+}
+
+priv fn make_buffer(host: u64, bytes: [u8], is_index: bool) -> Buffer needs { Metal } fails { Error } {
+    let id = Metal.buffer(host, bytes, flag(is_index))
+    if id == 0 { fail Error.BadHandle { what: message(host) } }
+    Buffer { id }
+}
+
+/// Replaces part of a vertex buffer. Frames already submitted still read the bytes before.
+pub fn Gpu.write_buffer(mut g: Gpu, b: Buffer, offset: u64, bytes: [u8]) needs { Metal } fails { Error } {
+    if Metal.buffer_write(g.host, b.id, offset, bytes) < 0 { fail Error.BadHandle { what: message(g.host) } }
+}
+
+pub fn Gpu.free_buffer(mut g: Gpu, b: Buffer) needs { Metal } { Metal.free(g.host, b.id) }

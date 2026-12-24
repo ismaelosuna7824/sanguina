@@ -1,0 +1,160 @@
+/// Timelines of layers and of shader constants, and what scripts know of them.
+namespace escena
+
+/// Timeline of a property. A single number is in the first component of `base`.
+priv struct Tween { property: Property, track: simulacion.BoundTrack, base: [f32; 3] }
+
+/// Finds the number that scripts know a timeline by.
+struct TimelineNumbers { by_key: std.BTreeMap<str, u64> = std.BTreeMap.new() }
+
+fn TimelineNumbers.new(timelines: [guion.Timeline]) -> TimelineNumbers {
+    let out = TimelineNumbers {}
+    for i in 0..timelines.len() { out.by_key.insert(timeline_key(timelines[i].owner, timelines[i].property), i) }
+    out
+}
+
+priv fn timeline_key(owner: str, property: str) -> str { "$owner\u{2}$property" }
+
+fn TimelineNumbers.find(n: TimelineNumbers, owner: str, property: str) -> Option<u64> { n.by_key.get_cloned(timeline_key(owner, property)) }
+
+/// Names one pass of an effect of `layer` as the owner of timelines.
+priv fn effect_owner(layer: str, e: biblioteca.SceneEffect, pass: u64) -> str { "$layer${guion.LAYER_KEY_SEPARATOR}${e.id ?? 0}.$pass" }
+
+/// Every timeline of the scene, for scripts to play. Empty if no script asks for one.
+priv fn script_timelines(objects: [biblioteca.SceneObject]) -> Vec<guion.Timeline> {
+    let out: Vec<guion.Timeline> = []
+    let asks = any_script(objects, { source => script_mentions(source, "getAnimation") || script_mentions(source, "animationEvent") })
+    if !asks { return out }
+    for o in objects {
+        if o.name.is_empty() { continue }
+        let first = out.len()
+        let links: Vec<Option<str>> = []
+        for p in PROPERTIES {
+            if animation_in(property_of(o, p)) is .Some(a) { push_timeline(mut out, mut links, o.name, o.name, property_name(p), a) }
+        }
+        link_timelines(mut out, first, links)
+        for e in o.effects {
+            for i in 0..e.passes.len() {
+                let owner = effect_owner(o.name, e, i)
+                let from = out.len()
+                let more: Vec<Option<str>> = []
+                e.passes[i].constantshadervalues.for_each() { key, v =>
+                    if v.get_view("animation") is .Some(a) { push_timeline(mut out, mut more, o.name, owner, key, a) }
+                }
+                link_timelines(mut out, from, more)
+            }
+        }
+    }
+    out
+}
+
+priv fn push_timeline(mut out: Vec<guion.Timeline>, mut links: Vec<Option<str>>, layer: str, owner: str, property: str, animation: std.json.Value) {
+    let .Some(t) = simulacion.Track.from_json(animation) else { return }
+    links.push(t.linked_to.clone())
+    out.push(guion.Timeline {
+        owner: owner.clone(), layer: layer.clone(), property: property.clone(), name: t.name.clone(), fps: t.fps, length: t.length
+        mode: playback(t.mode), starts_paused: t.starts_paused, leader: out.len()
+        events: [guion.TimelineEvent { frame: e.frame, name: e.name.clone() } for e in t.events]
+    })
+}
+
+/// Points the timelines from `first` on at the ones that they follow.
+priv fn link_timelines(mut out: Vec<guion.Timeline>, first: u64, links: Vec<Option<str>>) {
+    for i in 0..links.len() {
+        let .Some(property) = links[i] else { continue }
+        for k in first..out.len() {
+            if out[k].property == property {
+                out[first + i].leader = k
+                break
+            }
+        }
+    }
+}
+
+priv fn playback(m: simulacion.TrackMode) -> guion.Playback {
+    match m {
+        .Loop => .Loop
+        .Mirror => .Mirror
+        .Single => .Single
+    }
+}
+
+/// A timeline and the one it follows, which `sibling` finds by its property.
+priv fn bound_track(animation: std.json.Value, leader: Option<std.json.Value>, number: Option<u64>) -> Option<simulacion.BoundTrack> {
+    let .Some(track) = simulacion.Track.from_json(animation) else { return .None }
+    let followed: Option<simulacion.Track> = if leader is .Some(a) { simulacion.Track.from_json(a) } else { .None }
+    .Some(simulacion.BoundTrack.new(move track, followed, number))
+}
+
+priv fn linked_property(animation: std.json.Value) -> Option<str> {
+    let .Some(track) = simulacion.Track.from_json(animation) else { return .None }
+    track.linked_to.clone()
+}
+
+/// The timelines of a layer that scripts know as `owner`.
+priv fn layer_tweens(o: biblioteca.SceneObject, owner: str, numbers: TimelineNumbers, s: LayerState) -> Vec<Tween> {
+    let out: Vec<Tween> = []
+    for p in PROPERTIES {
+        let .Some(animation) = animation_in(property_of(o, p)) else { continue }
+        let leader: Option<std.json.Value> = if linked_property(animation) is .Some(name) { owned_value(animation_of(o, name)) } else { .None }
+        let .Some(track) = bound_track(animation, leader, numbers.find(owner, property_name(p))) else { continue }
+        let base = match p {
+            .Visible => [if s.visible { 1.0f32 } else { 0.0f32 }, 0.0, 0.0]
+            .Alpha => [s.alpha, 0.0, 0.0]
+            .Color => s.color
+            .Origin => s.origin
+            .Scale => s.scale
+            .Angles => s.angles
+        }
+        out.push(Tween { property: p, track, base })
+    }
+    out
+}
+
+priv fn owned_value(v: Option<view std.json.Value>) -> Option<std.json.Value> {
+    match v {
+        .Some(x) => .Some(x.to_owned())
+        .None => .None
+    }
+}
+
+/// Seconds that the timelines take that play once when the scene opens.
+priv fn opening_seconds(tweens: [Tween]) -> f32 {
+    let out: f32 = 0.0
+    for t in tweens { out = std.f32.max(out, t.track.opening_sec()) }
+    out
+}
+
+/// Writes the timelines that are due. Without `frames`, those are the ones that follow the clock of
+/// the scene; with them, the ones that scripts play.
+fn LayerState.step(mut s: LayerState, mut tweens: Vec<Tween>, time: f32, frames: Option<[f32]>) {
+    for i in 0..tweens.len() {
+        let .Some(frame) = tweens[i].track.frame_due(time, frames) else { continue }
+        let base = tweens[i].base
+        match tweens[i].property {
+            .Visible => { s.visible = tweens[i].track.track.eval_f32(frame, base[0]) >= 0.5 }
+            .Alpha => { s.alpha = std.f32.clamp(tweens[i].track.track.eval_f32(frame, base[0]), 0.0, 1.0) }
+            .Color => { s.color = tweens[i].track.track.eval_vec3(frame, base) }
+            .Origin => { s.origin = tweens[i].track.track.eval_vec3(frame, base) }
+            .Scale => { s.scale = tweens[i].track.track.eval_vec3(frame, base) }
+            .Angles => { s.angles = tweens[i].track.track.eval_vec3(frame, base) }
+        }
+    }
+}
+
+/// Timelines among the shader constants of a pass that belongs to `owner`.
+priv fn animated_constants(constants: std.BTreeMap<str, std.json.Value>, owner: str, numbers: TimelineNumbers, props: std.BTreeMap<str, std.json.Value>) -> Vec<AnimatedConstant> {
+    let out: Vec<AnimatedConstant> = []
+    constants.for_each() { key, v =>
+        if v.get_view("animation") is .Some(animation) {
+            let leader: Option<std.json.Value> = .None
+            if linked_property(animation) is .Some(name) && constants.get_view(name) is .Some(other) && other.get_view("animation") is .Some(a) {
+                leader = .Some(a.to_owned())
+            }
+            if bound_track(animation, leader, numbers.find(owner, key)) is .Some(track) {
+                out.push(AnimatedConstant { key: key.clone(), track, base: vec4_of(resolved(v, props)) })
+            }
+        }
+    }
+    out
+}

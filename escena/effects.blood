@@ -1,0 +1,489 @@
+/// Effects of a layer: chains of passes that draw its image over and over, each one from the image of
+/// the one before.
+namespace escena
+
+/// The layer that a chain is for.
+priv struct Chain {
+    /// Object of the layer.
+    object: u64
+    /// Name that scripts know the layer by.
+    owner: str
+    /// How reports call it.
+    label: str
+    /// What scripts see of the layer.
+    layer: guion.Layer
+    /// The two images that the passes draw by turns.
+    ping: grafica.Texture
+    pong: grafica.Texture
+    /// Texture of the layer, if the first pass can read it straight.
+    direct: Option<grafica.Texture>
+    /// Size of the images, before they are fitted to the screen.
+    size: (u32, u32)
+    /// Where the last pass draws: the scene, or its target.
+    target: Target
+    format: grafica.Format
+    depth: Option<grafica.Depth>
+    blending: str
+    /// Whether it is a composition layer that covers the scene.
+    covers_scene: bool
+    /// Whether the result stays in an image, for something else to draw.
+    stays: bool
+}
+
+/// The passes of a chain, and the image that has their result if it stays in one.
+priv struct ChainResult {
+    passes: Vec<Pass> = []
+    output: grafica.Texture
+    /// Whether the first pass reads the texture of the layer, or the scene, straight.
+    is_direct: bool = false
+    effects: Vec<SwitchedEffect> = []
+}
+
+/// An image that an effect names.
+priv struct NamedImage { name: str, texture: grafica.Texture }
+
+/// Where a chain is, while its passes are built.
+priv struct ChainState {
+    /// Image that the next pass reads, and the one that it draws.
+    previous: grafica.Texture
+    next: grafica.Texture
+    /// Whether the first pass that draws an image has still to come, for a chain that started from
+    /// something that is not one of the two.
+    is_first_swap: bool
+    /// Images of the current effect.
+    images: Vec<NamedImage> = []
+}
+
+/// The image that a pass calls `name`. `current` is what `previous` means for it.
+priv fn image_named(name: str, current: grafica.Texture, scene: grafica.Texture, images: [NamedImage]) -> Option<grafica.Texture> {
+    if std.text.eq_ignore_ascii_case(name, "previous") || name.starts_with("_rt_imageLayerComposite") { return .Some(current) }
+    if name == "_rt_FullFrameBuffer" || name == "_rt_MipMappedFrameBuffer" { return .Some(if scene.is_none() { current } else { scene }) }
+    for i in 0..images.len() {
+        // The last one of a name counts.
+        let x: view NamedImage = images[images.len() - 1 - i]
+        if x.name == name { return .Some(x.texture) }
+    }
+    .None
+}
+
+/// Builds the passes of the effects of a layer. The ones that cannot be built are left out.
+fn Scene.build_chain(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, c: Chain) -> ChainResult needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let effects: Vec<biblioteca.SceneEffect> = []
+    let definitions: Vec<biblioteca.EffectDefinition> = []
+    for e in d.scene.objects[c.object].effects {
+        if !effect_is_used(e, d.props) { continue }
+        let .Some(text) = a.read_text(e.file) else {
+            s.report.skipped_effects.push("${c.label}: `${e.file}` (effect.json not found)")
+            continue
+        }
+        let read = try biblioteca.EffectDefinition.parse(text)
+        match read {
+            .Ok(x) => {
+                if x.passes.is_empty() {
+                    s.report.skipped_effects.push("${c.label}: `${e.file}` (0 passes)")
+                    continue
+                }
+                effects.push(e.clone())
+                definitions.push(x.clone())
+            }
+            .Err(why) => s.report.skipped_effects.push("${c.label}: `${e.file}` (parse error: $why)")
+        }
+    }
+    let out = ChainResult { output: c.ping }
+    if effects.is_empty() { return out }
+
+    // The first pass can skip a copy of its input: a layer reads its own texture, and a composition
+    // with several effects reads the scene, which only the last one of them draws to.
+    let st = ChainState { previous: c.ping, next: c.pong, is_first_swap: false }
+    if c.direct is .Some(texture) {
+        st = ChainState { previous: texture, next: c.ping, is_first_swap: true }
+    } else if c.covers_scene && effects.len() >= 2 && !s.stage.image.is_none() {
+        st = ChainState { previous: s.stage.image, next: c.ping, is_first_swap: true }
+    }
+    out.is_direct = st.is_first_swap
+    let first_input = st.previous
+    // Whether scripts can hide every effect so far.
+    let all_switched = true
+    for i in 0..effects.len() {
+        st.images = s.effect_images(mut g, mut l, c, definitions[i])?
+        let input = st.previous
+        let built = try s.build_effect(mut g, mut l, a, d, c, mut st, effects[i], definitions[i], i, i + 1 == effects.len(), out.is_direct)
+        let passes: Vec<Pass> = []
+        match move built {
+            .Ok(list) => { passes = move list }
+            .Err(why) => {
+                s.report.skipped_effects.push("${c.label}: `${effects[i].file}` (${reason(why)})")
+                continue
+            }
+        }
+        if passes.is_empty() { continue }
+        s.report.effects += 1
+        s.report.effect_passes += passes.len()
+        s.report.shaders += passes.len()
+        let draws_image = draws_layer_image(definitions[i], i + 1 == effects.len() && !c.stays)
+        let before = out.effects.len()
+        if effects[i].switched || has_script(effects[i].visible) {
+            if s.switch_effect(d, c, effects[i]) is .Some(x) {
+                for p in mut passes { p.switch = .Some(PassSwitch { effect: before, when_shown: true }) }
+                let copy = s.stand_in(mut g, mut l, a, c, input, st.next, passes, draws_image)
+                if move copy is .Some(p) {
+                    p.switch = .Some(PassSwitch { effect: before, when_shown: false })
+                    passes.push(p)
+                }
+                out.effects.push(x)
+            }
+        }
+        if all_switched && before > 0 { read_untouched(mut out.passes, mut passes, before, input, first_input) }
+        all_switched = all_switched && out.effects.len() > before
+        out.passes.append_move(move passes)
+        if draws_image {
+            let drawn = st.next
+            st.next = if st.is_first_swap { c.pong } else { st.previous }
+            st.previous = drawn
+            st.is_first_swap = false
+        }
+    }
+
+    // An effect after the last one that worked was going to draw to the scene.
+    if !c.stays && !out.passes.is_empty() && out.passes[out.passes.len() - 1].target is .Image { .. } {
+        let combos: std.BTreeMap<str, i64> = std.BTreeMap.new()
+        if !c.covers_scene && alpha_output_mode(c.blending) != 0 { combos.insert("FRAME_ALPHA_OUTPUT_MODE", alpha_output_mode(c.blending)) }
+        let last = try s.build_final_copy(mut g, mut l, a, c, st.previous, combos)
+        if move last is .Ok(p) { out.passes.push(p) }
+    }
+    out.output = st.previous
+    out
+}
+
+/// Whether some pass of an effect draws the image that the next one reads. `ends_chain` says that its
+/// last pass draws the result.
+priv fn draws_layer_image(e: biblioteca.EffectDefinition, ends_chain: bool) -> bool {
+    for i in 0..e.passes.len() {
+        let p: view biblioteca.EffectPassSpec = e.passes[i]
+        if is_word(p.command, "copy") || p.material is .None || p.target is .Some(_) { continue }
+        if !(ends_chain && i + 1 == e.passes.len()) { return true }
+    }
+    false
+}
+
+priv fn reason(e: Error) -> str {
+    match e {
+        .Shader { message } => "shader $message"
+        .Asset { message } | .Texture { message } | .Gpu { message } | .Io { message } => message.clone()
+    }
+}
+
+/// Draws the last image of a chain to its target.
+fn Scene.build_final_copy(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, c: Chain, image: grafica.Texture, combos: std.BTreeMap<str, i64>) -> Pass needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    s.build_pass(mut g, l, PassSpec {
+        shader: l.translate_own(a, SPRITE_VERT, SPRITE_FRAG, combos)?
+        textures: [image], format: c.format, depth: c.depth, target: c.target
+        blend: if c.covers_scene { grafica.Blend.REPLACE } else { grafica.Blend.from_we(c.blending) }
+        geometry: if c.covers_scene { Geometry.Full } else { Geometry.Quad }
+    })?
+}
+
+/// Images of an effect. The ones that keep their content between frames are only for it: the ones that
+/// say so, and all of them if a pass reads one before any draws it, as simulations do.
+fn Scene.effect_images(mut s: Scene, mut g: grafica.Gpu, mut l: Load, c: Chain, e: biblioteca.EffectDefinition) -> Vec<NamedImage> needs { grafica.Metal } fails { Error } {
+    let written: Vec<str> = []
+    let keeps_state = false
+    for p in e.passes {
+        for b in p.bind { if !b.name.is_empty() && b.name != "previous" && !written.contains(b.name) { keeps_state = true } }
+        if p.target is .Some(name) && !name.is_empty() { written.push(name.clone()) }
+    }
+    let out: Vec<NamedImage> = []
+    for i in 0..e.fbos.len() {
+        let f: view biblioteca.EffectFboSpec = e.fbos[i]
+        if f.name.is_empty() { continue }
+        let (w, h) = (c.size.0.to_f32(), c.size.1.to_f32())
+        let k = 1.0 / std.f32.max(f.scale ?? 1.0, 0.25)
+        if f.fit is .Some(fit) && fit > 0 {
+            k = std.f32.min(std.num.min(fit, l.max_target).to_f32() / std.f32.max(std.f32.max(w, h), 1.0), 1.0)
+        }
+        let size = TargetSize { drawn: (std.num.min(at_least_one(w * k), l.max_target), std.num.min(at_least_one(h * k), l.max_target)) }
+        let texture = if f.unique == .Some(true) || keeps_state {
+            // Drawn over what it had: the losses would add up with every frame.
+            l.pool.new_exact(mut g, mut s.textures, size)?
+        } else {
+            l.pool.get(mut g, mut s.textures, size, 2 + i)?
+        }
+        out.push(NamedImage { name: f.name.clone(), texture })
+    }
+    out
+}
+
+/// Builds the passes of one effect. Fails if any of them cannot be built.
+fn Scene.build_effect(
+    mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, c: Chain, mut st: ChainState
+    e: biblioteca.SceneEffect, definition: biblioteca.EffectDefinition, index: u64, is_last: bool, is_direct: bool
+) -> Vec<Pass> needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let out: Vec<Pass> = []
+    let copy: Option<ImageCopy> = .None
+    for i in 0..definition.passes.len() {
+        let step: view biblioteca.EffectPassSpec = definition.passes[i]
+        if is_word(step.command, "copy") {
+            if step.source is .Some(from) && step.target is .Some(to) {
+                let source = image_named(from, st.previous, s.stage.image, st.images)
+                let target = image_named(to, st.next, s.stage.image, st.images)
+                // Images of other sizes cannot be copied.
+                if source is .Some(x) && target is .Some(y) && target_size(g, x).drawn == target_size(g, y).drawn { copy = .Some(ImageCopy { from: x, to: y }) }
+            }
+            continue
+        }
+        let .Some(path) = step.material else { continue }
+        let is_final = is_last && i + 1 == definition.passes.len()
+        let p = s.build_effect_pass(mut g, mut l, a, d, c, st, e, step, path, i, is_final, is_direct && index == 0 && i == 0)?
+        // A copy is made right before the next pass.
+        if copy is .Some(x) { p.copies.insert(0, x) catch { std.NotFound => {} } }
+        copy = .None
+        out.push(p)
+    }
+    out
+}
+
+/// The texture slots of a pass, as they are filled.
+priv struct Slots {
+    textures: Vec<grafica.Texture>
+    /// Whether something other than white is there.
+    is_bound: Vec<bool>
+}
+
+fn Slots.grow(mut x: Slots, count: u64, white: grafica.Texture) {
+    while x.textures.len() < count {
+        x.textures.push(white)
+        x.is_bound.push(false)
+    }
+}
+
+fn Slots.bind(mut x: Slots, slot: u64, texture: grafica.Texture) {
+    x.textures[slot] = texture
+    x.is_bound[slot] = true
+}
+
+fn Scene.build_effect_pass(
+    mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, c: Chain, st: ChainState, e: biblioteca.SceneEffect
+    step: biblioteca.EffectPassSpec, path: str, index: u64, is_final: bool, reads_layer: bool
+) -> Pass needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let .Some(text) = a.read_effect_material(e.file, path) else { fail Error.Asset { message: "missing material `$path`" } }
+    let read = try biblioteca.MaterialDefinition.parse(text)
+    let .Ok(material) = read else { fail Error.Asset { message: "invalid material `$path`" } }
+    if material.passes.is_empty() { fail Error.Asset { message: "material `$path` has no passes" } }
+    let m: view biblioteca.MaterialPass = material.passes[0]
+    let .Some(name) = m.shader else { fail Error.Asset { message: "material `$path` has no shader" } }
+    let .Some(shader_text) = a.read_shader(name) else { fail Error.Asset { message: "missing shader `$name`" } }
+    let none = biblioteca.EffectPassOverride {}
+    let own: view biblioteca.EffectPassOverride = if index < e.passes.len() { e.passes[index] } else { none }
+
+    // Later switches and constants replace the ones before: material, effect, layer.
+    let combos: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    m.combos.for_each() { k, v => combos.insert(k.clone(), combo_of(v, d.props)) }
+    step.combos.for_each() { k, v => combos.insert(k.clone(), combo_of(v, d.props)) }
+    own.combos.for_each() { k, v => combos.insert(k.clone(), combo_of(v, d.props)) }
+    let raw: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    m.constantshadervalues.for_each() { k, v => raw.insert(k.clone(), v.clone()) }
+    step.constantshadervalues.for_each() { k, v => raw.insert(k.clone(), v.clone()) }
+    own.constantshadervalues.for_each() { k, v => raw.insert(k.clone(), v.clone()) }
+
+    let annotations = traductor.sampler_annotations(shader_text.vertex, shader_text.fragment)
+    let slots = s.effect_slots(mut g, a, c, st, m, step, own, annotations, mut combos)?
+    // There is nothing to copy without an image of the scene.
+    if s.stage.image.is_none() { combos.insert("COPYBG", 0) }
+
+    let constants: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    apply_user_values(m.usershadervalues, d.props, mut constants)
+    raw.for_each() { k, v => constants.insert(k.clone(), resolved(v, d.props)) }
+    let owner = effect_owner(c.owner, e, index)
+    let animated = animated_constants(raw, owner, l.timelines, d.props)
+    let scripted: Vec<ScriptedConstant> = []
+    for key in raw.keys_cloned() {
+        let .Some(v) = raw.get_cloned(key) else { continue }
+        if constant_script(v) is .None { continue }
+        if s.compile_constant(d, owner, "${c.label}.$name", key, v, constants.get_cloned(key), c.layer) is .Some(x) { scripted.push(x) }
+    }
+
+    let draws_result = step.target is .None && is_final && !c.stays
+    if draws_result && !c.covers_scene && alpha_output_mode(c.blending) != 0 {
+        combos.insert("FRAME_ALPHA_OUTPUT_MODE", alpha_output_mode(c.blending))
+    }
+    let shader = l.translate(a, name, shader_text, combos)?
+    let target = Target.Image { texture: st.next }
+    if step.target is .Some(to) {
+        let .Some(image) = image_named(to, st.next, s.stage.image, st.images) else { fail Error.Asset { message: "unknown target `$to`" } }
+        target = .Image { texture: image }
+    } else if draws_result {
+        target = c.target
+    }
+    let geometry = if step.target is .Some(_) || !places_layer(shader_text.vertex) {
+        Geometry.Full
+    } else if reads_layer && !c.covers_scene {
+        Geometry.Quad
+    } else {
+        Geometry.WholeQuad
+    }
+
+    // A pass cannot read the image that it draws to: it gets a copy.
+    let copies: Vec<ImageCopy> = []
+    let drawn = match target {
+        .Image { texture } => texture
+        .Scene => s.stage.image
+        .Final => grafica.Texture.NONE
+    }
+    if !drawn.is_none() && slots.textures.contains(drawn) && l.pool.kept.contains(drawn) {
+        let spare = l.pool.exact_copy(mut g, mut s.textures, target_size(g, drawn))?
+        for t in mut slots.textures { if t == drawn { t = spare } }
+        copies.push(ImageCopy { from: drawn, to: spare })
+    } else if !drawn.is_none() && slots.textures.contains(drawn) {
+        for slot in 0u64..32 {
+            let spare = l.pool.get(mut g, mut s.textures, target_size(g, drawn), slot)?
+            if spare == drawn || slots.textures.contains(spare) { continue }
+            for t in mut slots.textures { if t == drawn { t = spare } }
+            copies.push(ImageCopy { from: drawn, to: spare })
+            break
+        }
+    }
+    s.build_pass(mut g, l, PassSpec {
+        shader, textures: slots.textures.clone(), constants, scripted, animated, target, geometry, copies
+        format: if draws_result { c.format } else { grafica.Format.Rgba8 }
+        blend: if draws_result && !c.covers_scene { grafica.Blend.from_we(c.blending) } else { grafica.Blend.REPLACE }
+        // Layers can be mirrored with a negative scale, so no side of them is hidden.
+        depth: if target is .Scene { c.depth } else { .None }
+    })?
+}
+
+/// Finds what each texture slot of a pass reads, and turns on the switches of the ones that are used.
+fn Scene.effect_slots(
+    mut s: Scene, mut g: grafica.Gpu, a: Assets, c: Chain, st: ChainState, m: biblioteca.MaterialPass, step: biblioteca.EffectPassSpec
+    own: biblioteca.EffectPassOverride, annotations: [traductor.SamplerAnnotation], mut combos: std.BTreeMap<str, i64>
+) -> Slots needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    let names: Vec<Option<str>> = []
+    for list in [m.textures.view_of(), step.textures.view_of(), own.textures.view_of()] {
+        for i in 0..list.len() {
+            while names.len() <= i { names.push(.None) }
+            if list[i] is .Some(name) { names[i] = .Some(name.clone()) }
+        }
+    }
+    let material_users = user_textures(m.unknown_fields)
+    let layer_users = user_textures(own.unknown_fields)
+    let count = std.num.max(std.num.max(names.len(), 1), std.num.max(list_len(material_users), list_len(layer_users)))
+    for b in step.bind { if b.index < MAX_SLOTS { count = std.num.max(count, b.index + 1) } }
+    for n in annotations { if n.slot < MAX_SLOTS { count = std.num.max(count, n.slot + 1) } }
+
+    let white = s.textures.white
+    let out = Slots { textures: [], is_bound: [] }
+    out.grow(count, white)
+    for slot in 0..count {
+        let name: Option<str> = if slot < names.len() { names[slot].clone() } else { .None }
+        if cover_in_slot(material_users, layer_users, slot) is .Some(previous) {
+            let placeholder = name.clone()
+            for n in annotations { if placeholder is .None && n.slot == slot { placeholder = n.default.clone() } }
+            out.bind(slot, s.textures.add_cover_slot(mut g, a, previous, placeholder, c.size.0.to_f32() / std.num.max(c.size.1, 1).to_f32())?)
+            continue
+        }
+        let .Some(wanted) = name else { continue }
+        if image_named(wanted, st.previous, s.stage.image, st.images) is .Some(image) { out.bind(slot, image) }
+        else if s.textures.find(mut g, a, mut s.report, wanted) is .Some(texture) { out.bind(slot, texture) }
+        // The layer that it wants could not be prepared: this one takes its place.
+        else if wanted.starts_with(COMPOSITE_PREFIX) { out.bind(slot, st.previous) }
+    }
+    for b in step.bind {
+        if b.index >= MAX_SLOTS { continue }
+        if image_named(b.name, st.previous, s.stage.image, st.images) is .Some(image) { out.bind(b.index, image) }
+    }
+    if !out.is_bound[0] { out.bind(0, st.previous) }
+
+    // What is left reads the default of the shader. A plain texture there does not turn on the feature
+    // of the slot: nothing chose it.
+    for n in annotations {
+        let is_used = n.slot < out.is_bound.len() && out.is_bound[n.slot]
+        if n.slot < out.is_bound.len() && !is_used && n.default is .Some(name) {
+            if image_named(name, st.previous, s.stage.image, st.images) is .Some(image) {
+                out.bind(n.slot, image)
+                is_used = true
+            } else if s.textures.find(mut g, a, mut s.report, name) is .Some(texture) {
+                out.bind(n.slot, texture)
+            }
+        }
+        if n.combo is .Some(key) { set_if_missing(mut combos, key, if is_used { 1 } else { 0 }) }
+    }
+    out
+}
+
+/// The textures of a material that do not come from files: properties of the user, and album covers.
+priv fn user_textures(fields: std.BTreeMap<str, std.json.Value>) -> Option<std.json.Value> {
+    if fields.get_view("usertextures") is .Some(list) && list.is_array() { .Some(list.to_owned()) } else { .None }
+}
+
+priv fn list_len(v: Option<std.json.Value>) -> u64 { if v is .Some(list) { std.num.min(list.len(), MAX_SLOTS) } else { 0 } }
+
+/// Compiles what decides whether an effect is shown. `.None` if no script can change that.
+fn Scene.switch_effect(mut s: Scene, d: Doc, c: Chain, e: biblioteca.SceneEffect) -> Option<SwitchedEffect> needs { guion.Js } {
+    if !s.ensure_scripts(d) { return .None }
+    let shown = effect_is_shown(e, d.props)
+    let out = SwitchedEffect { index: e.index, shown }
+    if held(e.visible) is .Some(v) && v.script_source() is .Some(source) {
+        let handle = s.scripts[0].add_effect(c.owner, e.index, shown)
+        let script = guion.Script {
+            label: "${c.label}.${e.file}.visible", source: source.to_owned(), properties: owned_value(v.script_properties())
+            initial: .Bool(shown), layer: c.layer.clone()
+            target: guion.Target { owner: effect_owner(c.owner, e, 0), property: "visible", effect: .Some(handle) }
+        }
+        if s.compile(d, move script) is .Some(compiled) {
+            out.script = .Some(compiled.script)
+            out.handle = .Some(handle)
+        }
+    }
+    if out.script is .None && !e.switched { return .None }
+    .Some(out)
+}
+
+/// The pass that hands on the input of an effect while it is hidden.
+fn Scene.stand_in(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, c: Chain, input: grafica.Texture, next: grafica.Texture, passes: [Pass], draws_image: bool) -> Option<Pass> needs { std.sys.Fs, grafica.Metal } {
+    let draws_result = false
+    for p in passes { if !(p.target is .Image { .. }) { draws_result = true } }
+    let combos: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    let spec_target = Target.Image { texture: next }
+    let is_blended = false
+    if draws_result {
+        // The scene itself needs no copy.
+        if input == s.stage.image && !input.is_none() { return .None }
+        spec_target = c.target
+        is_blended = !c.covers_scene
+        if is_blended && alpha_output_mode(c.blending) != 0 { combos.insert("FRAME_ALPHA_OUTPUT_MODE", alpha_output_mode(c.blending)) }
+    } else if !draws_image {
+        return .None
+    }
+    let shader = l.translate_own(a, SPRITE_VERT, COPY_FRAG, combos) catch { e => return .None }
+    let built = try s.build_pass(mut g, l, PassSpec {
+        shader, textures: [input], target: spec_target
+        format: if draws_result { c.format } else { grafica.Format.Rgba8 }
+        blend: if is_blended { grafica.Blend.from_we(c.blending) } else { grafica.Blend.REPLACE }
+        depth: if spec_target is .Scene { c.depth } else { .None }
+        geometry: if is_blended { Geometry.WholeQuad } else { Geometry.Full }
+    })
+    if built is .Err(e) { s.report.problem("${c.label}: hiding an effect: ${reason(e)}") }
+    (move built).ok()
+}
+
+/// Lets the passes of an effect read the image of the layer by themselves while the effects before it,
+/// which scripts can hide, are hidden. Nothing has to hand that image on to them then.
+priv fn read_untouched(mut before: Vec<Pass>, mut passes: Vec<Pass>, effects_before: u64, input: grafica.Texture, untouched: grafica.Texture) {
+    for p in passes {
+        // A pass cannot read what it draws to, and copies are always made from the usual input.
+        if p.target is .Image { texture } && texture == untouched { return }
+        for x in p.copies { if x.from == input { return } }
+    }
+    for p in mut passes {
+        p.untouched = .Some(Untouched { effects_before, textures: with_replaced(p.textures, input, untouched), is_copy: false })
+    }
+    if before.is_empty() { return }
+    let last = before.len() - 1
+    let is_stand_in = if before[last].switch is .Some(w) { !w.when_shown } else { false }
+    if !is_stand_in { return }
+    let known: Option<Untouched> = before[last].untouched.clone()
+    before[last].untouched = .Some(if known is .Some(u) {
+        Untouched { effects_before: u.effects_before, textures: u.textures.clone(), is_copy: true }
+    } else {
+        Untouched { effects_before: effects_before - 1, textures: .None, is_copy: true }
+    })
+}

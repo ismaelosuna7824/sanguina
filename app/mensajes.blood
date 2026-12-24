@@ -1,0 +1,149 @@
+/// The conversation with the manager: one JSON object per line, in on standard input and out on
+/// standard output (`gestor/PROTOCOL.md`).
+namespace fondo
+
+/// Longer lines are dropped whole.
+pub const MAX_LINE: u64 = 1_048_576
+
+/// Splits what arrives into lines, whatever the pieces it arrives in.
+pub struct Lines { priv part: std.bytes.Bytes = std.bytes.Bytes.new(), priv is_skipping: bool = false }
+
+/// Takes the next bytes and returns the lines that they complete.
+pub fn Lines.push(mut l: Lines, bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from < bytes.len() {
+        let rest = bytes[from..bytes.len()]
+        let end = std.bytes.find_byte_opt(rest, '\n')
+        let piece = rest[0..end ?? rest.len()]
+        if !l.is_skipping {
+            if l.part.len() + piece.len() > MAX_LINE {
+                l.is_skipping = true
+                l.part = std.bytes.Bytes.new()
+            } else { l.part.push_bytes(piece) }
+        }
+        from += piece.len()
+        if end is .None { break }
+        from += 1
+        if l.is_skipping { l.is_skipping = false } else {
+            out.push(l.part.view_of().to_vec())
+            l.part.clear()
+        }
+    }
+    out
+}
+
+/// What a message did.
+@derive(Copy, Eq, Show)
+pub enum Taken { Ignored, Settings, Change }
+
+/// Deepest nesting of a message; a real one has four levels.
+priv const MAX_DEPTH: u64 = 64
+
+/// Whether the brackets of `line` nest too deep to read, whatever is between them.
+priv fn is_too_deep(line: [u8]) -> bool {
+    let depth: u64 = 0
+    let in_text = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        if in_text {
+            if c == '\\' { i += 1 } else if c == '"' { in_text = false }
+        } else if c == '"' { in_text = true }
+        else if c == '{' || c == '[' {
+            depth += 1
+            if depth > MAX_DEPTH { return true }
+        } else if (c == '}' || c == ']') && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    false
+}
+
+/// Applies one line to `now`. `base` are the settings of the arguments, which an `ajustes` message
+/// starts from.
+pub fn take_message(line: [u8], base: Settings, mut now: Settings) -> Taken {
+    if is_too_deep(line) { return .Ignored }
+    let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return .Ignored }
+    match text_in(v, "op", "") {
+        "ajustes" => {
+            now = read_settings(v, base)
+            return .Settings
+        }
+        "pausa" => {
+            if !is_flag(v, "activa") { return .Ignored }
+            now.paused = flag_in(v, "activa", false)
+        }
+        "silencio" => {
+            if !is_flag(v, "activo") { return .Ignored }
+            now.muted = flag_in(v, "activo", false)
+        }
+        "volumen" => {
+            let .Some(n) = v.get_view("valor") else { return .Ignored }
+            if !n.is_number() { return .Ignored }
+            now.volume = number_in(v, "valor", 0.0, 1.0, now.volume)
+        }
+        "propiedades" => {
+            let .Some(p) = v.get_view("valores") else { return .Ignored }
+            if !p.is_object() { return .Ignored }
+            now.properties = members_of(p)
+        }
+        _ => return .Ignored
+    }
+    .Change
+}
+
+priv fn is_flag(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(f) { f.is_bool() } else { false } }
+
+/// The manager's end of the pipes. Without one (a terminal, a file, nothing) it stays closed and
+/// silent.
+pub struct Link {
+    /// Standard input is a pipe or a socket.
+    pub is_open: bool = false
+    /// It reached its end: the manager is gone.
+    pub has_ended: bool = false
+    /// It sent settings, so it reads events.
+    pub is_heard: bool = false
+    priv lines: Lines = Lines {}
+}
+
+/// How long the first settings may take. A pipe that says nothing belongs to some other program.
+priv const FIRST_WAIT: f64 = 2.0
+priv const READ_SIZE: u64 = 65536
+
+/// Reads what has arrived and applies it. Waits up to `wait` seconds for the first bytes.
+pub fn Link.read(mut l: Link, wait: f64, base: Settings, mut now: Settings) needs { Host, std.sys.Stdio } {
+    let block: Vec<u8> = Vec.filled(READ_SIZE, 0u8)
+    let patience = wait
+    // Bounded, so that a flood of messages cannot stop the picture.
+    for _ in 0..64 {
+        let n = Host.input(patience, mut block)
+        patience = 0.0
+        if n == -2 { l.is_open = false; return }
+        l.is_open = true
+        if n < 0 { l.has_ended = true; return }
+        if n == 0 { return }
+        for line in l.lines.push(block[0..n.to_u64()]) {
+            if take_message(line, base, mut now) == .Settings && !l.is_heard {
+                l.is_heard = true
+                l.tell("{\"evento\":\"hola\"}")
+            }
+        }
+    }
+}
+
+/// Waits for the first settings, if something is there to send them.
+pub fn Link.greet(mut l: Link, base: Settings, mut now: Settings) needs { Host, std.sys.Stdio } {
+    let until = Host.clock() + FIRST_WAIT
+    loop {
+        l.read(std.f64.max(until - Host.clock(), 0.0), base, mut now)
+        if !l.is_open || l.has_ended || l.is_heard || Host.clock() >= until { return }
+        continue
+    }
+}
+
+/// Sends one event.
+pub fn Link.tell(l: Link, event: str) needs { std.sys.Stdio } {
+    if !l.is_heard { return }
+    // A manager that went away is noticed at the end of the input.
+    std.sys.Stdio.write_out(std.bytes.of_str("$event\n")) catch { std.sys.IoError { .. } => {} }
+}

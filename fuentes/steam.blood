@@ -1,0 +1,420 @@
+/// Steam Workshop downloads through DepotDownloader: QR sign-in with the Steam Mobile App, ownership
+/// check of Wallpaper Engine, item and scene file downloads.
+///
+/// DepotDownloader (SteamRE, GPL-2.0) is a separate program. The first job downloads one pinned
+/// release and checks its hashes; it is never bundled. We never see a password: sign-in is a QR
+/// code, and DepotDownloader keeps the refresh token in its own store. Its standard input stays an
+/// open, empty pipe, so a password prompt waits and is stopped here.
+namespace fuentes.steam
+
+/// Wallpaper Engine's Steam store page.
+pub const STORE_URL: str = "https://store.steampowered.com/app/431960/"
+/// `-filelist` content that keeps only the scene `assets/` folder.
+pub const ASSETS_FILELIST: str = "regex:^assets/\n"
+
+priv const BIN_NAME: str = "DepotDownloader"
+/// File that records where DepotDownloader stored the sign-in token, for sign-out.
+priv const TOKEN_NOTE: str = "token-store.txt"
+priv const ACCOUNT_FILE: str = "account.config"
+priv const MAX_ZIP_BYTES: u64 = 200 * 1024 * 1024
+
+priv const SECOND: u64 = 1_000_000_000
+/// How often the output loop wakes without output, and how often the target folder is measured.
+priv const TICK_NS: u64 = 250_000_000
+priv const SAMPLE_NS: u64 = 750_000_000
+/// How long a process group gets to exit after `TERM` before it gets `KILL`.
+priv const KILL_AFTER_NS: u64 = 5 * SECOND
+priv const WAIT_POLL_NS: u64 = 50_000_000
+
+/// Where everything lives.
+@derive(Eq, Show)
+pub struct Paths {
+    /// Holds the DepotDownloader program.
+    pub install_dir: str
+    /// The Steam-style library that downloads go to.
+    pub library_root: str
+    /// `~/Library/Application Support/IsolatedStorage`, where .NET keeps DepotDownloader's token.
+    pub isolated_storage: str
+}
+
+/// Paths under our data folder `root`, for the user whose home folder is `home`.
+pub fn Paths.new(root: str, home: str) -> Paths {
+    Paths {
+        install_dir: std.path.join(root, "depotdownloader")
+        library_root: std.path.join(root, "steam")
+        isolated_storage: std.path.join(home, "Library/Application Support/IsolatedStorage")
+    }
+}
+
+/// Folder of the Wallpaper Engine files of a library.
+pub fn we_install_dir(library_root: str) -> str {
+    std.path.join(library_root, "steamapps/common/wallpaper_engine")
+}
+
+pub fn we_assets_dir(library_root: str) -> str {
+    std.path.join(we_install_dir(library_root), "assets")
+}
+
+/// Folder of one downloaded Workshop item. `id` must be valid ([[parse_workshop_id]]).
+pub fn item_dir(library_root: str, id: str) -> str {
+    std.path.join(library_root, "steamapps/workshop/content/${fuentes.workshop.WE_APP_ID}/$id")
+}
+
+/// A DepotDownloader release and what it must hash to.
+priv struct Release {
+    url: str
+    /// SHA-256 of the zip.
+    zip_sha256: str
+    /// SHA-256 of the program inside it.
+    bin_sha256: str
+}
+
+priv fn pinned_release() -> Release {
+    Release {
+        url: "https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.4.0/DepotDownloader-macos-arm64.zip"
+        zip_sha256: "60e80c7c496f3f9a079cd3c62036b35d088c27bc0149baf38f009eb57a52f6a5"
+        bin_sha256: "e5588dff802b7395b22b308ee796dd57bacbbbb2decddb12fd94101cb4f40fa5"
+    }
+}
+
+/// SHA-256 of a file in lowercase hex, read by `shasum` in a stream.
+priv fn sha256_file(path: str) -> str needs { std.sys.Process } fails { fuentes.Error } {
+    let out = run_tool("/usr/bin/shasum", ["-a", "256", "--", path.clone()])?
+    let hash = std.text.ascii_lower_str(out.stdout[0..(fuentes.text.find(out.stdout, " ", 0) ?? 0)].clone())
+    // `shasum` marks a name it had to escape with a backslash.
+    let clean = (fuentes.text.strip_prefix(hash, "\\") ?? hash).to_owned()
+    if clean.len() != 64 { fail .Local { why: "cannot hash $path" } }
+    clean
+}
+
+priv fn check_hash(path: str, expected: str) needs { std.sys.Process } fails { fuentes.Error } {
+    let actual = sha256_file(path)?
+    if actual != expected { fail .Refused { why: "$path has SHA-256 $actual, expected $expected" } }
+}
+
+/// Runs a system program to its end and requires exit status 0.
+priv fn run_tool(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { fuentes.Error } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail fuentes.Error.local("cannot run $program", e) }
+    if out.status != .Code(0) { fail .Local { why: "$program failed: ${fuentes.text.trim(out.stderr)}" } }
+    out
+}
+
+/// Returns the DepotDownloader program, downloading and checking it on first use. Its hash is
+/// checked on every call.
+pub fn ensure_installed(install_dir: str, cancelled: || -> bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { fuentes.Error } {
+    let release = pinned_release()
+    if installed_program(install_dir, release) is .Some(bin) { return bin }
+    let staging = staging_dir(install_dir)?
+    defer remove_tree(staging)
+    let zip = std.path.join(staging, "DepotDownloader-macos-arm64.zip")
+    let _ = fuentes.curl.download(release.url, zip, MAX_ZIP_BYTES, 0, 600, cancelled, { _p => () })?
+    install_zip(zip, staging, install_dir, release)?
+}
+
+priv fn installed_program(install_dir: str, release: Release) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let bin = std.path.join(install_dir, BIN_NAME)
+    if !is_file(bin) || (try check_hash(bin, release.bin_sha256)) is .Err(_) { return .None }
+    .Some(bin)
+}
+
+/// An empty folder beside `install_dir`, so that the finished install is one rename.
+priv fn staging_dir(install_dir: str) -> str needs { std.sys.Fs } fails { fuentes.Error } {
+    let staging = "$install_dir.partial"
+    remove_tree(staging)
+    make_dirs(std.path.join(staging, "bin"))?
+    staging
+}
+
+/// Unpacks a checked zip and moves it to `install_dir`; returns the program.
+priv fn install_zip(zip: str, staging: str, install_dir: str, release: Release) -> str needs { std.sys.Fs, std.sys.Process } fails { fuentes.Error } {
+    check_hash(zip, release.zip_sha256)?
+    let unpacked = std.path.join(staging, "bin")
+    let _ = run_tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), unpacked.clone()])?
+    check_hash(std.path.join(unpacked, BIN_NAME), release.bin_sha256)?
+    // An update must not lose the way to the stored sign-in.
+    let note = std.path.join(install_dir, TOKEN_NOTE)
+    if is_file(note) { let _ = try std.sys.Fs.copy_file(note, std.path.join(unpacked, TOKEN_NOTE)) }
+    remove_tree(install_dir)
+    try { std.sys.Fs.rename(unpacked, install_dir)? } catch { e => fail fuentes.Error.local("cannot move DepotDownloader", e) }
+    std.path.join(install_dir, BIN_NAME)
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remove_tree(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { fuentes.Error } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { e => fail fuentes.Error.local("cannot create the folder", e) }
+}
+
+/// Accepts a Workshop ID or a `steamcommunity.com` item link and returns the ID.
+pub fn parse_workshop_id(input: str) -> str fails { fuentes.Error } {
+    let text = fuentes.text.trim(input).to_owned()
+    if valid_id(text) is .Some(id) { return id }
+    let rest = (fuentes.text.strip_prefix(text, "https://") ?? fuentes.text.strip_prefix(text, "http://") ?? text).to_owned()
+    for page in [
+        "steamcommunity.com/sharedfiles/filedetails", "www.steamcommunity.com/sharedfiles/filedetails",
+        "steamcommunity.com/workshop/filedetails", "www.steamcommunity.com/workshop/filedetails",
+    ] {
+        if !rest.starts_with(page) { continue }
+        let .Some(at) = fuentes.text.find(rest, "?", 0) else { continue }
+        for pair in rest[at + 1..rest.len()].clone().replace("#", "&").split("&") {
+            if fuentes.text.strip_prefix(pair, "id=") is .Some(value) && valid_id(value) is .Some(id) { return id }
+        }
+    }
+    fail .Refused { why: "`$text` is not a Steam Workshop ID or item link" }
+}
+
+/// A positive number that fits 64 bits, without leading zeros.
+priv fn valid_id(text: str) -> Option<str> {
+    let n = fuentes.text.parse_u64(text)?
+    if n == 0 || text.len() > 20 { return .None }
+    .Some("$n")
+}
+
+/// Steam account names: letters, digits and `_`, at most 64 characters.
+pub fn valid_user(user: str) -> str fails { fuentes.Error } {
+    let name = fuentes.text.trim(user).to_owned()
+    let ok = !name.is_empty() && name.len() <= 64
+    for i in 0..name.len() { ok = ok && (std.text.is_ascii_alnum(name.byte(i)) || name.byte(i) == '_') }
+    if !ok { fail .Refused { why: "invalid Steam account name" } }
+    name
+}
+
+/// QR sign-in that also checks ownership: `-manifest-only` writes only manifest text files.
+pub fn login_args(probe_dir: str) -> Vec<str> {
+    [
+        "-qr", "-remember-password", "-app", fuentes.workshop.WE_APP_ID, "-os", "windows",
+        "-manifest-only", "-dir", probe_dir.clone(),
+    ]
+}
+
+priv fn user_args(user: str) -> Vec<str> fails { fuentes.Error } {
+    ["-username", valid_user(user)?, "-remember-password", "-app", fuentes.workshop.WE_APP_ID, "-os", "windows"]
+}
+
+/// Downloads one item into [[item_dir]].
+pub fn item_args(user: str, id: str, library_root: str) -> Vec<str> fails { fuentes.Error } {
+    let .Some(checked) = valid_id(id) else { fail .Refused { why: "`$id` is not a Steam Workshop ID" } }
+    let args = user_args(user)?
+    for a in ["-pubfile", checked.clone(), "-dir", item_dir(library_root, checked)] { args.push(a.clone()) }
+    args
+}
+
+/// Downloads only `assets/` of Wallpaper Engine into [[we_install_dir]].
+pub fn assets_args(user: str, library_root: str, filelist: str) -> Vec<str> fails { fuentes.Error } {
+    let args = user_args(user)?
+    for a in ["-filelist", filelist.clone(), "-dir", we_install_dir(library_root)] { args.push(a.clone()) }
+    args
+}
+
+/// Signs in with a QR code and checks ownership. `on_event` gets the rows of the code, then the
+/// account name to use for downloads.
+pub fn sign_in(
+    paths: Paths,
+    cancelled: || -> bool,
+    on_event: |Event| -> (),
+) -> Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process, WriteCounter } fails { fuentes.Error } {
+    let probe = "${paths.install_dir}.probe"
+    defer remove_tree(probe)
+    let started = std.sys.Clock.wall()
+    // Whatever the result: a cancelled or failed sign-in may already have stored a token, and
+    // sign-out must find it.
+    defer record_token_store(paths, started)
+    run(paths, login_args(probe), 900 * SECOND, "", cancelled, on_event)?
+}
+
+/// Downloads the Workshop item named by `input` (ID or link). Its folder is [[item_dir]].
+pub fn download_item(
+    paths: Paths,
+    user: str,
+    input: str,
+    cancelled: || -> bool,
+    on_event: |Event| -> (),
+) -> Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process, WriteCounter } fails { fuentes.Error } {
+    let id = parse_workshop_id(input)?
+    let args = item_args(user, id, paths.library_root)?
+    run(paths, args, 300 * SECOND, item_dir(paths.library_root, id), cancelled, on_event)?
+}
+
+/// Downloads the scene files of Wallpaper Engine into [[we_assets_dir]].
+pub fn download_assets(
+    paths: Paths,
+    user: str,
+    cancelled: || -> bool,
+    on_event: |Event| -> (),
+) -> Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process, WriteCounter } fails { fuentes.Error } {
+    let filelist = "${paths.install_dir}-files.txt"
+    let args = assets_args(user, paths.library_root, filelist)?
+    make_dirs(try { std.path.parent(filelist)? } catch { NotFound { .. } => "." })?
+    try { std.sys.write_text(filelist, ASSETS_FILELIST)? } catch { e => fail fuentes.Error.local("cannot write the file list", e) }
+    // Thousands of small files: DepotDownloader's own percentage is close enough.
+    run(paths, args, 300 * SECOND, "", cancelled, on_event)?
+}
+
+priv fn run(
+    paths: Paths,
+    args: Vec<str>,
+    idle_ns: u64,
+    watch: str,
+    cancelled: || -> bool,
+    on_event: |Event| -> (),
+) -> Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process, WriteCounter } fails { fuentes.Error } {
+    let bin = ensure_installed(paths.install_dir, cancelled)?
+    if cancelled() { fail .Cancelled }
+    run_program(bin, args, paths.install_dir, idle_ns, watch, cancelled, on_event)?
+}
+
+/// Runs `bin` in its own process group; `on_event` gets QR, account and progress events. Stops when a
+/// line decides the outcome, after `idle_ns` without output or written bytes, or when cancelled.
+/// `watch`, when not empty, is the download folder measured for progress.
+priv fn run_program(
+    bin: str,
+    args: Vec<str>,
+    dir: str,
+    idle_ns: u64,
+    watch: str,
+    cancelled: || -> bool,
+    on_event: |Event| -> (),
+) -> Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process, WriteCounter } fails { fuentes.Error } {
+    let cmd = std.sys.command(bin)
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        e => fail fuentes.Error.local("cannot start DepotDownloader", e),
+    }
+    let parser = Parser.new()
+    let last_error: Option<str> = .None
+    let outcome: Option<Outcome> = .None
+    let term_sent: Option<u64> = .None
+    let stopped = false
+    let meter = new_disk_meter(watch, child.pid())
+    let streams = new_streams()
+    let last_activity = std.sys.Clock.now()
+    let last_sample = last_activity
+    while any_open(streams) && term_sent.is_none() {
+        let pieces = read_streams(mut streams, mut child, TICK_NS)
+        let now = std.sys.Clock.now()
+        if !pieces.is_empty() { last_activity = now }
+        for piece in pieces {
+            let event = match piece {
+                .Line { text } => parser.line(text),
+                .Partial { text } => parser.partial(text),
+            }
+            match event {
+                .End { outcome: o } => {
+                    outcome = .Some(o.clone())
+                    break
+                },
+                .Error { line } => last_error = .Some(line.clone()),
+                .Other => {},
+                _ => on_event(event),
+            }
+        }
+        // A large file prints nothing until it is done; written bytes count as activity.
+        if now - last_sample >= SAMPLE_NS && !watch.is_empty() {
+            last_sample = now
+            let (percent, grew) = sample_disk(mut meter)
+            if grew { last_activity = now }
+            if percent is .Some(p) { on_event(.Progress { percent: p }) }
+        }
+        if outcome.is_none() && now - last_activity >= idle_ns {
+            outcome = .Some(.Failed { line: "DepotDownloader stopped responding" })
+        }
+        stopped = cancelled()
+        if outcome.is_some() || stopped {
+            signal_group(child.pid(), "-TERM")
+            term_sent = .Some(std.sys.Clock.now())
+        }
+    }
+    child.close_stdin()
+    let status = wait_child(mut child, term_sent, KILL_AFTER_NS, cancelled)
+    // Also ends anything the program left in its group.
+    child.abort()
+    if stopped || cancelled() { fail .Cancelled }
+    if move outcome is .Some(o) { return o }
+    exit_outcome(status, parser.incomplete, last_error)
+}
+
+/// Waits for `child`, the leader of its own process group. Cancelling sends `TERM`; the wait ends
+/// `kill_after_ns` after a `TERM` (`term_sent` or that one), and the caller's `abort` then sends
+/// `KILL`, so a process that ignores `TERM` cannot keep the job running.
+priv fn wait_child(mut child: std.sys.IoChild, term_sent: Option<u64>, kill_after_ns: u64, cancelled: || -> bool) -> std.sys.Exit needs { std.sys.Clock, std.sys.Process } {
+    let term_at = term_sent
+    loop {
+        let exit = try { child.wait_within(WAIT_POLL_NS)? } catch { std.sys.IoError { .. } => break .Unknown }
+        if exit is .Some(status) { break status }
+        if term_at is .Some(at) {
+            if std.sys.Clock.now() - at >= kill_after_ns { break .Signal(9) }
+        } else if cancelled() {
+            signal_group(child.pid(), "-TERM")
+            term_at = .Some(std.sys.Clock.now())
+        }
+    }
+}
+
+/// Signals the process group that `pid` leads. A child that was already waited for has pid 0: its
+/// number may belong to someone else by now.
+priv fn signal_group(pid: u32, signal: str) needs { std.sys.Process } {
+    if pid <= 1 { return }
+    let cmd = std.sys.command("/bin/kill")
+    cmd.args = [signal.clone(), "--", "-$pid"]
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// Writes the path of the token a sign-in stored since `since` into the install folder.
+priv fn record_token_store(paths: Paths, since: std.time.Timestamp) needs { std.sys.Fs } {
+    if newest_account_config(paths.isolated_storage, since) is .Some(store) && is_dir(paths.install_dir) {
+        let _ = try std.sys.write_text(std.path.join(paths.install_dir, TOKEN_NOTE), store)
+    }
+}
+
+/// Finds DepotDownloader's `account.config` under `root` written since `since`.
+priv fn newest_account_config(root: str, since: std.time.Timestamp) -> Option<str> needs { std.sys.Fs } {
+    let best: Option<str> = .None
+    let best_ns = since.ns
+    let folders: Vec<(str, u64)> = [(root.clone(), 0)]
+    while !folders.is_empty() {
+        let (folder, depth) = folders.pop() ?? ("", 0)
+        let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => [] }
+        for entry in entries {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind == .Dir {
+                if depth < 6 { folders.push((path, depth + 1)) }
+            } else if entry.kind == .File && entry.name == ACCOUNT_FILE {
+                let modified = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => continue }
+                if modified >= best_ns {
+                    best_ns = modified
+                    best = .Some(path)
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Signs out: deletes the recorded token store, and only an `account.config` inside
+/// `IsolatedStorage`. Call it when no job runs, as DepotDownloader may rewrite the store while it
+/// exits.
+pub fn sign_out(paths: Paths) needs { std.sys.Fs } {
+    let note = std.path.join(paths.install_dir, TOKEN_NOTE)
+    let recorded = try { std.sys.Fs.read_text(note)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    try {
+        let root = std.sys.Fs.resolve(paths.isolated_storage)?
+        let store = std.sys.Fs.resolve(fuentes.text.trim(recorded).to_owned())?
+        if store.starts_with("$root/") && store.ends_with("/$ACCOUNT_FILE") { std.sys.Fs.remove(store)? }
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+    let _ = try std.sys.Fs.remove(note)
+}

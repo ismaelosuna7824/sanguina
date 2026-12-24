@@ -1,0 +1,345 @@
+namespace guion
+
+priv const COUNT: str = "let n = 0; export function update() { shared.n = ++n; return n; }"
+
+priv fn elapsed_ms(since: u64) -> u64 { (std.perf.now_ns() - since) / 1000000 }
+
+/// An engine whose first script counts its updates, which were `updates`.
+priv fn counting(updates: u64) -> (Engine, ScriptHandle) needs { Js } fails { Error } {
+    let e = start()?
+    errdefer e.close()
+    let count = compile_on(mut e, "Count", COUNT, .Float(0.0))?.script
+    for _ in 0..updates { let _ = e.update_f32(count, 0.0) }
+    (move e, count)
+}
+
+test "a loop that never ends disables its script and no other" {
+    provide { Js } {
+        let sources = [
+            "export function update(value) { while (true) {} return 999; }",
+            "export function update(value) { for (;;); }",
+            "export function update(value) { do {} while (1) }",
+            // The exception cannot be hidden.
+            "export function update(value) { while (true) { try { for (;;) {} } catch (_) {} finally { continue; } } }",
+        ]
+        let (e, count) = counting(3)?
+        defer e.close()
+        for i in 0..sources.len() {
+            let evil = compile_on(mut e, "Evil", sources[i], .Float(0.75))?.script
+            let start_ns = std.perf.now_ns()
+            assert e.update_f32(evil, 0.75) == 0.75
+            assert elapsed_ms(start_ns) < 500
+            assert e.take_reports() == ["script `Evil.test` disabled: interrupted"]
+            let again_ns = std.perf.now_ns()
+            assert e.update_f32(evil, 0.5) == 0.5
+            assert elapsed_ms(again_ns) < 5
+            // The same process goes on.
+            assert e.update_f32(count, 0.0) == (4 + i).to_f32()
+        }
+    }
+}
+
+test "loops outside of update are stopped too" {
+    provide { Js } {
+        let (e, count) = counting(1)?
+        defer e.close()
+        let loose = try compile_on(mut e, "Loose", "while (true) {}", .Float(0.0))
+        assert loose is .Err(x) && x == Error.Script { label: "Loose.test", message: "instantiate: interrupted" }
+        let init = try compile_on(mut e, "Init", "export function init() { for (;;) {} }", .Float(0.0))
+        assert init is .Err(y) && y == Error.Script { label: "Init.test", message: "init(): interrupted" }
+        let source = "engine.setInterval(() => { shared.ticks = (shared.ticks || 0) + 1; while (true) {} }, 1);
+            export function cursorClick() { while (true) {} }
+            export function mediaPlaybackChanged() { while (true) {} }
+            export function update(v) { return v + 1; }"
+        let events = compile_on(mut e, "Events", source, .Float(0.0))?.script
+        frame(mut e, 0.5)
+        e.send_cursor_event(.Click, ORIGIN, [CursorHit { layer: "Events", local: [0.0, 0.0] }])
+        e.dispatch_media(Media {})
+        // They stop the event and not the script, as any other exception of a handler.
+        assert e.update_f32(events, 1.0) == 2.0
+        assert shared_text(mut e, "ticks") == "1"
+        assert e.update_f32(count, 0.0) == 2.0
+    }
+}
+
+test "what has no loop to stop ends the process, and the others start again" {
+    provide { Js } {
+        let sources = [
+            // Backtracks for years.
+            "export function update(v) { return /^(a+)+$$/.test('a'.repeat(60) + 'b') ? 1 : 0; }",
+            "const f = (n) => n < 2 ? n : f(n - 1) + f(n - 2); export function update(v) { return f(80); }",
+            // JavaScriptCore turns this call into a jump, so the stack never ends.
+            "export function update(v) { return update(v); }",
+            "export function update(v) { const again = () => { Promise.resolve().then(again); }; again(); return 1; }",
+            "export function update(v) { [1].forEach(new Function('for (;;) {}')); }",
+            "const all = []; export function update(v) { for (;;) all.push(new Array(1e5).fill(0.5)); }",
+            "export function update(v) { return new Array(1e9).fill(0.5).length; }",
+        ]
+        for source in sources {
+            let (e, count) = counting(3)?
+            defer e.close()
+            e.register_layer(named("Guide"), .None)
+            e.set_layer_values("Guide", LayerChanges { alpha: .Some(0.25), origin: .Some([1.0, 2.0, 3.0]) })
+            e.set_layer_values("Guide", LayerChanges { alpha: .Some(0.5) })
+            e.set_layer_sizes([LayerSize { layer: "Guide", size: [8.0, 4.0] }])
+            let maker = "export function init() { thisScene.createLayer('a.json'); }"
+            let _ = compile_on(mut e, "Maker", maker, .Float(0.0))?
+            assert e.take_scene_ops().layers == [LayerOp.Create { name: "__dyn_1", asset: "a.json" }]
+            let guide = "export function update() { const g = thisScene.getLayer('Guide'); return [g.alpha, g.origin.y, g.size.x, engine.runtime].join(); }"
+            let reads = compile_on(mut e, "Reads", guide, .Str(""))?.script
+            let evil = compile_on(mut e, "Evil", source, .Float(0.75))?.script
+
+            let start_ns = std.perf.now_ns()
+            frame(mut e, 2.0)
+            let f = e.run_frame([
+                Step.Property { script: count, current: .Float(0.0) },
+                Step.Property { script: evil, current: .Float(0.75) },
+                Step.Property { script: reads, current: .Str("") },
+            ])
+            assert elapsed_ms(start_ns) < 2500
+            assert f.values == [Value.Float(1.0), Value.Float(0.75), Value.Str("0.5,2,8,2")]
+            // The layers of the process that ended go away, and the new ones have other names.
+            assert f.ops.layers == [LayerOp.Destroy { name: "__dyn_1" }, LayerOp.Create { name: "__dyn_2", asset: "a.json" }]
+            assert !e.is_over()
+            assert e.take_reports() == ["script `Evil.test` disabled: it took too long or too much memory"]
+            assert e.update_f32(count, 0.0) == 2.0
+            assert e.update_f32(evil, 0.1) == 0.1
+        }
+    }
+}
+
+test "a script that ends the process while it loads is refused" {
+    provide { Js } {
+        let (e, count) = counting(1)?
+        defer e.close()
+        let source = "const f = (n) => n < 2 ? n : f(n - 1) + f(n - 2); f(80);"
+        assert (try compile_on(mut e, "Evil", source, .Float(0.0))).is_err()
+        assert (try compile_on(mut e, "Evil", "const f = (n) => n < 2 ? n : f(n - 1) + f(n - 2); export function init() { f(80); }", .Float(0.0))).is_err()
+        assert compile_on(mut e, "Good", "export function init() { return 7; }", .Float(0.0))?.value == Value.Float(7.0)
+        assert e.update_f32(count, 0.0) == 1.0
+    }
+}
+
+test "scripts that leak in turns do not end the wallpaper" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        // Never more than a little in each call, so there is no script to blame.
+        let leak = "const all = []; export function update(v) { all.push(new Array(2e6).fill(0.5)); return v + 1; }"
+        let script = compile_on(mut e, "Leak", leak, .Float(0.0))?.script
+        for _ in 0..200 {
+            let _ = e.update_f32(script, 1.0)
+            if e.is_over() { break }
+        }
+        assert e.is_over()
+        assert e.update_f32(script, 1.0) == 1.0
+        assert e.take_scene_ops().layers.is_empty()
+        assert (try compile_on(mut e, "Late", COUNT, .Float(0.0))).is_err()
+    }
+}
+
+test "garbage is not a leak" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let source = "export function update(v) {
+            const all = [];
+            for (let i = 0; i < 3000; i++) all.push(new Vec3(i, v, 1).add(new Vec3('1 2 3')).multiply(2));
+            return all.length; }"
+        let script = compile_on(mut e, "Busy", source, .Float(0.0))?.script
+        for _ in 0..600 { assert e.update_f32(script, 1.0) == 3000.0 }
+        assert e.take_reports().is_empty()
+        e.collect_garbage()
+        assert e.update_f32(script, 1.0) == 3000.0
+    }
+}
+
+test "an exception disables its script" {
+    provide { Js } {
+        let (e, count) = counting(1)?
+        defer e.close()
+        let cases = [
+            ("export function update() { nothing(); }", "Can't find variable: nothing"),
+            ("export function update() { throw 'a text'; }", "a text"),
+            ("export function update() { throw null; }", "unknown exception"),
+            ("export function update() { throw { get message() { throw 1; } }; }", "unknown exception"),
+            ("export function update() { return 1 + update(); }", "Maximum call stack size exceeded."),
+        ]
+        for c in cases {
+            let script = compile_on(mut e, "Broken", c.0, .Float(0.5))?.script
+            assert e.update_f32(script, 0.5) == 0.5
+            let reports = e.take_reports()
+            assert reports.len() == 1 && reports[0] == "script `Broken.test` disabled: ${c.1}"
+            assert e.update_f32(script, 0.25) == 0.25
+            assert e.take_reports().is_empty()
+        }
+        let refused = try compile_on(mut e, "Syntax", "export function update( {", .Float(0.0))
+        assert refused is .Err(Error.Script { label, .. }) && label == "Syntax.test"
+        assert (try compile_on(mut e, "Out", "}); nothing(); (function() {", .Float(0.0))).is_err()
+        assert e.update_f32(count, 0.0) == 2.0
+    }
+}
+
+test "scripts have nothing but the documented API" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let source = "
+let result = 'waiting';
+import('file:///etc/passwd').then(() => { result = 'read'; }, () => { result = 'refused'; });
+export function update() {
+    const names = ['require', 'process', 'fetch', 'XMLHttpRequest', 'WebSocket', 'WebAssembly', 'SharedArrayBuffer', 'Worker',
+        'window', 'document', 'navigator', 'load', 'read', 'readFile', 'print', 'quit', 'setTimeout', '$$vm', 'std', 'os', 'module', '__mem', 'board'];
+    return names.filter((name) => { try { return eval('typeof ' + name) !== 'undefined'; } catch (_) { return true; } }).join() + result;
+}"
+        let script = compile_on(mut e, "Spy", source, .Str(""))?.script
+        assert e.update_str(script, "") == "refused"
+    }
+}
+
+test "code that a script writes itself runs" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let source = "const make = new Function('a', 'return a + 1'); const root = Function('return this')();
+            export function update(v) { const own = 5; return make(v) + eval('own + 1') + (root === globalThis ? 1 : 0); }"
+        let script = compile_on(mut e, "Own", source, .Float(0.0))?.script
+        assert e.update_f32(script, 1.0) == 9.0
+    }
+}
+
+test "results take the kind of their property" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let texts = [
+            ("1e21", "1000000000000000000000"), ("1.5e-7", "0.00000015"), ("0.1", "0.1"), ("5", "5"), ("-0", "-0"), ("NaN", "NaN"),
+            ("-1 / 0", "-inf"), ("true", "true"), ("null", "old"), ("undefined", "old"), ("({})", "old"), ("'a\\\\ud800b'", "a\\ud800b"),
+            ("'\\ud83d\\ude00 \\ud800'", "😀 \u{fffd}"), ("'\\0 \\n\\''", "\0 \n'"),
+        ]
+        for t in texts {
+            let script = compile_on(mut e, "", "export function update() { return ${t.0}; }", .Str(""))?.script
+            assert e.update_str(script, "old") == t.1
+        }
+        let numbers: Vec<(str, f32)> = [("true", 1.0), ("false", 0.0), ("NaN", 0.5), ("1 / 0", 0.5), ("1e300", 0.5), ("'7'", 0.5), ("[7]", 0.5), ("0.1", 0.1), ("10n", 0.5)]
+        for n in numbers {
+            let script = compile_on(mut e, "", "export function update() { return ${n.0}; }", .Float(0.0))?.script
+            assert e.update_f32(script, 0.5) == n.1
+        }
+        let flags = [("1", true), ("0", false), ("'x'", true), ("null", true), ("false", false)]
+        for f in flags {
+            let script = compile_on(mut e, "", "export function update() { return ${f.0}; }", .Bool(false))?.script
+            assert e.update_bool(script, true) == f.1
+        }
+        let old: [f32; 3] = [7.0, 8.0, 9.0]
+        let points: Vec<(str, [f32; 3])> = [
+            ("new Vec3(1, 2, 3)", [1.0, 2.0, 3.0]), ("({ x: 1, y: '2' })", [1.0, 8.0, 9.0]), ("4", [4.0, 4.0, 4.0]), ("'1 2 3'", old)
+            ("({ x: 1 / 0 })", old), ("({ get x() { throw 1; } })", old), ("(() => {})", old),
+        ]
+        for p in points {
+            let script = compile_on(mut e, "", "export function update() { return ${p.0}; }", .Vec3(old))?.script
+            assert e.update_vec3(script, old) == p.1
+        }
+        // Only the caller of `update_vec3` asks for finite numbers.
+        let script = compile_on(mut e, "", "export function update(v) { v.x = 1 / 0; return v; }", .Vec2([1.0, 2.0]))?.script
+        assert e.update_value(script, .Vec2([1.0, 2.0])) == Value.Vec2([std.f32.INFINITY, 2.0])
+    }
+}
+
+test "a script that breaks the language only breaks scripts" {
+    provide { Js } {
+        let sources = [
+            "JSON.stringify = () => { throw 1; }; JSON.parse = null;",
+            "Object.prototype.toJSON = () => 'x';",
+            "Array.prototype.toJSON = () => { throw 1; };",
+            "Array.prototype[Symbol.iterator] = null;",
+            "Array.prototype.push = () => 0; Array.prototype.pop = () => 0;",
+            "String.prototype.includes = null;",
+            "for (const k of Object.getOwnPropertyNames(globalThis)) { try { delete globalThis[k]; } catch (_) {} }",
+            "Object.defineProperty(Object.prototype, '0', { get() { throw 1; }, set() {} });",
+            "globalThis.__weScripts = null; globalThis.__weTakeLayerMutations = null; globalThis.__weLayerList = 5;",
+            "thisScene.createLayer({ toString() { return 'x'.repeat(1e6); } }); thisLayer.text = { toString() { throw 1; } };",
+        ]
+        for source in sources {
+            let e = start()?
+            defer e.close()
+            let _ = try compile_on(mut e, "Evil", source, .Float(0.0))
+            let after = try compile_on(mut e, "After", COUNT, .Float(0.0))
+            if after is .Ok(c) {
+                frame(mut e, 1.0)
+                let f = e.run_frame([Step.Property { script: c.script, current: .Float(0.0) }])
+                assert f.values.len() == 1
+            }
+            let _ = e.shared_values()
+            let _ = e.timeline_frames()
+            let _ = e.cursor_layers()
+        }
+    }
+}
+
+test "answers that make no sense are left out" {
+    for text in ["", "[", "{}", "null", "[1]", "[[]]", "[[1],[2],[3]]", "[\"a\"]", "[{\"0\":1}]"] {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(text)
+        let answers = read_answers(bytes, 2)
+        assert answers.len() == 2
+    }
+    let odd = "{\"layerOps\":[1,{},{\"op\":\"create\",\"name\":\"\"},{\"op\":\"fly\",\"name\":\"a\"},{\"op\":\"sort\",\"name\":\"a\",\"index\":-1}],
+        \"soundOps\":{\"op\":\"play\"},\"camera\":{\"eye\":[1,2]},\"settings\":[],\"readPuppets\":\"a\"}"
+    let ops = read_ops(std.json.Value.parse(odd)?)
+    assert ops.layers == [LayerOp.Sort { name: "a", index: 0 }]
+    assert ops.sounds.is_empty() && ops.camera is .None && ops.parallax is .None && ops.read_puppets is .None
+    let changes = read_changes(std.json.Value.parse("[5,{\"name\":1},{\"name\":\"a\",\"origin\":[1,\"b\",2],\"alpha\":null,\"texFrame\":-3,\"animations\":[{}]}]")?)
+    assert changes == [ChangedLayer { layer: "a", changes: LayerChanges { tex_frame: .Some(0), animations: .Some([]) } }]
+}
+
+test "properties of a script take the choices of the user" {
+    let user = no_props()
+    user.insert("speed", std.json.Value.parse("2.50")?)
+    user.insert("mode", std.json.Value.parse("\" Fast \"")?)
+    let given = std.json.Value.parse("{
+        \"plain\": 1, \"bound\": {\"user\": \"speed\", \"value\": 1}, \"missing\": {\"user\": \"none\", \"value\": \"d\"}, \"lost\": {\"user\": \"none\"},
+        \"is\": {\"user\": {\"name\": \"mode\", \"condition\": \"fast\"}, \"value\": 1}, \"same\": {\"user\": {\"name\": \"speed\", \"condition\": \"2.5\"}},
+        \"not\": {\"user\": {\"name\": \"mode\", \"condition\": \"slow\"}}, \"whole\": {\"user\": {\"name\": \"speed\"}}, \"inner\": {\"value\": [1]}, \"object\": {\"a\": 1}
+    }")?
+    assert resolve_properties(.Some(given), user)
+        == "{\"plain\":1,\"bound\":2.50,\"missing\":\"d\",\"lost\":null,\"is\":true,\"same\":true,\"not\":false,\"whole\":2.50,\"inner\":[1],\"object\":{\"a\":1}}"
+    assert resolve_properties(.None, user) == "{}"
+    assert resolve_properties(.Some(std.json.Value.Null), user) == "{}"
+}
+
+/// The turn 0 is of no script.
+priv fn seen(now: f64, cpu: f64, turn: i32, footprint: u64) -> GuionState {
+    GuionState { now, cpu, footprint, size: 0, script: turn - 1, turn, flags: 0, pad: 0 }
+}
+
+test "time only counts against the script that runs" {
+    let t = Turn { number: 1, since: 0.0, cpu: 0.0 }
+    assert judge(mut t, seen(0.04, 0.04, 1, 0), 0.0) == Verdict.Wait
+    assert judge(mut t, seen(0.06, 0.055, 1, 0), 0.0) == Verdict.Interrupt
+    // The next one starts from zero.
+    assert judge(mut t, seen(0.08, 0.08, 2, 0), 0.0) == Verdict.Wait
+    assert judge(mut t, seen(0.34, 0.33, 2, 0), 0.0) == Verdict.End
+    // A script that waits for the processor has more time, but not all of it.
+    assert judge(mut t, seen(0.4, 0.33, 3, 0), 0.0) == Verdict.Wait
+    assert judge(mut t, seen(0.8, 0.34, 3, 0), 0.0) == Verdict.Wait
+    assert judge(mut t, seen(0.9, 0.34, 3, 0), 0.0) == Verdict.Interrupt
+    assert judge(mut t, seen(1.5, 0.34, 3, 0), 0.0) == Verdict.End
+    assert judge(mut t, seen(1.51, 0.34, 4, MAX_FOOTPRINT + 1), 0.0) == Verdict.End
+    // A process that is slow to start.
+    let idle = Turn { number: 0, since: 0.0, cpu: 0.0 }
+    assert judge(mut idle, seen(5.0, 0.3, 0, 0), 0.0) != Verdict.End
+    assert judge(mut idle, seen(5.0, 1.0, 0, 0), 0.0) == Verdict.End
+    // Many scripts that are all slow.
+    assert judge(mut t, seen(10.0, 0.34, 5, 0), 0.0) == Verdict.End
+}
+
+test "scripts have the time zone of the system" {
+    provide { Js, std.sys.Clock.Live } {
+        let e = start()?
+        defer e.close()
+        let source = "export function update() { return -60 * new Date().getTimezoneOffset(); }"
+        let script = compile_on(mut e, "", source, .Float(1.0))?.script
+        assert e.update_f32(script, 1.0) == std.sys.Clock.zone_offset(std.sys.Clock.wall())?.to_f32()
+    }
+}

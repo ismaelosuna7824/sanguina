@@ -1,0 +1,665 @@
+/// Small shaders for one corner of the language each. Their pixels show the meaning survived.
+namespace traductor
+
+priv fn language_samples() -> Vec<Sample> {
+    [
+        Sample { name: "mod-negative", fragment: MOD_NEGATIVE }
+        Sample { name: "mul-order", vertex: MUL_VERT, fragment: MUL_FRAG }
+        Sample { name: "mul-truncates", fragment: MUL_TRUNCATES }
+        Sample { name: "matrix-build", fragment: MATRIX_BUILD }
+        Sample { name: "matrix-inverse", fragment: MATRIX_INVERSE }
+        Sample { name: "int-division", fragment: INT_DIVISION }
+        Sample { name: "whole-numbers", fragment: WHOLE_NUMBERS }
+        Sample { name: "out-parameters", fragment: OUT_PARAMETERS }
+        Sample { name: "out-nested", fragment: OUT_NESTED }
+        Sample { name: "structs", fragment: STRUCTS }
+        Sample { name: "arrays", fragment: ARRAYS }
+        Sample { name: "loops", fragment: LOOPS }
+        Sample { name: "endless-loop", fragment: ENDLESS_LOOP }
+        Sample { name: "switch", fragment: SWITCH }
+        Sample { name: "metal-names", fragment: METAL_NAMES }
+        Sample { name: "shadowing", fragment: SHADOWING }
+        Sample { name: "macros", fragment: MACROS }
+        Sample { name: "hlsl-types", fragment: HLSL_TYPES }
+        Sample { name: "vector-compare", fragment: VECTOR_COMPARE }
+        Sample { name: "globals", fragment: GLOBALS }
+        Sample { name: "missing-varying", fragment: MISSING_VARYING }
+        Sample { name: "varying-widths", vertex: WIDTHS_VERT, fragment: WIDTHS_FRAG }
+        Sample { name: "flat-integers", vertex: FLAT_VERT, fragment: FLAT_FRAG }
+        Sample { name: "varying-arrays", vertex: ARRAYS_VERT, fragment: ARRAYS_FRAG }
+        Sample { name: "uniform-layout", fragment: UNIFORM_LAYOUT }
+        Sample { name: "sampler-parameter", fragment: SAMPLER_PARAMETER }
+        Sample { name: "textures", fragment: TEXTURES }
+        Sample { name: "volume", fragment: VOLUME }
+        Sample { name: "late-uniform", fragment: LATE_UNIFORM }
+        Sample { name: "loop-limit", fragment: LOOP_LIMIT }
+        Sample { name: "vertex-texture", vertex: VERTEX_TEXTURE, fragment: VERTEX_TEXTURE_FRAG }
+        Sample { name: "vertex-ids", vertex: VERTEX_IDS, fragment: VERTEX_TEXTURE_FRAG }
+        Sample { name: "fragment-builtins", fragment: FRAGMENT_BUILTINS }
+        Sample { name: "discard", fragment: DISCARD }
+        Sample { name: "engine-constants", fragment: ENGINE_CONSTANTS }
+        Sample { name: "index-out-of-range", fragment: INDEX_OUT_OF_RANGE }
+        Sample { name: "functions", fragment: FUNCTIONS }
+        Sample { name: "early-return-screen", fragment: EARLY_RETURN, combos: [("FRAME_ALPHA_OUTPUT_MODE", 1)] }
+        Sample { name: "early-return-darken", fragment: EARLY_RETURN, combos: [("FRAME_ALPHA_OUTPUT_MODE", 2)] }
+    ]
+}
+
+priv const MOD_NEGATIVE: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    float zero = v_TexCoord.x * 0.0;
+    vec2 v = mod(vec2(-0.25, 5.5) + zero, 2.0);
+    gl_FragColor = vec4(v, fmod(-1.0 + zero, 3.0), (-5.5 + zero) % 2.0);
+}
+"#
+
+priv const MUL_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+varying vec4 v_A;
+varying vec4 v_B;
+void main() {
+    mat4 m = mat4(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0);
+    mat3 r = mat3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0);
+    mat4x3 bones = mat4x3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0);
+    v_A = mul(vec4(1.0, 0.0, 2.0, 1.0), m);
+    v_B = vec4(mul(vec3(1.0, 0.0, 2.0), r).x, mul(r, vec3(1.0, 0.0, 2.0)).x, mul(vec4(0.0, 1.0, 0.0, 1.0), bones).yz);
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+}
+"#
+
+priv const MUL_FRAG: str = r#"
+varying vec4 v_A;
+varying vec4 v_B;
+void main() { gl_FragColor = v_A * 1000.0 + v_B; }
+"#
+
+priv const MUL_TRUNCATES: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    float one = v_TexCoord.x * 0.0 + 1.0;
+    mat4 m = mat4(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0);
+    vec3 a = mul(vec3(one, 1.0, 1.0), m);
+    gl_FragColor = vec4(a, mul(vec3(one, 2.0, 3.0), vec3(1.0, 1.0, 1.0)) + mul(2, one));
+}
+"#
+
+priv const MATRIX_BUILD: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    float one = v_TexCoord.x * 0.0 + 1.0;
+    mat2 a = mat2(vec4(1.0, 2.0, 3.0, 4.0) * one);
+    mat3 b = mat3(vec2(1.0, 2.0), 3.0, vec4(4.0, 5.0, 6.0, 7.0), 8.0, 9.0);
+    mat3 c = mat3(mat4(2.0));
+    mat3x2 d = mat3x2(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
+    mat2x3 e = transpose(d);
+    mat2 f = d * e;
+    b[1].x += 10.0;
+    b *= 2.0;
+    a = a * a;
+    a /= 2.0;
+    gl_FragColor = vec4(a[0][1], b[1][0] + b[2].z, c[2][2] + determinant(a), f[1][0]);
+}
+"#
+
+priv const MATRIX_INVERSE: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    float one = v_TexCoord.x * 0.0 + 1.0;
+    mat4 m = mat4(2.0, 0.0, 1.0, 0.0, 1.0, 3.0, 0.0, 0.0, 0.0, 1.0, 4.0, 0.0, 5.0, 6.0, 7.0, 1.0) * one;
+    vec4 a = inverse(m) * (m * vec4(1.0, 2.0, 3.0, 4.0));
+    vec3 b = inverse(mat3(m)) * (mat3(m) * vec3(5.0, 6.0, 7.0));
+    vec2 c = inverse(mat2(m)) * (mat2(m) * vec2(8.0, 9.0));
+    gl_FragColor = a + vec4(b, 0.0) * 10.0 + vec4(0.0, 0.0, c * 100.0);
+}
+"#
+
+priv const INT_DIVISION: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    int seven = 7 + int(v_TexCoord.x * 0.0);
+    float a = seven / 2;
+    float b = 7 / 2 * 2.0;
+    float c = seven / 2.0;
+    vec4 v = vec4(1, 2, 3, 4) / 2;
+    gl_FragColor = vec4(a, b, c, v.x + v.w - 1 / 2);
+}
+"#
+
+priv const WHOLE_NUMBERS: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    int zero = int(v_TexCoord.x * 0.0);
+    int bits = (6 & 3 | 8 ^ 1) + zero;
+    uint wrap = uint(zero) - 1u;
+    int neg = -7 % 4 + zero;
+    int shifted = (1 << (3 + zero)) + (-16 >> 2) + ~zero;
+    uint u = uint(-7 + zero) % 4;
+    int safe = 5 / zero + 5 % zero;
+    ivec3 v = ivec3(5, 6, 7) / ivec3(2, zero, 3) * 2;
+    v[zero + 1] -= 1;
+    gl_FragColor = vec4(float(bits) + float(wrap >> 28) * 100.0, neg + shifted * 10, float(u) + safe * 10, v.x + v.y * 10 + v.z * 100);
+}
+"#
+
+priv const OUT_PARAMETERS: str = r#"
+varying vec2 v_TexCoord;
+vec4 kept;
+void Split(in vec4 v, out vec2 a, out vec2 b) { a = v.xy; b = v.zw; }
+void Twice(inout float x) { x *= 2.0; }
+void Whole(inout int x) { x += 1; }
+void main() {
+    float zero = v_TexCoord.x * 0.0;
+    vec4 v = vec4(1.0, 2.0, 3.0, 4.0) + zero;
+    vec4 swapped;
+    Split(v, swapped.zw, swapped.xy);
+    Twice(swapped.y);
+    float f[2];
+    f[0] = 1.0; f[1] = 5.0;
+    int i = int(zero);
+    Twice(f[i + 1]);
+    Split(v, kept.xy, kept.zw);
+    Twice(v[i]);
+    float number = 2.75;
+    Whole(number);
+    gl_FragColor = vec4(swapped.x + swapped.y * 10.0, swapped.z + f[1], kept.w + v.x * 10.0, number);
+}
+"#
+
+priv const OUT_NESTED: str = r#"
+varying vec2 v_TexCoord;
+float Take(inout vec2 state) { state.x += 1.0; return state.x; }
+bool Next(inout float n) { n -= 1.0; return n > 0.0; }
+void main() {
+    vec4 s = vec4(v_TexCoord.x * 0.0);
+    float a = Take(s.zw) * 10.0 + Take(s.zw);
+    float n = 4.0, count = 0.0;
+    while (Next(n)) count += 1.0;
+    float lazy = 1.0;
+    bool skipped = false && Next(lazy);
+    int k = 0;
+    float list[3] = float[3](1.0, 2.0, 3.0);
+    list[k++] += 10.0;
+    list[k++] *= 10.0;
+    gl_FragColor = vec4(a, count + s.z * 10.0, lazy + (skipped ? 100.0 : 0.0), list[0] + list[1] + list[2] + k * 100);
+}
+"#
+
+priv const STRUCTS: str = r#"
+varying vec2 v_TexCoord;
+struct Light { vec3 color; float power[2]; };
+struct Scene { Light lights[2]; int count; };
+Light Make(vec3 c, float p) { Light l; l.color = c; l.power[0] = p; l.power[1] = p * 2; return l; }
+float Total(Scene s) {
+    float t = 0;
+    for (int i = 0; i < s.count; i++) t += s.lights[i].color.g * s.lights[i].power[1];
+    return t;
+}
+void main() {
+    Scene s;
+    s.count = 2;
+    s.lights[0] = Make(vec3(1.0, 2.0, 3.0), 4.0);
+    s.lights[1] = Light(vec3(0.5), float[2](1.0, 3.0));
+    Scene other = s;
+    other.lights[0].color.xy = other.lights[0].color.yx;
+    Light empty;
+    gl_FragColor = vec4(Total(s), Total(other), empty.color.x + empty.power[1], s.lights[1].power[0]) + v_TexCoord.x * 0.0;
+}
+"#
+
+priv const ARRAYS: str = r#"
+uniform float g_Values[8];
+uniform vec2 g_Points[4];
+varying vec2 v_TexCoord;
+const vec2 kernel[4] = vec2[4](vec2(1.0, 2.0), vec2(3.0, 4.0), vec2(5.0, 6.0), vec2(7.0, 8.0));
+static const float table[2][2] = { { 1.0, 2.0 }, { 3.0, 4.0 } };
+float Sum(float a[8]) { float s = 0.0; for (int i = 0; i < a.length(); i++) { s += a[i]; } a[0] = 99.0; return s; }
+void main() {
+    int i = int(v_TexCoord.x * 0.0) + 1;
+    float local[] = g_Values;
+    local[2] += 1.0;
+    float copy[8] = local;
+    copy[2] = 0.0;
+    vec2 p = g_Points[i + 1] + g_Points[3];
+    gl_FragColor = vec4(Sum(g_Values) + Sum(local), copy[2] + local[2], kernel[i + 1].y * 10.0 + table[i][0], p.x + p.y * 10.0 + g_Values[i / 4][i % 4]);
+}
+"#
+
+priv const LOOPS: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    float a = 0.0, b = 0.0, c = 0.0, d = 0.0;
+    int limit = 5 + int(v_TexCoord.x * 0.0);
+    for (int i = 0, j = 10; i < limit; i++, j--) { if (i == 2) continue; if (i == 4) break; a += j; }
+    int n = 0;
+    do { n++; b += n; if (n == 2) continue; b += 0.5; } while (n < limit);
+    for (int i = limit; i > 0; i -= 2) c += i;
+    for (float x = 0; x < 1; x += 0.25) d += x;
+    while (true) { d += 1.0; if (d > 3.0) break; }
+    int i = 0;
+    for (; i < 3;) { ++i; }
+    gl_FragColor = vec4(a, b, c, d + i);
+}
+"#
+
+priv const ENDLESS_LOOP: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    int n = 0;
+    float x = 1.0;
+    while (x > 0.0) { n++; }
+    gl_FragColor = vec4(n > 1000 ? 1.0 : 0.0, v_TexCoord.x * 0.0, 0.0, 1.0);
+}
+"#
+
+priv const SWITCH: str = r#"
+varying vec2 v_TexCoord;
+float Pick(int k) {
+    switch (k) {
+        case 0: return 10.0;
+        case 1:
+            float held = 5.0;
+            held += 1.0;
+        case 2: held += 100.0; return held;
+        case -3: { float held = 7.0; return held; }
+        default: break;
+    }
+    return -1.0;
+}
+void main() {
+    int z = int(v_TexCoord.x * 0.0);
+    gl_FragColor = vec4(Pick(z), Pick(z + 1), Pick(z + 2) + Pick(z - 3) * 1000.0, Pick(z + 9));
+}
+"#
+
+priv const METAL_NAMES: str = r#"
+varying vec2 v_TexCoord;
+struct device { float thread; };
+float kernel(float constant) { return constant * 2.0; }
+float half_(float x) { return x + 1.0; }
+vec4 sample(vec4 texture2d) { return texture2d; }
+void main() {
+    float vertex = 1.0, fragment = 2.0, metal = 3.0, using = 4.0, template = 5.0, class = 6.0;
+    float M_PI_F = 7.0, INFINITY = 8.0, assert = 9.0, u = 10.0, _c = 11.0, x_ = 12.0, x = 13.0;
+    float sampler = 14.0, smooth = 15.0, buffer = 16.0, we = 17.0, constexpr = 18.0;
+    device auto;
+    auto.thread = kernel(vertex) + half_(fragment);
+    float noise = kernel(auto.thread);
+    vec4 sample = sample(vec4(metal + using, template + class, M_PI_F + INFINITY + assert, u + _c));
+    gl_FragColor = sample + vec4(noise, x_ - x, sampler + smooth, buffer + we + constexpr) + v_TexCoord.x * 0.0;
+}
+"#
+
+priv const SHADOWING: str = r#"
+varying vec2 v_TexCoord;
+const float scale = 3.0;
+const vec2 base = vec2(1.0, 2.0);
+float noise(float x) { return x * 2.0; }
+float Inner(float x) { float y = x; { float x = y + 1.0; y += x; } for (int x = 0; x < 2; x++) y += x; return y + x; }
+void main() {
+    float noise = noise(4.0);
+    float scale = scale * 2.0;
+    vec2 base = base * 2.0;
+    float v = 1.0;
+    if (v > 0.0) { float v = v + 5.0; noise += v; }
+    gl_FragColor = vec4(noise, scale, base.y + v, Inner(10.0)) + v_TexCoord.x * 0.0;
+}
+"#
+
+priv const MACROS: str = r#"
+#define TWO 2
+#define SQUARE(x) ((x) * (x))
+#define ADD(a, b) \
+    (a + \
+     b)
+#define NEST(f, v) f(v)
+#define NAME value
+#define TWO 3
+#undef NAME
+#define EMPTY
+#define PICK(a, b, c) b
+varying vec2 v_TexCoord;
+void main() {
+    float NAME = 4.0; /* a comment
+    #define TWO 9
+    over lines */
+    float self = 1.0;
+#define self self + 1.0
+    EMPTY float r = ADD(SQUARE(TWO), NEST(SQUARE, NAME)) EMPTY;
+#if defined(TWO) && (TWO == 3 || UNKNOWN) && !defined(NAME)
+    r += 100.0;
+#elif 1
+    broken here
+#endif
+#ifdef UNKNOWN
+    broken again
+#else // comment
+    r += 1000.0;
+#endif
+    gl_FragColor = vec4(r, PICK(broken, 7.0, (also, broken)), self, 1.0) + v_TexCoord.x * 0.0;
+}
+"#
+
+priv const HLSL_TYPES: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    float3 a = 2;
+    half4 b = half4(a, 1);
+    float2x2 m = float2x2(1, 2, 3, 4);
+    int2 i = (int2)b.xy;
+    uint3 u = uint3(1, 2, 3);
+    bool2 t = bool2(true, 0.0);
+    float f = b;
+    float2 cut = b.zwxy;
+    vec3 wide = f.xxx * 2;
+    f += cut;
+    f *= vec3(3.0);
+    f = f + true;
+    gl_FragColor = vec4(f, wide.z + mul(cut, m).x, i.y + u.z * 10, t.x ? -b.w : b.w) + v_TexCoord.x * 0.0;
+}
+"#
+
+priv const VECTOR_COMPARE: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    vec3 a = vec3(1.0, 2.0, 3.0) + v_TexCoord.x * 0.0;
+    vec3 b = vec3(1.0, 5.0, 3.0);
+    float r = 0.0;
+    if (a == b) r += 1.0;
+    if (a != b) r += 2.0;
+    if (any(lessThan(a, b))) r += 4.0;
+    if (all(lessThanEqual(a, b))) r += 8.0;
+    if (any(equal(a, b)) && !all(equal(a, b))) r += 16.0;
+    bvec3 less = lessThan(a, b);
+    vec3 mask = vec3(less) + vec3(not(less)) * 10.0;
+    gl_FragColor = vec4(r, mask.xy, (a.x < b.y) ^^ (a.y > b.x) ? 1.0 : 2.0);
+}
+"#
+
+priv const GLOBALS: str = r#"
+uniform float g_Strength;
+varying vec2 v_TexCoord;
+const float DOUBLE = g_Strength * 2.0;
+const float QUAD = DOUBLE * 2.0;
+const vec3 AXIS = normalize(vec3(0.0, 3.0, 4.0));
+const int COUNT = 2 + 2;
+const float THIRD = 1.0 / 3.0;
+float counter = 1.0;
+float cache[COUNT];
+void Bump() { counter += 1.0; cache[1] = counter; }
+void main() {
+    Bump();
+    Bump();
+    gl_FragColor = vec4(DOUBLE + QUAD, AXIS.y + AXIS.z, counter + cache[1] * 10.0 + cache[0], THIRD * COUNT) + v_TexCoord.x * 0.0;
+}
+"#
+
+priv const MISSING_VARYING: str = r#"
+varying vec2 v_TexCoord;
+varying vec4 v_Nobody;
+varying vec2 v_Array[3];
+varying vec4 v_Stray.xy;
+void main() {
+    v_TexCoord *= 0.0;
+    gl_FragColor = vec4(v_TexCoord.x + 1.0, v_Nobody.x, v_Array[1].y, v_Stray.w);
+}
+"#
+
+priv const WIDTHS_VERT: str = r#"
+attribute vec3 a_Position;
+varying vec4 v_Four;
+varying vec2 v_Two;
+varying vec3 v_Three;
+varying float v_One;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_Four = vec4(1.0, 2.0, 3.0, 4.0);
+    v_Two = vec2(5.0, 6.0);
+    v_Three = vec3(7.0, 8.0, 9.0);
+    v_One = 10.0;
+}
+"#
+
+priv const WIDTHS_FRAG: str = r#"
+varying vec2 v_Four;
+varying vec4 v_Two;
+varying float v_Three;
+varying float v_One;
+void main() {
+    v_Four.x += 0.5;
+    gl_FragColor = vec4(v_Four, v_Two.y + v_Two.z + v_Two.w, v_Three + v_One);
+}
+"#
+
+priv const FLAT_VERT: str = r#"
+attribute vec3 a_Position;
+flat varying int v_Index;
+varying uvec2 v_Pair;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_Index = -3;
+    v_Pair = uvec2(4, 5);
+}
+"#
+
+priv const FLAT_FRAG: str = r#"
+flat varying int v_Index;
+varying vec2 v_Pair;
+void main() { gl_FragColor = vec4(v_Index, v_Pair, 1.0); }
+"#
+
+priv const ARRAYS_VERT: str = r#"
+attribute vec3 a_Position;
+varying vec3 v_List[20];
+varying float v_Small[13];
+varying mat2 v_Turn;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    for (int i = 0; i < 20; i++) v_List[i] = vec3(i, i * 2, i * 3);
+    for (int i = 0; i < 13; i++) v_Small[i] = i;
+    v_Turn = mat2(1.0, 2.0, 3.0, 4.0);
+}
+"#
+
+priv const ARRAYS_FRAG: str = r#"
+varying vec3 v_List[20];
+varying float v_Small[13];
+varying mat2 v_Turn;
+void main() { gl_FragColor = vec4(v_List[19].z, v_List[0].x + v_List[7].y, v_Small[12] + v_Small[5], v_Turn[1].x); }
+"#
+
+priv const UNIFORM_LAYOUT: str = r#"
+uniform float g_A; // {"material":"alpha","default":0.4}
+uniform vec3 g_B; // {"material":"color","default":"1 0.5 0"}
+uniform float g_C;
+uniform vec2 g_D; // no annotation
+uniform mat3 g_E;
+uniform float g_F;
+uniform float g_G[3];
+uniform int g_H;
+uniform vec3 g_I;
+uniform vec3 g_J;
+uniform bool g_K;
+uniform mat2 g_L;
+uniform vec4 g_M[2];
+uniform uvec3 g_N;
+uniform mat4x3 g_O;
+varying vec2 v_TexCoord;
+void main() {
+    float whole = g_H + (g_K ? 1.0 : 0.0) + g_N.z;
+    vec3 v = mul(g_J, g_E) + g_B + g_I * g_C;
+    gl_FragColor = vec4(v.x + g_A, v.y + g_D.y + g_F, v.z + g_G[2] + g_L[1].y, whole + g_M[1].w + mul(vec4(g_I, 1.0), g_O).z) + v_TexCoord.x * 0.0;
+}
+"#
+
+priv const SAMPLER_PARAMETER: str = r#"
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+#define g_NormalMap g_Texture1
+varying vec2 v_TexCoord;
+vec4 Box(sampler2D tex, vec2 uv) { return (texSample2D(tex, uv) + texSample2D(tex, uv + vec2(0.125, 0.0))) * 0.5; }
+vec4 Outer(DECLARE_SAMPLER2D_PARAMETER(tex), vec2 uv) { return Box(tex, uv) + Box(MAKE_SAMPLER2D_ARGUMENT(g_Texture0), uv); }
+void main() { gl_FragColor = Outer(g_NormalMap, v_TexCoord); }
+"#
+
+priv const TEXTURES: str = r#"
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+varying vec2 v_TexCoord;
+void main() {
+    float red = texSample2D(g_Texture0, v_TexCoord);
+    vec3 rgb = texSample2D(g_Texture1, vec4(v_TexCoord, 9.0, 9.0));
+    vec4 lod = texSample2DLod(g_Texture0, v_TexCoord, 0.0) + texSample2DLod(g_Texture0, v_TexCoord, 0);
+    vec4 grad = texSample2DGrad(g_Texture0, v_TexCoord, ddx(v_TexCoord), ddy(v_TexCoord));
+    vec4 back = texSample2DBackBuffer(g_Texture1, v_TexCoord, vec2(640.0, 480.0)) + texLoad2D(g_Texture1, v_TexCoord, vec2(1.0));
+    ivec2 size = textureSize(g_Texture0, 0);
+    vec4 texel = texelFetch(g_Texture0, ivec2(3, 900), 0);
+    vec4 plain = texture2D(g_Texture0, v_TexCoord) + texture(g_Texture0, v_TexCoord, 0.0);
+    gl_FragColor = vec4(red + lod.x, rgb.y + grad.y, size.x + size.y * 100 + texel.y, back.z + plain.w);
+}
+"#
+
+priv const VERTEX_TEXTURE: str = r#"
+uniform sampler2D g_Texture0;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_Color;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_Color = texSample2D(g_Texture0, a_TexCoord) + texSample2DLod(g_Texture0, vec2(0.5, 0.5), 0.0);
+}
+"#
+
+priv const VERTEX_TEXTURE_FRAG: str = r#"
+varying vec4 v_Color;
+void main() { gl_FragColor = v_Color; }
+"#
+
+priv const VERTEX_IDS: str = r#"
+varying vec4 v_Color;
+void main() {
+    int id = gl_VertexID;
+    gl_Position = vec4((id & 1) * 2 - 1, (id >> 1) * 2 - 1, 0.0, 1.0);
+    v_Color = vec4(1.0, gl_InstanceID, gl_InstanceIndex + 2, gl_VertexIndex - id);
+}
+"#
+
+priv const FRAGMENT_BUILTINS: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragDepth = 0.25;
+    gl_FragColor = vec4(gl_FragCoord.xy, gl_FrontFacing ? 1.0 : 2.0, fwidth(v_TexCoord.x) + dFdx(v_TexCoord.x) * 100.0);
+    gl_FragColor.a += ddy(v_TexCoord.y);
+}
+"#
+
+priv const DISCARD: str = r#"
+varying vec2 v_TexCoord;
+float Keep(float x) { if (x < 100.0) return x; discard; }
+void main() {
+    clip(vec2(1.0, v_TexCoord.x - 0.4));
+    gl_FragColor = vec4(Keep(v_TexCoord.y));
+}
+"#
+
+priv const ENGINE_CONSTANTS: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+#if BLENDROWCOUNT
+    broken
+#endif
+    float list[INSTANCECOUNT];
+    list[12] = 3.0;
+    gl_FragColor = vec4(TEX0FORMAT + BLENDROWCOUNT, list[12], rotateVec2(vec2(1.0, 0.0), 0.0) + v_TexCoord * 0.0);
+#if HIGHPRECISION && GLSL && !HLSL
+    gl_FragColor.x += 1.0;
+#endif
+}
+"#
+
+priv const INDEX_OUT_OF_RANGE: str = r#"
+uniform vec4 g_List[2];
+varying vec2 v_TexCoord;
+void main() {
+    int far = int(v_TexCoord.x * 0.0) + 1000000;
+    float a[3] = float[3](1.0, 2.0, 3.0);
+    a[far] = 9.0;
+    a[-far] += 1.0;
+    vec3 v = vec3(4.0, 5.0, 6.0);
+    mat2 m = mat2(1.0, 2.0, 3.0, 4.0);
+    gl_FragColor = vec4(a[0] + a[2], v[far], m[far][far], g_List[far].x);
+}
+"#
+
+priv const FUNCTIONS: str = r#"
+varying vec2 v_TexCoord;
+float Late(float x);
+float Pick(float x) { return 1.0; }
+float Pick(vec2 x) { return 2.0; }
+float Pick(vec3 x) { return 3.0; }
+float Pick(int x) { return 4.0; }
+vec3 Tone(vec3 c) { return c * 2.0; }
+float Unnamed(float, float y) { return y; }
+float saturate(float x) { return 50.0; }
+void main() {
+    float zero = v_TexCoord.x * 0.0;
+    vec4 c = vec4(1.0, 2.0, 3.0, 4.0) + zero;
+    gl_FragColor.x = Pick(c.x) + Pick(c.xy) * 10.0 + Pick(1) * 100.0 + Pick(c) * 1000.0;
+    gl_FragColor.y = Tone(c).z + Late(1);
+    gl_FragColor.z = Unnamed(1.0, 2.0) + saturate(zero) + saturate(c.xy * 9.0).y;
+    gl_FragColor.w = smoothstep(0.0, 1.0, vec3(0.5)).y + pow(vec3(2.0), 3).x + max(1, c.xyz).z + lerp(0, c, 0.5).w + atan2(0.0, 1.0) + rsqrt(4.0) + round(2.5);
+}
+float Late(float x) { return x + 0.5; }
+"#
+
+priv const EARLY_RETURN: str = r#"
+varying vec2 v_TexCoord;
+void main() {
+    if (v_TexCoord.x < 2.0) {
+        gl_FragColor = vec4(1.0, 0.8, 0.0, 0.5);
+        return;
+    }
+    gl_FragColor = vec4(1.0);
+}
+"#
+
+/// A colour lookup table.
+priv const VOLUME: str = r#"
+uniform sampler2D g_Texture0;
+uniform sampler3D g_Texture1;
+varying vec2 v_TexCoord;
+vec3 Grade(sampler3D table, vec3 color) { return texSample3D(table, color); }
+void main() {
+    vec3 color = vec3(v_TexCoord, 0.5);
+    vec3 level = texSample3DLod(g_Texture1, vec4(color.bgr, 9.0), 0.0);
+    ivec3 size = textureSize(g_Texture1, 0);
+    vec4 texel = texelFetch(g_Texture1, ivec3(0, 0, 7), 0) + texelFetch(g_Texture1, ivec3(0, 0, 8), 0);
+    gl_FragColor = vec4(Grade(g_Texture1, color).z, level.x, size.z + texel.z, texSample2D(g_Texture0, v_TexCoord).a);
+}
+"#
+
+/// The include reads a texture and a uniform the shader declares after it.
+priv const LATE_UNIFORM: str = r#"
+#include "late.h"
+varying vec2 v_TexCoord;
+const int COUNT = 2;
+uniform sampler2D g_Texture0;
+uniform float g_Gain; // {"material":"gain","default":2}
+uniform float g_List[COUNT];
+void main() { gl_FragColor = Late(v_TexCoord) + g_List[1]; }
+"#
+
+/// Whole-number uniforms arrive as floats: 0.25 counts as 0 rounds.
+priv const LOOP_LIMIT: str = r#"
+uniform float g_Rounds;
+varying vec2 v_TexCoord;
+void main() {
+    float n = 0.0;
+    for (int i = 0; i < g_Rounds; i++) n += 1.0;
+    HINT_LOOP
+    for (int i = 0; i <= g_Rounds; i++) n += 10.0;
+    for (int i = 0; i < g_Rounds + 1.0; i++) n += 100.0;
+    gl_FragColor = vec4(n) + v_TexCoord.x * 0.0;
+}
+"#

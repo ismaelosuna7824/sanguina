@@ -1,0 +1,565 @@
+/// Loading texts, particles, meshes, sounds, lights and what scripts create.
+namespace escena
+
+/// Layers that scripts can have created at the same time.
+priv const MAX_CREATED: u64 = 4096
+
+fn Scene.load_sound(mut s: Scene, a: Assets, d: Doc, i: u64) needs { std.sys.Fs, guion.Js } {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let tracks: Vec<std.bytes.Bytes> = []
+    for path in o.sound { if a.read(path) is .Some(data) && !data.is_empty() { tracks.push(data) } }
+    if tracks.is_empty() {
+        s.skip(d, i, "sound files not found")
+        return
+    }
+    let volume = sound_volume(o, d.props)
+    // These scripts also start and stop the music, for example by the time of day.
+    if held(o.volume) is .Some(v) && v.script_source() is .Some(source) {
+        let script = guion.Script {
+            label: "${o.name}.volume", source: source.to_owned(), properties: owned_value(v.script_properties())
+            initial: .Float(volume), layer: guion.Layer { name: o.name.clone() }
+        }
+        if s.compile(d, move script) is .Some(c) {
+            let current = if c.value is .Float(x) && std.f32.is_finite(x) { std.f32.clamp(x, 0.0, 1.0) } else { volume }
+            if current != volume { s.scripts[0].set_sound_volume(o.name, current) }
+            s.volumes.push(ScriptedVolume { name: o.name.clone(), script: c.script, volume: current })
+        }
+    }
+    let shortest = std.f32.max(o.mintime ?? 1.0, 0.0)
+    s.sounds.push(SoundSpec {
+        name: o.name.clone(), tracks: move tracks, volume, mode: sound_mode(o.playbackmode), start_silent: o.startsilent ?? false
+        delays: (shortest, std.f32.max(o.maxtime ?? 5.0, shortest))
+    })
+    s.report.sounds += 1
+}
+
+fn Scene.load_light(mut s: Scene, o: biblioteca.SceneObject, props: std.BTreeMap<str, std.json.Value>) {
+    let light = Light {
+        position: vec3_of(o.origin, props) ?? [0.0, 0.0, 100.0]
+        angles: vec3_of(o.angles, props) ?? [0.0; 3]
+        color: vec3_of(o.color, props) ?? [1.0; 3]
+        intensity: std.f32.max(f32_of(o.intensity, props) ?? 1.0, 0.0)
+        radius: std.f32.max(f32_of(o.radius, props) ?? 500.0, 1.0)
+        casts_shadow: o.castshadow == .Some(true)
+    }
+    if s.run.values.lights.len() < MAX_LIGHTS { s.run.values.lights.push(light) }
+    else if light.casts_shadow && !s.run.values.lights[0].casts_shadow { s.run.values.lights[0] = light }
+    s.report.lights += 1
+}
+
+// ---- texts -------------------------------------------------------------------------------------
+
+/// Effects that look the same whatever the size of the text: they only read the pixels around each
+/// one, or change its color.
+priv fn effects_are_local(o: biblioteca.SceneObject) -> bool {
+    for e in o.effects {
+        let parts = e.file.split("/")
+        let name = if parts.len() >= 2 { parts[parts.len() - 2].clone() } else { "" }
+        let is_local = false
+        for word in ["blur", "outline", "chromatic", "color", "tint"] { if name.contains(word) { is_local = true } }
+        if !is_local { return false }
+    }
+    true
+}
+
+priv fn text_config(o: biblioteca.SceneObject, props: std.BTreeMap<str, std.json.Value>, text: str) -> grafica.TextConfig {
+    let size = layer_size_field(o) ?? [256.0, 64.0]
+    let points: f32 = 24.0
+    if held(o.pointsize) is .Some(v) && v.resolve_value(props) is .Some(x) {
+        let wanted: Option<f32> = if x.is_number() { .Some((x.as_f64() ?? 24.0).to_f32()) } else if x.as_str() is .Some(word) { parse_number(word.trim()) } else { .None }
+        if wanted is .Some(p) && !std.f32.is_nan(p) { points = p }
+    }
+    let background: Option<[f32; 3]> = .None
+    if o.opaquebackground ?? false {
+        let color = vec3_of(o.backgroundcolor, props) ?? [0.0; 3]
+        let k: f32 = 1.0
+        if held(o.backgroundbrightness) is .Some(v) && v.resolve_value(props) is .Some(x) && x.is_number() { k = (x.as_f64() ?? 1.0).to_f32() }
+        background = .Some([unit(color[0] * k), unit(color[1] * k), unit(color[2] * k)])
+    }
+    let width: Option<f32> = if o.limitwidth == .Some(true) && o.maxwidth is .Some(w) && w > 0.0 { .Some(w) } else { .None }
+    let rows: Option<u32> = if o.limitrows == .Some(true) && o.maxrows is .Some(r) { .Some(std.num.max(r, 1)) } else { .None }
+    grafica.TextConfig {
+        text: text.clone(), box_size: [std.f32.max(size[0], 8.0), std.f32.max(size[1], 8.0)]
+        padding: std.f32.clamp(o.padding_px(), 0.0, 256.0), point_size: std.f32.clamp(points, 4.0, 512.0)
+        align_h: grafica.AlignH.parse(o.horizontalalign ?? "center"), align_v: grafica.AlignV.parse(o.verticalalign ?? "center")
+        background, max_width: width, max_rows: rows, ellipsis: o.limituseellipsis ?? false
+    }
+}
+
+priv fn unit(x: f32) -> f32 { if std.f32.is_nan(x) { 0.0 } else { std.f32.clamp(x, 0.0, 1.0) } }
+
+/// The font of a text: its file, or one of the system with the same name. Loaded once.
+fn Scene.load_font(mut s: Scene, mut g: grafica.Gpu, a: Assets, o: biblioteca.SceneObject) -> grafica.Font needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    let path = o.font ?? ""
+    if s.fonts.get_cloned(path) is .Some(known) { return known }
+    let font = try {
+        if !path.is_empty() && a.read(path) is .Some(data) { g.font(data)? } else { g.system_font(path)? }
+    } catch { e => fail gpu_error(e) }
+    s.fonts.insert(path.clone(), font)
+    font
+}
+
+fn Scene.load_text(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, i: u64, order: u64, is_visible: bool) needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let state = d.state_of(i, is_visible, d.default_origin(i))
+    let first = text_value(o.text, d.props)
+    let scripts = s.compile_layer(d, i, mut state, first, [])
+    let text = if scripts.text is .Some(_) { scripts.text_value.clone() } else { first }
+    let with_effects = has_used_effects(o, d.props)
+    if with_effects && scripts.text is .Some(script) {
+        // The first real text, such as a date, decides the size of the images of the effects.
+        let now = s.scripts[0].update_str(script, text)
+        if !now.is_empty() {
+            scripts.text_value = now.clone()
+            text = now
+        }
+    }
+    let room = if with_effects { grafica.TextRoom.Fixed { local_effects: effects_are_local(o), scripted: has_script(o.text) } } else { grafica.TextRoom.Grows }
+    let made = try s.make_text(mut g, a, o, text_config(o, d.props, text), room)
+    if made is .Err(e) {
+        s.skip(d, i, "text: $e")
+        return
+    }
+    let at = s.texts.len() - 1
+    s.report.texts += 1
+    if with_effects {
+        let built = s.text_effects(mut g, mut l, a, d, i, at, state, text)?
+        if move built is .Some(layer) {
+            s.images.push(layer)
+            s.add_node(l, d, i, order, .Image { at: s.images.len() - 1 }, state, move scripts)
+            return
+        }
+    }
+    s.add_node(l, d, i, order, .Text { at }, state, move scripts)
+}
+
+/// Adds a text to the scene.
+fn Scene.make_text(mut s: Scene, mut g: grafica.Gpu, a: Assets, o: biblioteca.SceneObject, move config: grafica.TextConfig, room: grafica.TextRoom) needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    let font = s.load_font(mut g, a, o)?
+    let initial = config.text.clone()
+    let made = try grafica.Text.new(mut g, font, move config, room)
+    match move made {
+        .Ok(text) => s.texts.push(TextLayer { text: move text, initial })
+        .Err(e) => fail gpu_error(e)
+    }
+    if s.text_pipeline.is_none() {
+        s.text_pipeline = g.text_pipeline(if s.stage.image.is_none() { s.format } else { grafica.Format.Rgba8 }, s.depth_test(.LessEqual))
+        s.pipelines.push(s.text_pipeline)
+    }
+}
+
+/// The layer that draws a text through its effects. `.None` if none of them can be built.
+fn Scene.text_effects(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, i: u64, at: u64, state: LayerState, text: str) -> Option<ImageLayer> needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let tint: [f32; 3] = [state.color[0] * state.brightness, state.color[1] * state.brightness, state.color[2] * state.brightness]
+    let _ = s.texts[at].text.sync_tinted(mut g, text, tint) catch { e => fail gpu_error(e) }
+    let texture = s.texts[at].text.texture()
+    let size = capped(target_size(g, texture).drawn, l.max_target)
+    let ping = l.pool.get(mut g, mut s.textures, TargetSize.of(size), 0)?
+    let pong = l.pool.get(mut g, mut s.textures, TargetSize.of(size), 1)?
+    // The effects read the text itself unless its opacity is not always full.
+    let is_opaque = std.f32.abs(state.alpha - 1.0) < 1e-3 && !l.scripts_tint && !is_driven(o.alpha)
+    let passes: Vec<Pass> = []
+    if !is_opaque {
+        let shader = l.translate_own(a, SPRITE_VERT, TEXT_OPACITY_FRAG, std.BTreeMap.new())?
+        passes.push(s.build_pass(mut g, l, PassSpec { shader, textures: [texture], geometry: .Quad, target: .Image { texture: ping } })?)
+    }
+    let snapshot = layer_snapshot(o.name, state, text, o.alignment)
+    // The effects of the reference see the angles in radians.
+    snapshot.angles = state.angles
+    let chain = s.build_chain(mut g, mut l, a, d, Chain {
+        object: i, owner: o.name.clone(), label: o.name.clone(), layer: snapshot, ping, pong
+        direct: if is_opaque { .Some(texture) } else { .None }, size, target: .Scene, format: l.scene_format, depth: s.depth_test(.LessEqual)
+        blending: "translucent", covers_scene: false, stays: false
+    })?
+    if chain.passes.is_empty() { return .None }
+    let b = s.texts[at].text.quad_bounds()
+    let bounds = Bounds { x0: b[0], x1: b[1], y0: b[2], y1: b[3] }
+    let quad = s.vertex_buffer(mut g, quad_vertices(bounds, [1.0, 1.0]))?
+    let ChainResult { passes: more, effects, .. } = move chain
+    passes.append_move(move more)
+    .Some(ImageLayer {
+        group_hidden: d.is_group_hidden(i), ortho: Mat4.ortho(bounds.x0, bounds.x1, bounds.y0, bounds.y1, -10.0, 10.0)
+        camera_relative: o.camerarelative ?? false, quad, whole_quad: quad, image_size: [size.0.to_f32(), size.1.to_f32()]
+        text: .Some(at), passes: move passes, effects: move effects
+    })
+}
+
+// ---- meshes ------------------------------------------------------------------------------------
+
+fn Scene.load_model(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, i: u64, order: u64, is_visible: bool) needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let path = or_empty(o.model)
+    let .Some(data) = a.read(path) else {
+        s.skip(d, i, "mesh `$path` not found")
+        return
+    }
+    let read = try formatos.MdlFile.from_bytes(data)
+    let state = d.state_of(i, is_visible, [0.0; 3])
+    let parts: Vec<ModelPart> = []
+    let rig: Option<u64> = .None
+    match move read {
+        .Ok(mdl) => {
+            rig = s.add_rig(mut mdl, o, d.props, true)
+            for k in 0..mdl.submeshes.len() {
+                if mdl.submeshes[k].submesh_kind != 0 { continue }
+                if rig is .Some(r) { s.rigs[r].clamp_bones(mut mdl.submeshes[k]) }
+                let built = try s.build_model_part(mut g, mut l, a, d, i, state, mdl.submeshes[k], rig, k)
+                match move built {
+                    .Ok(part) => { if move part is .Some(p) { parts.push(p) } }
+                    .Err(e) => s.report.problem("${o.name}: part $k of `$path`: $e")
+                }
+            }
+        }
+        .Err(e) => {
+            s.skip(d, i, "mesh `$path`: $e")
+            return
+        }
+    }
+    if parts.is_empty() {
+        s.skip(d, i, "mesh `$path` has nothing to draw")
+        return
+    }
+    let sources: Vec<u64> = if rig is .Some(r) { s.rigs[r].layer_sources().to_vec() } else { [] }
+    let scripts = s.compile_layer(d, i, mut state, "", sources)
+    s.models.push(ModelLayer { parts: move parts, rig, reflected: o.reflected == .Some(true), casts_shadow: o.castshadow ?? true })
+    s.report.models += 1
+    s.add_node(l, d, i, order, .Model { at: s.models.len() - 1 }, state, move scripts)
+}
+
+/// Adds the skeleton of a mesh, if something needs it.
+fn Scene.add_rig(mut s: Scene, mut mdl: formatos.MdlFile, o: biblioteca.SceneObject, props: std.BTreeMap<str, std.json.Value>, any_part: bool) -> Option<u64> {
+    let is_skinned = false
+    for m in mdl.submeshes { if m.submesh_kind == 0 && m.is_skinned() { is_skinned = true } }
+    if !any_part && mdl.primary_submesh() is .Some(m) { is_skinned = m.is_skinned() }
+    if !is_skinned && mdl.attachments.is_empty() { return .None }
+    let .Some(rig) = simulacion.Rig.take_from(mut mdl, o.animationlayers, props) else { return .None }
+    s.rigs.push(rig)
+    .Some(s.rigs.len() - 1)
+}
+
+fn Scene.build_model_part(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, i: u64, state: LayerState, mesh: formatos.MdlSubmesh, rig: Option<u64>, k: u64) -> Option<ModelPart> needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let indices = mesh_indices(mesh)
+    if indices.is_empty() { return .None }
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let m = read_material(a, mesh.material_path) ?? biblioteca.MaterialPass {}
+    let textures: Vec<grafica.Texture> = []
+    for t in m.textures {
+        let .Some(name) = t else {
+            textures.push(s.textures.white)
+            continue
+        }
+        if s.stage.reflection is .Some(r) && std.text.eq_ignore_ascii_case(name, "_rt_Reflection") { textures.push(r.image) }
+        else { textures.push(s.textures.find_or_white(mut g, a, mut s.report, name)) }
+    }
+    if textures.is_empty() { textures.push(s.textures.white) }
+    let uv: [f32; 2] = if g.info(textures[0]) is .Some(info) { info.uv_scale } else { [1.0, 1.0] }
+    if s.stage.shadows is .Some(x) { put_texture(mut textures, 7, x.image, s.textures.white) }
+    if s.stage.ssao is .Some(x) { put_texture(mut textures, 8, x.image, s.textures.white) }
+    let is_skinned = rig is .Some(_) && mesh.is_skinned()
+    let bones: Option<u64> = if is_skinned && rig is .Some(r) { .Some(s.rigs[r].bone_count()) } else { .None }
+    let snapshot = layer_snapshot(o.name, state, "", o.alignment)
+    let pass = s.build_model_pass(mut g, mut l, a, d, m, move textures, bones, snapshot, "mdl3d-${o.name}-$k")?
+    let buffers = s.mesh_buffers(mut g, mesh_vertices(mesh, uv), indices)?
+    .Some(ModelPart { mesh: buffers, pass: move pass, is_skinned })
+}
+
+priv fn put_texture(mut list: Vec<grafica.Texture>, slot: u64, t: grafica.Texture, white: grafica.Texture) {
+    while list.len() <= slot { list.push(white) }
+    list[slot] = t
+}
+
+/// The switches of the material of a mesh.
+fn Scene.model_combos(s: Scene, g: grafica.Gpu, l: Load, m: biblioteca.MaterialPass, textures: [grafica.Texture], bones: Option<u64>, props: std.BTreeMap<str, std.json.Value>) -> std.BTreeMap<str, i64> {
+    let out = upper_combos(m.combos, props)
+    set_if_missing(mut out, "LIGHTING", 1)
+    out.insert("SCENESSAO", if s.stage.ssao is .Some(_) { 1 } else { 0 })
+    for name in ["REFLECTION", "SOFTBLENDING", "LIGHTS_SHADOW_MAPPING", "LIGHTS_SHADOW_MAPPING_QUALITY", "LIGHTS_COOKIE", "MORPHING", "BLENDMODE"] {
+        out.insert(name.clone(), 0)
+    }
+    if s.stage.shadows is .Some(_) { out.insert("FRAME_SHADOW_MAP", 1) }
+    // Newer materials turn on normal and PBR maps by filling their slots. The old `generic` declares
+    // its own switches, and its slot 1 can be a light map.
+    if !is_word(m.shader, "generic") && (out.get_cloned("LIGHTMAP") ?? 0) == 0 {
+        if has_slot(m, 1) { set_if_missing(mut out, "NORMALMAP", 1) }
+        if has_slot(m, 2) {
+            set_if_missing(mut out, "PBRMASKS", 1)
+            if m.constantshadervalues.contains("emissivecolor") || m.constantshadervalues.contains("emissivebrightness") { set_if_missing(mut out, "EMISSIVE_MAP", 1) }
+        }
+    }
+    for slot in 0..textures.len() {
+        set_if_missing(mut out, "TEX${slot}FORMAT", if g.info(textures[slot]) is .Some(info) { info.we_format_id.to_i64() } else { 0 })
+    }
+    if l.has_fog && (out.get_cloned("FOG") ?? 1) != 0 { set_if_missing(mut out, "FOG_DIST", 1) }
+    if bones is .Some(count) {
+        out.insert("SKINNING", 1)
+        out.insert("BONECOUNT", count.to_i64())
+    }
+    out
+}
+
+priv fn has_slot(m: biblioteca.MaterialPass, slot: u64) -> bool { slot < m.textures.len() && m.textures[slot] is .Some(_) }
+
+fn Scene.build_model_pass(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, m: biblioteca.MaterialPass, move textures: Vec<grafica.Texture>, bones: Option<u64>, layer: guion.Layer, label: str) -> Pass needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let combos = s.model_combos(g, l, m, textures, bones, d.props)
+    let name = if m.shader is .Some(x) { x.clone() } else { "generic4" }
+    let scripted: Vec<ScriptedConstant> = []
+    for key in m.constantshadervalues.keys_cloned() {
+        let .Some(raw) = m.constantshadervalues.get_cloned(key) else { continue }
+        if constant_script(raw) is .None { continue }
+        if s.compile_constant(d, "", "$label.$name", key, raw, .Some(resolved(raw, d.props)), layer) is .Some(c) { scripted.push(c) }
+    }
+    let shader: Option<traductor.Shader> = .None
+    if m.shader is .Some(wanted) && a.read_shader(wanted) is .Some(text) {
+        let translated = try l.translate(a, wanted, text, combos)
+        match translated {
+            .Ok(x) => { if !l.is_broken(x) { shader = .Some(x.clone()) } else { s.report.problem("shader `$wanted`: Metal does not compile it; drawn with plain light") } }
+            .Err(e) => s.report.problem("$e; drawn with plain light")
+        }
+    } else if m.shader is .Some(wanted) {
+        s.report.problem("shader `$wanted` not found; drawn with plain light")
+    }
+    if shader is .Some(_) { s.report.shaders += 1 } else { s.report.fallback_shaders += 1 }
+
+    let blending = std.text.ascii_lower_str(m.blending ?? "normal")
+    // The alpha of an opaque mesh often holds something else, such as its roughness.
+    let is_opaque = blending == "normal" || blending == "opaque" || blending == "none"
+    let writes_depth = if blending == "translucent" || blending == "additive" { false }
+        else if m.depthwrite == .Some("disabled") { false }
+        else if m.depthwrite == .Some("enabled") { true }
+        else { is_opaque }
+    s.build_pass(mut g, l, PassSpec {
+        shader: shader ?? l.translate_own(a, MODEL_VERT, MODEL_FRAG, combos)?
+        textures: move textures, constants: material_constants(m, d.props), scripted
+        animated: animated_constants(m.constantshadervalues, "", TimelineNumbers {}, d.props)
+        format: l.scene_format, blend: if is_opaque { grafica.Blend.OPAQUE_KEEP_ALPHA } else { grafica.Blend.from_we(blending) }
+        write_mask: write_mask_of(m)
+        depth: .Some(grafica.Depth { compare: if m.depthtest == .Some("disabled") { grafica.Compare.Always } else { grafica.Compare.LessEqual }, write: writes_depth })
+        culls: m.cullmode is .None || m.cullmode == .Some("normal"), geometry: .Puppet, target: .Scene
+    })?
+}
+
+// ---- particles ---------------------------------------------------------------------------------
+
+fn Scene.load_particles(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, i: u64, order: u64, is_visible: bool) needs { std.sys.Fs, grafica.Metal, guion.Js } {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let path = or_empty(o.particle)
+    let state = d.state_of(i, is_visible, d.default_origin(i))
+    let options = simulacion.ParticleOptions {
+        color: state.color, brightness: state.brightness, alpha: state.alpha, ortho_height: s.canvas[1], fov: l.particle_fov
+        density: l.particle_density, seed: o.id ?? i + 1, refraction: !s.stage.below.is_none()
+    }
+    let .Some(layer) = s.make_particles(mut g, mut l, a, d.props, path, options, o.instanceoverride) else {
+        s.skip(d, i, "particles `$path` not found or empty")
+        return
+    }
+    s.report.particles += 1
+    let scripts = s.compile_layer(d, i, mut state, "", [])
+    s.particles.push(layer)
+    s.add_node(l, d, i, order, .Particles { at: s.particles.len() - 1 }, state, move scripts)
+}
+
+/// Loads a tree of particle systems.
+fn Scene.make_particles(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, props: std.BTreeMap<str, std.json.Value>, path: str, options: simulacion.ParticleOptions, changes: Option<std.json.Value>) -> Option<ParticleLayer> needs { std.sys.Fs, grafica.Metal } {
+    let draws: Vec<ParticleDraw> = []
+    let customs: Vec<bool> = []
+    let loader = simulacion.ParticleLoader.new(path, options, changes, props)
+    while loader.next() is .Some(file) {
+        let .Some(text) = a.read_text(file) else {
+            s.report.problem("particles `$file` not found")
+            continue
+        }
+        let read = try biblioteca.ParticleDefinition.parse(text)
+        let .Ok(definition) = read else {
+            s.report.problem("particles `$file` cannot be read")
+            continue
+        }
+        let m: biblioteca.MaterialPass = if definition.material is .Some(name) { read_material(a, name) ?? biblioteca.MaterialPass {} } else { biblioteca.MaterialPass {} }
+        let refracts = simulacion.refracts(m) && !s.stage.below.is_none()
+        let look = s.particle_texture(mut g, a, m)
+        let normals = s.textures.white
+        let normal_map = simulacion.NormalMap.None
+        if refracts && m.textures.len() > 1 && m.textures[1] is .Some(name) && s.textures.find(mut g, a, mut s.report, name) is .Some(t) {
+            normals = t
+            normal_map = if g.info(t) is .Some(info) && info.format == .Rg8 { simulacion.NormalMap.Rg } else { simulacion.NormalMap.Rgba }
+        }
+        let texture = look.1
+        let has_sheet = !look.0.frames.is_empty()
+        let is_trail = is_trail_renderer(definition)
+        let preset = simulacion.Preset { definition: definition.clone(), pass: m.clone(), texture: look.0.clone(), normals: normal_map }
+        let .Some(index) = loader.add(move preset, props) else { continue }
+        let custom = s.particle_pass(mut g, mut l, a, props, m, texture, has_sheet, is_trail)
+        let list: Vec<Pass> = []
+        let is_custom = custom is .Some(_)
+        if move custom is .Some(p) { list.push(p) }
+        // A system is drawn like the one that was loaded with its number.
+        while draws.len() <= index {
+            draws.push(ParticleDraw { pipeline: grafica.Pipeline.NONE, texture, normals })
+            customs.push(false)
+        }
+        draws[index] = ParticleDraw { pipeline: s.particle_pipeline(mut g, l, m, refracts), texture, normals, custom: move list }
+        customs[index] = is_custom
+    }
+    let finished = loader.finish()
+    if move finished is .Some(particles) {
+        for k in 0..std.num.min(particles.systems.len(), customs.len()) { particles.systems[k].custom_shader = customs[k] }
+        return .Some(ParticleLayer { particles, draws: move draws })
+    }
+    .None
+}
+
+priv fn is_trail_renderer(p: biblioteca.ParticleDefinition) -> bool {
+    for r in p.renderer { return std.text.eq_ignore_ascii_case(r.name, "spritetrail") || std.text.eq_ignore_ascii_case(r.name, "ropetrail") }
+    false
+}
+
+/// The texture of a particle, and what the simulation needs to know of it.
+fn Scene.particle_texture(mut s: Scene, mut g: grafica.Gpu, a: Assets, m: biblioteca.MaterialPass) -> (simulacion.ParticleTexture, grafica.Texture) needs { std.sys.Fs, grafica.Metal } {
+    let look = simulacion.ParticleTexture {}
+    let texture = grafica.Texture.NONE
+    if !m.textures.is_empty() && m.textures[0] is .Some(name) {
+        if a.find_texture(name) is .Some(path) && a.locate(path) is .Some(place) {
+            let read = try a.read_tex(place, .None)
+            if read is .Ok(file) {
+                look.set_sheet(file)
+                texture = s.textures.find(mut g, a, mut s.report, name) ?? grafica.Texture.NONE
+            }
+        } else {
+            s.report.problem("texture `$name` not found")
+        }
+    }
+    if texture.is_none() {
+        look.missing = true
+        texture = s.textures.glow
+    }
+    if g.info(texture) is .Some(info) {
+        look.width = info.image_size.0
+        look.height = info.image_size.1
+        look.uv_scale = info.uv_scale
+        look.channels = if info.format == .R8 { simulacion.Channels.R8 } else if info.format == .Rg8 { simulacion.Channels.Rg8 } else { simulacion.Channels.Rgba }
+    }
+    (look, texture)
+}
+
+/// The pipeline of a system without a shader of its own.
+fn Scene.particle_pipeline(mut s: Scene, mut g: grafica.Gpu, l: Load, m: biblioteca.MaterialPass, refracts: bool) -> grafica.Pipeline needs { grafica.Metal } {
+    let attributes: Vec<grafica.Attribute> = [grafica.Attribute { location: k, format: .Float4, offset: k * 16, stream: .Instance } for k in 0u32..4]
+    let p = g.pipeline(grafica.PipelineDesc {
+        msl: PARTICLE_MSL, vertex: if refracts { "particle_refract" } else { "particle" }, fragment: if refracts { "particle_refraction" } else { "particle_color" }
+        layout: grafica.VertexLayout { attributes, instance_stride: simulacion.INSTANCE_BYTES.to_u32() }
+        format: l.scene_format, blend: grafica.Blend.from_particle(m.blending ?? "translucent"), depth: s.depth_test(.LessEqual)
+    })
+    s.pipelines.push(p)
+    p
+}
+
+/// The pass of a system whose material brings its own shader. The stock ones only count if the
+/// wallpaper has its own version.
+fn Scene.particle_pass(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, props: std.BTreeMap<str, std.json.Value>, m: biblioteca.MaterialPass, texture: grafica.Texture, has_sheet: bool, is_trail: bool) -> Option<Pass> needs { std.sys.Fs, grafica.Metal } {
+    let .Some(name) = m.shader else { return .None }
+    let is_stock = std.text.eq_ignore_ascii_case(name, "particle") || std.text.eq_ignore_ascii_case(name, "genericparticle")
+    if is_stock && !a.has_own_shader(name) { return .None }
+    let .Some(text) = a.read_shader(name) else {
+        s.report.problem("shader `$name` not found; drawn as plain particles")
+        return .None
+    }
+    let combos: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    combos.insert("HLSL_GS40_DISABLED", 0)
+    combos.insert("GS_ENABLED", 0)
+    combos.insert("THICKFORMAT", if is_trail { 1 } else { 0 })
+    combos.insert("TRAILRENDERER", if is_trail { 1 } else { 0 })
+    combos.insert("SPRITESHEET", if has_sheet { 1 } else { 0 })
+    m.combos.for_each() { k, v => combos.insert(k.clone(), plain_combo(v)) }
+    let translated = try l.translate(a, name, text, combos)
+    if translated is .Err(e) {
+        s.report.problem("$e; drawn as plain particles")
+        return .None
+    }
+    let .Ok(shader) = translated else { return .None }
+    let textures: Vec<grafica.Texture> = [texture]
+    for k in 1..std.num.max(m.textures.len(), 1) {
+        textures.push(if m.textures[k] is .Some(extra) { s.textures.find_or_white(mut g, a, mut s.report, extra) } else { s.textures.white })
+    }
+    let constants = m.constantshadervalues.clone()
+    m.usershadervalues.for_each() { k, v => if props.get_view(k) is .Some(x) { constants.insert(v.clone(), x.to_owned()) } }
+    let built = try s.build_pass(mut g, l, PassSpec {
+        shader: shader.clone(), textures, constants, format: l.scene_format, blend: grafica.Blend.from_particle(m.blending ?? "translucent")
+        depth: s.depth_test(.LessEqual), geometry: .Puppet, target: .Scene, of_particles: true
+    })
+    (move built).ok()
+}
+
+/// Where each attribute of a particle shader is in [[simulacion.VERTEX_BYTES]].
+priv fn particle_layout(attributes: [traductor.Attribute]) -> grafica.VertexLayout {
+    let out: Vec<grafica.Attribute> = []
+    for x in attributes {
+        let (format, offset) = match x.name {
+            "a_Position" => (grafica.VertexFormat.Float3, 0u32)
+            "a_TexCoordVec4" => (grafica.VertexFormat.Float4, 12u32)
+            "a_Color" => (grafica.VertexFormat.Float4, 28u32)
+            "a_TexCoordC2" => (grafica.VertexFormat.Float2, 44u32)
+            _ => (grafica.VertexFormat.Float4, 52u32)
+        }
+        out.push(grafica.Attribute { location: x.location, format, offset })
+    }
+    grafica.VertexLayout { attributes: out, stride: simulacion.VERTEX_BYTES.to_u32() }
+}
+
+// ---- what scripts create -----------------------------------------------------------------------
+
+/// Loads the assets that scripts create layers from, so that nothing is read while the scene runs.
+fn Scene.load_templates(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc) needs { std.sys.Fs, grafica.Metal } {
+    for x in script_assets(d.scene.objects, { path => a.contains(path) }) {
+        let key = asset_key(x.name)
+        let is_known = false
+        for t in s.templates { if t.key == key { is_known = true } }
+        if is_known { continue }
+        let made = s.make_template(mut g, mut l, a, d, key, x.path)
+        if move made is .Some(t) { s.templates.push(t) } else { s.report.problem("asset `${x.name}` of a script cannot be loaded") }
+    }
+}
+
+priv fn asset_key(path: str) -> str {
+    let clean = std.text.ascii_lower_str(slashed(path.trim()))
+    let from: u64 = 0
+    while from < clean.len() && clean.byte(from) == '/' { from += 1 }
+    clean[from..].clone()
+}
+
+fn Scene.make_template(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, key: str, path: str) -> Option<Template> needs { std.sys.Fs, grafica.Metal } {
+    if asset_key(path).starts_with("particles/") {
+        let options = simulacion.ParticleOptions { ortho_height: s.canvas[1], fov: l.particle_fov, seed: 777, refraction: false }
+        let made = s.make_particles(mut g, mut l, a, d.props, path, options, .None)
+        if move made is .Some(p) {
+            s.report.particles += 1
+            return .Some(Template { key: key.clone(), particles: [p] })
+        }
+        return .None
+    }
+    let .Some(model) = read_model(a, .Some(path.clone())) else { return .None }
+    let .Some(file) = model.material else { return .None }
+    let .Some(m) = read_material(a, file) else { return .None }
+    let base = s.base_textures(mut g, a, d.props, mut m, true)
+    let size: [f32; 2] = if model.width is .Some(w) && model.height is .Some(h) && w > 0.0 && h > 0.0 {
+        [w.to_f32(), h.to_f32()]
+    } else if base.sheet is .Some(k) {
+        s.textures.sheet_list[k].frame_size
+    } else if g.info(base.textures[0]) is .Some(info) {
+        [std.num.max(info.image_size.0, 1).to_f32(), std.num.max(info.image_size.1, 1).to_f32()]
+    } else {
+        [1.0, 1.0]
+    }
+    let uv: [f32; 2] = if base.sheet is .None && g.info(base.textures[0]) is .Some(info) { info.uv_scale } else { [1.0, 1.0] }
+    let quad = s.vertex_buffer(mut g, quad_vertices(aligned_bounds(size, .Some("center")), uv)) catch { _ => return .None }
+    let BaseTextures { textures, pages, sheet } = move base
+    let built = try s.material_pass(mut g, mut l, a, d.props, m, MaterialUse {
+        textures: move textures, pages: move pages, blend: grafica.Blend.from_we(m.blending ?? "translucent"), depth: s.depth_test(.LessEqual), target: .Scene
+    })
+    match move built {
+        .Ok(pass) => .Some(Template { key: key.clone(), image: [TemplateImage { quad, size, sheet, pass: move pass }] })
+        .Err(e) => {
+            s.report.problem("`$path`: ${reason(e)}")
+            .None
+        }
+    }
+}

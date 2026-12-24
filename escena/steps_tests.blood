@@ -1,0 +1,439 @@
+/// Each step from the layers to the screen that the tests of the reference leave out.
+namespace escena
+
+/// Draws the first frame of a scene with a quality for a display, and gives its report.
+fn draw_with(mut g: grafica.Gpu, f: Files, size: (u32, u32), quality: Quality) -> (Picture, LoadReport) needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let s = load_for(mut g, f, .Some(size), quality)?
+    let drawn = try s.draw(mut g, size, 0.0)
+    let report = s.report().to_owned()
+    s.close(mut g)
+    match move drawn {
+        .Ok(p) => (move p, move report)
+        .Err(e) => fail e
+    }
+}
+
+test "each alignment frames the scene its own way" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // A square scene with a dot of 16 units in its middle, on a screen of 128 by 64.
+        let f = files_with(small_scene(layer("bg", r#""name":"Dot","origin":"32 32 0","size":"16 16""#)), [255; 4])
+        for (alignment, width, height) in [(Alignment.Cover, 32u64, 32u64), (.Contain, 16, 16), (.Stretch, 32, 16), (.Center, 16, 16)] {
+            let (p, _) = draw_with(mut g, f, (128, 64), Quality { alignment })?
+            let (across, down) = (0u64, 0u64)
+            for x in 0u64..128 { if p.at(x, 32) == WHITE { across += 1 } }
+            for y in 0u64..64 { if p.at(64, y) == WHITE { down += 1 } }
+            std.test.assert_eq("$alignment", (across, down), (width, height))
+        }
+    }
+}
+
+test "bright parts glow around them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let f = files_with(scene_of("$FLAT_64,\"bloom\":true,\"bloomstrength\":3,\"bloomthreshold\":0.5", layer("bg", r#""name":"Dot","origin":"32 32 0","size":"16 16""#)), [255; 4])
+        let (glowing, _) = draw_with(mut g, f, (64, 64), Quality {})?
+        let (plain, _) = draw_with(mut g, f, (64, 64), Quality { bloom: false })?
+        assert plain.at(32, 20) == BLACK && plain.at(32, 32) == WHITE
+        assert glowing.at(32, 20)[0] > 20 && glowing.at(32, 32) == WHITE && glowing.at(2, 2)[0] < 5
+    }
+}
+
+test "blend modes mix a layer with what is below" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // 11 is the one that the GPU cannot do. Without the stock header it stays translucent.
+        let modes: Vec<(i32, bool, [i32; 3])> = [
+            (0, false, [100, 200, 40]), (8, false, [200, 255, 140]), (2, false, [39, 78, 16]), (7, false, [161, 222, 124]), (6, false, [100, 200, 100])
+            (1, false, [100, 100, 40]), (11, false, [100, 200, 40]), (11, true, [0, 100, 60])
+        ]
+        for (mode, has_header, color) in modes {
+            let top = layer("fg", "\"name\":\"Top\",\"origin\":\"32 32 0\",\"size\":\"32 32\",\"colorBlendMode\":$mode")
+            let f = files_with(small_scene(joined([layer("bg", r#""name":"Back","origin":"32 32 0","size":"64 64""#), ",", top])), [100, 100, 100, 255])
+            f.image("fg", "fallback_test", solid_tex([100, 200, 40, 255]))
+            if has_header { f.text("shaders/common_blending.h", "vec3 ApplyBlending(const int mode, in vec3 A, in vec3 B, in float opacity) { return mix(A, abs(A - B), opacity); }\n") }
+            let (p, report) = draw_with(mut g, f, (64, 64), Quality {})?
+            std.test.assert_eq("mode $mode, $has_header: ${p.at(32, 32)[0]} ${p.at(32, 32)[1]} ${p.at(32, 32)[2]}", p.shows(32, 32, color), true)
+            assert p.shows(4, 4, [100, 100, 100])
+            // The shader of the layers is missing too.
+            if mode == 11 { assert (report.problems.len() == 1) == has_header }
+        }
+    }
+}
+
+test "layers read the finished image of another one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // The red one is hidden, and an effect makes it green before the other one reads it.
+        let turned = effect("turn", "")
+        let mixed = effect("mix", r#","passes":[{"textures":[null,"_rt_imageLayerComposite_2_a"]}]"#)
+        let objects = joined([
+            layer("bg", "\"id\":1,\"name\":\"User\",\"origin\":\"32 32 0\",\"size\":\"32 32\",\"effects\":[$mixed]"), ","
+            layer("fg", "\"id\":2,\"name\":\"Used\",\"origin\":\"8 8 0\",\"size\":\"16 16\",\"visible\":false,\"effects\":[$turned]")
+        ])
+        let f = files_with(small_scene(objects), [0, 0, 200, 255])
+        f.image("fg", "fallback_test", solid_tex([200, 0, 0, 255]))
+        f.effect("turn", PLACED, drawing("c.grba"))
+        f.effect("mix", PLACED, drawing_with("uniform sampler2D g_Texture1;", "vec4(c.rgb + texSample2D(g_Texture1, v_TexCoord).rgb, 1.0)"))
+        let p = draw_once(mut g, f)?
+        assert p.shows(32, 32, [0, 200, 200]) && p.shows(8, 56, BLACK)
+    }
+}
+
+test "an effect copies its images, and reads a copy of the one it draws to" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let fx = effect("trail", "")
+        let f = files_with(small_scene(layer("bg", "\"name\":\"A\",\"origin\":\"32 32 0\",\"size\":\"64 64\",\"effects\":[$fx]")), [40, 0, 0, 255])
+        // The first pass adds the image to what it drew before; the last one shows a copy of that.
+        f.text("effects/trail/effect.json", r#"{"fbos":[{"name":"_rt_Sum"},{"name":"_rt_Shown"}],"passes":[
+            {"material":"materials/effects/add.json","target":"_rt_Sum","bind":[{"name":"previous","index":0},{"name":"_rt_Sum","index":1}]},
+            {"command":"copy","source":"_rt_Sum","target":"_rt_Shown"},
+            {"material":"materials/effects/show.json","bind":[{"name":"_rt_Shown","index":0}]}]}"#)
+        f.shader_material("add", COVERING, drawing_with("uniform sampler2D g_Texture1;", "vec4(c.rgb + texSample2D(g_Texture1, v_TexCoord).rgb, 1.0)"))
+        f.shader_material("show", PLACED, drawing("c"))
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        for level in [40i32, 80, 120, 160] { assert s.draw(mut g, (64, 64), 0.0)?.shows(32, 32, [level, 0, 0]) }
+    }
+}
+
+test "a scene only keeps the images that it uses" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // One effect reads the drawing of the layer and draws to the scene. Nothing names its image.
+        let fx = effect("one", "")
+        let f = files_with(small_scene(layer("bg", "\"name\":\"A\",\"origin\":\"32 32 0\",\"size\":\"64 64\",\"color\":\"0 1 1\",\"effects\":[$fx]")), [40, 80, 0, 255])
+        f.shader_material("one", PLACED, drawing("c"))
+        f.text("effects/one/effect.json", r#"{"fbos":[{"name":"_rt_Never","scale":2}],"passes":[{"material":"materials/effects/one.json"}]}"#)
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        let targets: u64 = 0
+        let image = s.textures.by_name.get_cloned("bg") ?? grafica.Texture.NONE
+        for t in s.textures.owned { if t != s.textures.white && t != s.textures.transparent && t != s.textures.glow && t != image { targets += 1 } }
+        assert targets == 1
+        assert s.draw(mut g, (64, 64), 0.0)?.shows(32, 32, [0, 80, 0])
+    }
+}
+
+test "large images that keep their content lose nothing over many frames" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // Both sizes are over the one from which the other images are kept with losses.
+        let fx = effect("keep", "")
+        let f = files_with(scene_of(r#""orthogonalprojection":{"width":1024,"height":1024},"clearcolor":"0 0 0""#, layer("bg", "\"name\":\"A\",\"origin\":\"512 512 0\",\"size\":\"1024 1024\",\"effects\":[$fx]")), [40, 0, 0, 255])
+        f.text("effects/keep/effect.json", r#"{"fbos":[{"name":"_rt_Kept"}],"passes":[
+            {"material":"materials/effects/step.json","target":"_rt_Kept","bind":[{"name":"previous","index":0},{"name":"_rt_Kept","index":1}]},
+            {"material":"materials/effects/show.json","bind":[{"name":"_rt_Kept","index":0}]}]}"#)
+        // A pattern of single pixels that is drawn once, and then only copied from itself.
+        f.shader_material("step", COVERING, "uniform sampler2D g_Texture1;\nvarying vec2 v_TexCoord;\nvoid main() { vec4 was = texSample2D(g_Texture1, v_TexCoord); vec2 p = floor(v_TexCoord * 1024.0); vec4 first = vec4(mod(p.x * 37.0 + p.y * 91.0, 256.0) / 255.0, mod(p.x * p.y, 256.0) / 255.0, mod(p.x + p.y, 2.0), 1.0); gl_FragColor = mix(first, was, step(0.5, was.a)); }")
+        f.shader_material("show", PLACED, drawing("c"))
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        let first = s.draw(mut g, (1024, 1024), 0.0)?
+        for _ in 0u64..20 { let _ = s.draw(mut g, (1024, 1024), 0.0)? }
+        assert first.pixels == s.draw(mut g, (1024, 1024), 0.0)?.pixels
+    }
+}
+
+/// A scene in perspective from above, with a square floor and a small square over it.
+fn floor_scene(general: str, more: str) -> Files {
+    let f = files_with("{\"camera\":{\"eye\":\"0 40 0.01\",\"center\":\"0 0 0\",\"up\":\"0 0 -1\"},\"general\":{\"orthogonalprojection\":null,\"fov\":30,\"nearz\":0.1,\"farz\":200,\"clearcolor\":\"0 0 0\",\"ambientcolor\":\"0.2 0.2 0.2\",\"skylightcolor\":\"0.2 0.2 0.2\"$general},\"objects\":[{\"id\":1,\"name\":\"Floor\",\"model\":\"models/floor.mdl\",\"origin\":\"0 0 0\",\"scale\":\"3 1 3\"}$more]}", [0; 4])
+    f.image("floor", "fallback_3d", solid_tex([200, 200, 200, 255]))
+    f.add("models/floor.mdl", square_file("materials/floor.json", [0.0, 1.0, 0.0]))
+    f
+}
+
+/// A plate over the floor with a light that casts its shadow.
+fn shadowed_floor() -> Files {
+    // The light is to the left, so the shadow of the plate falls on the right.
+    let plate = r#",{"id":2,"name":"Plate","model":"models/floor.mdl","origin":"0 5 0","scale":"0.4 1 0.4"},{"id":3,"name":"Lamp","light":"point","origin":"-10 15 0","color":"1 1 1","intensity":900,"radius":300,"castshadow":true}"#
+    let f = floor_scene("", plate)
+    f.text("materials/floor.json", r#"{"passes":[{"shader":"shadowed","textures":["floor"]}]}"#)
+    f.text("shaders/shadowed.vert", r#"
+uniform mat4 g_ModelMatrix;
+uniform mat4 g_ViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec3 a_Normal;
+varying vec3 v_WorldPos;
+varying vec3 v_Normal;
+void main() {
+    vec4 wp = mul(vec4(a_Position, 1.0), g_ModelMatrix);
+    v_WorldPos = wp.xyz;
+    v_Normal = a_Normal;
+    gl_Position = mul(wp, g_ViewProjectionMatrix);
+}
+"#)
+    f.text("shaders/shadowed.frag", r#"
+#require LightingV1
+uniform vec3 g_EyePosition;
+varying vec3 v_WorldPos;
+varying vec3 v_Normal;
+void main() {
+    vec3 lit = PerformLighting_V1(v_WorldPos, vec3(1.0), v_Normal, g_EyePosition - v_WorldPos, vec3(1.0), vec3(0.04), 0.5, 0.0);
+    gl_FragColor = vec4(lit, 1.0);
+}
+"#)
+    f
+}
+
+test "meshes cast shadows on others" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let f = shadowed_floor()
+        let (p, report) = draw_with(mut g, f, (128, 128), Quality {})?
+        let (lit, _) = draw_with(mut g, f, (128, 128), Quality { shadow_side: 0 })?
+        assert report.fallback_shaders == 0 && report.lights == 1
+        let darkened: u64 = 0
+        let rightmost: u64 = 0
+        for y in 0u64..128 { for x in 0u64..128 {
+            if lit.at(x, y)[0] - p.at(x, y)[0] > 20 {
+                darkened += 1
+                if x >= 64 { rightmost += 1 }
+            }
+        } }
+        assert darkened > 100 && rightmost * 10 > darkened * 9
+    }
+}
+
+const SCREEN_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+varying vec4 v_ScreenPos;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_ScreenPos = gl_Position;
+}
+"#
+
+/// A plate over the floor, drawn as how much light reaches each point.
+fn occluded_floor() -> Files {
+    let f = floor_scene(",\"ssao\":true,\"ssaostrength\":4,\"ssaoradius\":32", r#",{"id":2,"name":"Plate","model":"models/floor.mdl","origin":"0 2 0","scale":"0.8 1 0.8"}"#)
+    f.text("materials/floor.json", r#"{"passes":[{"shader":"occluded","textures":["floor"]}]}"#)
+    f.text("shaders/occluded.vert", SCREEN_VERT)
+    f.text("shaders/occluded.frag", r#"
+uniform sampler2D g_TextureSSAO;
+varying vec4 v_ScreenPos;
+void main() {
+    vec2 uv = v_ScreenPos.xy / v_ScreenPos.w * 0.5 + 0.5;
+    gl_FragColor = vec4(texSample2D(g_TextureSSAO, vec2(uv.x, 1.0 - uv.y)).rrr, 1.0);
+}
+"#)
+    f
+}
+
+test "corners between meshes get darker" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let f = occluded_floor()
+        let (p, _) = draw_with(mut g, f, (128, 128), Quality {})?
+        let (off, _) = draw_with(mut g, f, (128, 128), Quality { ssao: false })?
+        // The plate is over the middle: the floor right around it is darker than far from it.
+        assert p.at(64, 64)[0] > 150 && p.at(8, 64)[0] > 150
+        let darkest: i32 = 255
+        for x in 0u64..128 { darkest = std.num.min(darkest, p.at(x, 64)[0]) }
+        assert darkest < 60 && off.at(64, 64) == WHITE && off.lit(250) == 128 * 128
+    }
+}
+
+test "the floor reflects what is over it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // Only the floor is seen from above, and it shows the wall that is behind the camera's view.
+        let f = floor_scene("", r#",{"id":2,"name":"Plate","model":"models/plate.mdl","origin":"8 6 0","scale":"0.6 1 0.6","reflected":true}"#)
+        f.image("plate", "fallback_3d", solid_tex([255, 0, 0, 255]))
+        f.add("models/plate.mdl", square_file("materials/plate.json", [0.0, 1.0, 0.0]))
+        f.text("materials/plate.json", r#"{"passes":[{"shader":"red","textures":["plate"],"cullmode":"nocull"}]}"#)
+        f.text("materials/floor.json", r#"{"passes":[{"shader":"mirror","textures":["_rt_Reflection"]}]}"#)
+        f.text("shaders/red.vert", SCREEN_VERT)
+        f.text("shaders/red.frag", "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }")
+        f.text("shaders/mirror.vert", SCREEN_VERT)
+        f.text("shaders/mirror.frag", r#"
+uniform sampler2D g_Texture0;
+varying vec4 v_ScreenPos;
+void main() { gl_FragColor = vec4(texSample2D(g_Texture0, v_ScreenPos.xy / v_ScreenPos.w * 0.5 + 0.5).rrr * 0.5 + vec3(0.0, 0.0, 0.5), 1.0); }
+"#)
+        let (p, _) = draw_with(mut g, f, (128, 128), Quality {})?
+        // Its image under the floor is on the same side.
+        assert reflections_in(p) > 30 && p.shows(20, 64, [0, 0, 128])
+    }
+}
+
+/// Pixels of the floor that show the plate: gray and blue, on the right.
+fn reflections_in(p: Picture) -> u64 {
+    let count: u64 = 0
+    for y in 0u64..128 { for x in 64u64..128 { if p.shows(x, y, [128, 128, 255]) { count += 1 } } }
+    count
+}
+
+test "a camera follows its path" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let f = files_with(r#"{"camera":{"eye":"0 0 100","center":"0 0 0","up":"0 1 0","paths":["scripts/path.json"]},
+            "general":{"orthogonalprojection":null,"fov":45,"nearz":0.1,"farz":500,"clearcolor":"0 0 0"},
+            "objects":[{"name":"A","image":"models/bg.json","origin":"0 0 0","size":"20 20"}]}"#, [255; 4])
+        f.text("scripts/path.json", r#"{"paths":[{"duration":2,"transforms":[
+            {"timestamp":0,"eye":"0 0 100","center":"0 0 0","up":"0 1 0"},{"timestamp":2,"eye":"60 0 100","center":"60 0 0","up":"0 1 0"}]}]}"#)
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        assert s.draw(mut g, (64, 64), 0.0)?.shows(32, 32, WHITE)
+        // Half way it has gone 30 units to the right.
+        let half = s.draw(mut g, (64, 64), 1.0)?
+        assert half.shows(32, 32, BLACK) && half.shows(9, 32, WHITE)
+    }
+}
+
+test "particles bend the scene behind them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // A white half and a black half, and a large particle that moves what is behind it.
+        let f = files_with(small_scene(joined([layer("bg", r#""name":"Half","origin":"16 32 0","size":"32 64""#), r#",{"id":2,"name":"Drop","particle":"particles/drop.json","origin":"32 32 0"}"#])), [255; 4])
+        f.text("particles/drop.json", r#"{"material":"materials/drop.json","maxcount":1,"emitter":[{"name":"boxrandom","distancemax":"0 0 0","rate":0,"instantaneous":1}],
+            "initializer":[{"name":"lifetimerandom","min":9,"max":9},{"name":"sizerandom","min":40,"max":40}],"renderer":[{"name":"sprite"}]}"#)
+        f.text("materials/drop.json", r#"{"passes":[{"blending":"translucent","combos":{"REFRACT":1},"constantshadervalues":{"ui_editor_properties_refract_amount":0.4},"textures":["drop","bump"]}]}"#)
+        f.add("materials/drop.tex", solid_tex([255; 4]))
+        f.add("materials/bump.tex", solid_tex([255, 128, 0, 255]))
+        let s = load_for(mut g, f, .Some((64, 64)), Quality {})?
+        defer Scene.close(move s, mut g)
+        assert !s.stage.below.is_none() && s.report().particles == 1
+        let p = s.draw(mut g, (64, 64), 0.0)?
+        assert p.shows(4, 32, WHITE) && p.shows(60, 32, BLACK)
+        // The edge is somewhere else inside the particle.
+        let edge: u64 = 0
+        while edge < 64 && p.at(edge, 32)[0] > 128 { edge += 1 }
+        assert distance(edge, 32) > 2
+    }
+}
+
+test "a material of particles brings its own shader" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let f = files_with(small_scene(r#"{"id":2,"name":"P","particle":"particles/p.json","origin":"32 32 0"}"#), [255; 4])
+        f.text("particles/p.json", r#"{"material":"materials/p.json","maxcount":1,"emitter":[{"name":"boxrandom","distancemax":"0 0 0","rate":0,"instantaneous":1}],
+            "initializer":[{"name":"lifetimerandom","min":9,"max":9},{"name":"sizerandom","min":20,"max":20}],"renderer":[{"name":"sprite"}]}"#)
+        f.text("materials/p.json", r#"{"passes":[{"shader":"custom","blending":"translucent","textures":["bg"],"constantshadervalues":{"tint":"0 1 0"}}]}"#)
+        f.text("shaders/custom.vert", r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec3 g_OrientationRight;
+uniform vec3 g_OrientationUp;
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+attribute vec4 a_Color;
+varying vec2 v_TexCoord;
+void main() {
+    vec2 c = a_TexCoordVec4.xy - 0.5;
+    vec3 at = a_Position + (g_OrientationRight * c.x - g_OrientationUp * c.y) * 20.0;
+    gl_Position = mul(vec4(at, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoordVec4.xy;
+}
+"#)
+        f.text("shaders/custom.frag", drawing_with("uniform vec3 g_Tint; // {\"material\":\"tint\",\"default\":\"1 1 1\"}", "vec4(c.rgb * g_Tint, 1.0)"))
+        let s = load(mut g, f)?
+        defer Scene.close(move s, mut g)
+        assert s.particles[0].draws[0].custom.len() == 1 && s.report().problems.is_empty()
+        let p = s.draw(mut g, (64, 64), 0.0)?
+        assert p.shows(32, 32, [0, 255, 0]) && p.shows(32, 4, BLACK)
+    }
+}
+
+test "what cannot be loaded is in the report and leaves the rest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let broken = effect("broken", "")
+        let missing = effect("missing", "")
+        let objects = joined([
+            layer("bg", "\"name\":\"A\",\"origin\":\"32 32 0\",\"size\":\"64 64\",\"effects\":[$broken,$missing]"), ","
+            r#"{"name":"Hidden","image":"models/bg.json","visible":false},{"name":"Mesh","model":"models/none.mdl"},{"name":"Dust","particle":"particles/none.json"},"#
+            r#"{"name":"Song","sound":["none.mp3"]},{"name":"Empty","image":"models/util/composelayer.json","size":"9 9"},{"name":"Bad","size":"4 4","image":"models/bad.json","origin":{"script":"export function (","value":"2 2 0"}}"#
+        ])
+        let f = files_with(small_scene(objects), [0, 200, 0, 255])
+        f.image("bad", "bad", solid_tex([200, 0, 0, 255]))
+        f.effect("broken", PLACED, "void main() { nonsense")
+        f.text("shaders/bad.vert", PLACED)
+        f.text("shaders/bad.frag", "void main() { gl_FragColor = undeclared; }")
+        let (p, r) = draw_with(mut g, f, (64, 64), Quality {})?
+        assert p.shows(32, 32, [0, 200, 0]) && p.shows(2, 61, [200, 0, 0])
+        assert r.skipped_effects.len() == 2 && r.skipped_effects[0] == "A: `effects/missing/effect.json` (effect.json not found)"
+        assert r.skipped_layers.len() == 5
+        let all = std.text.join(r.problems, "\n")
+        assert all.contains("shader `fallback_test` not found") && all.contains("bad.frag") && all.contains("script `Bad.origin`")
+    }
+}
+
+test "a shader that Metal refuses is left out" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let f = files_with(small_scene(layer("bg", r#""name":"A","origin":"32 32 0","size":"64 64""#)), [0, 200, 0, 255])
+        let a = f.assets()?
+        // As if an earlier attempt had found it.
+        let l = Load { max_target: 64, scene_format: .Rgba8 }
+        let shader = l.translate_own(a, SPRITE_VERT, COPY_FRAG, std.BTreeMap.new())?
+        let _ = l.broken.insert(std.hash.xxh64(shader.msl, 0))
+        assert l.is_broken(shader)
+        assert !l.is_broken(l.translate_own(a, SPRITE_VERT, SPRITE_FRAG, std.BTreeMap.new())?)
+    }
+}
+
+test "a scene that is opened again keeps what was playing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let tmp = std.r#test.TempDir.with_prefix("escena")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/scene.pkg"
+        let f = files_with(small_scene(layer("bg", "\"name\":\"A\",\"origin\":\"32 32 0\",\"size\":\"64 64\",\"alpha\":{\"user\":\"shade\",\"value\":1},${shows_cover("$$mediaThumbnail")}")), [0, 0, 200, 255])
+        std.sys.Fs.write(path, f.packed())?
+        let s = Scene.open(mut g, OpenOptions { path: path.clone(), format: .Rgba8 })?
+        defer Scene.close(move s, mut g)
+        let red = cover_of(5, 8, 8, pixels_of([200, 0, 0, 255], 64))
+        s.set_media(mut g, playing(red), red)?
+        assert s.draw(mut g, (64, 64), 2.0)?.shows(32, 32, [200, 0, 0])
+        let half = no_props()
+        half.insert("shade", std.json.Value.from_f64(0.5))
+        assert s.reopen(mut g, OpenOptions { path: path.clone(), format: .Rgba8, properties: half, viewport: .Some((64, 64)) }, [], 2.0)? == 2.0
+        assert s.draw(mut g, (64, 64), 2.0)?.shows(32, 32, [100, 0, 0])
+        // What cannot be opened leaves the scene as it was.
+        assert (try s.reopen(mut g, OpenOptions { path: "$path.none" }, [], 2.0)).is_err()
+        assert s.draw(mut g, (64, 64), 2.0)?.shows(32, 32, [100, 0, 0])
+    }
+}
+
+test "damaged scenes give an error or a picture, never a trap" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let strange = [
+            "", "{", "[]", "{}", r#"{"objects":[{}]}"#, r#"{"general":{"orthogonalprojection":{"width":0,"height":0}},"objects":[]}"#
+            r#"{"general":{"orthogonalprojection":{"width":4294967295,"height":1},"zoom":-1e39},"objects":[{"name":"A","image":"models/bg.json"}]}"#
+            r#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[{"id":1,"parent":2,"name":"A","image":"models/bg.json","scale":"nan inf 0"},{"id":2,"parent":1,"name":"B","image":"models/bg.json","size":"-5 1e30"}]}"#
+            r#"{"general":{"orthogonalprojection":null,"fov":0,"nearz":0,"farz":0},"camera":{"eye":"0 0 0","center":"0 0 0","up":"0 0 0"},"objects":[{"name":"A","image":"models/bg.json"},{"light":"point","castshadow":true}]}"#
+            r#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[{"name":"T","text":"\u0000 long","pointsize":1e30,"size":"0 0","maxwidth":-4,"limitwidth":true}]}"#
+        ]
+        for scene in strange {
+            let f = files_with(scene, [255; 4])
+            let opened = try load(mut g, f)
+            match move opened {
+                .Err(e) => { assert !reason(e).is_empty() }
+                .Ok(s) => {
+                    for time in [0.0f32, 1e30] { let _ = try s.draw(mut g, (32, 32), time) }
+                    s.close(mut g)
+                }
+            }
+        }
+    }
+}

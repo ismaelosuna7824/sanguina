@@ -1,0 +1,1147 @@
+/// The user's settings (`settings.json`): what each display shows, how it runs, and what the user
+/// chose for each wallpaper. Unknown fields are kept, so an older version does not lose what a newer
+/// one saved.
+namespace biblioteca
+
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1
+
+/// `playlist_id` that stops the rotation on a display.
+pub const MONITOR_PLAYLIST_OFF: str = "__off__"
+/// `playlist_id` that rotates through all wallpapers (or the favourites) on a display.
+pub const MONITOR_PLAYLIST_ALL: str = "__all__"
+
+/// Writes a value as JSON.
+priv trait WriteJson {
+    fn write_json(x: Self, mut w: std.json.Writer);
+}
+
+impl WriteJson for str {
+    fn write_json(x: Self, mut w: std.json.Writer) { w.str(x) }
+}
+
+impl WriteJson for std.json.Value {
+    fn write_json(x: Self, mut w: std.json.Writer) { w.value(x) }
+}
+
+impl WriteJson for std.BTreeMap<str, std.json.Value> {
+    fn write_json(x: Self, mut w: std.json.Writer) {
+        w.begin_object()
+        write_members(mut w, x)
+        w.end_object()
+    }
+}
+
+impl FromValue for std.BTreeMap<str, std.json.Value> {
+    fn from_value(move v: std.json.Value) -> std.BTreeMap<str, std.json.Value> fails { JsonError } {
+        strict_map(move v, "wallpaper_properties")?
+    }
+}
+
+priv fn write_members(mut w: std.json.Writer, members: std.BTreeMap<str, std.json.Value>) {
+    members.for_each { name, v =>
+        w.key(name)
+        w.value(v)
+    }
+}
+
+priv fn write_list<T: WriteJson>(mut w: std.json.Writer, name: str, items: Vec<T>) {
+    w.key(name)
+    w.begin_array()
+    for item in items { item.write_json(mut w) }
+    w.end_array()
+}
+
+priv fn write_map<T: WriteJson>(mut w: std.json.Writer, name: str, items: std.BTreeMap<str, T>) {
+    w.key(name)
+    w.begin_object()
+    items.for_each { key, item =>
+        w.key(key)
+        item.write_json(mut w)
+    }
+    w.end_object()
+}
+
+/// What to do while an application is in front.
+@derive(Copy, Eq)
+pub enum AppRuleAction {
+    /// Pause picture and sound.
+    Pause,
+    /// Keep running, also under a full-screen window.
+    KeepRunning,
+    /// Keep the picture and mute the sound.
+    Mute,
+}
+
+priv fn AppRuleAction.name(a: AppRuleAction) -> str {
+    match a {
+        .Pause => "pause",
+        .KeepRunning => "keep_running",
+        .Mute => "mute",
+    }
+}
+
+priv fn read_rule_action(v: std.json.Value, field: str) -> AppRuleAction fails { JsonError } {
+    match v.as_str() ?? "" {
+        "pause" => .Pause,
+        "keep_running" => .KeepRunning,
+        "mute" => .Mute,
+        _ => fail JsonError.Mismatch { field: field.clone(), expected: "`pause`, `keep_running` or `mute`" },
+    }
+}
+
+/// A rule for one application.
+@derive(Eq)
+pub struct AppRule {
+    /// Bundle id, such as `com.apple.safari`.
+    pub exe_name: str,
+    pub action: AppRuleAction = .Pause,
+    /// Fields of a later version, kept when the settings are saved.
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for AppRule {
+    fn from_value(move v: std.json.Value) -> AppRule fails { JsonError } {
+        let m = members(move v, "app_rules")?
+        if !m.names.contains("exe_name") { fail JsonError.Mismatch { field: "exe_name", expected: "a string" } }
+        let out = AppRule { exe_name: "" }
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "exe_name" => { out.exe_name = strict_str(move item, "exe_name")? }
+                "action" => { out.action = read_rule_action(item, "action")? }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl WriteJson for AppRule {
+    fn write_json(x: Self, mut w: std.json.Writer) {
+        w.begin_object()
+        w.field_str("exe_name", x.exe_name)
+        w.field_str("action", x.action.name())
+        write_members(mut w, x.unknown_fields)
+        w.end_object()
+    }
+}
+
+/// The sound of one wallpaper.
+@derive(Eq)
+pub struct WallpaperAudioOverride {
+    pub muted: bool = false,
+    /// Percent; `.None` follows `master_volume`.
+    pub volume: Option<u8> = .None,
+    /// Music file played in a loop instead of the wallpaper's own sound.
+    pub music_path: Option<str> = .None,
+    /// Fields of a later version, kept when the settings are saved.
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for WallpaperAudioOverride {
+    fn from_value(move v: std.json.Value) -> WallpaperAudioOverride fails { JsonError } {
+        let m = members(move v, "wallpaper_audio")?
+        let out = WallpaperAudioOverride {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "muted" => { out.muted = strict_bool(item, "muted")? }
+                "volume" => { out.volume = if item.is_null() { .None } else { .Some(strict_u8(item, "volume")?) } }
+                "music_path" => { out.music_path = strict_opt_str(move item, "music_path")? }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl WriteJson for WallpaperAudioOverride {
+    fn write_json(x: Self, mut w: std.json.Writer) {
+        w.begin_object()
+        w.field_bool("muted", x.muted)
+        w.field_opt("volume", x.volume)
+        if x.music_path is .Some(v) { w.field_str("music_path", v) }
+        write_members(mut w, x.unknown_fields)
+        w.end_object()
+    }
+}
+
+/// The picture of one wallpaper.
+@derive(Eq)
+pub struct WallpaperDisplayOverride {
+    /// `cover`, `contain`, `stretch` or `center`.
+    pub alignment: str = "cover",
+    /// 0.25 to 2.
+    pub playback_speed: f32 = 1.0,
+    /// 0 (grey) to 2.
+    pub saturation: f32 = 1.0,
+    /// Degrees, -180 to 180.
+    pub hue: f32 = 0.0,
+    /// 0 to 2.
+    pub brightness: f32 = 1.0,
+    /// 0 to 2.
+    pub contrast: f32 = 1.0,
+    /// 0.25 to 2.5; more brightens the middle tones.
+    pub gamma: f32 = 1.0,
+    /// Mirror left to right.
+    pub flip_x: bool = false,
+    /// Mirror top to bottom.
+    pub flip_y: bool = false,
+    /// Fields of a later version, kept when the settings are saved.
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for WallpaperDisplayOverride {
+    fn from_value(move v: std.json.Value) -> WallpaperDisplayOverride fails { JsonError } {
+        let m = members(move v, "wallpaper_display")?
+        let out = WallpaperDisplayOverride {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "alignment" => { out.alignment = strict_str(move item, "alignment")? }
+                "playback_speed" => { out.playback_speed = strict_f32(item, "playback_speed")? }
+                "saturation" => { out.saturation = strict_f32(item, "saturation")? }
+                "hue" => { out.hue = strict_f32(item, "hue")? }
+                "brightness" => { out.brightness = strict_f32(item, "brightness")? }
+                "contrast" => { out.contrast = strict_f32(item, "contrast")? }
+                "gamma" => { out.gamma = strict_f32(item, "gamma")? }
+                "flip_x" => { out.flip_x = strict_bool(item, "flip_x")? }
+                "flip_y" => { out.flip_y = strict_bool(item, "flip_y")? }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl WriteJson for WallpaperDisplayOverride {
+    fn write_json(x: Self, mut w: std.json.Writer) {
+        w.begin_object()
+        w.field_str("alignment", x.alignment)
+        w.field_f32("playback_speed", x.playback_speed)
+        w.field_f32("saturation", x.saturation)
+        w.field_f32("hue", x.hue)
+        w.field_f32("brightness", x.brightness)
+        w.field_f32("contrast", x.contrast)
+        w.field_f32("gamma", x.gamma)
+        w.field_bool("flip_x", x.flip_x)
+        w.field_bool("flip_y", x.flip_y)
+        write_members(mut w, x.unknown_fields)
+        w.end_object()
+    }
+}
+
+/// Brings every value into its range.
+pub fn WallpaperDisplayOverride.sanitize(mut d: WallpaperDisplayOverride) {
+    d.alignment = match folded(d.alignment) {
+        "contain" | "fit" => "contain",
+        "stretch" => "stretch",
+        "center" | "unscaled" => "center",
+        _ => "cover",
+    }
+    d.playback_speed = in_range(d.playback_speed, 0.25, 2.0, 1.0)
+    d.saturation = in_range(d.saturation, 0.0, 2.0, 1.0)
+    d.hue = in_range(d.hue, -180.0, 180.0, 0.0)
+    d.brightness = in_range(d.brightness, 0.0, 2.0, 1.0)
+    d.contrast = in_range(d.contrast, 0.0, 2.0, 1.0)
+    d.gamma = in_range(d.gamma, 0.25, 2.5, 1.0)
+}
+
+priv fn in_range(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { std.f32.clamp(x, lo, hi) } else { fallback }
+}
+
+priv fn differs(x: f32, neutral: f32, by: f32) -> bool { std.f32.abs(x - neutral) > by }
+
+/// Whether the colours change at all.
+pub fn WallpaperDisplayOverride.has_color_adjustments(d: WallpaperDisplayOverride) -> bool {
+    differs(d.saturation, 1.0, 0.001) || differs(d.hue, 0.0, 0.1) || differs(d.brightness, 1.0, 0.001)
+        || differs(d.contrast, 1.0, 0.001) || differs(d.gamma, 1.0, 0.001)
+}
+
+/// The mirroring as a CSS `transform`, for web wallpapers.
+pub fn WallpaperDisplayOverride.to_css_transform(d: WallpaperDisplayOverride) -> Option<str> {
+    if d.flip_x && d.flip_y { return .Some("scale(-1, -1)") }
+    if d.flip_x { return .Some("scaleX(-1)") }
+    if d.flip_y { return .Some("scaleY(-1)") }
+    .None
+}
+
+/// The colours as a CSS `filter`, for web wallpapers.
+pub fn WallpaperDisplayOverride.to_css_filter(d: WallpaperDisplayOverride) -> Option<str> {
+    if !d.has_color_adjustments() { return .None }
+    let parts: Vec<str> = []
+    // CSS has no gamma; a little brightness comes close.
+    let brightness = std.f32.clamp(d.brightness * std.f32.pow(d.gamma, 0.45), 0.0, 3.0)
+    if differs(brightness, 1.0, 0.001) { parts.push("brightness(${std.text.fmt_f32_fixed_ties_even(brightness, 3)})") }
+    if differs(d.contrast, 1.0, 0.001) {
+        let x = std.f32.clamp(d.contrast, 0.0, 2.0)
+        parts.push("contrast(${std.text.fmt_f32_fixed_ties_even(x, 3)})")
+    }
+    if differs(d.saturation, 1.0, 0.001) {
+        let x = std.f32.clamp(d.saturation, 0.0, 2.0)
+        parts.push("saturate(${std.text.fmt_f32_fixed_ties_even(x, 3)})")
+    }
+    if differs(d.hue, 0.0, 0.1) {
+        let x = std.f32.clamp(d.hue, -180.0, 180.0)
+        parts.push("hue-rotate(${std.text.fmt_f32_fixed_ties_even(x, 1)}deg)")
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, " ")) }
+}
+
+/// One display's own rotation.
+@derive(Eq)
+pub struct MonitorPlaylistConfig {
+    /// A playlist, [[MONITOR_PLAYLIST_ALL]] or [[MONITOR_PLAYLIST_OFF]]; `.None` follows `active_playlist_id`.
+    pub playlist_id: Option<str> = .None,
+    /// 0 (never) to 1440; `.None` follows `playlist_interval_minutes`.
+    pub interval_minutes: Option<u32> = .None,
+    /// Fields of a later version, kept when the settings are saved.
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for MonitorPlaylistConfig {
+    fn from_value(move v: std.json.Value) -> MonitorPlaylistConfig fails { JsonError } {
+        let m = members(move v, "monitor_playlists")?
+        let out = MonitorPlaylistConfig {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "playlistId" | "playlist_id" => { out.playlist_id = strict_opt_str(move item, "playlistId")? }
+                "intervalMinutes" | "interval_minutes" => { out.interval_minutes = if item.is_null() { .None } else { .Some(strict_u32(item, "intervalMinutes")?) } }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl WriteJson for MonitorPlaylistConfig {
+    fn write_json(x: Self, mut w: std.json.Writer) {
+        w.begin_object()
+        w.field_opt("playlistId", x.playlist_id)
+        w.field_opt("intervalMinutes", x.interval_minutes)
+        write_members(mut w, x.unknown_fields)
+        w.end_object()
+    }
+}
+
+/// Whether the display follows the common settings.
+pub fn MonitorPlaylistConfig.is_inherit_all(c: MonitorPlaylistConfig) -> bool {
+    c.playlist_id is .None && c.interval_minutes is .None
+}
+
+@derive(Eq)
+pub struct NamedPlaylist {
+    /// Never changes.
+    pub id: str,
+    pub name: str,
+    /// [[normalize_wallpaper_key]] of each wallpaper.
+    pub items: Vec<str> = [],
+    /// Fields of a later version, kept when the settings are saved.
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for NamedPlaylist {
+    fn from_value(move v: std.json.Value) -> NamedPlaylist fails { JsonError } {
+        let m = members(move v, "playlists")?
+        if !m.names.contains("id") { fail JsonError.Mismatch { field: "id", expected: "a string" } }
+        if !m.names.contains("name") { fail JsonError.Mismatch { field: "name", expected: "a string" } }
+        let out = NamedPlaylist { id: "", name: "" }
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "id" => { out.id = strict_str(move item, "id")? }
+                "name" => { out.name = strict_str(move item, "name")? }
+                "items" => { out.items = strict_list(move item, "items")? }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl WriteJson for NamedPlaylist {
+    fn write_json(x: Self, mut w: std.json.Writer) {
+        w.begin_object()
+        w.field_str("id", x.id)
+        w.field_str("name", x.name)
+        write_list(mut w, "items", x.items)
+        write_members(mut w, x.unknown_fields)
+        w.end_object()
+    }
+}
+
+/// What one display shows.
+@derive(Eq)
+pub struct MonitorWallpaperAssignment {
+    /// Folder or file of the wallpaper.
+    pub wallpaper_path: str,
+    /// The user's choices for its [[ProjectProperty]]s.
+    pub property_overrides: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+    /// Fields of a later version, kept when the settings are saved.
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for MonitorWallpaperAssignment {
+    fn from_value(move v: std.json.Value) -> MonitorWallpaperAssignment fails { JsonError } {
+        let m = members(move v, "monitors")?
+        if !m.names.contains("wallpaper_path") { fail JsonError.Mismatch { field: "wallpaper_path", expected: "a string" } }
+        let out = MonitorWallpaperAssignment { wallpaper_path: "" }
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "wallpaper_path" => { out.wallpaper_path = strict_str(move item, "wallpaper_path")? }
+                "property_overrides" => { out.property_overrides = strict_map(move item, "property_overrides")? }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl WriteJson for MonitorWallpaperAssignment {
+    fn write_json(x: Self, mut w: std.json.Writer) {
+        w.begin_object()
+        w.field_str("wallpaper_path", x.wallpaper_path)
+        write_map(mut w, "property_overrides", x.property_overrides)
+        write_members(mut w, x.unknown_fields)
+        w.end_object()
+    }
+}
+
+/// The built-in "now playing" wallpaper.
+@derive(Eq)
+pub struct MusicWallpaperConfig {
+    /// `all`, `spotify` or `apple_music`.
+    pub source_filter: str = "all",
+    /// Also decides whether sound is captured at all.
+    pub visualizer_enabled: bool = true,
+    /// `bars`, `mirror` or `wave`.
+    pub visualizer_style: str = "bars",
+    /// `blur`, `gradient` or `minimal`.
+    pub backdrop_style: str = "blur",
+    pub show_album_art: bool = true,
+    pub show_track_info: bool = true,
+    pub show_progress: bool = true,
+    /// Ignore web browsers when `source_filter` is `all`.
+    pub exclude_browsers: bool = false,
+    /// Show previous, play and next buttons.
+    pub show_controls: bool = true,
+    /// Fields of a later version, kept when the settings are saved.
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for MusicWallpaperConfig {
+    fn from_value(move v: std.json.Value) -> MusicWallpaperConfig fails { JsonError } {
+        let m = members(move v, "music")?
+        let out = MusicWallpaperConfig {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "source_filter" => { out.source_filter = strict_str(move item, "source_filter")? }
+                "visualizer_enabled" => { out.visualizer_enabled = strict_bool(item, "visualizer_enabled")? }
+                "visualizer_style" => { out.visualizer_style = strict_str(move item, "visualizer_style")? }
+                "backdrop_style" => { out.backdrop_style = strict_str(move item, "backdrop_style")? }
+                "show_album_art" => { out.show_album_art = strict_bool(item, "show_album_art")? }
+                "show_track_info" => { out.show_track_info = strict_bool(item, "show_track_info")? }
+                "show_progress" => { out.show_progress = strict_bool(item, "show_progress")? }
+                "exclude_browsers" => { out.exclude_browsers = strict_bool(item, "exclude_browsers")? }
+                "show_controls" => { out.show_controls = strict_bool(item, "show_controls")? }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl WriteJson for MusicWallpaperConfig {
+    fn write_json(x: Self, mut w: std.json.Writer) {
+        w.begin_object()
+        w.field_str("source_filter", x.source_filter)
+        w.field_bool("visualizer_enabled", x.visualizer_enabled)
+        w.field_str("visualizer_style", x.visualizer_style)
+        w.field_str("backdrop_style", x.backdrop_style)
+        w.field_bool("show_album_art", x.show_album_art)
+        w.field_bool("show_track_info", x.show_track_info)
+        w.field_bool("show_progress", x.show_progress)
+        w.field_bool("exclude_browsers", x.exclude_browsers)
+        w.field_bool("show_controls", x.show_controls)
+        write_members(mut w, x.unknown_fields)
+        w.end_object()
+    }
+}
+
+/// Replaces every unknown name with a known one.
+pub fn MusicWallpaperConfig.sanitize(mut c: MusicWallpaperConfig) {
+    c.source_filter = match folded(c.source_filter) {
+        "spotify" => "spotify",
+        "apple_music" | "apple-music" | "applemusic" | "apple" | "itunes" => "apple_music",
+        _ => "all",
+    }
+    c.visualizer_style = match folded(c.visualizer_style) {
+        "mirror" | "mirrored" => "mirror",
+        "wave" | "waveform" => "wave",
+        _ => "bars",
+    }
+    c.backdrop_style = match folded(c.backdrop_style) {
+        "gradient" | "mesh" => "gradient",
+        "minimal" | "dark" => "minimal",
+        _ => "blur",
+    }
+}
+
+/// `AppSettings {}` holds the defaults.
+@derive(Eq)
+pub struct AppSettings {
+    pub version: u32 = SETTINGS_SCHEMA_VERSION,
+    /// `auto`, `en`, `zh-CN`, `tr`, `es` or `ar`.
+    pub language: str = "auto",
+    /// `low`, `medium`, `high`, `ultra` or `custom`.
+    pub quality_preset: str = "high",
+    /// 1 to 240.
+    pub target_fps: u32 = 30,
+    /// 50 to 100.
+    pub render_scale_percent: u8 = 100,
+    /// 25 to 100.
+    pub particle_density_percent: u8 = 100,
+    pub bloom_enabled: bool = true,
+    /// `off`, `medium` or `high`.
+    pub shadow_quality: str = "high",
+    pub reflections_enabled: bool = true,
+    /// Ambient occlusion in 3D scenes.
+    pub ssao_enabled: bool = true,
+    /// Percent.
+    pub master_volume: u8 = 100,
+    pub muted: bool = false,
+    /// Pause while a full-screen window covers the display.
+    pub pause_on_fullscreen: bool = true,
+    pub pause_on_maximized: bool = true,
+    /// Pause in the low power mode of the system.
+    pub pause_on_battery_saver: bool = true,
+    /// Pause whenever the computer is not plugged in.
+    pub pause_on_battery: bool = false,
+    /// Free the graphics memory after two seconds of pause.
+    pub pause_free_memory: bool = false,
+    /// Mute while another application plays sound.
+    pub mute_on_other_audio: bool = false,
+    /// `per_monitor`, `clone` or `span`.
+    pub display_mode: str = "per_monitor",
+    /// Display that a new wallpaper goes to; `default` is all of them.
+    pub default_monitor: str = "default",
+    pub global_hotkeys_enabled: bool = true,
+    pub app_rules: Vec<AppRule> = [],
+    /// Prefer the fast graphics card to the economical one.
+    pub high_perf_gpu: bool = false,
+    /// Let web wallpapers move to an `https://` site.
+    pub allow_web_redirects: bool = false,
+    /// Let web wallpapers receive the pointer.
+    pub allow_web_pointer_input: bool = false,
+    /// Closing the window keeps the application running.
+    pub close_to_tray: bool = true,
+    /// In `clone` mode, decode a video once for all displays.
+    pub single_decode_clone: bool = false,
+    /// The user stopped the wallpapers: nothing starts until one is chosen again.
+    pub wallpapers_stopped: bool = false,
+    /// Idle minutes before the desktop icons hide; 0 is never.
+    pub hide_desktop_icons_minutes: u32 = 0,
+    /// Start when the user logs in.
+    pub start_with_windows: bool = false,
+    /// Set the still desktop picture to match the wallpaper.
+    pub sync_windows_wallpaper: bool = true,
+    /// The same for the lock screen.
+    pub sync_windows_lockscreen: bool = false,
+    pub check_for_updates: bool = true,
+    pub include_prereleases: bool = false,
+    pub onboarding_completed: bool = false,
+    pub workshop_notice_dismissed: bool = false,
+    /// Steam account name for Workshop downloads. No password is ever kept.
+    pub steam_user: Option<str> = .None,
+    /// 0 is never.
+    pub playlist_interval_minutes: u32 = 0,
+    pub playlist_favorites_only: bool = false,
+    pub playlist_shuffle: bool = true,
+    /// [[normalize_wallpaper_key]] of each.
+    pub favorites: Vec<str> = [],
+    /// [[normalize_wallpaper_key]] of each.
+    pub hidden_wallpapers: Vec<str> = [],
+    /// Wallpaper Engine's `assets/`, chosen by the user.
+    pub we_assets_override: Option<str> = .None,
+    /// More folders with wallpapers.
+    pub extra_library_dirs: Vec<str> = [],
+    /// Single files and folders added by the user.
+    pub imported_wallpapers: Vec<str> = [],
+    /// By display; `default` covers all of them.
+    pub monitors: std.BTreeMap<str, MonitorWallpaperAssignment> = std.BTreeMap.new(),
+    /// For displays without an entry in `monitors`, such as one plugged in later: the wallpaper that all of them showed before one got its own.
+    pub other_monitors: Option<MonitorWallpaperAssignment> = .None,
+    /// The user's choices for each wallpaper, by [[normalize_wallpaper_key]].
+    pub wallpaper_properties: std.BTreeMap<str, std.BTreeMap<str, std.json.Value>> = std.BTreeMap.new(),
+    pub wallpaper_audio: std.BTreeMap<str, WallpaperAudioOverride> = std.BTreeMap.new(),
+    pub wallpaper_display: std.BTreeMap<str, WallpaperDisplayOverride> = std.BTreeMap.new(),
+    pub playlists: Vec<NamedPlaylist> = [],
+    /// `.None` rotates through all wallpapers or the favourites.
+    pub active_playlist_id: Option<str> = .None,
+    /// By display.
+    pub monitor_playlists: std.BTreeMap<str, MonitorPlaylistConfig> = std.BTreeMap.new(),
+    pub music: MusicWallpaperConfig = MusicWallpaperConfig {},
+    /// Fields of a later version, kept when the settings are saved.
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for AppSettings {
+    fn from_value(move v: std.json.Value) -> AppSettings fails { JsonError } {
+        let m = members(move v, "settings")?
+        let out = AppSettings {}
+        // On for new users only: files from before this option leave the desktop picture alone.
+        out.sync_windows_wallpaper = false
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "version" => { out.version = strict_u32(item, "version")? }
+                "language" => { out.language = strict_str(move item, "language")? }
+                "quality_preset" => { out.quality_preset = strict_str(move item, "quality_preset")? }
+                "target_fps" => { out.target_fps = strict_u32(item, "target_fps")? }
+                "render_scale_percent" => { out.render_scale_percent = strict_u8(item, "render_scale_percent")? }
+                "particle_density_percent" => { out.particle_density_percent = strict_u8(item, "particle_density_percent")? }
+                "bloom_enabled" => { out.bloom_enabled = strict_bool(item, "bloom_enabled")? }
+                "shadow_quality" => { out.shadow_quality = strict_str(move item, "shadow_quality")? }
+                "reflections_enabled" => { out.reflections_enabled = strict_bool(item, "reflections_enabled")? }
+                "ssao_enabled" => { out.ssao_enabled = strict_bool(item, "ssao_enabled")? }
+                "master_volume" => { out.master_volume = strict_u8(item, "master_volume")? }
+                "muted" => { out.muted = strict_bool(item, "muted")? }
+                "pause_on_fullscreen" => { out.pause_on_fullscreen = strict_bool(item, "pause_on_fullscreen")? }
+                "pause_on_maximized" => { out.pause_on_maximized = strict_bool(item, "pause_on_maximized")? }
+                "pause_on_battery_saver" => { out.pause_on_battery_saver = strict_bool(item, "pause_on_battery_saver")? }
+                "pause_on_battery" => { out.pause_on_battery = strict_bool(item, "pause_on_battery")? }
+                "pause_free_memory" => { out.pause_free_memory = strict_bool(item, "pause_free_memory")? }
+                "mute_on_other_audio" => { out.mute_on_other_audio = strict_bool(item, "mute_on_other_audio")? }
+                "display_mode" => { out.display_mode = strict_str(move item, "display_mode")? }
+                "default_monitor" => { out.default_monitor = strict_str(move item, "default_monitor")? }
+                "global_hotkeys_enabled" => { out.global_hotkeys_enabled = strict_bool(item, "global_hotkeys_enabled")? }
+                "app_rules" => { out.app_rules = strict_list(move item, "app_rules")? }
+                "high_perf_gpu" => { out.high_perf_gpu = strict_bool(item, "high_perf_gpu")? }
+                "allow_web_redirects" => { out.allow_web_redirects = strict_bool(item, "allow_web_redirects")? }
+                "allow_web_pointer_input" => { out.allow_web_pointer_input = strict_bool(item, "allow_web_pointer_input")? }
+                "close_to_tray" => { out.close_to_tray = strict_bool(item, "close_to_tray")? }
+                "single_decode_clone" => { out.single_decode_clone = strict_bool(item, "single_decode_clone")? }
+                "wallpapers_stopped" => { out.wallpapers_stopped = strict_bool(item, "wallpapers_stopped")? }
+                "hide_desktop_icons_minutes" => { out.hide_desktop_icons_minutes = strict_u32(item, "hide_desktop_icons_minutes")? }
+                "start_with_windows" => { out.start_with_windows = strict_bool(item, "start_with_windows")? }
+                "sync_windows_wallpaper" => { out.sync_windows_wallpaper = strict_bool(item, "sync_windows_wallpaper")? }
+                "sync_windows_lockscreen" => { out.sync_windows_lockscreen = strict_bool(item, "sync_windows_lockscreen")? }
+                "check_for_updates" => { out.check_for_updates = strict_bool(item, "check_for_updates")? }
+                "include_prereleases" => { out.include_prereleases = strict_bool(item, "include_prereleases")? }
+                "onboarding_completed" => { out.onboarding_completed = strict_bool(item, "onboarding_completed")? }
+                "workshop_notice_dismissed" => { out.workshop_notice_dismissed = strict_bool(item, "workshop_notice_dismissed")? }
+                "steam_user" => { out.steam_user = strict_opt_str(move item, "steam_user")? }
+                "playlist_interval_minutes" => { out.playlist_interval_minutes = strict_u32(item, "playlist_interval_minutes")? }
+                "playlist_favorites_only" => { out.playlist_favorites_only = strict_bool(item, "playlist_favorites_only")? }
+                "playlist_shuffle" => { out.playlist_shuffle = strict_bool(item, "playlist_shuffle")? }
+                "favorites" => { out.favorites = strict_list(move item, "favorites")? }
+                "hidden_wallpapers" => { out.hidden_wallpapers = strict_list(move item, "hidden_wallpapers")? }
+                "we_assets_override" => { out.we_assets_override = strict_opt_str(move item, "we_assets_override")? }
+                "extra_library_dirs" => { out.extra_library_dirs = strict_list(move item, "extra_library_dirs")? }
+                "imported_wallpapers" => { out.imported_wallpapers = strict_list(move item, "imported_wallpapers")? }
+                "monitors" => { out.monitors = strict_map(move item, "monitors")? }
+                "other_monitors" => { out.other_monitors = if item.is_null() { .None } else { .Some(MonitorWallpaperAssignment.from_value(move item)?) } }
+                "wallpaper_properties" => { out.wallpaper_properties = strict_map(move item, "wallpaper_properties")? }
+                "wallpaper_audio" => { out.wallpaper_audio = strict_map(move item, "wallpaper_audio")? }
+                "wallpaper_display" => { out.wallpaper_display = strict_map(move item, "wallpaper_display")? }
+                "playlists" => { out.playlists = strict_list(move item, "playlists")? }
+                "active_playlist_id" => { out.active_playlist_id = strict_opt_str(move item, "active_playlist_id")? }
+                "monitor_playlists" => { out.monitor_playlists = strict_map(move item, "monitor_playlists")? }
+                "music" => { out.music = MusicWallpaperConfig.from_value(move item)? }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl WriteJson for AppSettings {
+    fn write_json(x: Self, mut w: std.json.Writer) {
+        w.begin_object()
+        w.field_u64("version", x.version.to_u64())
+        w.field_str("language", x.language)
+        w.field_str("quality_preset", x.quality_preset)
+        w.field_u64("target_fps", x.target_fps.to_u64())
+        w.field_u64("render_scale_percent", x.render_scale_percent.to_u64())
+        w.field_u64("particle_density_percent", x.particle_density_percent.to_u64())
+        w.field_bool("bloom_enabled", x.bloom_enabled)
+        w.field_str("shadow_quality", x.shadow_quality)
+        w.field_bool("reflections_enabled", x.reflections_enabled)
+        w.field_bool("ssao_enabled", x.ssao_enabled)
+        w.field_u64("master_volume", x.master_volume.to_u64())
+        w.field_bool("muted", x.muted)
+        w.field_bool("pause_on_fullscreen", x.pause_on_fullscreen)
+        w.field_bool("pause_on_maximized", x.pause_on_maximized)
+        w.field_bool("pause_on_battery_saver", x.pause_on_battery_saver)
+        w.field_bool("pause_on_battery", x.pause_on_battery)
+        w.field_bool("pause_free_memory", x.pause_free_memory)
+        w.field_bool("mute_on_other_audio", x.mute_on_other_audio)
+        w.field_str("display_mode", x.display_mode)
+        w.field_str("default_monitor", x.default_monitor)
+        w.field_bool("global_hotkeys_enabled", x.global_hotkeys_enabled)
+        write_list(mut w, "app_rules", x.app_rules)
+        w.field_bool("high_perf_gpu", x.high_perf_gpu)
+        if x.allow_web_redirects { w.field_bool("allow_web_redirects", x.allow_web_redirects) }
+        if x.allow_web_pointer_input { w.field_bool("allow_web_pointer_input", x.allow_web_pointer_input) }
+        w.field_bool("close_to_tray", x.close_to_tray)
+        if x.single_decode_clone { w.field_bool("single_decode_clone", x.single_decode_clone) }
+        if x.wallpapers_stopped { w.field_bool("wallpapers_stopped", x.wallpapers_stopped) }
+        w.field_u64("hide_desktop_icons_minutes", x.hide_desktop_icons_minutes.to_u64())
+        w.field_bool("start_with_windows", x.start_with_windows)
+        w.field_bool("sync_windows_wallpaper", x.sync_windows_wallpaper)
+        w.field_bool("sync_windows_lockscreen", x.sync_windows_lockscreen)
+        w.field_bool("check_for_updates", x.check_for_updates)
+        w.field_bool("include_prereleases", x.include_prereleases)
+        w.field_bool("onboarding_completed", x.onboarding_completed)
+        w.field_bool("workshop_notice_dismissed", x.workshop_notice_dismissed)
+        if x.steam_user is .Some(v) { w.field_str("steam_user", v) }
+        w.field_u64("playlist_interval_minutes", x.playlist_interval_minutes.to_u64())
+        w.field_bool("playlist_favorites_only", x.playlist_favorites_only)
+        w.field_bool("playlist_shuffle", x.playlist_shuffle)
+        write_list(mut w, "favorites", x.favorites)
+        write_list(mut w, "hidden_wallpapers", x.hidden_wallpapers)
+        w.field_opt("we_assets_override", x.we_assets_override)
+        write_list(mut w, "extra_library_dirs", x.extra_library_dirs)
+        write_list(mut w, "imported_wallpapers", x.imported_wallpapers)
+        write_map(mut w, "monitors", x.monitors)
+        if x.other_monitors is .Some(v) {
+            w.key("other_monitors")
+            v.write_json(mut w)
+        }
+        write_map(mut w, "wallpaper_properties", x.wallpaper_properties)
+        write_map(mut w, "wallpaper_audio", x.wallpaper_audio)
+        write_map(mut w, "wallpaper_display", x.wallpaper_display)
+        write_list(mut w, "playlists", x.playlists)
+        w.field_opt("active_playlist_id", x.active_playlist_id)
+        write_map(mut w, "monitor_playlists", x.monitor_playlists)
+        w.key("music")
+        x.music.write_json(mut w)
+        write_members(mut w, x.unknown_fields)
+        w.end_object()
+    }
+}
+
+/// Why the settings could not be loaded or saved. The file is left as it was.
+@derive(Eq)
+pub enum SettingsError {
+    Read { source: std.sys.IoError },
+    Parse { path: str, source: JsonError },
+    /// A damaged file could not be moved aside.
+    Recover { path: str, source: std.sys.IoError },
+    Write { source: std.sys.IoError },
+}
+
+impl std.Show for SettingsError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Read { source } => s.push("cannot read settings: $source"),
+            .Parse { path, source } => s.push("cannot parse settings `$path`: $source"),
+            .Recover { path, source } => s.push("cannot move the damaged settings `$path` aside: $source"),
+            .Write { source } => s.push("cannot save settings: $source"),
+        }
+    }
+}
+
+/// The user's own `settings.json`; in the current folder without a `HOME`.
+pub fn default_settings_path() -> str needs { std.sys.Env } {
+    if DataPaths.for_user() is .Some(d) { d.settings() } else { "$APP_DIR-settings.json" }
+}
+
+/// Reads settings and brings them into range.
+pub fn AppSettings.parse(src: [u8]) -> AppSettings fails { JsonError } {
+    // Some editors put a byte order mark first.
+    let has_bom = src.len() >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf
+    let out = AppSettings.from_value(parse_json(if has_bom { src[3..] } else { src })?)?
+    out.sanitize()
+    out
+}
+
+/// Loads the settings at `path`; the defaults when there is no file.
+pub fn AppSettings.load_or_default(path: str) -> AppSettings needs { std.sys.Fs } fails { SettingsError } {
+    if !is_file(path) { return AppSettings {} }
+    let raw = try { read_file(path, MAX_MANIFEST_BYTES)? } catch { e => fail SettingsError.Read { source: e.with_path(path) } }
+    try { AppSettings.parse(raw)? } catch { e => fail SettingsError.Parse { path: path.clone(), source: e } }
+}
+
+/// [[AppSettings.load_or_default]] that also starts over from a damaged file: it is renamed to
+/// `<path>.bad` (`.bad.1`, ... when taken), and the new name is returned with the defaults.
+///
+/// A file that cannot be read, or cannot be renamed, is left where it is and fails.
+pub fn AppSettings.load_or_recover(path: str) -> (AppSettings, Option<str>) needs { std.sys.Fs } fails { SettingsError } {
+    try { (AppSettings.load_or_default(path)?, .None) } catch {
+        SettingsError.Parse { .. } => {
+            let backup = try {
+                let free = unused_backup_path(path)?
+                std.sys.Fs.rename(path, free)?
+                free
+            } catch { e => fail SettingsError.Recover { path: path.clone(), source: e } }
+            (AppSettings {}, .Some(backup))
+        }
+        e => fail e
+    }
+}
+
+/// The first of `<path>.bad`, `<path>.bad.1`, ... where nothing is.
+priv fn unused_backup_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = "$path.bad"
+    let n: u64 = 0
+    while std.sys.Fs.exists(out)? {
+        n += 1
+        out = "$path.bad.$n"
+    }
+    out
+}
+
+pub fn AppSettings.to_pretty_json(s: AppSettings) -> str {
+    let w = std.json.Writer.new()
+    s.write_json(mut w)
+    let compact = w.finish()
+    // The writer's own output is always valid.
+    std.json.format_pretty(compact) ?? compact
+}
+
+/// Saves the settings through a temporary file that then takes the place of `path`, so that a crash
+/// leaves the old or the new ones, never half a file.
+pub fn AppSettings.save(s: AppSettings, path: str) needs { std.sys.Fs } fails { SettingsError } {
+    try {
+        if std.path.parent_view(path) is .Some(dir) && !dir.is_empty() { std.sys.Fs.make_dir_all(dir.to_owned())? }
+        std.sys.write_text(path, s.to_pretty_json())?
+    } catch { e => fail SettingsError.Write { source: e } }
+}
+
+/// The display that a new wallpaper goes to; `default` is all of them.
+pub fn AppSettings.resolved_default_monitor(s: AppSettings) -> str {
+    let name = trim(s.default_monitor)
+    if name.is_empty() { "default" } else { name.to_owned() }
+}
+
+/// Shows `path` on `monitor`. The user's choices stay when it is the same wallpaper.
+pub fn AppSettings.set_monitor_wallpaper(mut s: AppSettings, monitor: str, path: str) {
+    let entry = s.monitors.remove(monitor) ?? MonitorWallpaperAssignment { wallpaper_path: "" }
+    if entry.wallpaper_path != path {
+        entry.wallpaper_path = path.clone()
+        entry.property_overrides.clear()
+    }
+    s.monitors.insert(monitor.clone(), move entry)
+}
+
+/// Shows `path` on `monitor` without changing what any other display shows.
+///
+/// `default` replaces every assignment. For one display, an assignment to all of them is first
+/// copied to each of the `connected` ones, and kept in `other_monitors` for the rest. Nothing
+/// changes when all displays already show `path`.
+pub fn AppSettings.assign_wallpaper(mut s: AppSettings, monitor: str, path: str, connected: [str]) {
+    if monitor == "default" {
+        s.monitors.clear()
+        s.other_monitors = .None
+    } else if s.monitors.get_cloned("default") is .Some(all) {
+        if all.wallpaper_path == path { return }
+        let _ = s.monitors.remove("default")
+        for name in connected { s.monitors.insert(name.clone(), all.clone()) }
+        s.other_monitors = .Some(all)
+    }
+    s.set_monitor_wallpaper(monitor, path)
+}
+
+/// The wallpaper of each display to run: every assignment whose file exists, and `other_monitors`
+/// on the `connected` displays without one.
+pub fn AppSettings.worker_assignments(s: AppSettings, connected: [str]) -> std.BTreeMap<str, str> needs { std.sys.Fs } {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if s.other_monitors is .Some(others) && !s.monitors.contains("default") && !(kind_at(others.wallpaper_path) is .None) {
+        for name in connected {
+            if !s.monitors.contains(name) { out.insert(name.clone(), others.wallpaper_path.clone()) }
+        }
+    }
+    s.monitors.for_each { name, a =>
+        if !(kind_at(a.wallpaper_path) is .None) { out.insert(name.clone(), a.wallpaper_path.clone()) }
+    }
+    out
+}
+
+/// What `monitor` shows: its own assignment, the one for all displays, or `other_monitors`.
+pub fn AppSettings.assignment_for_monitor(s: AppSettings, monitor: str) -> Option<view MonitorWallpaperAssignment> {
+    if s.monitors.contains(monitor) { return s.monitors.get_view(monitor) }
+    if s.monitors.contains("default") { return s.monitors.get_view("default") }
+    match s.other_monitors {
+        .Some(a) => .Some(a),
+        .None => .None,
+    }
+}
+
+/// The user's choices for the wallpaper at `path`; those saved for it win over those of a display.
+pub fn AppSettings.property_overrides_for_path(s: AppSettings, path: str) -> std.BTreeMap<str, std.json.Value> {
+    let key = normalize_wallpaper_key(path)
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    if s.other_monitors is .Some(a) { add_overrides(mut out, a, key) }
+    s.monitors.for_each { _, a => add_overrides(mut out, a, key) }
+    if s.wallpaper_properties.get_view(key) is .Some(saved) {
+        saved.for_each { name, v => out.insert(name.clone(), v.clone()) }
+    }
+    out
+}
+
+priv fn add_overrides(mut out: std.BTreeMap<str, std.json.Value>, a: MonitorWallpaperAssignment, key: str) {
+    if normalize_wallpaper_key(a.wallpaper_path) != key { return }
+    a.property_overrides.for_each { name, v => out.insert(name.clone(), v.clone()) }
+}
+
+/// Saves the user's choices for the wallpaper at `path`, also on the displays that show it.
+pub fn AppSettings.set_property_overrides_for_path(mut s: AppSettings, path: str, overrides: std.BTreeMap<str, std.json.Value>) {
+    let key = normalize_wallpaper_key(path)
+    for monitor in s.monitors.keys_cloned() {
+        let .Some(a) = s.monitors.remove(monitor) else { continue }
+        if normalize_wallpaper_key(a.wallpaper_path) == key { a.property_overrides = overrides.clone() }
+        s.monitors.insert(monitor.clone(), move a)
+    }
+    if std.mem.replace(mut s.other_monitors, .None) is .Some(a) {
+        if normalize_wallpaper_key(a.wallpaper_path) == key { a.property_overrides = overrides.clone() }
+        s.other_monitors = .Some(a)
+    }
+    if overrides.is_empty() { let _ = s.wallpaper_properties.remove(key) }
+    else { s.wallpaper_properties.insert(key, overrides.clone()) }
+}
+
+/// The sound settings of the wallpaper at `path`.
+pub fn AppSettings.audio_override_for_path(s: AppSettings, path: str) -> WallpaperAudioOverride {
+    s.wallpaper_audio.get_cloned(normalize_wallpaper_key(path)) ?? WallpaperAudioOverride {}
+}
+
+/// Sets the sound of the wallpaper at `path`; `volume` `.None` follows `master_volume`.
+pub fn AppSettings.set_audio_override_for_path(mut s: AppSettings, path: str, muted: bool, volume: Option<u8>) {
+    let o = s.audio_override_for_path(path)
+    o.muted = muted
+    o.volume = at_most(volume, 100)
+    s.store_audio_override(path, move o)
+}
+
+/// Sets or removes the music played with the wallpaper at `path`.
+pub fn AppSettings.set_wallpaper_music(mut s: AppSettings, path: str, music_path: Option<str>) {
+    let o = s.audio_override_for_path(path)
+    o.music_path = music_path.clone()
+    s.store_audio_override(path, move o)
+}
+
+priv fn AppSettings.store_audio_override(mut s: AppSettings, path: str, move o: WallpaperAudioOverride) {
+    let key = normalize_wallpaper_key(path)
+    if o == (WallpaperAudioOverride {}) { let _ = s.wallpaper_audio.remove(key) }
+    else { s.wallpaper_audio.insert(key, move o) }
+}
+
+priv fn at_most(x: Option<u8>, most: u8) -> Option<u8> {
+    let .Some(n) = x else { return .None }
+    .Some(std.num.min(n, most))
+}
+
+/// The volume (percent) and whether it is muted, for the wallpaper at `path`.
+pub fn AppSettings.effective_audio_for_path(s: AppSettings, path: str) -> (u8, bool) {
+    let o = s.audio_override_for_path(path)
+    let volume = std.num.min(o.volume ?? s.master_volume, 100)
+    (volume, s.muted || o.muted || volume == 0)
+}
+
+/// The picture settings of the wallpaper at `path`.
+pub fn AppSettings.display_override_for_path(s: AppSettings, path: str) -> WallpaperDisplayOverride {
+    s.explicit_display_override_for_path(path) ?? WallpaperDisplayOverride {}
+}
+
+/// [[AppSettings.display_override_for_path]], or `.None` when the user never set any.
+pub fn AppSettings.explicit_display_override_for_path(s: AppSettings, path: str) -> Option<WallpaperDisplayOverride> {
+    s.wallpaper_display.get_cloned(normalize_wallpaper_key(path))
+}
+
+/// Sets the framing and speed of the wallpaper at `path`, and keeps its colours.
+pub fn AppSettings.set_display_override_for_path(mut s: AppSettings, path: str, alignment: str, playback_speed: f32) {
+    let o = s.display_override_for_path(path)
+    o.alignment = alignment.clone()
+    o.playback_speed = playback_speed
+    s.set_full_display_override_for_path(path, move o)
+}
+
+/// Sets every picture setting of the wallpaper at `path`.
+pub fn AppSettings.set_full_display_override_for_path(mut s: AppSettings, path: str, move o: WallpaperDisplayOverride) {
+    o.sanitize()
+    s.wallpaper_display.insert(normalize_wallpaper_key(path), move o)
+}
+
+/// Adds or removes a favourite; returns whether it is one now.
+pub fn AppSettings.toggle_favorite(mut s: AppSettings, path: str) -> bool {
+    let key = normalize_wallpaper_key(path)
+    if remove_item(mut s.favorites, key) { return false }
+    s.favorites.push(key)
+    true
+}
+
+/// Removes every `key`; returns whether there was one.
+priv fn remove_item(mut items: Vec<str>, key: str) -> bool {
+    let before = items.len()
+    items.retain { item => item != key }
+    items.len() != before
+}
+
+pub fn AppSettings.is_favorite(s: AppSettings, path: str) -> bool { s.favorites.contains(normalize_wallpaper_key(path)) }
+
+/// Whether the user hid the wallpaper from the library.
+pub fn AppSettings.is_hidden(s: AppSettings, path: str) -> bool { s.hidden_wallpapers.contains(normalize_wallpaper_key(path)) }
+
+/// Hides a wallpaper from the library; returns whether that is new.
+pub fn AppSettings.hide_wallpaper(mut s: AppSettings, path: str) -> bool {
+    let key = normalize_wallpaper_key(path)
+    if key.is_empty() || s.hidden_wallpapers.contains(key) { return false }
+    s.hidden_wallpapers.push(key)
+    true
+}
+
+/// Returns whether the wallpaper was hidden.
+pub fn AppSettings.unhide_wallpaper(mut s: AppSettings, path: str) -> bool {
+    remove_item(mut s.hidden_wallpapers, normalize_wallpaper_key(path))
+}
+
+/// Shows every hidden wallpaper again; returns how many there were.
+pub fn AppSettings.clear_hidden_wallpapers(mut s: AppSettings) -> u64 {
+    let count = s.hidden_wallpapers.len()
+    s.hidden_wallpapers.clear()
+    count
+}
+
+/// Sets the rotation of one display; one that follows the common settings is removed.
+pub fn AppSettings.set_monitor_playlist(mut s: AppSettings, monitor: str, move config: MonitorPlaylistConfig) {
+    let key = trim(monitor).to_owned()
+    if key.is_empty() { return }
+    config.sanitize(s.playlists)
+    if config.is_inherit_all() { let _ = s.monitor_playlists.remove(key) }
+    else { s.monitor_playlists.insert(key, move config) }
+}
+
+/// Forgets a playlist that is not one of `playlists`, and limits the interval to a day.
+priv fn MonitorPlaylistConfig.sanitize(mut c: MonitorPlaylistConfig, playlists: Vec<NamedPlaylist>) {
+    let id = trim(c.playlist_id ?? "").to_owned()
+    let known = id == MONITOR_PLAYLIST_OFF || id == MONITOR_PLAYLIST_ALL || has_playlist(playlists, id)
+    c.playlist_id = if known && !id.is_empty() { .Some(id) } else { .None }
+    if c.interval_minutes is .Some(minutes) { c.interval_minutes = .Some(std.num.min(minutes, 1440)) }
+}
+
+priv fn has_playlist(playlists: Vec<NamedPlaylist>, id: str) -> bool {
+    for p in playlists { if p.id == id { return true } }
+    false
+}
+
+/// Adds a file or folder to the library, and shows it if it was hidden; returns whether it is new.
+pub fn AppSettings.add_imported_wallpaper(mut s: AppSettings, path: str) -> bool {
+    let _ = s.unhide_wallpaper(path)
+    let key = normalize_wallpaper_key(path)
+    for known in s.imported_wallpapers { if normalize_wallpaper_key(known) == key { return false } }
+    s.imported_wallpapers.push(path.clone())
+    true
+}
+
+/// Returns whether the file or folder was in the library.
+pub fn AppSettings.remove_imported_wallpaper(mut s: AppSettings, path: str) -> bool {
+    let key = normalize_wallpaper_key(path)
+    let before = s.imported_wallpapers.len()
+    s.imported_wallpapers.retain { known => normalize_wallpaper_key(known) != key }
+    s.imported_wallpapers.len() != before
+}
+
+/// Brings every setting into its range, and drops duplicates and references to nothing.
+pub fn AppSettings.sanitize(mut s: AppSettings) {
+    s.language = normalize_language(s.language)
+    s.target_fps = std.num.clamp(s.target_fps, 1, 240)
+    s.render_scale_percent = std.num.clamp(s.render_scale_percent, 50, 100)
+    s.particle_density_percent = std.num.clamp(s.particle_density_percent, 25, 100)
+    s.quality_preset = one_of(s.quality_preset, ["low", "medium", "high", "ultra", "custom"], "high")
+    s.shadow_quality = one_of(s.shadow_quality, ["off", "medium", "high"], "high")
+    s.display_mode = one_of(s.display_mode, ["per_monitor", "clone", "span"], "per_monitor")
+    s.master_volume = std.num.min(s.master_volume, 100)
+    for key in s.wallpaper_audio.keys_cloned() {
+        let .Some(o) = s.wallpaper_audio.remove(key) else { continue }
+        o.volume = at_most(o.volume, 100)
+        s.wallpaper_audio.insert(key.clone(), move o)
+    }
+    for key in s.wallpaper_display.keys_cloned() {
+        let .Some(o) = s.wallpaper_display.remove(key) else { continue }
+        o.sanitize()
+        s.wallpaper_display.insert(key.clone(), move o)
+    }
+    s.sanitize_app_rules()
+    s.sanitize_playlists()
+    s.hidden_wallpapers = unique_keys(s.hidden_wallpapers)
+    s.default_monitor = s.resolved_default_monitor()
+    if s.version == 0 { s.version = SETTINGS_SCHEMA_VERSION }
+    s.music.sanitize()
+}
+
+/// The first rule of each application counts. Bundle ids ignore case.
+priv fn AppSettings.sanitize_app_rules(mut s: AppSettings) {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let rules = std.mem.take(mut s.app_rules)
+    for rule in move rules {
+        rule.exe_name = folded(rule.exe_name)
+        if !rule.exe_name.is_empty() && seen.insert(rule.exe_name.clone()) { s.app_rules.push(rule) }
+    }
+}
+
+priv fn AppSettings.sanitize_playlists(mut s: AppSettings) {
+    let playlists = std.mem.take(mut s.playlists)
+    for p in move playlists {
+        p.id = trim(p.id).to_owned()
+        p.name = trim(p.name).to_owned()
+        p.items = unique_keys(p.items)
+        if !p.id.is_empty() && !p.name.is_empty() { s.playlists.push(p) }
+    }
+    if s.active_playlist_id is .Some(id) && !has_playlist(s.playlists, id) { s.active_playlist_id = .None }
+    for monitor in s.monitor_playlists.keys_cloned() {
+        let .Some(config) = s.monitor_playlists.remove(monitor) else { continue }
+        config.sanitize(s.playlists)
+        if !trim(monitor).is_empty() && !config.is_inherit_all() { s.monitor_playlists.insert(monitor.clone(), move config) }
+    }
+}
+
+priv fn normalize_language(raw: str) -> str {
+    let code = folded(raw)
+    match code {
+        "auto" => "auto",
+        "zh-cn" | "zh_cn" | "zh" | "zh-hans" => "zh-CN",
+        "tr" | "tr-tr" | "tr_tr" => "tr",
+        "ar" | "ar-sa" | "ar_sa" | "ar-eg" => "ar",
+        _ => if code == "es" || code.starts_with("es-") || code.starts_with("es_") { "es" } else { "en" },
+    }
+}
+
+/// `raw` in lower case if it is in `known`, else `fallback`.
+priv fn one_of(raw: str, known: [str], fallback: str) -> str {
+    let name = std.text.ascii_lower_str(raw)
+    for k in known { if k == name { return name } }
+    fallback.clone()
+}
+
+/// The keys of `items` without blanks and repeats, in order.
+priv fn unique_keys(items: Vec<str>) -> Vec<str> {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<str> = []
+    for item in items {
+        let key = folded(item).replace("\\", "/")
+        if !key.is_empty() && seen.insert(key.clone()) { out.push(key) }
+    }
+    out
+}
+
+/// The key of the wallpaper at `path`: lower case, as the default macOS file system ignores case,
+/// with `/` between folders and none at the end.
+pub fn normalize_wallpaper_key(path: str) -> str {
+    let key = folded(path).replace("\\", "/")
+    let end = key.len()
+    while end > 0 && key.byte(end - 1) == '/' { end -= 1 }
+    key[..end].clone()
+}

@@ -1,0 +1,302 @@
+/// Small wallpapers made in memory, and ways to look at what they draw.
+namespace escena
+
+/// The files of a wallpaper.
+struct Files { names: Vec<str> = [], contents: Vec<Vec<u8>> = [] }
+
+/// Adds a file, or puts it in place of the one with that name.
+fn Files.add(mut f: Files, name: str, move data: Vec<u8>) {
+    for i in 0..f.names.len() {
+        if f.names[i] == name {
+            f.contents[i] = move data
+            return
+        }
+    }
+    f.names.push(name.clone())
+    f.contents.push(move data)
+}
+
+fn Files.text(mut f: Files, name: str, text: str) { f.add(name, std.bytes.of_str(text)) }
+
+/// A scene whose layers can use `models/bg.json`, a plain image of a color.
+fn files_with(scene: str, color: [u8; 4]) -> Files {
+    let f = Files {}
+    f.text("scene.json", scene)
+    f.image("bg", "fallback_test", solid_tex(color))
+    f
+}
+
+/// `models/<name>.json`, its material with `shader`, and its texture.
+fn Files.image(mut f: Files, name: str, shader: str, move tex: Vec<u8>) {
+    f.text("models/$name.json", "{\"material\":\"materials/$name.json\"}")
+    f.text("materials/$name.json", "{\"passes\":[{\"shader\":\"$shader\",\"textures\":[\"$name\"]}]}")
+    f.add("materials/$name.tex", move tex)
+}
+
+/// `effects/<name>/effect.json` with one pass.
+fn Files.effect(mut f: Files, name: str, vertex: str, fragment: str) {
+    f.text("effects/$name/effect.json", "{\"passes\":[{\"material\":\"materials/effects/$name.json\"}]}")
+    f.shader_material(name, vertex, fragment)
+}
+
+/// `materials/effects/<name>.json`, and its shader.
+fn Files.shader_material(mut f: Files, name: str, vertex: str, fragment: str) {
+    f.text("materials/effects/$name.json", "{\"passes\":[{\"shader\":\"effects/$name\"}]}")
+    f.text("shaders/effects/$name.vert", vertex)
+    f.text("shaders/effects/$name.frag", fragment)
+}
+
+fn push_u32(mut out: Vec<u8>, x: u32) { for k in 0u32..4 { out.push(((x >> (k * 8)) & 0xff).to_u8()) } }
+
+fn push_f32s(mut out: Vec<u8>, xs: [f32]) { for x in xs { push_u32(mut out, x.to_bits()) } }
+
+fn push_text(mut out: Vec<u8>, text: str) { for b in std.bytes.of_str(text) { out.push(b) } }
+
+/// The files as a `.pkg`.
+fn Files.packed(f: Files) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32(mut out, 8)
+    push_text(mut out, "PKGV0002")
+    push_u32(mut out, f.names.len().to_u32())
+    let at: u32 = 0
+    for i in 0..f.names.len() {
+        push_u32(mut out, f.names[i].len().to_u32())
+        push_text(mut out, f.names[i])
+        push_u32(mut out, at)
+        push_u32(mut out, f.contents[i].len().to_u32())
+        at += f.contents[i].len().to_u32()
+    }
+    for c in f.contents { for b in c { out.push(b) } }
+    out
+}
+
+fn Files.assets(f: Files) -> Assets fails { Error } {
+    let packed = std.bytes.Bytes.new()
+    packed.push_bytes(f.packed())
+    Assets { pkg: .Some(Package.new("test.pkg", move packed)?) }
+}
+
+/// A `.tex` with one level. `image` is the size without the padding.
+fn tex(format: u32, flags: u32, size: (u32, u32), image: (u32, u32), pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_text(mut out, "TEXV0005\0TEXI0001\0")
+    for x in [format, flags, size.0, size.1, image.0, image.1, 0] { push_u32(mut out, x) }
+    push_text(mut out, "TEXB0003\0")
+    for x in [1u32, 0xffff_ffff, 1, size.0, size.1, 0, 0, pixels.len().to_u32()] { push_u32(mut out, x) }
+    for b in pixels { out.push(b) }
+    out
+}
+
+/// `count` pixels of a color.
+fn pixels_of(color: [u8; 4], count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count * 4)
+    for _ in 0..count { for c in color { out.push(c) } }
+    out
+}
+
+fn solid_tex(color: [u8; 4]) -> Vec<u8> { tex(0, 0, (4, 4), (4, 4), pixels_of(color, 16)) }
+
+/// Adds the frames of an animation to a `.tex`: seconds, x, y, width and height of each one.
+fn with_frames(move file: Vec<u8>, frames: [[f32; 5]]) -> Vec<u8> {
+    let out = move file
+    push_text(mut out, "TEXS0002\0")
+    push_u32(mut out, frames.len().to_u32())
+    for f in frames {
+        push_u32(mut out, 0)
+        push_f32s(mut out, [f[0], f[1], f[2], f[3], 0.0, 0.0, f[4]])
+    }
+    out
+}
+
+/// Vertex shader of a layer: it places it, and hands on the coordinates of its image.
+const PLACED: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#
+
+/// Vertex shader that covers its target.
+const COVERING: str = r#"
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() { gl_Position = vec4(a_Position, 1.0); v_TexCoord = a_TexCoord; }
+"#
+
+/// Fragment shader that draws `color`, which can use `c`, the color of the image.
+fn drawing(color: str) -> str {
+    "uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main() { vec4 c = texSample2D(g_Texture0, v_TexCoord); gl_FragColor = $color; }\n"
+}
+
+/// [[drawing]] after some declarations.
+fn drawing_with(declared: str, color: str) -> str { "$declared\n${drawing(color)}" }
+
+fn joined(parts: [str]) -> str {
+    let out = ""
+    for p in parts { out.push(p) }
+    out
+}
+
+/// A flat scene of 64 by 64 with a black background and these objects.
+fn small_scene(objects: str) -> str { scene_of("\"orthogonalprojection\":{\"width\":64,\"height\":64},\"clearcolor\":\"0 0 0\"", objects) }
+
+fn scene_of(general: str, objects: str) -> str { "{\"general\":{$general},\"objects\":[$objects]}" }
+
+/// Something that draws scenes: the GPU, and the size of what it draws.
+fn load(mut g: grafica.Gpu, f: Files) -> Scene needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } { load_for(mut g, f, .None, Quality {})? }
+
+fn load_for(mut g: grafica.Gpu, f: Files, viewport: Option<(u32, u32)>, quality: Quality) -> Scene needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    Scene.open_assets(mut g, f.assets()?, OpenOptions { path: "", viewport, quality, format: .Rgba8 })?
+}
+
+/// A picture that a scene drew.
+struct Picture { width: u64, pixels: Vec<u8> }
+
+fn Scene.draw(mut s: Scene, mut g: grafica.Gpu, size: (u32, u32), time: f32) -> Picture needs { grafica.Metal, guion.Js } fails { Error } {
+    Picture { width: size.0.to_u64(), pixels: s.render_rgba(mut g, size.0, size.1, Input { time })? }
+}
+
+/// The first frame of a scene in 64 by 64 pixels.
+fn draw_once(mut g: grafica.Gpu, f: Files) -> Picture needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let s = load(mut g, f)?
+    let drawn = try s.draw(mut g, (64, 64), 0.0)
+    s.close(mut g)
+    match move drawn {
+        .Ok(p) => p
+        .Err(e) => fail e
+    }
+}
+
+fn Picture.at(p: Picture, x: u64, y: u64) -> [i32; 3] {
+    let i = (y * p.width + x) * 4
+    [p.pixels[i].to_i32(), p.pixels[i + 1].to_i32(), p.pixels[i + 2].to_i32()]
+}
+
+/// Whether a pixel has about a color.
+fn Picture.shows(p: Picture, x: u64, y: u64, color: [i32; 3]) -> bool { is_near(p.at(x, y), color) }
+
+fn is_near(a: [i32; 3], b: [i32; 3]) -> bool {
+    for i in 0u64..3 { if a[i] - b[i] > 6 || b[i] - a[i] > 6 { return false } }
+    true
+}
+
+/// Pixels whose red is over `level`.
+fn Picture.lit(p: Picture, level: u8) -> u64 {
+    let count: u64 = 0
+    for i in 0..p.pixels.len() / 4 { if p.pixels[i * 4] > level { count += 1 } }
+    count
+}
+
+const BLACK: [i32; 3] = [0, 0, 0]
+const WHITE: [i32; 3] = [255, 255, 255]
+
+// ---- meshes ------------------------------------------------------------------------------------
+
+/// A bone, and an animation that slides it.
+struct TestRig { rest: f32, bind: f32, slide: Option<(f32, f32)> = .None }
+
+/// A quad for a puppet, all of it held by bone 0.
+fn puppet_quad(x0: f32, x1: f32, y0: f32, y1: f32) -> Vec<formatos.MdlVertex> {
+    [skinned(x0, y1, 0.0, 0.0), skinned(x0, y0, 0.0, 1.0), skinned(x1, y0, 1.0, 1.0), skinned(x1, y1, 1.0, 0.0)]
+}
+
+fn skinned(x: f32, y: f32, u: f32, v: f32) -> formatos.MdlVertex {
+    formatos.MdlVertex {
+        position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], tangent: [1.0, 0.0, 0.0, 1.0], tex_coord: [u, v], tex_coord_extra: [0.0, 0.0]
+        blend_indices: [0; 4], blend_weights: [1.0, 0.0, 0.0, 0.0]
+    }
+}
+
+/// A `.mdl` with one bone. Clip 77 lasts a second and slides it from side to side.
+fn puppet_file(material: str, vertices: [formatos.MdlVertex], indices: [u16], rig: TestRig) -> Vec<u8> {
+    let flags = formatos.MDL_VFLAG_POSITION | formatos.MDL_VFLAG_NORMAL | formatos.MDL_VFLAG_TANGENT4 | formatos.MDL_VFLAG_BLEND_INDICES
+        | formatos.MDL_VFLAG_BLEND_WEIGHTS | formatos.MDL_VFLAG_TEXCOORD
+    let out = mesh_start("MDLV0019\0", flags, material)
+    push_u32(mut out, vertices.len().to_u32() * 80)
+    for v in vertices {
+        push_f32s(mut out, v.position)
+        push_f32s(mut out, v.normal)
+        push_f32s(mut out, v.tangent)
+        for k in v.blend_indices { push_u32(mut out, k) }
+        push_f32s(mut out, v.blend_weights)
+        push_f32s(mut out, v.tex_coord)
+    }
+    push_indices(mut out, indices)
+
+    push_text(mut out, "MDLS0002\0")
+    let end = out.len()
+    push_u32(mut out, 0)
+    push_u32(mut out, 1)
+    out.push(0)
+    push_u32(mut out, 1)
+    push_u32(mut out, 0xffff_ffff)
+    push_u32(mut out, 64)
+    push_f32s(mut out, Mat4.translate(rig.bind, 0.0, 0.0).m)
+    push_text(mut out, "{}\0")
+    for b in [0u8, 0, 1] { out.push(b) }
+    push_f32s(mut out, Mat4.translate(rig.rest, 0.0, 0.0).m)
+    write_end(mut out, end)
+    if rig.slide is .Some(slide) {
+        push_text(mut out, "MDLA0005\0")
+        let clips_end = out.len()
+        push_u32(mut out, 0)
+        push_u32(mut out, 1)
+        push_u32(mut out, 77)
+        push_u32(mut out, 0)
+        push_text(mut out, "Slide\0single\0")
+        push_f32s(mut out, [1.0])
+        for x in [1u32, 0, 1, 0, 72] { push_u32(mut out, x) }
+        for x in [slide.0, slide.1] { push_f32s(mut out, [x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]) }
+        push_u32(mut out, 0)
+        for _ in 0u64..30 { out.push(0) }
+        write_end(mut out, clips_end)
+    }
+    out.push(0)
+    out
+}
+
+/// Writes the end of a section where its start left room.
+fn write_end(mut out: Vec<u8>, at: u64) {
+    let end = out.len().to_u32()
+    for k in 0u32..4 { out[at + k.to_u64()] = ((end >> (k * 8)) & 0xff).to_u8() }
+}
+
+fn mesh_start(version: str, flags: u32, material: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_text(mut out, version)
+    for x in [flags, 1, 1] { push_u32(mut out, x) }
+    push_text(mut out, material)
+    out.push(0)
+    push_u32(mut out, 0)
+    push_f32s(mut out, [0.0f32; 6])
+    push_u32(mut out, flags)
+    out
+}
+
+fn push_indices(mut out: Vec<u8>, indices: [u16]) {
+    push_u32(mut out, indices.len().to_u32() * 2)
+    for i in indices {
+        out.push((i & 0xff).to_u8())
+        out.push((i >> 8).to_u8())
+    }
+}
+
+/// A `.mdl` with a flat square of 10 by 10 that looks along `normal`, one of the axes.
+fn square_file(material: str, normal: [f32; 3]) -> Vec<u8> {
+    let out = mesh_start("MDLV0023\0", 0x0f, material)
+    push_u32(mut out, 4 * 48)
+    for c in [[-5.0f32, -5.0, 0.0, 1.0], [5.0, -5.0, 1.0, 1.0], [5.0, 5.0, 1.0, 0.0], [-5.0, 5.0, 0.0, 0.0]] {
+        let position: [f32; 3] = if normal[1] > 0.5 { [c[0], 0.0, -c[1]] } else { [c[0], c[1], 0.0] }
+        push_f32s(mut out, position)
+        push_f32s(mut out, normal)
+        push_f32s(mut out, [1.0, 0.0, 0.0, 1.0, c[2], c[3]])
+    }
+    push_indices(mut out, [0, 1, 2, 0, 2, 3])
+    for _ in 0u64..7 { out.push(0) }
+    out
+}

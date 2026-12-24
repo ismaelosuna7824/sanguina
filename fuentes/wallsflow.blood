@@ -1,0 +1,69 @@
+namespace fuentes.wallsflow
+
+/// Path prefix of the numbered listing pages.
+pub const PAGES: str = "/live-wallpapers/page/"
+
+/// Path of listing page `page`; page 1 has no number.
+pub fn listing_path(page: u64) -> str {
+    if page <= 1 { "/live-wallpapers/" } else { fuentes.html.page_path(PAGES, page) }
+}
+
+/// Every page links the last one, so any page is one request.
+pub fn search(page: u64, installed: Set<str>) -> fuentes.Page needs { std.sys.Process } fails { fuentes.Error } {
+    let html = fuentes.fetch_html("https://wallsflow.com${listing_path(page)}", || false)?
+    parse(html, installed, page, std.num.max(fuentes.html.last_page(html, PAGES), page))
+}
+
+pub fn parse(html: str, installed: Set<str>, page: u64, total_pages: u64) -> fuentes.Page {
+    let items: Vec<fuentes.Item> = []
+    let seen: Set<str> = Set.new()
+    let from: u64 = 0
+    while fuentes.text.find(html, "<article class=\"story", from) is .Some(start) {
+        let .Some(end) = fuentes.text.find(html, "</article>", start) else { break }
+        from = end
+        let block: view str = html[start..end]
+        // Only live wallpapers have a preview clip.
+        if fuentes.html.attr(block, "data-video-src").is_none() { continue }
+        let source_url = fuentes.html.attr(block, "href") ?? ""
+        if !source_url.starts_with("https://wallsflow.com/") && !source_url.starts_with("https://www.wallsflow.com/") { continue }
+        if !seen.insert(source_url.clone()) { continue }
+        let title = heading(block)
+        if title.is_empty() { continue }
+        let preview_url = fuentes.html.attr(fuentes.html.first_tag(block, "img") ?? "", "src") ?? ""
+        if !fuentes.is_media_url(preview_url) { preview_url = "" }
+        let id = "wf-${item_id(source_url)}"
+        items.push(fuentes.Item {
+            installed: installed.contains(id)
+            id
+            source: "wallsflow"
+            title
+            description: "Live wallpaper from Wallsflow. It belongs to its creator and may not be free to reuse."
+            preview_url
+            source_url
+            author: "Wallsflow Community"
+            license: "Personal Use (Wallsflow)"
+            wallpaper_type: "Video"
+            tags: ["Wallsflow", "Live Wallpaper"]
+        })
+    }
+    fuentes.Page { source: "wallsflow", page, total_pages, total_count: if total_pages > 1 { 0 } else { items.len() }, items }
+}
+
+priv fn heading(block: str) -> str {
+    let .Some(start) = fuentes.text.find(block, "<h2", 0) else { return "" }
+    let .Some(end) = fuentes.text.find(block, "</h2>", start) else { return "" }
+    fuentes.text.strip_html(block[start..end])
+}
+
+/// The number a page name starts with, as in `1825-demo-wallpaper.html`.
+priv fn item_id(page_url: str) -> str {
+    let segment = page_url.clone()
+    for s in page_url.split("/") {
+        if s.ends_with(".html") {
+            segment = s.clone()
+            break
+        }
+    }
+    let number = fuentes.text.leading_digits(segment).to_owned()
+    if number.is_empty() { fuentes.text.slug(segment) } else { number }
+}

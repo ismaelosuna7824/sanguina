@@ -1,0 +1,76 @@
+/// The free wallpapers that come with the application: small web pages, copied into the data folder
+/// when the user installs one.
+namespace gestor
+
+/// The folders of `assets/catalog`, in the order shown.
+pub const CATALOG_IDS: [str; 6] = [
+    "aurora-borealis", "synthwave-horizon", "bokeh-drift", "audio-eclipse", "orbital-constellation", "minimal-horizon-clock",
+]
+
+priv fn is_catalog_id(id: str) -> bool {
+    for known in CATALOG_IDS { if known == id { return true } }
+    false
+}
+
+priv const CATALOG_AUTHOR: str = "Open Catalog (MIT)"
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogItem {
+    pub id: str
+    pub title: str
+    pub author: str = CATALOG_AUTHOR
+    pub description: str = ""
+    pub wallpaper_type: str = "Web"
+    pub tags: Vec<str> = []
+    pub audio_reactive: bool = false
+    /// Address of its picture; the page uses it as the source of an image.
+    pub preview_data_uri: str = ""
+    pub installed: bool = false
+}
+
+@derive(Eq, Show)
+pub enum CatalogError {
+    Unknown { id: str }
+    Io { why: str }
+}
+
+pub fn CatalogError.message(e: CatalogError) -> str {
+    match e {
+        .Unknown { id } => "unknown catalog wallpaper `$id`",
+        .Io { why } => why.clone(),
+    }
+}
+
+/// Reads `<assets>/catalog/index.json`; empty when the application's files are damaged.
+pub fn load_catalog(assets: str, texts: Texts) -> Vec<CatalogItem> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(std.path.join(assets, "catalog/index.json"))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return []
+    }
+    let items = try { std.json.decode<Vec<CatalogItem>>(raw)? } catch { _ => return [] }
+    items.retain { item => is_catalog_id(item.id) }
+    for i in 0..items.len() {
+        items[i].preview_data_uri = "$ORIGIN/catalog/${items[i].id}/preview.svg"
+        items[i].description = texts.get("catalog.${items[i].id}.description")
+    }
+    items
+}
+
+/// Marks what is installed under `root`.
+pub fn mark_installed(mut items: Vec<CatalogItem>, root: str) needs { std.sys.Fs } {
+    for i in 0..items.len() { items[i].installed = is_file(std.path.join(std.path.join(root, items[i].id), "project.json")) }
+}
+
+/// Copies the wallpaper `id` into `root`; returns its folder.
+pub fn install_catalog_item(assets: str, root: str, id: str) -> str needs { std.sys.Fs } fails { CatalogError } {
+    if !is_catalog_id(id) { fail .Unknown { id: id.clone() } }
+    let from = std.path.join(assets, "catalog/$id")
+    let dir = std.path.join(root, id)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        for name in ["project.json", "index.html", "preview.svg"] {
+            std.sys.Fs.write(std.path.join(dir, name), std.sys.Fs.read(std.path.join(from, name))?)?
+        }
+    } catch { e => fail .Io { why: "cannot install the wallpaper: $e" } }
+    dir
+}

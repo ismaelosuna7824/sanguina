@@ -1,0 +1,123 @@
+/// The sound rules, with stand-ins for macOS: nothing plays and nothing listens.
+namespace fondo
+
+@derive(Copy)
+priv struct Heard { is_playing: bool = false, volume: f32 = 0.0, voices: u64 = 0 }
+priv service VoicesControl { fn heard() -> Heard }
+
+priv layer FakeVoices: audio.Voices, VoicesControl {
+    let all: Shared<Mutex<Heard>> = Shared.new_mutex(Heard {})
+    fn heard() -> Heard { Shared.with_mutex(all, { mut m => m }) }
+    fn load(bytes: [u8]) -> u64 fails { audio.CannotDecode } { if bytes.len() < 4 { fail audio.CannotDecode { code: 1 } } else { 1 } }
+    fn unload(track: u64) { let _ = track }
+    fn start(track: u64, loops: bool, volume: f32, paused: bool) -> u64 {
+        let _ = (track, loops)
+        Shared.with_mutex(all, { mut m => m.is_playing = !paused; m.volume = volume; m.voices += 1; m.voices })
+    }
+    fn state(voice: u64) -> audio.VoiceState { let _ = voice; .Sounding }
+    fn set_paused(voice: u64, paused: bool) { let _ = voice; Shared.with_mutex(all, { mut m => m.is_playing = !paused }) }
+    fn set_volume(voice: u64, volume: f32) { let _ = voice; Shared.with_mutex(all, { mut m => m.volume = volume }) }
+    fn stop(voice: u64) { let _ = voice; Shared.with_mutex(all, { mut m => m.is_playing = false }) }
+}
+
+@derive(Copy)
+priv struct Ears { has_noise: bool = false, opened: u64 = 0, closed: u64 = 0 }
+priv service EarsControl { fn ears() -> Ears; fn make_noise(on: bool) }
+
+priv layer FakeTaps: audio.Taps, EarsControl {
+    let all: Shared<Mutex<Ears>> = Shared.new_mutex(Ears {})
+    fn ears() -> Ears { Shared.with_mutex(all, { mut m => m }) }
+    fn make_noise(on: bool) { Shared.with_mutex(all, { mut m => m.has_noise = on }) }
+    fn open_only(ids: [u32]) -> u64 { let _ = ids; Shared.with_mutex(all, { mut m => m.opened += 1; m.opened }) }
+    fn open_all_but(ids: [u32]) -> u64 { let _ = ids; Shared.with_mutex(all, { mut m => m.opened += 1; m.opened }) }
+    fn state(tap: u64) -> audio.TapState { let _ = tap; .Running(48000) }
+    fn read(tap: u64, mut into: [f32]) -> u64 {
+        let _ = tap
+        into[0] = if Shared.with_mutex(all, { mut m => m.has_noise }) { 0.5 } else { 0.0 }
+        1
+    }
+    fn close(tap: u64) { let _ = tap; Shared.with_mutex(all, { mut m => m.closed += 1 }) }
+}
+
+/// One other app has its output running.
+priv layer FakeProcesses: audio.Processes {
+    fn scan() -> u64 { 1 }
+    fn scanned(number: u64, mut running: Vec<audio.Process>) -> Option<audio.Scan> {
+        let _ = number
+        running = [audio.Process { object: 9, pid: 90 }]
+        .Some(audio.Scan { own: 1, output_device: 2 })
+    }
+    fn own_pid() -> i32 { 1 }
+    fn path(pid: i32) -> Option<str> { if pid == 1 { .Some("/x/fondo") } else { .Some("/Applications/Player.app/Contents/MacOS/Player") } }
+    fn bundle_id(app: str) -> Option<str> { let _ = app; .Some("com.example.player") }
+    fn names() -> audio.ProcessNames {
+        // Only what reads the current track asks; here it would trap.
+        let none: Vec<audio.ProcessNames> = []
+        none[0].clone()
+    }
+}
+
+priv layer FakeTools: audio.Tools {
+    fn start(args: [str], timeout: f64, max_bytes: u64, urgent: bool) -> u64 { let _ = (args, timeout, max_bytes, urgent); 1 }
+    fn poll(tool: u64, mut output: Vec<u8>) -> audio.ToolState { let _ = tool; output.clear(); .Failed }
+    fn close(tool: u64) { let _ = tool }
+    fn observe_players(on: bool) { let _ = on }
+    fn players_changed() -> bool { false }
+}
+
+test "who silences the wallpaper" {
+    let s = Settings { volume: 0.6 }
+    assert audible_volume(s, true, false, false) == 0.6
+    assert audible_volume(s, false, false, false) == 0.0 && audible_volume(s, true, true, false) == 0.0 && audible_volume(s, true, false, true) == 0.0
+    assert audible_volume(Settings { volume: 0.6, muted: true }, true, false, false) == 0.0
+}
+
+test "added music plays instead of the wallpaper, and follows pause and volume" {
+    provide { FakeVoices, FakeTaps, FakeProcesses, FakeTools, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/a.mp3", "music")?
+        let a = Sound {}
+        let s = Settings { volume: 0.5 }
+        assert a.step(s, true, false, 0.0) && a.level == 0.5 && VoicesControl.heard().voices == 0
+        s.music = "/a.mp3"
+        assert a.step(s, true, false, 1.0) && a.level == 0.0
+        assert VoicesControl.heard().is_playing && VoicesControl.heard().volume == 0.5
+        let _ = a.step(s, false, false, 2.0)
+        assert !VoicesControl.heard().is_playing
+        s.volume = 0.25
+        let _ = a.step(s, true, false, 3.0)
+        assert VoicesControl.heard().is_playing && VoicesControl.heard().volume == 0.25
+        s.music = ""
+        assert a.step(s, true, false, 4.0) && a.level == 0.25 && !VoicesControl.heard().is_playing
+        // A file that does not play leaves the wallpaper its own sound, and is not tried again and again.
+        s.music = "/none.mp3"
+        assert !a.step(s, true, false, 5.0) && a.level == 0.25
+        a.close()
+    }
+}
+
+test "another app's sound mutes only when the user lets the wallpaper listen" {
+    provide { FakeVoices, FakeTaps, FakeProcesses, FakeTools, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let a = Sound {}
+        let s = Settings { volume: 1.0, mute_on_other: true }
+        EarsControl.make_noise(true)
+        for i in 0u64..5 { let _ = a.step(s, true, false, i.to_f64()) }
+        assert a.level == 1.0 && EarsControl.ears().opened == 0 && !a.is_listening()
+        s.listen = true
+        for i in 5u64..8 { let _ = a.step(s, true, false, i.to_f64()) }
+        assert a.level == 0.0 && EarsControl.ears().opened == 1
+        EarsControl.make_noise(false)
+        for i in 8u64..14 { let _ = a.step(s, true, false, i.to_f64()) }
+        assert a.level == 1.0
+        // Nobody listens for a muted or paused wallpaper.
+        s.muted = true
+        let _ = a.step(s, true, false, 15.0)
+        assert !a.is_listening() && EarsControl.ears().closed == 1
+        // An app that the user lets play next to the wallpaper does not count.
+        s.muted = false
+        s.rules = [AppRule { bundle_id: "com.example.player", behavior: .KeepRunning }]
+        EarsControl.make_noise(true)
+        for i in 16u64..20 { let _ = a.step(s, true, false, i.to_f64()) }
+        assert a.level == 1.0 && EarsControl.ears().opened == 1
+        a.close()
+    }
+}

@@ -1,0 +1,125 @@
+/// The "now playing" wallpaper.
+namespace fondo
+
+priv fn music_options(s: Settings) -> sonando.Options {
+    sonando.Options {
+        backdrop: sonando.Backdrop.parse(s.look.backdrop), style: sonando.Style.parse(s.look.style), visualizer: s.look.spectrum
+        cover: s.look.cover, info: s.look.info, progress: s.look.progress, controls: s.look.controls
+        texts: if s.language == .Spanish { sonando.Texts.spanish() } else { sonando.Texts.english() }
+    }
+}
+
+priv fn players_options(s: Settings) -> audio.PlayersOptions {
+    audio.PlayersOptions {
+        filter: audio.SourceFilter.parse(s.look.source), exclude_browsers: s.look.no_browsers
+        artwork: s.look.cover || !(sonando.Backdrop.parse(s.look.backdrop) is .Minimal)
+    }
+}
+
+priv fn track_of(t: audio.Track) -> sonando.Track {
+    sonando.Track {
+        title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(), album_artist: t.album_artist.clone(), player: t.source_name()
+        state: match t.state { .Stopped => .Stopped, .Playing => .Playing, .Paused => .Paused }
+        duration: t.duration, cover_rev: t.artwork_rev, can_control: t.source.is_empty() || audio.can_control(t.source)
+    }
+}
+
+/// Plays until the end, or until the memory may go.
+pub fn run_music(mut x: Session, mut g: grafica.Gpu, c: Changes) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, grafica.Metal, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    let (w, h) = picture_size(x.w.panels(), x.now.layout, false)
+    let player = sonando.Player.open(mut g, w, h, music_options(x.now), grafica.Gpu.LAYER_FORMAT) catch { e => fail failure(.MusicFailed, "$e") }
+    g.wait_pipelines()
+    let result = try music_loop(mut player, mut g, mut x, c)
+    player.close(mut g)
+    if result is .Err(e) { fail failure(e.cause, e.detail) }
+}
+
+priv fn music_loop(mut player: sonando.Player, mut g: grafica.Gpu, mut x: Session, first: Changes) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, grafica.Metal, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    let c = first
+    let stage = Stage {}
+    let capture = audio.Capture.new()
+    let players = audio.Players.new(players_options(x.now))
+    let track = sonando.Track {}
+    let revision: u64 = 0
+    let hovered: Option<sonando.Button> = .None
+    if !x.now.listen { x.note(.NeedsListening, []) }
+    x.follows_cursor = true
+    while !x.is_over() {
+        let now = x.s.now
+        if c.displays || c.layout {
+            stage.sync(mut g, x, false)?
+            let (w, h) = picture_size(x.w.panels(), x.now.layout, false)
+            player.resize(w, h)
+        }
+        if c.colors { Host.colors(x.now.colors.matrix()) }
+        if c.displays || c.flip {
+            stage.flip_x = x.now.flip_x
+            stage.flip_y = x.now.flip_y
+            for d in x.w.raw[0..x.w.count] { Host.place(d.id, 0, 0, d.px_width, d.px_height, int(x.now.flip_x), int(x.now.flip_y)) }
+        }
+        if c.look {
+            player.set_options(music_options(x.now))
+            players.stop()
+            players = audio.Players.new(players_options(x.now))
+            track = sonando.Track {}
+            revision = 0
+        }
+        if c.look || c.flip || c.displays || c.layout { x.w.redraw() }
+        let running = x.w.running()
+        let hears = x.now.listen && x.now.look.spectrum
+        capture.set_listening(hears)
+        let heard = sonando.Spectrum {}
+        if hears {
+            capture.set_paused(!running)
+            capture.tick(now)
+            let s = capture.spectrum()
+            heard = sonando.Spectrum { left: s.left, right: s.right, peak: s.peak }
+        }
+        players.set_paused(!running || !x.now.listen)
+        if x.now.listen {
+            players.tick(now)
+            if players.revision() != revision {
+                revision = players.revision()
+                track = track_of(players.track())
+            }
+            track.position = players.position(now)
+            track.duration = players.track().duration
+        }
+        for e in read_pointer(mut x.hover, x.w, now) {
+            let size = x.w.panels()[e.display].px
+            let at = stage.map(e.display, e.at)
+            let (w, h) = if stage.picture is .Some(p) { p.size } else { size }
+            hovered = if e.over { player.button_at(w, h, at) } else { .None }
+            if e.kind == 1 && x.now.listen && hovered is .Some(b) {
+                players.send(match b { .Previous => .Previous, .PlayPause => .PlayPause, .Next => .Next }, now)
+            }
+        }
+        // Frames follow the display only while something moves.
+        let next: Option<f64> = .None
+        if x.w.any_due() {
+            let is_new = false
+            if players.track().cover is .Some(k) {
+                is_new = player.update(mut g, sonando.Input { time: now, spectrum: heard, hovered }, track, .Some(sonando.Cover { width: k.width, height: k.height, rgba: k.rgba })) catch { e => fail failure(.MusicFailed, "$e") }
+            } else {
+                is_new = player.update(mut g, sonando.Input { time: now, spectrum: heard, hovered }, track, .None) catch { e => fail failure(.MusicFailed, "$e") }
+            }
+            let has_missing = false
+            for i in 0..x.w.count { if !x.w.seen[i].is_shown || x.w.seen[i].is_stale { has_missing = true } }
+            if is_new || has_missing {
+                for shot in stage.shots(x) { let _ = player.draw(mut g, shot.to, shot.size.0, shot.size.1) catch { e => fail failure(.MusicFailed, "$e") } }
+                stage.finish(mut g, mut x)?
+            }
+            next = player.next_frame()
+        }
+        let is_moving = next is .Some(s) && s <= 0.0
+        Host.still(int(!is_moving))
+        c = x.turn(if is_moving { std.f64.INFINITY } else { std.f64.max(next ?? std.f64.INFINITY, 0.01) })
+        if x.may_free() { break }
+    }
+    capture.set_listening(false)
+    players.stop()
+}

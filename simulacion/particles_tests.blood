@@ -1,0 +1,230 @@
+namespace simulacion
+
+priv fn no_props() -> std.BTreeMap<str, std.json.Value> { std.BTreeMap.new() }
+
+priv fn entry(text: str) -> biblioteca.ParticleEntry fails { biblioteca.JsonError, std.json.Bad } {
+    biblioteca.ParticleEntry.from_value(std.json.Value.parse(text)?)?
+}
+
+/// Loads `files`, pairs of path and text, starting with the first.
+priv fn load_files(files: [(str, str)], options: ParticleOptions, over: Option<std.json.Value>) -> Particles fails { biblioteca.JsonError, NotFound } {
+    let loader = ParticleLoader.new(files[0].0, options, over, no_props())
+    while loader.next() is .Some(path) {
+        for file in files {
+            if file.0 == path {
+                let _ = loader.add(Preset { definition: biblioteca.ParticleDefinition.parse(file.1)? }, no_props())
+                break
+            }
+        }
+    }
+    let .Some(p) = loader.finish() else { fail NotFound {} }
+    p
+}
+
+priv fn load_one(text: str) -> Particles fails { biblioteca.JsonError, NotFound } { load_files([("a.json", text.clone())], ParticleOptions {}, .None)? }
+
+/// Float `i` of an instance.
+priv fn float_at(b: Vec<u8>, instance: u64, i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, instance * INSTANCE_BYTES + i * 4)) }
+
+priv fn instances_of(s: ParticleSystem) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = Vec.filled(s.max_count * INSTANCE_BYTES, 0)
+    let n = s.write_instances(mut out)
+    (move out, n.to_u64())
+}
+
+test "colours and exponents spread as the editor says" {
+    let red = hsv_to_rgb(0.0, 1.0, 1.0)
+    assert near(red[0], 1.0, 1e-5) && near(red[1], 0.0, 1e-5) && near(red[2], 0.0, 1e-5)
+    let cyan = hsv_to_rgb(0.5, 1.0, 1.0)
+    assert near(cyan[0], 0.0, 1e-5) && near(cyan[1], 1.0, 1e-5) && near(cyan[2], 1.0, 1e-5)
+
+    // With an exponent of 5 the average is 50 + 400 / 6, not 250.
+    let p = load_one(r#"{ "maxcount": 1000, "emitter": [{ "instantaneous": 1000, "rate": 0 }],
+        "initializer": [{ "name": "sizerandom", "min": 50, "max": 450, "exponent": 5 }] }"#)?
+    let (b, n) = instances_of(p.systems[0])
+    assert n == 1000
+    let sum: f32 = 0.0
+    for i in 0..n { sum += float_at(b, i, 6) * 2.0 }
+    assert sum / 1000.0 > 90.0 && sum / 1000.0 < 150.0
+}
+
+test "an instance can turn a system off, and the quality cannot" {
+    assert effective_max_count(8.0, 0.07, 0.07) == 0
+    assert effective_max_count(32.0, 0.07, 0.07) == 2
+    assert effective_max_count(1.0, 1.0, 0.5) == 1
+    assert effective_max_count(4096.0, 1e30, 1e30) == MAX_PARTICLES
+}
+
+test "tells the ropes apart" {
+    let rope = load_one(r#"{ "emitter": [{}], "renderer": [{ "name": "rope" }] }"#)?
+    assert !rope.systems[0].is_trail() && rope.systems[0].render_var0() == [0.0, 1.0, 0.0, 0.0]
+    let trail = load_one(r#"{ "emitter": [{}], "renderer": [{ "name": "ropetrail", "length": 0.5 }] }"#)?
+    assert trail.systems[0].is_trail() && trail.systems[0].render_var0() == [0.5, 256.0, 0.0, 0.0]
+}
+
+test "the particles are those of the reference" {
+    let p = load_files([("a.json", r#"{ "maxcount": 3,
+        "emitter": [{ "name": "sphererandom", "rate": 0, "instantaneous": 3, "distancemax": "100 50 20", "directions": "1 1 1", "speedmin": 5, "speedmax": 9 }],
+        "initializer": [{ "name": "lifetimerandom", "min": 2, "max": 4 }, { "name": "sizerandom", "min": 10, "max": 20, "exponent": 2 },
+            { "name": "velocityrandom", "min": "-5 0 0", "max": "5 10 0" }, { "name": "rotationrandom" }],
+        "operator": [{ "name": "movement", "gravity": "0 -9 0", "drag": 0.5 }, { "name": "alphafade" },
+            { "name": "turbulence", "speedmin": 20 }, { "name": "vortex", "speedinner": 30, "flags": 2 }],
+        "renderer": [{ "name": "sprite" }] }"#)], ParticleOptions { seed: 7 }, .None)?
+    p.update(0.5, IDENTITY, .None)
+    let (b, n) = instances_of(p.systems[0])
+    assert n == 3
+    // Printed by the Rust code for the same input: position, axis, size and alpha.
+    let expected: [[f32; 7]; 3] = [
+        [33.13242, -14.06692, -16.73237, 0.25094, 0.96800, 5.61043, 0.38917],
+        [30.70499, 1.39592, 17.95216, -0.77009, 0.63794, 6.06789, 0.36428],
+        [-50.85023, -22.77110, 6.56194, -0.23256, -0.97258, 8.23516, 0.29271],
+    ]
+    let places: [u64; 7] = [0, 1, 2, 4, 5, 6, 11]
+    for i in 0u64..3 {
+        for k in 0u64..7 { assert near(float_at(b, i, places[k]), expected[i][k], 1e-3) }
+    }
+}
+
+test "children come after their parents, in their place, up to 64 systems" {
+    let a = r#"{ "emitter": [{}], "children": [
+        { "name": "b.json", "origin": "10 0 0" }, { "name": "gone.json" }, { "name": "c.json", "type": "eventfollow" }, { "name": "c.json", "maxcount": 5 }] }"#
+    let p = load_files([
+        ("a.json", a),
+        ("b.json", r#"{ "emitter": [{}], "children": [{ "name": "c.json", "origin": "1 0 0", "scale": "2 2 2" }] }"#),
+        ("c.json", r#"{ "emitter": [{}] }"#),
+    ], ParticleOptions {}, .None)?
+    assert p.systems.len() == 4
+    assert p.systems[1].parent == .Some(0) && p.systems[2].parent == .Some(1) && p.systems[3].parent == .Some(0)
+    assert p.systems[2].max_count == 128 && p.systems[3].max_count == 5
+    p.update(0.1, moved(100.0, 0.0), .None)
+    assert p.systems[1].model[12] == 110.0 && p.systems[2].model[12] == 111.0 && p.systems[2].model[0] == 2.0
+
+    // A file that is its own child, three times.
+    let endless = r#"{ "maxcount": 1, "emitter": [{ "rate": 0 }], "children": [{ "name": "a.json" }, { "name": "a.json" }, { "name": "a.json" }] }"#
+    assert load_files([("a.json", endless)], ParticleOptions {}, .None)?.systems.len() == MAX_SYSTEMS.to_u64()
+    // Without brothers, what stops it is the depth.
+    let chain = r#"{ "maxcount": 1, "emitter": [{ "rate": 0 }], "children": [{ "name": "a.json" }] }"#
+    assert load_files([("a.json", chain)], ParticleOptions {}, .None)?.systems.len() == 5
+}
+
+test "a system that emits nothing is left out" {
+    let loader = ParticleLoader.new("a.json", ParticleOptions {}, .None, no_props())
+    assert loader.add(Preset { definition: biblioteca.ParticleDefinition {} }, no_props()) == .None
+    assert loader.next() == .Some("a.json")
+    assert loader.add(Preset { definition: biblioteca.ParticleDefinition {} }, no_props()) == .None
+    assert loader.next() == .None
+    assert loader.finish().is_none()
+}
+
+test "a system on the cursor waits for it, in its own space" {
+    let p = load_one(r#"{ "maxcount": 50, "emitter": [{ "rate": 100, "distancemax": 0, "controlpoint": 1 }],
+        "controlpoint": [{ "id": 1, "flags": 1, "offset": "0 5 0" }] }"#)?
+    assert p.uses_cursor()
+    let model = BoneTrs { pos: [100.0, 0.0, 0.0], scale: [2.0, 2.0, 2.0] }.to_matrix()
+    p.update(0.2, model, .None)
+    assert p.systems[0].live() == 0
+    p.update(0.4, model, .Some([140.0, 60.0, 0.0]))
+    let (b, n) = instances_of(p.systems[0])
+    assert n > 0
+    assert near(float_at(b, 0, 0), 20.0, 1e-3) && near(float_at(b, 0, 1), 35.0, 1e-3)
+}
+
+test "a system is already running when it shows, and never has more than its share" {
+    let p = load_one(r#"{ "maxcount": 40, "emitter": [{ "rate": 1000 }], "initializer": [{ "name": "lifetimerandom", "min": 2, "max": 2 }] }"#)?
+    assert p.systems[0].live() > 20
+    for i in 0u32..200 {
+        p.update(i.to_f32() * 0.05, IDENTITY, .None)
+        assert p.systems[0].live() <= 40
+    }
+    // Time going backwards does nothing.
+    let live = p.systems[0].live()
+    p.update(0.0, IDENTITY, .None)
+    assert p.systems[0].live() == live
+}
+
+test "a rope joins its particles, and the texture goes once along it" {
+    let p = load_one(r#"{ "maxcount": 5, "emitter": [{ "rate": 0, "instantaneous": 5 }], "renderer": [{ "name": "rope" }] }"#)?
+    let (b, n) = instances_of(p.systems[0])
+    assert n == 4
+    assert float_at(b, 0, 13) == 0.0 && float_at(b, 3, 15) == 1.0
+    for i in 0u64..3 { assert float_at(b, i, 15) == float_at(b, i + 1, 13) }
+    // Both ends are as wide.
+    assert near(float_at(b, 0, 3), 3.0, 1e-5)
+}
+
+test "takes the frames of a sheet, turned or not" {
+    let file = formatos.TexFile {
+        header: formatos.TexHeader {
+            version_magic: "", info_magic: "", format: formatos.TexFormat.from_id(0), flags_raw: 0,
+            texture_width: 128, texture_height: 64, image_width: 128, image_height: 64, unk_int0: 0,
+        },
+        container_version: .V1, container_magic: "", free_image_format: 0, is_video_mp4: false, images: [], trailing_bytes: 0,
+        spritesheet: .Some(formatos.TexSpritesheet { magic: "", gif_width: .None, gif_height: .None, frames: [
+            formatos.TexSpriteFrame { image_id: 0, frame_time: 0.1, x: 0.0, y: 0.0, width: 32.0, width_y: 0.0, height_x: 0.0, height: 64.0 },
+            formatos.TexSpriteFrame { image_id: 0, frame_time: 0.1, x: 96.0, y: 0.0, width: 0.0, width_y: 64.0, height_x: -32.0, height: 0.0 },
+        ] }),
+    }
+    let t = ParticleTexture {}
+    t.set_sheet(file)
+    assert t.frame_aspect == .Some(2.0)
+    assert t.frames == [[0.0, 0.0, 0.25, 1.0], [0.75, 0.0, 1.0, 0.5]]
+}
+
+test "a spawned system starts empty at its own time" {
+    let p = load_one(r#"{ "maxcount": 9, "emitter": [{ "rate": 5, "instantaneous": 4 }] }"#)?
+    let q = p.spawn(30.0, 3)
+    assert q.systems[0].live() == 4
+    q.update(30.0, IDENTITY, .None)
+    assert q.systems[0].live() == 4
+}
+
+test "a material of its own gets six vertices for each particle" {
+    let p = load_one(r#"{ "maxcount": 2, "emitter": [{ "rate": 0, "instantaneous": 2 }] }"#)?
+    p.systems[0].color = [0.5, 1.0, 1.0]
+    p.systems[0].custom_shader = true
+    assert p.uses_cursor()
+    let out: Vec<u8> = Vec.filled(2 * 6 * VERTEX_BYTES, 0)
+    assert p.systems[0].write_vertices(mut out) == 12
+    // The third corner of the second particle.
+    let from = 8 * VERTEX_BYTES
+    let expected = [(12u64, 1.0f32), (16u64, 1.0f32), (24u64, 16.0f32), (28u64, 0.5f32)]
+    for e in expected { assert std.f32.from_bits(std.bytes.load_u32_le(out, from + e.0)) == e.1 }
+}
+
+test "what does not fit in the buffer is left out" {
+    let p = load_one(r#"{ "maxcount": 9, "emitter": [{ "rate": 0, "instantaneous": 9 }] }"#)?
+    let out: Vec<u8> = Vec.filled(200, 0)
+    assert p.systems[0].write_instances(mut out) == 3
+    assert p.systems[0].write_vertices(mut out) == 0
+    assert p.systems[0].write_uniforms(IDENTITY, mut out) == UNIFORM_BYTES
+    assert p.systems[0].write_uniforms(IDENTITY, mut out.items.slice_mut(0, 100)) == 0
+}
+
+test "values that make no sense do not stop the simulation" {
+    let p = load_one(r#"{ "maxcount": 4000000000, "starttime": -5, "sequencemultiplier": 1e300, "flags": 4,
+        "emitter": [{ "name": "boxrandom", "rate": 1e300, "instantaneous": 1e30, "distancemax": "1e38 -1e38 1e38", "speedmax": 1e38, "speedmin": 1e39 }, { "rate": -3 }],
+        "initializer": [{ "name": "lifetimerandom", "min": -5, "max": -9 }, { "name": "sizerandom", "min": 1e38, "max": -1e38, "exponent": -4 }],
+        "operator": [{ "name": "movement", "gravity": "1e38 1e38 1e38", "drag": 1e38 }, { "name": "vortex", "axis": "0 0 0", "controlpoint": 1e30 },
+            { "name": "collisionbounds", "min": "5 5 5", "max": "-5 -5 -5" }, { "name": "maintaindistance", "distancemin": 9, "distancemax": 1 }],
+        "renderer": [{ "name": "ropetrail", "minlength": 500, "maxlength": 2 }] }"#)?
+    assert p.systems[0].max_count == MAX_PARTICLES
+    p.update(1e38, [0.0; 16], .Some([std.f32.NAN, 0.0, 0.0]))
+    assert p.systems[0].live() <= MAX_PARTICLES
+    let (_, n) = instances_of(p.systems[0])
+    assert n <= MAX_PARTICLES
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_without_memory(mut p: Particles, mut out: Vec<u8>) {
+    for i in 0u32..60 {
+        p.update(i.to_f32() * 0.016, IDENTITY, .None)
+        let _ = p.systems[0].write_instances(mut out)
+    }
+}
+
+test "a frame of particles takes no memory" {
+    let p = load_one(r#"{ "maxcount": 100, "emitter": [{ "rate": 90 }], "initializer": [{ "name": "lifetimerandom", "min": 0.3, "max": 1 }],
+        "operator": [{ "name": "movement" }, { "name": "turbulence" }] }"#)?
+    let out: Vec<u8> = Vec.filled(100 * INSTANCE_BYTES, 0)
+    run_without_memory(mut p, mut out)
+}

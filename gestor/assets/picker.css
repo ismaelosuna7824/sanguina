@@ -1,0 +1,35 @@
+/* Browse Folder picker (picker.js). */
+.picker-overlay { position: fixed; inset: 0; z-index: 200; display: flex; background: var(--ground); }
+.picker-panel { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.picker-head, .picker-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 20px; padding: 14px 24px; }
+.picker-foot { justify-content: flex-end; border-top: 1px solid var(--rule); }
+.picker-titles { flex: 1 1 200px; min-width: 0; }
+.picker-titles h2 { font-size: 22px; line-height: 1.2; }
+.picker-folder, .picker-where, .picker-meta, .picker-status { font-size: 13px; color: var(--text-tertiary); }
+.picker-folder { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-body { display: grid; grid-template-columns: minmax(0, 1fr) clamp(280px, 34%, 520px); grid-template-rows: minmax(0, 1fr); flex: 1; min-height: 0; }
+.picker-scroll { min-height: 0; }
+.picker-grid.wallpaper-grid { grid-template-columns: repeat(auto-fill, minmax(188px, 1fr)); }
+.picker-message { padding: 64px 16px; text-align: center; color: var(--text-secondary); }
+
+.picker-card.is-ticked .wp-card-title { color: var(--text-primary); }
+.picker-card.is-in-library { cursor: default; }
+.picker-card.is-in-library .wp-card-img { opacity: .4; }
+.picker-tick { position: absolute; top: 0; inset-inline-start: 0; z-index: 2; width: 26px; height: 26px; border: 6px solid var(--ground); background: var(--ground); box-shadow: inset 0 0 0 1px var(--line-strong); }
+.picker-card.is-ticked .picker-tick { background: var(--red); box-shadow: none; }
+.picker-badge { position: absolute; top: 0; inset-inline-start: 0; z-index: 2; padding: 1px 8px; background: var(--ground); font-size: 13px; color: var(--text-secondary); }
+
+.picker-preview { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow-y: auto; padding: 6px 24px 14px; border-inline-start: 1px solid var(--rule); }
+.picker-stage { position: relative; flex-shrink: 0; aspect-ratio: 16 / 9; overflow: hidden; background: var(--raised); }
+.picker-stage :is(img, video) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.picker-name { font-size: 17px; overflow-wrap: anywhere; user-select: text; }
+.picker-where { overflow-wrap: anywhere; }
+.picker-note { font-size: 13px; color: var(--red-text); }
+.picker-tick-btn { align-self: flex-start; }
+.picker-status { flex: 1 1 240px; }
+
+@media (max-width: 760px) {
+  .picker-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 40%) minmax(0, 1fr); }
+  .picker-preview { order: -1; border-inline-start: 0; border-bottom: 1px solid var(--rule); }
+  .picker-stage { height: 62%; align-self: center; }
+}

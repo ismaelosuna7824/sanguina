@@ -1,0 +1,415 @@
+/// Opt-in run over an installed Wallpaper Engine: every shader pair, with its default combos and
+/// with the combos that materials, effects and scenes set. Nothing of it is kept.
+///
+///     TRADUCTOR_ASSETS=<wallpaper_engine/assets> [TRADUCTOR_SCENES=<folder>:<folder>] \
+///         [TRADUCTOR_OUT=<folder>] blood test traductor/corpus_tests.blood --show-output
+///
+/// `TRADUCTOR_SWEEP=1` also tries every value the shaders' own `#if` lines ask about, one at a
+/// time. `TRADUCTOR_OUT` keeps what was compiled, to compare it with another translator.
+namespace traductor
+
+/// Where names in a JSON file are looked up: a scene's archive, then folders, nearest first.
+priv struct Library {
+    archive: Option<formatos.PkgArchive> = .None
+    roots: Vec<str>
+    /// `effects/*` of the installation, searched last.
+    effects: Vec<str>
+}
+
+/// One pair with one set of combos.
+priv struct Trial {
+    /// Everything that asked for it.
+    from: Vec<str>
+    shader: str
+    vertex: str
+    fragment: str
+    combos: std.BTreeMap<str, i64>
+    library: u64
+}
+
+priv struct Corpus {
+    libraries: Vec<Library> = []
+    trials: Vec<Trial> = []
+    seen: std.BTreeMap<str, u64>
+    /// Files that name something that is not there, or are not JSON.
+    skipped: Vec<str> = []
+}
+
+priv fn library_text(l: Library, path: str) -> Option<str> needs { std.sys.Fs } {
+    if l.archive is .Some(a) && a.get_view(path) is .Some(bytes) { return .Some(std.text.from_utf8_lossy(bytes)) }
+    if path.contains("..") || path.starts_with("/") { return .None }
+    for root in l.roots {
+        if (try std.sys.Fs.read("$root/$path")).ok() is .Some(bytes) { return .Some(std.text.from_utf8_lossy(bytes)) }
+    }
+    .None
+}
+
+priv fn library_include(l: Library, name: str) -> Option<str> needs { std.sys.Fs } {
+    let clean = name.replace("\\", "/")
+    if library_text(l, "shaders/$clean") is .Some(t) { return .Some(t) }
+    if library_text(l, clean) is .Some(t) { return .Some(t) }
+    for e in l.effects {
+        if (try std.sys.Fs.read_text("$e/shaders/$clean")).ok() is .Some(t) { return .Some(t) }
+    }
+    .None
+}
+
+priv fn library_pair(l: Library, name: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    for prefix in ["shaders/$name", name.clone(), "effects/$name"] {
+        if library_text(l, "$prefix.vert") is .Some(v) && library_text(l, "$prefix.frag") is .Some(f) { return .Some((v, f)) }
+    }
+    for e in l.effects {
+        if (try std.sys.Fs.read_text("$e/shaders/$name.vert")).ok() is .Some(v) && (try std.sys.Fs.read_text("$e/shaders/$name.frag")).ok() is .Some(f) {
+            return .Some((v, f))
+        }
+    }
+    .None
+}
+
+priv fn add_trial(mut c: Corpus, library: u64, from: str, shader: str, combos: std.BTreeMap<str, i64>) needs { std.sys.Fs } {
+    let .Some((vertex, fragment)) = library_pair(c.libraries[library], shader) else {
+        c.skipped.push("$from: no shader $shader")
+        return
+    }
+    let key = "$vertex\0$fragment"
+    combos.for_each { k, v => key.push("\0$k=$v") }
+    if c.seen.get_cloned(key) is .Some(i) { c.trials[i].from.push(from.clone()); return }
+    c.seen.insert(key, c.trials.len())
+    c.trials.push(Trial { from: [from.clone()], shader: shader.clone(), vertex, fragment, combos: combos.clone(), library })
+}
+
+/// Wallpaper Engine's JSON allows comments and a comma before a closing bracket.
+priv fn plain_json(text: str) -> str {
+    let out: Vec<u8> = []
+    let comma: Option<u64> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let next: u8 = if i + 1 < text.len() { text.byte(i + 1) } else { 0 }
+        if b == '/' && next == '/' { i = text.find_from("\n", i) ?? text.len(); continue }
+        if b == '/' && next == '*' { i = (text.find_from("*/", i + 2) ?? text.len()) + 2; continue }
+        if b == '"' {
+            let end = i + 1
+            while end < text.len() && text.byte(end) != '"' { end += if text.byte(end) == '\\' { 2 } else { 1 } }
+            end = std.num.min(end + 1, text.len())
+            for k in i..end { out.push(text.byte(k)) }
+            comma = .None
+            i = end
+            continue
+        }
+        if (b == '}' || b == ']') && comma is .Some(at) { out[at] = ' ' }
+        if b == ',' { comma = .Some(out.len()) } else if !std.text.is_ascii_space(b) { comma = .None }
+        // A byte order mark is not JSON either.
+        if b < 128 { out.push(b) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn files_under(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by_key { e => e.name.clone() }
+    for e in entries {
+        let path = "$dir/${e.name}"
+        if std.sys.Fs.stat(path)?.kind is .Dir { files_under(path, mut out)? } else { out.push(path) }
+    }
+}
+
+priv fn json_combos(v: view std.json.Value, upper: bool, mut out: std.BTreeMap<str, i64>) {
+    let .Some(map) = v.get_view("combos") else { return }
+    if map is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = if upper { std.text.ascii_upper_str(keys.get(i)) } else { keys.get(i).clone() }
+            out.insert(name, combo_value(values.get(i)))
+        }
+    }
+}
+
+priv fn combo_value(v: std.json.Value) -> i64 {
+    if v.get_view("value") is .Some(inner) { return combo_value(inner) }
+    if v.as_i64() is .Some(n) { return n }
+    if v.as_bool() is .Some(b) { return if b { 1 } else { 0 } }
+    if v.as_str() is .Some(s) { return std.num.parse_i64(s.trim()) ?? 0 }
+    0
+}
+
+/// Marks the texture slots a pass fills, from `textures` and `bind`.
+priv fn json_slots(v: view std.json.Value, mut out: Vec<bool>) {
+    if v.get_view("textures") is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(t) && t.as_str() is .Some(name) && !name.is_empty() && i < out.len() { out[i] = true }
+        }
+    }
+    if v.get_view("bind") is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(b) && b.get_view("index") is .Some(at) && at.as_u64() is .Some(k) && k < out.len() { out[k] = true }
+        }
+    }
+}
+
+/// Passes of a material, as (shader, combos, slots).
+priv fn material_passes(v: std.json.Value, upper: bool) -> Vec<(str, std.BTreeMap<str, i64>, Vec<bool>)> {
+    let out: Vec<(str, std.BTreeMap<str, i64>, Vec<bool>)> = []
+    let .Some(passes) = v.get_view("passes") else { return out }
+    if !passes.is_array() { return out }
+    for i in 0..passes.len() {
+        let .Some(p) = passes.at_view(i) else { continue }
+        let .Some(shader) = json_text(.Some(p.to_owned()), "shader") else { continue }
+        let combos = std.BTreeMap.new<str, i64>()
+        json_combos(p, upper, mut combos)
+        let slots: Vec<bool> = Vec.filled(16, false)
+        json_slots(p, mut slots)
+        out.push((shader, combos, slots))
+    }
+    out
+}
+
+/// A material an object draws with. Every channel of a packed mask counts as painted in a second
+/// trial, since that depends on the texture's own flags.
+priv fn add_material(mut c: Corpus, library: u64, from: str, v: std.json.Value) needs { std.sys.Fs } {
+    for pass in material_passes(v, true) {
+        let combos = pass.1.clone()
+        for name in ["LIGHTING", "REFLECTION"] { if !combos.contains(name) { combos.insert(name.clone(), 0) } }
+        let .Some(pair) = library_pair(c.libraries[library], pass.0) else { c.skipped.push("$from: no shader ${pass.0}"); continue }
+        let painted = false
+        let full = combos.clone()
+        for a in sampler_annotations(pair.0, pair.1) {
+            if a.slot >= 16 || !pass.2[a.slot] || !a.is_enabled(combos) { continue }
+            if a.combo is .Some(name) {
+                let key = std.text.ascii_upper_str(name)
+                if !combos.contains(key) { combos.insert(key.clone(), 1) }
+                if !full.contains(key) { full.insert(key, 1) }
+            }
+            for part in a.component_combos {
+                if part is .Some(name) && !full.contains(name) { full.insert(name.clone(), 1); painted = true }
+            }
+        }
+        add_trial(mut c, library, from, pass.0, combos)
+        if painted { add_trial(mut c, library, "$from (painted masks)", pass.0, full) }
+    }
+}
+
+/// The passes of an effect, with what a scene changes in them.
+priv fn add_effect(mut c: Corpus, library: u64, from: str, v: std.json.Value, changes: Option<std.json.Value>) needs { std.sys.Fs } {
+    let .Some(passes) = v.get_view("passes") else { return }
+    if !passes.is_array() { return }
+    for i in 0..passes.len() {
+        let .Some(p) = passes.at_view(i) else { continue }
+        let .Some(path) = json_text(.Some(p.to_owned()), "material") else { continue }
+        let text = library_text(c.libraries[library], path) ?? ""
+        let .Some(material) = (try std.json.Value.parse(plain_json(text))).ok() else { c.skipped.push("$from: no material $path"); continue }
+        for pass in material_passes(material, false) {
+            let combos = pass.1.clone()
+            let slots = pass.2.clone()
+            json_combos(p, false, mut combos)
+            json_slots(p, mut slots)
+            if changes is .Some(list) && list.at_view(i) is .Some(change) {
+                json_combos(change, false, mut combos)
+                json_slots(change, mut slots)
+            }
+            slots[0] = true
+            let .Some(pair) = library_pair(c.libraries[library], pass.0) else { c.skipped.push("$from: no shader ${pass.0}"); continue }
+            for a in sampler_annotations(pair.0, pair.1) {
+                if a.slot >= 16 { continue }
+                let bound = slots[a.slot] || (a.default ?? "").starts_with("_rt_")
+                if a.combo is .Some(name) && !combos.contains(name) { combos.insert(name.clone(), if bound { 1 } else { 0 }) }
+            }
+            add_trial(mut c, library, "$from#$i", pass.0, combos)
+        }
+    }
+}
+
+priv fn add_scene(mut c: Corpus, library: u64, from: str, v: std.json.Value) needs { std.sys.Fs } {
+    let .Some(objects) = v.get_view("objects") else { return }
+    if !objects.is_array() { return }
+    for i in 0..objects.len() {
+        let .Some(o) = objects.at_view(i) else { continue }
+        let .Some(effects) = o.get_view("effects") else { continue }
+        if !effects.is_array() { continue }
+        for k in 0..effects.len() {
+            let .Some(e) = effects.at_view(k) else { continue }
+            let .Some(file) = json_text(.Some(e.to_owned()), "file") else { continue }
+            let text = library_text(c.libraries[library], file) ?? ""
+            let .Some(effect) = (try std.json.Value.parse(plain_json(text))).ok() else { c.skipped.push("$from: no effect $file"); continue }
+            // An effect's own folder also holds its materials and shaders.
+            let folder = file[0..std.text.rfind(file, "/") ?? 0].clone()
+            let more = c.libraries[library].clone()
+            for root in c.libraries[library].roots { more.roots.push("$root/$folder") }
+            c.libraries.push(more)
+            let own = c.libraries.len() - 1
+            add_effect(mut c, own, "$from object $i ${file}", effect, json_value(.Some(e.to_owned()), "passes"))
+        }
+    }
+}
+
+priv fn add_json(mut c: Corpus, library: u64, from: str, text: str) needs { std.sys.Fs } {
+    let .Some(v) = (try std.json.Value.parse(plain_json(text))).ok() else { c.skipped.push("$from: not JSON"); return }
+    add_material(mut c, library, from, v)
+    add_effect(mut c, library, from, v, .None)
+    add_scene(mut c, library, from, v)
+}
+
+/// Names and values that conditions of `text` compare, such as `KERNEL == 2`. A bare name asks for 1.
+priv fn asked_values(text: str, mut out: std.BTreeSet<(str, i64)>) {
+    for line in text.lines() {
+        let .Some(d) = directive(line) else { continue }
+        if !(d.name == "if" || d.name == "elif" || d.name == "ifdef") { continue }
+        let toks = condition_tokens(before_comment(d.rest))
+        for i in 0..toks.len() {
+            let .Name(name) = toks[i].clone() else { continue }
+            if name == "defined" || name == "GLSL" || name == "HLSL" { continue }
+            let value: i64 = 1
+            if i + 2 < toks.len() && toks[i + 1] is .Op(op) && op is .Eq | .Ne | .Ge | .Gt | .Le | .Lt && toks[i + 2] is .Num(n) { value = if op is .Gt { n + 1 } else { n } }
+            out.insert((name, value))
+        }
+    }
+}
+
+priv fn add_sweep(mut c: Corpus) needs { std.sys.Fs } {
+    let base = c.trials.len()
+    for i in 0..base {
+        let t = c.trials[i].clone()
+        if !t.combos.is_empty() { continue }
+        let asked = std.BTreeSet.new<(str, i64)>()
+        asked_values(t.vertex, mut asked)
+        asked_values(t.fragment, mut asked)
+        let library = c.libraries[t.library].clone()
+        for side in [t.vertex.clone(), t.fragment.clone()] {
+            let text = try expand_source(Source { name: "", text: side.clone() }) { path => library_include(library, path) }
+            if text is .Ok(all) { asked_values(std.text.join(all.lines, "\n"), mut asked) }
+        }
+        for a in asked.to_vec_cloned() {
+            let combos = std.BTreeMap.new<str, i64>()
+            if a.0 == "SKINNING" { combos.insert("BONECOUNT", 32) }
+            combos.insert(a.0.clone(), a.1)
+            add_trial(mut c, t.library, "${t.from[0]} sweep", t.shader, combos)
+        }
+    }
+}
+
+priv fn build_corpus(assets: str, scenes: Vec<str>) -> Corpus needs { std.sys.Fs } fails { std.sys.IoError, formatos.Error } {
+    let c = Corpus { seen: std.BTreeMap.new() }
+    let effects: Vec<str> = []
+    for e in std.sys.Fs.list("$assets/effects")? { effects.push("$assets/effects/${e.name}") }
+    effects.sort()
+    let files: Vec<str> = []
+    files_under(assets, mut files)?
+    for path in files {
+        let json = path.ends_with(".json")
+        if !json && !path.ends_with(".frag") { continue }
+        let short = path[assets.len() + 1..].clone()
+        // Every folder above the file may be a project of its own.
+        let roots: Vec<str> = []
+        let dir = path.clone()
+        while dir.len() > assets.len() {
+            dir = dir[0..std.text.rfind(dir, "/") ?? 0].clone()
+            roots.push(dir.clone())
+        }
+        c.libraries.push(Library { roots, effects: effects.clone() })
+        let library = c.libraries.len() - 1
+        if json {
+            add_json(mut c, library, short, std.text.from_utf8_lossy(std.sys.Fs.read(path)?))
+        } else {
+            let name = path[std.text.rfind(path, "/") ?? 0..path.len() - 5].clone()
+            add_trial(mut c, library, "$short (defaults)", name[1..].clone(), std.BTreeMap.new())
+        }
+    }
+    for scene in scenes {
+        let name = scene[(std.text.rfind(scene, "/") ?? 0) + 1..].clone()
+        let archive = formatos.PkgArchive.from_bytes(std.sys.Fs.read("$scene/scene.pkg")?)?
+        let paths = [e.normalized_path.clone() for e in archive.entries()]
+        c.libraries.push(Library { archive: .Some(move archive), roots: [assets.clone()], effects: effects.clone() })
+        let library = c.libraries.len() - 1
+        for p in paths {
+            if p.ends_with(".json") { add_json(mut c, library, "$name/$p", library_text(c.libraries[library], p) ?? "") }
+            if p.ends_with(".frag") {
+                let base = if p.starts_with("shaders/") { p[8..p.len() - 5].clone() } else { p[0..p.len() - 5].clone() }
+                add_trial(mut c, library, "$name/$p (defaults)", base, std.BTreeMap.new())
+            }
+        }
+    }
+    c
+}
+
+/// Writes the library and what the renderer must bind to it.
+priv fn keep_trial(dir: str, id: str, s: Shader) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/$id.metal", s.msl)?
+    let info: str = ""
+    for stage in [("vs", s.vertex.clone()), ("fs", s.fragment.clone())] {
+        info.push("${stage.0} size ${stage.1.uniform_size}\n")
+        for u in stage.1.uniforms { info.push("${stage.0} uniform ${u.name} ${u.ty} ${u.array_len} ${u.offset} ${u.size}\n") }
+        for x in stage.1.textures { info.push("${stage.0} texture ${x.name} ${x.index} ${x.dimension}\n") }
+        for a in stage.1.attributes { info.push("${stage.0} attribute ${a.name} ${a.ty} ${a.location}\n") }
+    }
+    std.sys.write_text("$dir/$id.info", info)?
+}
+
+test "the installed Wallpaper Engine's shaders compile with Metal (opt-in)" {
+    provide { std.sys.Host } {
+        let assets = std.sys.Env.var("TRADUCTOR_ASSETS") ?? ""
+        if assets.is_empty() { return }
+        let scenes = [s.clone() for s in (std.sys.Env.var("TRADUCTOR_SCENES") ?? "").split(":") if !s.is_empty()]
+        let tmp = std.r#test.TempDir.with_prefix("traductor-corpus")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let keep = std.sys.Env.var("TRADUCTOR_OUT") ?? ""
+        let dir = if keep.is_empty() { tmp.path() } else { keep.clone() }
+        std.sys.Fs.make_dir_all(dir)?
+        let c = build_corpus(assets, scenes)?
+        if std.sys.Env.var("TRADUCTOR_SWEEP").is_some() { add_sweep(mut c) }
+        let bad: Vec<str> = []
+        let foreign: u64 = 0
+        let jobs: str = ""
+        let index: str = ""
+        for i in 0..c.trials.len() {
+            let t = c.trials[i].clone()
+            let id = "t$i"
+            let combos: str = ""
+            t.combos.for_each { k, v => combos.push("$k=$v\n") }
+            index.push("$id\t${t.shader}\t${combos.replace("\n", " ")}\t${std.text.join(t.from, "; ")}\n")
+            let used = std.BTreeMap.new<str, str>()
+            let library = c.libraries[t.library].clone()
+            let r = try translate(Source { name: "${t.shader}.vert", text: t.vertex.clone() }, Source { name: "${t.shader}.frag", text: t.fragment.clone() }, t.combos) { path =>
+                let text = library_include(library, path)
+                if text is .Some(found) { used.insert(path.clone(), found.clone()) }
+                text
+            }
+            if !keep.is_empty() {
+                std.sys.write_text("$dir/$id.vert", t.vertex)?
+                std.sys.write_text("$dir/$id.frag", t.fragment)?
+                std.sys.write_text("$dir/$id.combos", combos)?
+                let n: u64 = 0
+                let list: str = ""
+                used.for_each { path, text =>
+                    std.sys.write_text("$dir/$id.inc$n", text)?
+                    list.push("$path\n")
+                    n += 1
+                }
+                std.sys.write_text("$dir/$id.includes", list)?
+            }
+            match r {
+                .Ok(s) => {
+                    keep_trial(dir, id, s)?
+                    jobs.push(draw_job(id, s, "$dir/$id.metal"))
+                }
+                // Plain Direct3D 11 HLSL for the editor and playlists, which no scene uses.
+                .Err(_) if t.from[0].starts_with("shaders/HLSL/") => foreign += 1
+                .Err(e) => bad.push("$id ${t.shader} [${combos.replace("\n", " ")}] ${e.shader}:${e.line}: ${e.message}")
+            }
+        }
+        std.sys.write_text("$dir/index.tsv", index)?
+        for line in run_jobs(dir, jobs)? {
+            let words = line.split(" ")
+            if words[1] == "ok" { continue }
+            let i = std.num.parse_u64(words[0][1..])?
+            let t = c.trials[i].clone()
+            let combos: str = ""
+            t.combos.for_each { k, v => combos.push("$k=$v ") }
+            bad.push("${words[0]} ${t.shader} [$combos] METAL ${std.text.join(words.slice(2, words.len()), " ")}")
+        }
+        for s in c.skipped { std.sys.Stdio.eprintln("skipped $s") }
+        for b in bad { std.sys.Stdio.eprintln("FAIL $b") }
+        std.sys.Stdio.eprintln("${c.trials.len() - bad.len() - foreign} of ${c.trials.len()} trials pass; $foreign are plain HLSL")
+        // A sweep also asks for combinations the engine never makes.
+        if std.sys.Env.var("TRADUCTOR_SWEEP").is_none() { assert bad.len() == 0 }
+    }
+}

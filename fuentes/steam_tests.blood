@@ -1,0 +1,386 @@
+namespace fuentes.steam
+
+priv fn refused_id(input: str) -> bool {
+    try { let _ = parse_workshop_id(input)?; false } catch { fuentes.Error.Refused { .. } => true, _ => false }
+}
+
+priv fn refused_user(name: str) -> bool {
+    try { let _ = valid_user(name)?; false } catch { fuentes.Error.Refused { .. } => true, _ => false }
+}
+
+priv fn paths_in(dir: str) -> Paths { Paths.new(std.path.join(dir, "data"), std.path.join(dir, "home")) }
+
+/// Writes an executable script and returns its path.
+priv fn script(dir: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, fuentes.Error } {
+    let path = std.path.join(dir, "fake.sh")
+    std.sys.write_text(path, "#!/bin/sh\n$body\n")?
+    let _ = run_tool("/bin/chmod", ["755", path.clone()])?
+    path
+}
+
+/// Counts nothing: these scripts write no download.
+priv layer NoCounter: WriteCounter {
+    fn written(_pid: u32) -> Option<u64> { .None }
+}
+
+test "workshop ids and links are parsed" {
+    assert parse_workshop_id(" 3859055179 ")? == "3859055179"
+    assert parse_workshop_id("https://steamcommunity.com/sharedfiles/filedetails/?id=2407172811")? == "2407172811"
+    assert parse_workshop_id("steamcommunity.com/workshop/filedetails/?searchtext=&id=2447397404#x")? == "2447397404"
+    for bad in [
+        "", "0", "12a", "99999999999999999999", "123456789012345678901",
+        "https://evil.example/sharedfiles/filedetails/?id=1",
+        "https://steamcommunity.com.evil/sharedfiles/filedetails/?id=1",
+        "https://steamcommunity.com/app/431960?id=1", "1; rm -rf ~", "-qr",
+    ] {
+        assert refused_id(bad)
+    }
+}
+
+test "user names are restricted" {
+    assert valid_user(" some_user1 ")? == "some_user1"
+    for bad in ["", "a b", "-qr", "user;id", "ü", std.text.repeat("a", 65)] {
+        assert refused_user(bad)
+    }
+}
+
+test "arguments are an argv list" {
+    let root = "/Users/x/Library/Application Support/sanguina/steam"
+    assert item_args("user_1", "42", root)? == [
+        "-username", "user_1", "-remember-password", "-app", "431960", "-os", "windows", "-pubfile", "42", "-dir",
+        "/Users/x/Library/Application Support/sanguina/steam/steamapps/workshop/content/431960/42",
+    ]
+    assert (try item_args("user -qr", "42", root)).is_err()
+    assert (try item_args("user", "42 -dir /", root)).is_err()
+    let args = assets_args("user_1", root, "/f.txt")?
+    assert args[7] == "-filelist"
+    assert args[8] == "/f.txt"
+    assert args[10] == "$root/steamapps/common/wallpaper_engine"
+    let login = login_args("/tmp/p")
+    assert login[0] == "-qr"
+    assert login[1] == "-remember-password"
+    assert login.contains("-manifest-only")
+    assert ASSETS_FILELIST == "regex:^assets/\n"
+}
+
+test "output is classified" {
+    let p = Parser.new()
+    assert p.line("Logging in with QR code...") == .Other
+    assert p.line("Use the Steam Mobile App to sign in with this QR code:") == .QrStart
+    assert p.line("  ██████  ██") == .QrLine { row: "  ██████  ██" }
+    assert p.line("Success! Next time you can login with -username user_1 -remember-password instead of -qr.") == .Account { name: "user_1" }
+    // Not a QR row once the block ended.
+    assert p.line("  █") == .Other
+    assert p.line("Logging 'user_2' into Steam3...") == .Account { name: "user_2" }
+    assert p.line("Logging 'bad name' into Steam3...") == .Other
+    assert p.line("App 431960 (Wallpaper Engine) is not available from this account.") == .End { outcome: .NotOwned }
+    assert p.partial("Enter account password for \"user_1\": ") == .End { outcome: .LoginRequired }
+    assert p.line("Access token was rejected (AccessDenied).") == .End { outcome: .LoginRequired }
+    assert p.line(" 47.85% /x/steamapps/workshop/content/431960/1/preview.gif") == .Progress { percent: 47.85 }
+    assert p.line(" 47,85% /x/a") == .Progress { percent: 47.85 }
+    assert p.line("900% x") == .Progress { percent: 100.0 }
+    let aborted = "Encountered 404 for depot manifest 1 2. Aborting."
+    assert p.line(aborted) == .Error { line: aborted }
+    assert p.partial("Connecting to Steam3...") == .Other
+    assert p.line("Total downloaded: 5 bytes") == .Other
+}
+
+test "an incomplete download with exit 0 fails" {
+    let p = Parser.new()
+    let line = "Depot 431961 was not completely downloaded. 2 files failed."
+    assert p.line(line) == .Error { line: line.clone() }
+    assert p.incomplete == .Some(line.clone())
+    assert exit_outcome(.Code(0), p.incomplete, .None) == .Failed { line }
+    assert exit_outcome(.Code(0), .None, .None) == .Done
+    assert exit_outcome(.Code(1), .None, .Some("Error: x")) == .Failed { line: "Error: x" }
+    assert exit_outcome(.Code(1), .None, .None) == .Failed { line: "DepotDownloader exited (exit status: 1)" }
+}
+
+test "output is split on line ends and prompts are seen" {
+    let l = new_lines()
+    let out: Vec<Piece> = []
+    feed_lines(mut l, "a\r\nb", mut out)
+    feed_lines(mut l, "c\rEnter", mut out)
+    end_line(mut l, mut out)
+    end_line(mut l, mut out)
+    assert out == [.Line { text: "a" }, .Partial { text: "b" }, .Line { text: "bc" }, .Partial { text: "Enter" }, .Line { text: "Enter" }]
+    // An endless line does not grow without limit.
+    out.clear()
+    for _i in 0..3 { feed_lines(mut l, std.text.repeat("x", 5000), mut out) }
+    out.clear()
+    end_line(mut l, mut out)
+    assert out == [.Line { text: std.text.repeat("x", MAX_LINE) }]
+}
+
+test "pinned hashes are sha256 hex" {
+    let r = pinned_release()
+    for h in [r.zip_sha256.clone(), r.bin_sha256.clone()] {
+        assert h.len() == 64
+        for i in 0..h.len() { assert std.text.is_ascii_hexdigit(h.byte(i)) && !std.text.is_ascii_upper(h.byte(i)) }
+    }
+    assert r.url.starts_with("https://github.com/SteamRE/DepotDownloader/releases/download/")
+}
+
+test "write progress follows the files and the process" {
+    provide { std.sys.Host, WriteCounter.Live, ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("fuentes-disk")?
+        defer tmp.close()?
+        let base = tmp.path().clone()
+        let dir = "$base/item"
+        assert files_total(dir) == 0
+        std.sys.Fs.make_dir_all("$dir/.DepotDownloader")?
+        std.sys.write_text("$dir/.DepotDownloader/state.bin", "state")?
+        std.sys.write_text("$dir/a.bin", std.text.repeat("a", 300))?
+        assert files_total(dir) == 300
+        assert write_percent(0, 0) == .None
+        assert write_percent(75, 300) == .Some(25.0)
+        assert write_percent(900, 300) == .Some(DISK_PROGRESS_CAP)
+        // The counter includes writes still in the page cache.
+        let me = std.sys.Process.pid()
+        let before = WriteCounter.written(me) ?? 0
+        std.sys.write_text("$dir/b.bin", std.text.repeat("b", 4 * 1024 * 1024))?
+        let after = WriteCounter.written(me) ?? 0
+        assert after - before >= 4 * 1024 * 1024
+        assert WriteCounter.written(std.u32.MAX) == .None
+    }
+}
+
+test "a release is installed only when both hashes match" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fuentes-install")?
+        defer tmp.close()?
+        let base = tmp.path().clone()
+        let install = "$base/depotdownloader"
+        let source = "$base/source"
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.make_dir_all(install)?
+        std.sys.write_text("$source/$BIN_NAME", "program")?
+        std.sys.write_text("$install/$TOKEN_NOTE", "/a/account.config")?
+        std.sys.write_text("$install/old", "x")?
+        let zip = "$base/r.zip"
+        let _ = run_tool("/usr/bin/ditto", ["-c", "-k", source.clone(), zip.clone()])?
+        let good = Release { url: "", zip_sha256: sha256_file(zip)?, bin_sha256: sha256_file("$source/$BIN_NAME")? }
+        assert installed_program(install, good) == .None
+
+        let pinned = pinned_release()
+        for bad in [
+            Release { url: "", zip_sha256: pinned.zip_sha256.clone(), bin_sha256: good.bin_sha256.clone() },
+            Release { url: "", zip_sha256: good.zip_sha256.clone(), bin_sha256: pinned.bin_sha256.clone() },
+        ] {
+            let refused = try { let _ = install_zip(zip, staging_dir(install)?, install, bad)?; false } catch {
+                fuentes.Error.Refused { .. } => true,
+                _ => false,
+            }
+            assert refused
+            assert std.sys.Fs.exists("$install/old")?
+        }
+
+        assert install_zip(zip, staging_dir(install)?, install, good)? == "$install/$BIN_NAME"
+        assert installed_program(install, good) == .Some("$install/$BIN_NAME")
+        assert !std.sys.Fs.exists("$install/old")?
+        assert std.sys.Fs.read_text("$install/$TOKEN_NOTE")? == "/a/account.config"
+        std.sys.write_text("$install/$BIN_NAME", "changed")?
+        assert installed_program(install, good) == .None
+    }
+}
+
+test "a recorded sign-in becomes events" {
+    provide { std.sys.Host, NoCounter } {
+        let tmp = std.r#test.TempDir.with_prefix("fuentes-run")?
+        defer tmp.close()?
+        let base = tmp.path().clone()
+        let bin = script(base, """
+            echo "Logging in with QR code..."
+            echo "Use the Steam Mobile App to sign in with this QR code:"
+            echo "  ████  "
+            echo "  █  █  "
+            echo
+            echo "Success! Next time you can login with -username user_1 -remember-password instead of -qr." >&2
+            printf ' 12.50%% a\r 100.00%% b\n'
+            test "$1" = "-qr" || exit 3
+            """)?
+        let events: Vec<Event> = []
+        let outcome = run_program(bin, ["-qr"], base, 20 * SECOND, "", || false, { e => events.push(e.clone()) })?
+        assert outcome == .Done
+        for want in [
+            Event.QrStart, .QrLine { row: "  ████  " }, .QrLine { row: "  █  █  " }, .Account { name: "user_1" },
+            .Progress { percent: 12.5 }, .Progress { percent: 100.0 },
+        ] {
+            assert events.contains(want)
+        }
+        assert run_program(bin, ["-x"], base, 20 * SECOND, "", || false, { _e => () })? == .Failed { line: "DepotDownloader exited (exit status: 3)" }
+    }
+}
+
+test "a password prompt stops the run instead of waiting" {
+    provide { std.sys.Host, NoCounter } {
+        let tmp = std.r#test.TempDir.with_prefix("fuentes-prompt")?
+        defer tmp.close()?
+        let base = tmp.path().clone()
+        // Standard input stays open and empty, so `read` waits.
+        let bin = script(base, "printf 'Enter account password for \"user_1\": '; read answer; echo \"got $$answer\"; sleep 30")?
+        let start = std.sys.Clock.now()
+        assert run_program(bin, [], base, 20 * SECOND, "", || false, { _e => () })? == .LoginRequired
+        assert std.sys.Clock.now() - start < 5 * SECOND
+    }
+}
+
+test "a silent program is stopped with its children" {
+    provide { std.sys.Host, NoCounter } {
+        let tmp = std.r#test.TempDir.with_prefix("fuentes-idle")?
+        defer tmp.close()?
+        let base = tmp.path().clone()
+        let bin = script(base, "sleep 30 & echo $$! > child; wait")?
+        let start = std.sys.Clock.now()
+        assert run_program(bin, [], base, SECOND, "", || false, { _e => () })? == .Failed { line: "DepotDownloader stopped responding" }
+        assert std.sys.Clock.now() - start < 5 * SECOND
+        assert child_is_gone("$base/child")?
+    }
+}
+
+/// Whether the process whose number is in `file` ends within two seconds.
+priv fn child_is_gone(file: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let pid = std.text.parse_u64(std.sys.Fs.read_text(file)?.trim())?
+    for _i in 0..40 {
+        if (try std.sys.Process.kill(pid, 0)).is_err() { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+    false
+}
+
+test "cancelling stops the whole process group" {
+    provide { std.sys.Host, NoCounter } {
+        let tmp = std.r#test.TempDir.with_prefix("fuentes-cancel")?
+        defer tmp.close()?
+        let base = tmp.path().clone()
+        let bin = script(base, "sleep 30 & echo $$! > child; echo ready; wait")?
+        let got = try { let _ = run_program(bin, [], base, 20 * SECOND, "", || std.sys.Fs.exists("$base/child") ?? false, { _e => () })?; "" } catch { e => e.message() }
+        assert got == "cancelled"
+        assert child_is_gone("$base/child")?
+    }
+}
+
+test "an ignored TERM is followed by KILL" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "trap '' TERM; echo ready; while :; do sleep 1; done"]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let out = std.bytes.Bytes.new()
+        let _ = try child.read_stdout_some(mut out)
+        let pid = child.pid()
+        signal_group(pid, "-TERM")
+        let status = wait_child(mut child, .Some(std.sys.Clock.now()), 300_000_000, || false)
+        assert status == .Signal(9)
+        assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_ok()
+        child.abort()
+        assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()
+    }
+}
+
+test "cancelling while waiting stops the child" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/bin/sleep")
+        cmd.args = ["30"]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let start = std.sys.Clock.now()
+        assert wait_child(mut child, .None, 5 * SECOND, || true) == .Signal(15)
+        assert std.sys.Clock.now() - start < 5 * SECOND
+        // A child that was waited for is never signalled again.
+        assert child.pid() == 0
+        child.abort()
+    }
+}
+
+test "the token store is recorded, and only it is deleted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fuentes-token")?
+        defer tmp.close()?
+        let base = tmp.path().clone()
+        let paths = paths_in(base)
+        let store = "${paths.isolated_storage}/a/b/account.config"
+        let note = "${paths.install_dir}/$TOKEN_NOTE"
+        let epoch = std.time.Timestamp { ns: 0 }
+        std.sys.Fs.make_dir_all(paths.install_dir)?
+        record_token_store(paths, epoch)
+        assert !std.sys.Fs.exists(note)?
+        std.sys.Fs.make_dir_all("${paths.isolated_storage}/a/b")?
+        std.sys.write_text(store, "token")?
+        std.sys.write_text("${paths.isolated_storage}/a/other.config", "x")?
+        record_token_store(paths, std.time.Timestamp { ns: std.sys.Clock.wall().ns + 3600 * 1_000_000_000 })
+        assert !std.sys.Fs.exists(note)?
+        record_token_store(paths, epoch)
+        assert std.sys.Fs.read_text(note)? == store
+
+        sign_out(paths)
+        assert !std.sys.Fs.exists(store)?
+        assert !std.sys.Fs.exists(note)?
+        assert std.sys.Fs.exists("${paths.isolated_storage}/a/other.config")?
+
+        // A note that leaves the store, also through a link or `..`, deletes nothing.
+        let outside = "$base/account.config"
+        std.sys.write_text(outside, "keep")?
+        std.sys.Fs.symlink(base, "${paths.isolated_storage}/link")?
+        for path in [outside.clone(), "${paths.isolated_storage}/../../../../account.config", "${paths.isolated_storage}/link/account.config", "${paths.isolated_storage}/a/other.config"] {
+            std.sys.write_text(note, path)?
+            sign_out(paths)
+        }
+        assert std.sys.Fs.exists(outside)?
+        assert std.sys.Fs.exists("${paths.isolated_storage}/a/other.config")?
+    }
+}
+
+test "sign-out waits for the running job" {
+    provide { std.sys.MemFs } {
+        let paths = paths_in("/t")
+        let note = "${paths.install_dir}/$TOKEN_NOTE"
+        std.sys.Fs.make_dir_all(paths.install_dir)?
+        std.sys.write_text(note, "x")?
+        let c = Controller.new()
+        c.begin(.SignIn)?
+        assert (try c.begin(.WeFiles)).is_err()
+        assert !c.stopping()
+        c.apply(.Account { name: "user_1" })
+        c.sign_out(paths)
+        assert c.stopping()
+        assert std.sys.Fs.exists(note)?
+        // The sign-in may complete before the cancel reaches it.
+        let .Some(done) = c.finish(paths, .Ok(.Done)) else { std.test.fail_msg("no job"); return }
+        assert !std.sys.Fs.exists(note)?
+        assert done.job == .SignIn
+        assert done.account == .None
+        assert done.result == .Err(.Cancelled)
+        assert !c.busy()
+        assert c.state(paths, "").owned == .None
+        assert c.finish(paths, .Ok(.Done)).is_none()
+    }
+}
+
+test "the screen follows the job" {
+    provide { std.sys.MemFs } {
+        let paths = paths_in("/t")
+        let c = Controller.new()
+        c.begin(.Workshop { id: "42" })?
+        c.apply(.Progress { percent: 40.0 })
+        c.apply(.Progress { percent: 10.0 })
+        let running = c.state(paths, "user_1")
+        assert running.job == .Some("workshop:42")
+        assert running.progress == .Some(40.0)
+        assert running.installing
+        assert !running.we_files
+        assert running.user == .Some("user_1")
+        assert c.finish(paths, .Ok(.Done)).is_some()
+        let after = c.state(paths, "bad name")
+        assert after.last_item == .Some("42")
+        assert after.owned == .Some(true)
+        assert after.job == .None
+        assert after.user == .None
+        c.begin(.SignIn)?
+        c.apply(.QrStart)
+        for _i in 0..300 { c.apply(.QrLine { row: "██" }) }
+        assert c.state(paths, "").qr.len() == 200
+        c.apply(.QrStart)
+        assert c.state(paths, "").qr.is_empty()
+        assert c.finish(paths, .Ok(.NotOwned)).is_some()
+        assert c.state(paths, "").owned == .Some(false)
+    }
+}

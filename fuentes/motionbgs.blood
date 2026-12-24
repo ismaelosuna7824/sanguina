@@ -1,0 +1,108 @@
+namespace fuentes.motionbgs
+
+priv const SITE: str = "https://motionbgs.com"
+priv const DESCRIPTION: str = "Animated live wallpaper from MotionBGs. It belongs to its creator and may not be free to reuse."
+
+pub fn search(text: str, page: u64, installed: Set<str>) -> fuentes.Page needs { std.sys.Process } fails { fuentes.Error } {
+    let first = if text.is_empty() { "$SITE/" } else { "$SITE/search?q=${fuentes.text.url_encode(text)}" }
+    let html = fuentes.fetch_html(first, || false)?
+    let base = fuentes.html.page_base(html)
+    let total_pages = if base is .Some(b) { fuentes.html.last_page(html, b) } else { 1 }
+    if page > 1 {
+        // Only the first page says where the others are.
+        let .Some(b) = base else {
+            return fuentes.Page { source: "motionbgs", page, total_pages: page - 1, total_count: 0, items: [] }
+        }
+        html = fuentes.fetch_html(fuentes.html.absolute_url(SITE, fuentes.html.page_path(b, page)), || false)?
+        total_pages = std.num.max(total_pages, fuentes.html.last_page(html, b))
+    }
+    parse(html, installed, page, total_pages)
+}
+
+pub fn parse(html: str, installed: Set<str>, page: u64, total_pages: u64) -> fuentes.Page {
+    let items: Vec<fuentes.Item> = []
+    let seen: Set<str> = Set.new()
+    let from: u64 = 0
+    while fuentes.text.find(html, "<a ", from) is .Some(start) {
+        let .Some(end) = fuentes.text.find(html, "</a>", start) else { break }
+        from = end
+        let block: view str = html[start..end]
+        let href = fuentes.html.attr(block, "href") ?? ""
+        if !href.starts_with("/") || !seen.insert(href.clone()) { continue }
+        let title = fuentes.text.strip_html(fuentes.html.class_text(block, "ttl") ?? "")
+        if title.is_empty() { continue }
+        let preview_url = checked_url(fuentes.html.attr(block, "src") ?? "")
+        let frame = fuentes.text.strip_html(fuentes.html.class_text(block, "frm") ?? "")
+        let id = "mb-${fuentes.html.number_after(preview_url, "/media/") ?? fuentes.text.slug(href)}"
+        items.push(make_item(id, title, preview_url, "$SITE$href", "$SITE$href", frame, installed))
+    }
+    fuentes.Page { source: "motionbgs", page, total_pages, total_count: if total_pages > 1 { 0 } else { items.len() }, items }
+}
+
+/// `src` as a URL on the site, or empty when it points elsewhere.
+priv fn checked_url(src: str) -> str {
+    if src.is_empty() { return "" }
+    let url = fuentes.html.absolute_url(SITE, src)
+    if fuentes.is_media_url(url) { url } else { "" }
+}
+
+priv fn make_item(id: str, title: str, preview_url: str, download_url: str, source_url: str, frame: str, installed: Set<str>) -> fuentes.Item {
+    let tags: Vec<str> = ["MotionBGs", "Live Wallpaper"]
+    if !frame.is_empty() { tags.push(frame.clone()) }
+    fuentes.Item {
+        installed: installed.contains(id)
+        id: id.clone()
+        source: "motionbgs"
+        title: title.clone()
+        description: DESCRIPTION
+        preview_url: preview_url.clone()
+        download_url: download_url.clone()
+        source_url: source_url.clone()
+        author: "MotionBGs Community"
+        license: "Personal Use (MotionBGs)"
+        wallpaper_type: "Video"
+        resolution: if frame.is_empty() { .None } else { .Some(frame.clone()) }
+        tags
+    }
+}
+
+/// `id` is the name or link of a wallpaper's page, or the `mb-42` ID of our listings, which names
+/// the file but not the page: such an item has no title or preview of its own.
+pub fn find_item(id: str) -> fuentes.Item needs { std.sys.Process } fails { fuentes.Error } {
+    if fuentes.text.strip_prefix(id, "mb-") is .Some(number) && fuentes.text.is_digits(number) {
+        return make_item(id, "MotionBGs $number", "", "$SITE/dl/4k/$number", SITE, "4K", Set.new())
+    }
+    let name = (fuentes.text.strip_prefix(id, "$SITE/") ?? id).to_owned()
+    if name != fuentes.text.slug(name) { fail .Refused { why: "`$id` is not a MotionBGs wallpaper" } }
+    parse_detail(fuentes.fetch_html("$SITE/$name", || false)?, name)?
+}
+
+/// Reads a wallpaper's own page.
+pub fn parse_detail(html: str, name: str) -> fuentes.Item fails { fuentes.Error } {
+    let link = download_link(html)?
+    let title = fuentes.text.strip_html(fuentes.html.meta(html, "og:title") ?? name)
+    let short = (fuentes.text.strip_suffix(title, " Live Wallpaper") ?? title).to_owned()
+    let id = "mb-${fuentes.text.leading_digits(link[(try { link.rfind("/")? } catch { NotFound { .. } => 0 }) + 1..link.len()])}"
+    if id == "mb-" { id = "mb-$name" }
+    let frame = if link.contains("/dl/4k/") { "4K" } else { "" }
+    make_item(id, short, checked_url(fuentes.html.meta(html, "og:image") ?? ""), link, "$SITE/$name", frame, Set.new())
+}
+
+/// Direct link to the MP4 of a wallpaper page; a link that is already direct is kept.
+pub fn media_url(page_url: str, cancelled: || -> bool) -> str needs { std.sys.Process } fails { fuentes.Error } {
+    fuentes.check_media_url(page_url)?
+    let host = std.text.ascii_lower_str(fuentes.curl.host_of(page_url).to_owned())
+    if host != "motionbgs.com" && host != "www.motionbgs.com" {
+        fail .Refused { why: "Untrusted MotionBGs page host `$host`" }
+    }
+    if page_url.starts_with("$SITE/dl/") { return page_url.clone() }
+    download_link(fuentes.fetch_html(page_url, cancelled)?)?
+}
+
+/// The first `/dl/` link of a wallpaper page: the largest size comes first.
+pub fn download_link(html: str) -> str fails { fuentes.Error } {
+    for href in fuentes.html.hrefs(html) {
+        if href.starts_with("/dl/") { return "$SITE$href" }
+    }
+    fail .Malformed { why: "MotionBGs download link was not found on the wallpaper page" }
+}

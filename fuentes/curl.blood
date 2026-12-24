@@ -1,0 +1,237 @@
+/// HTTPS requests through the system `/usr/bin/curl` (system trust store and proxy settings). Only
+/// `https://` URLs are accepted, also across redirects.
+namespace fuentes.curl
+
+priv const CURL: str = "/usr/bin/curl"
+pub const USER_AGENT: str = "sanguina/0.1.0 (Macintosh)"
+/// Starts the line curl itself writes to stderr once a transfer ends.
+priv const TRAILER: str = "fuentes-final "
+/// How often a silent transfer looks at its cancellation.
+priv const TICK_NS: u64 = 100_000_000
+
+/// Arguments shared by every request. `url` must already be checked with [[check_url]]; it follows
+/// `--` so it is never read as an option. `-q` must come first: it stops curl from reading
+/// `~/.curlrc`, which could add `--insecure` or a proxy. `--globoff` keeps `{}` and `[]` in a URL
+/// from naming more than one request. Headers and the final URL go to stderr, the body to stdout.
+pub fn args(url: str, timeout_s: u64, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [
+        "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--fail", "--silent",
+        "--show-error", "--location", "--max-redirs", "5", "--max-time",
+        "${std.num.max(timeout_s, 1u64)}", "--user-agent", USER_AGENT, "--globoff", "--dump-header",
+        "/dev/stderr", "--write-out", "%{stderr}\\n$TRAILER%{http_code} %{url_effective}\\n",
+    ]
+    for e in extra { out.push(e.clone()) }
+    out.push("--")
+    out.push(url.clone())
+    out
+}
+
+/// Posts standard input, so the body never appears in the argument list.
+pub fn post_form_args(url: str, timeout_s: u64) -> Vec<str> {
+    args(url, timeout_s, ["--header", "Content-Type: application/x-www-form-urlencoded", "--data-binary", "@-"])
+}
+
+pub fn check_url(url: str) fails { fuentes.Error } {
+    let clean = url.starts_with("https://")
+    for c in url.chars() {
+        if fuentes.text.is_space(c) || c < 32 || c == 127 { clean = false }
+    }
+    if !clean { fail .Refused { why: "refusing non-HTTPS URL `$url`" } }
+}
+
+/// Host of an `https://` URL.
+pub fn host_of(url: str) -> view str {
+    let from = std.num.min("https://".len(), url.len())
+    url[from..(fuentes.text.find(url, "/", from) ?? url.len())]
+}
+
+/// A finished response body and the URL that sent it, after redirects.
+pub struct Body {
+    pub bytes: std.bytes.Bytes
+    pub final_url: str
+}
+
+/// Returns the response body, refusing one larger than `max_bytes`.
+pub fn get(url: str, max_bytes: u64, timeout_s: u64, cancelled: || -> bool) -> Body needs { std.sys.Process } fails { fuentes.Error } {
+    check_url(url)?
+    collect(url, args(url, timeout_s, ["--header", "Accept: application/json, */*"]), "", max_bytes, cancelled)?
+}
+
+/// Posts `form` as `application/x-www-form-urlencoded` and returns the response body, refusing one
+/// larger than `max_bytes`.
+pub fn post_form(url: str, form: str, max_bytes: u64, timeout_s: u64, cancelled: || -> bool) -> Body needs { std.sys.Process } fails { fuentes.Error } {
+    check_url(url)?
+    collect(url, post_form_args(url, timeout_s), form, max_bytes, cancelled)?
+}
+
+/// Downloads `url` into the file `dest` (created or replaced) and returns the final URL.
+/// `known_bytes` is the expected size when the server does not say, 0 when nobody knows.
+/// `on_progress` is called for every 2 percent, and at least every 60 milliseconds while bytes arrive.
+/// A failed or cancelled download leaves no file.
+pub fn download(
+    url: str,
+    dest: str,
+    max_bytes: u64,
+    known_bytes: u64,
+    timeout_s: u64,
+    cancelled: || -> bool,
+    on_progress: |fuentes.Progress| -> (),
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { fuentes.Error } {
+    check_url(url)?
+    // A server that stops sending ends the download after 30 seconds.
+    let argv = args(url, timeout_s, ["--speed-limit", "1", "--speed-time", "30"])
+    let fd = try { std.sys.Fs.open(dest, .Truncate)? } catch { e => fail fuentes.Error.local("cannot create the download file", e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer discard(dest)
+    let t = Transfer.open(url, argv, "", max_bytes)?
+    let chunk = std.bytes.Bytes.with_capacity(64 * 1024)
+    let last: Option<u64> = .None
+    let last_time = std.sys.Clock.now()
+    let failed: Option<fuentes.Error> = loop {
+        if cancelled() { break .Some(.Cancelled) }
+        chunk.clear()
+        let step = try { t.next(mut chunk)? } catch { e => break .Some(e) }
+        match step {
+            .End => break .None,
+            .Idle => {},
+            .Data => {
+                if (try std.sys.Fs.write_all(fd, chunk)) is .Err(e) {
+                    break .Some(fuentes.Error.local("cannot write the download", e))
+                }
+                let total = if t.total > 0 { t.total } else { known_bytes }
+                // A known size can be wrong; 100 is for a finished download.
+                let percent = if total == 0 { 0u64 } else { std.num.min(t.received * 100 / total, 99u64) }
+                let now = std.sys.Clock.now()
+                let due = match last { .None => true, .Some(p) => percent >= p + 2 }
+                if due || now - last_time >= 60_000_000 {
+                    last = .Some(percent)
+                    last_time = now
+                    on_progress(fuentes.Progress { stage: .Downloading, percent, downloaded_bytes: t.received, total_bytes: total })
+                }
+            },
+        }
+    }
+    if move failed is .Some(e) {
+        t.abort()
+        fail e
+    }
+    t.finish()?
+}
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn collect(url: str, argv: Vec<str>, form: str, max_bytes: u64, cancelled: || -> bool) -> Body needs { std.sys.Process } fails { fuentes.Error } {
+    let t = Transfer.open(url, argv, form, max_bytes)?
+    let bytes = std.bytes.Bytes.with_capacity(64 * 1024)
+    let failed: Option<fuentes.Error> = loop {
+        if cancelled() { break .Some(.Cancelled) }
+        let step = try { t.next(mut bytes)? } catch { e => break .Some(e) }
+        if step is .End { break .None }
+    }
+    if move failed is .Some(e) {
+        t.abort()
+        fail e
+    }
+    Body { final_url: t.finish()?, bytes }
+}
+
+@derive(Copy)
+priv enum Step { Data, Idle, End }
+
+/// A running curl whose body is read in pieces.
+priv struct Transfer {
+    child: std.sys.IoChild
+    url: str
+    /// Response headers, curl's error line and the trailer.
+    notes: std.bytes.Bytes
+    received: u64
+    total: u64
+    max_bytes: u64
+}
+
+priv fn Transfer.open(url: str, argv: Vec<str>, form: str, max_bytes: u64) -> Transfer needs { std.sys.Process } fails { fuentes.Error } {
+    let cmd = std.sys.command(CURL)
+    cmd.args = argv.clone()
+    let options = std.sys.SpawnOptions.piped()
+    if form.is_empty() { options.stdin = .Null }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => fail fuentes.Error.local("cannot run $CURL", e) }
+    if !form.is_empty() {
+        if (try child.write_all(form)) is .Err(e) {
+            child.abort()
+            fail fuentes.Error.local("curl write failed", e)
+        }
+        child.close_stdin()
+    }
+    Transfer { child, url: url.clone(), notes: std.bytes.Bytes.new(), received: 0, total: 0, max_bytes }
+}
+
+/// Reads one piece of the body onto `into`, waiting [[TICK_NS]] at most.
+priv fn Transfer.next(mut t: Transfer, mut into: std.bytes.Bytes) -> Step fails { fuentes.Error } {
+    let n = try { t.child.read_stdout_within(mut into, TICK_NS)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .Idle,
+        e => fail fuentes.Error.local("curl read failed", e),
+    }
+    if n == 0 { return .End }
+    if t.received == 0 {
+        // Headers are flushed before the body starts.
+        let _ = try t.child.read_stderr_within(mut t.notes, 0)
+        t.total = content_length(std.text.from_utf8_lossy(t.notes))
+    }
+    t.received += n
+    if t.received > t.max_bytes || t.total > t.max_bytes {
+        fail .TooLarge { why: "response from `${t.url}` is larger than ${t.max_bytes} bytes" }
+    }
+    .Data
+}
+
+priv fn Transfer.abort(move t: Transfer) needs { std.sys.Process } {
+    let Transfer { child, .. } = move t
+    child.abort()
+}
+
+/// Waits for curl and returns the final URL.
+priv fn Transfer.finish(move t: Transfer) -> str needs { std.sys.Process } fails { fuentes.Error } {
+    let Transfer { child, url, notes, .. } = move t
+    let out = try { child.close()? } catch { e => fail fuentes.Error.local("curl wait failed", e) }
+    notes.push_str(out.stderr)
+    outcome(url, std.text.from_utf8_lossy(notes), out.status is .Code { code: 0 })?
+}
+
+/// Length announced by the last response in `notes` (earlier ones are redirects), or 0.
+pub fn content_length(notes: str) -> u64 {
+    let total: u64 = 0
+    for line in notes.lines() {
+        if line.starts_with("HTTP/") {
+            total = 0
+        } else if std.text.ascii_lower_str(line).starts_with("content-length:") {
+            total = fuentes.text.parse_u64(fuentes.text.trim(line["content-length:".len()..line.len()])) ?? 0
+        }
+    }
+    total
+}
+
+/// Reads what curl wrote to stderr: the final URL, or why the request failed.
+pub fn outcome(url: str, notes: str, success: bool) -> str fails { fuentes.Error } {
+    let status: u64 = 0
+    let final_url = ""
+    let error = ""
+    for line in notes.lines() {
+        // The last trailer is curl's own; a response header could only fake an earlier one.
+        if fuentes.text.strip_prefix(line, TRAILER) is .Some(rest) {
+            let gap = fuentes.text.find(rest, " ", 0) ?? rest.len()
+            status = fuentes.text.parse_u64(rest[0..gap]) ?? 0
+            final_url = fuentes.text.trim(rest[gap..rest.len()]).to_owned()
+        } else if line.starts_with("curl: (") {
+            error = fuentes.text.trim(line).to_owned()
+        }
+    }
+    if success && !final_url.is_empty() { return final_url }
+    let host = host_of(url)
+    if status == 429 {
+        fail .Network { why: "$host rate limit reached (HTTP 429). Please wait a few seconds and retry." }
+    }
+    if status >= 400 { fail .Network { why: "$host returned HTTP $status" } }
+    fail .Network { why: if error.is_empty() { "download of `$url` failed" } else { "download of `$url` failed: $error" } }
+}

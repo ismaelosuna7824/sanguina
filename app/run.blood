@@ -1,0 +1,190 @@
+/// Opens a wallpaper and plays it until it is told to stop: videos, pictures and shaders here,
+/// everything else in a file of its own.
+namespace fondo
+
+/// Plays until SIGINT, SIGTERM or the end of the manager's pipe.
+pub fn play(mut x: Session, o: Options) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, grafica.Metal, guion.Js, std.sys.Env, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    if x.is_over() { return }
+    let own: Option<str> = if biblioteca.DataPaths.for_user() is .Some(p) { .Some(p.steam()) } else { .None }
+    let steam = biblioteca.steam_roots_in(own)
+    let src = open_source(o.path, steam)?
+    if src.kind != .Shader && !o.given.is_empty() { fail failure(.UnknownParameter, o.given[0].name) }
+    x.open()?
+    match src.kind {
+        .Shader => run_shader(mut x, src.path, o.given)?
+        .Image => run_image(mut x, src.path)?
+        .Video => run_video(mut x, src.path)?
+        .Page | .PageVideo => run_page(mut x, src)?
+        .Scene | .Model | .Music => {
+            Host.canvas(x.now.fps)
+            let c = x.first()
+            let kept = Kept {}
+            while !x.is_over() {
+                let g = grafica.Gpu.open() catch { _ => fail failure(.NoMetal, "") }
+                let played = match src.kind {
+                    .Scene => try run_scene(mut x, mut g, src, steam, c, mut kept)
+                    .Model => try run_model(mut x, mut g, src, c)
+                    _ => try run_music(mut x, mut g, c)
+                }
+                g.close()
+                if played is .Err(e) { fail failure(e.cause, e.detail) }
+                // It ended because it was paused, or for good.
+                if !x.is_over() { c = x.sleep() }
+            }
+        }
+    }
+}
+
+/// What a scene goes on with after its memory was given back.
+pub struct Kept {
+    /// From the clock of the session to that of the scene.
+    pub offset: f64 = 0.0
+    pub sounds: Vec<escena.SoundState> = []
+    pub was_open: bool = false
+}
+
+/// Puts media of `mw` x `mh` pixels on every display.
+priv fn place_everywhere(x: Session, mw: u32, mh: u32, kept: Option<Decode>) needs { Host } {
+    let panels = x.w.panels()
+    for i in 0..panels.len() {
+        let at = place_media(x.now.fit, mw, mh, stage_of(panels[i], panels, x.now.layout))
+        if kept is .Some(d) { at = d.shrink(at) }
+        Host.place(x.w.raw[i].id, at.x, at.y, at.w, at.h, int(x.now.flip_x), int(x.now.flip_y))
+    }
+}
+
+priv fn run_video(mut x: Session, path: str) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    let (mw, mh): (u32, u32) = (0, 0)
+    check(Host.video(std.bytes.of_str(path), mut mw, mut mh), path)?
+    let c = x.first()
+    while !x.is_over() {
+        if c.displays || c.layout || c.fit || c.flip { place_everywhere(x, mw, mh, .None) }
+        if c.colors { Host.colors(x.now.colors.matrix()) }
+        if c.rate { Host.rate(x.now.rate) }
+        if c.sound { Host.sound(x.sound.level) }
+        check(Host.video_state(), path)?
+        for i in 0..x.w.count { x.w.drew(i) }
+        c = x.turn(std.f64.INFINITY)
+    }
+}
+
+priv fn run_image(mut x: Session, path: str) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    let (mw, mh): (u32, u32) = (0, 0)
+    let frames: u32 = 0
+    check(Host.image(std.bytes.of_str(path), mut mw, mut mh, mut frames), path)?
+    let is_animated = frames > 1
+    let c = x.first()
+    let shown = Decode { side: 0, size: (1, 1), keep: (1, 1) }
+    while !x.is_over() {
+        if c.rate { Host.rate(x.now.rate) }
+        if c.colors { Host.colors(x.now.colors.matrix()) }
+        if c.displays || c.layout || c.fit || c.flip || c.colors {
+            let d = decode_plan(x.now.fit, mw, mh, x.w.panels(), x.now.layout)
+            // The colours of a still picture are part of its pixels, so that showing it stays free.
+            if d != shown || c.colors { check(Host.image_show(d.side, d.keep.0, d.keep.1), path)? }
+            shown = d
+            place_everywhere(x, mw, mh, .Some(d))
+        }
+        x.rests = !is_animated
+        for i in 0..x.w.count { x.w.drew(i) }
+        c = x.turn(std.f64.INFINITY)
+    }
+}
+
+/// `Shader.schema` is sealed outside its package, so derive it again from the public parser.
+priv fn schema_of(src: str) -> shader.Schema fails { shader.Error } {
+    let module = shader.assemble(src)
+    let at = module.find(src) ?? 0
+    shader.derive_schema(src, shader.parse(module)?, shader.line_count(module[0..at]))?
+}
+
+/// The values of a shader's parameters: those of the arguments, and over them the user's choices
+/// that it knows.
+pub fn shader_settings(schema: shader.Schema, given: [shader.Setting], chosen: std.BTreeMap<str, std.json.Value>) -> Vec<shader.Setting> {
+    let out: Vec<shader.Setting> = []
+    for g in given { if !chosen.contains(g.name) { out.push(shader.Setting { name: g.name.clone(), value: g.value.clone() }) } }
+    chosen.for_each { key, value =>
+        if schema.find(key) is .Some(_) { out.push(shader.Setting { name: key.clone(), value: value.as_str() ?? value.encode() }) }
+    }
+    out
+}
+
+priv fn run_shader(mut x: Session, path: str, given: [shader.Setting]) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail failure(.UnreadableFile, path) }
+    let (msl, schema) = try { (shader.load_source("fondo", text)?.msl()?, schema_of(text)?) } catch { shader.Error { msg, line } => fail failure(.ShaderFailed, "$line: $msg") }
+    for g in given { if schema.find(g.name) is .None { fail failure(.UnknownParameter, g.name) } }
+    let log: Vec<u8> = Vec.filled(2048, 0u8)
+    let status = Host.shader(std.bytes.of_str(msl), x.now.fps, mut log)
+    check(status, c_text(log))?
+    let params: Vec<u8> = []
+    let c = x.first()
+    while !x.is_over() {
+        if c.properties {
+            // A value that the shader does not take leaves the others in place.
+            let bound = try shader.bind_values(schema, shader_settings(schema, given, x.now.properties), [])
+            match move bound {
+                .Ok(values) => { params = shader.pack_params(schema, values) }
+                .Err(e) => {
+                    if params.is_empty() { fail failure(.ShaderFailed, e.msg) }
+                    x.note(.Warning, [e.msg.clone()])
+                }
+            }
+        }
+        if c.colors { Host.colors(x.now.colors.matrix()) }
+        let scale = x.now.scale ?? 0.5
+        let panels = x.w.panels()
+        if c.displays || c.layout || c.flip || c.scale {
+            for i in 0..panels.len() {
+                let at = stage_of(panels[i], panels, x.now.layout)
+                let id = x.w.raw[i].id
+                Host.place(id, at.x, at.y, at.w, at.h, int(x.now.flip_x), int(x.now.flip_y))
+                let part = seen_part(at, panels[i].px, x.now.flip_x, x.now.flip_y)
+                Host.surface(id, scaled(at.w, scale), scaled(at.h, scale), scaled_down(part.x, scale), scaled_down(part.y, scale), scaled(part.w, scale) + 1, scaled(part.h, scale) + 1)
+            }
+        }
+        if c.properties || c.displays || c.layout || c.flip || c.scale { x.w.redraw() }
+        if x.ticked() {
+            for i in 0..panels.len() {
+                if !x.w.is_due(i) { continue }
+                let at = stage_of(panels[i], panels, x.now.layout)
+                let dpr = (panels[i].scale * scale).to_f32()
+                let frame = shader.pack_frame(shader.frame_values(scaled(at.w, scale).to_u64(), scaled(at.h, scale).to_u64(), x.clock.t.to_f32(), dpr, 0.5, 0.5, 0.0))
+                Host.draw(x.w.raw[i].id, frame, params)
+                x.w.drew(i)
+            }
+        }
+        c = x.turn(std.f64.INFINITY)
+        if x.may_free() {
+            Host.free_shader()
+            c = x.sleep()
+            if x.is_over() { break }
+            let again = Host.shader(std.bytes.of_str(msl), x.now.fps, mut log)
+            check(again, c_text(log))?
+        }
+    }
+    let st = FondoStats { gpu_seconds: 0.0, gpu_frames: 0 }
+    Host.stats(mut st)
+    x.note(.GpuTime, ["${st.gpu_frames}", std.text.show(st.gpu_seconds)])
+}
+
+priv fn scaled(side: u32, k: f64) -> u32 { std.num.max(std.f64.round(side.to_f64() * k).to_u32(), 1) }
+priv fn scaled_down(at: i32, k: f64) -> u32 { std.f64.floor(at.to_f64() * k).to_u32() }
+
+/// The part of a stage that its display shows, in pixels of the stage before it is mirrored.
+pub fn seen_part(stage: Placement, px: (u32, u32), flip_x: bool, flip_y: bool) -> Placement {
+    let x = -stage.x
+    let y = -stage.y
+    Placement {
+        x: if flip_x { stage.w.to_i32() - x - px.0.to_i32() } else { x }
+        y: if flip_y { stage.h.to_i32() - y - px.1.to_i32() } else { y }
+        w: px.0, h: px.1
+    }
+}

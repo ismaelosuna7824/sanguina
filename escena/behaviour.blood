@@ -1,0 +1,561 @@
+/// What scripts, timelines and other programs do to a loaded scene.
+namespace escena
+
+/// Starts the scripts once every layer exists, and applies what they do first.
+fn Scene.start_scripts(mut s: Scene, d: Doc, has_camera: bool) needs { guion.Js } {
+    if s.scripts.is_empty() { return }
+    let bounds = [s.object_bounds(d, n) for n in 0..s.nodes.len()]
+    let sizes: Vec<guion.LayerSize> = []
+    for n in 0..bounds.len() {
+        if bounds[n] is .Some(b) { sizes.push(guion.LayerSize { layer: s.nodes[n].name.clone(), size: [b.x1 - b.x0, b.y1 - b.y0] }) }
+    }
+    s.scripts[0].set_layer_sizes(sizes)
+    let puppets: Vec<guion.Puppet> = []
+    for n in 0..s.nodes.len() { if s.rig_of(n) is .Some(r) { puppets.push(puppet_of(s.nodes[n].name, s.rigs[r].describe())) } }
+    s.scripts[0].set_puppets(puppets)
+    // Later they only get the ones that they do read.
+    if any_script(d.scene.objects, { source => script_mentions(source, "Bone") }) {
+        for n in 0..s.nodes.len() { s.nodes[n].tells_bones = true }
+        s.share_poses(0.0)
+        for n in 0..s.nodes.len() { s.nodes[n].tells_bones = false }
+    }
+    s.scripts[0].set_parallax(s.camera.parallax)
+    let listening = s.scripts[0].cursor_layers()
+    for n in 0..s.nodes.len() {
+        let o: view biblioteca.SceneObject = d.scene.objects[s.nodes[n].object]
+        let stops_clicks = o.disablepropagation == .Some(true)
+        let is_layer = bounds[n] is .Some(_) || o.kind() == .Model3D
+        if is_layer && (stops_clicks || listening.contains(o.name)) {
+            let flat: Option<Bounds> = if s.camera.projection is .Flat { bounds[n] } else { .None }
+            s.cursor.targets.push(CursorTarget { node: n, bounds: flat, is_solid: o.solid ?? true, stops_clicks })
+        }
+    }
+    if any_script(d.scene.objects, { source => script_mentions(source, ".size") }) {
+        for n in 0..s.nodes.len() { if s.text_of(n) is .Some(_) { s.nodes[n].told_size = .Some([0.0, 0.0]) } }
+    }
+    s.scripts[0].start_scripts()
+    // Before any event, which can change the same properties.
+    for n in 0..s.nodes.len() {
+        for p in PROPERTIES {
+            if s.nodes[n].scripts.of(p) is .Some(script) && s.scripts[0].take_started(script) is .Some(v) { s.nodes[n].state.set(p, v) }
+        }
+        if s.nodes[n].scripts.text is .Some(script) && s.scripts[0].take_started(script) is .Some(v) && v is .Str(text) { s.show_text(n, text.clone()) }
+    }
+    s.camera.has_object = has_camera
+    s.take_news()
+}
+
+/// What an object covers in its own units, if the pointer can be over it.
+fn Scene.object_bounds(s: Scene, d: Doc, node: u64) -> Option<Bounds> {
+    let o: view biblioteca.SceneObject = d.scene.objects[s.nodes[node].object]
+    let kind = o.kind()
+    if kind != .ImageOrModel && kind != .Text { return .None }
+    let size = layer_size_field(o) ?? s.canvas
+    if kind == .ImageOrModel && s.nodes[node].kind is .Image { at } { size = s.images[at].size }
+    .Some(aligned_bounds(size, o.alignment))
+}
+
+priv fn puppet_of(layer: str, move p: simulacion.Puppet) -> guion.Puppet {
+    guion.Puppet {
+        layer: layer.clone()
+        bones: [guion.Bone { name: b.name.clone(), parent: b.parent } for b in p.bones]
+        clips: [guion.Clip { id: c.id, name: c.name.clone(), fps: c.fps, length: c.length, mode: clip_mode(c.mode) } for c in p.clips]
+        animations: [guion.AnimationLayer {
+            source: a.source, clip: a.clip, name: a.name.clone(), rate: a.rate, blend: a.blend, visible: a.visible, additive: a.additive
+        } for a in p.animations]
+    }
+}
+
+priv fn clip_mode(m: formatos.MdlAnimationMode) -> guion.Playback {
+    match m {
+        .Loop => .Loop
+        .Mirror => .Mirror
+        .Single => .Single
+    }
+}
+
+/// Tells scripts where the bones that they read are.
+fn Scene.share_poses(mut s: Scene, time: f32) needs { guion.Js } {
+    let poses: Vec<guion.Pose> = []
+    for n in 0..s.nodes.len() {
+        if !s.nodes[n].tells_bones { continue }
+        let .Some(r) = s.rig_of(n) else { continue }
+        fill_blends(s.nodes[n].scripts, s.rigs[r].layer_sources().len(), mut s.run.blends)
+        let place = s.layer_matrix(n).m
+        poses.push(guion.Pose { layer: s.nodes[n].name.clone(), place, bones: s.rigs[r].bone_transforms(time, s.run.blends).to_vec() })
+    }
+    if !poses.is_empty() { s.scripts[0].set_poses(poses) }
+}
+
+/// The camera as scripts see it.
+fn Scene.script_camera(s: Scene) -> guion.Camera {
+    guion.Camera { eye: s.camera.view.eye, center: s.camera.view.center, up: s.camera.view.up, zoom: s.camera.zoom }
+}
+
+fn Scene.show_text(mut s: Scene, node: u64, move text: str) {
+    if s.text_of(node) is .Some(at) { s.texts[at].shown = .Some(text.clone()) }
+    s.nodes[node].scripts.text_value = move text
+}
+
+// ---- what scripts did --------------------------------------------------------------------------
+
+/// Takes what scripts did between frames. The layers that they create wait for the next one.
+fn Scene.take_news(mut s: Scene) needs { guion.Js } {
+    if s.scripts.is_empty() { return }
+    let ops = s.scripts[0].take_scene_ops()
+    let changes = s.scripts[0].take_layer_changes()
+    s.take_scene_ops(move ops)
+    s.apply_changes(changes)
+    for c in changes {
+        for op in s.pending.layers { if op is .Create { name, .. } && name == c.layer { s.pending.changes.push(c.clone()) } }
+    }
+}
+
+/// Follows the camera and the parallax of scripts, and keeps the rest for later.
+fn Scene.take_scene_ops(mut s: Scene, move ops: guion.SceneOps) {
+    let guion.SceneOps { layers, sounds, camera, parallax, read_puppets } = move ops
+    s.pending.layers.append_move(move layers)
+    s.pending.sounds.append_move(move sounds)
+    // Scripts cannot move a camera layer.
+    if camera is .Some(c) && !s.camera.has_object {
+        s.camera.zoom = std.f32.max(c.zoom, MIN_ZOOM)
+        s.camera.view = View { eye: c.eye, center: c.center, up: c.up }
+    }
+    if parallax is .Some(p) { s.camera.parallax = p }
+    if read_puppets is .Some(names) { for n in 0..s.nodes.len() { s.nodes[n].tells_bones = names.contains(s.nodes[n].name) } }
+}
+
+/// Creates, destroys and sorts the layers that scripts ask for.
+fn Scene.apply_layer_ops(mut s: Scene, time: f32) {
+    for op in std.mem.take(mut s.pending.layers) {
+        match op {
+            .Create { name, asset } => {
+                let key = asset_key(asset)
+                let found: Option<u64> = .None
+                for t in 0..s.templates.len() { if s.templates[t].key == key { found = .Some(t) } }
+                let .Some(template) = found else { continue }
+                if s.created.len() >= MAX_CREATED { continue }
+                let layer = CreatedLayer { name: name.clone(), template }
+                if !s.templates[template].particles.is_empty() {
+                    s.run.seed += 1
+                    let from: view ParticleLayer = s.templates[template].particles[0]
+                    let own = ParticleLayer { particles: from.particles.spawn(time, s.run.seed), draws: from.draws.clone() }
+                    layer.state.color = own.particles.systems[0].color
+                    layer.state.alpha = own.particles.systems[0].alpha
+                    layer.particles.push(own)
+                }
+                s.created.push(layer)
+            }
+            .Destroy { name } => {
+                let i: u64 = 0
+                while i < s.created.len() {
+                    if s.created[i].name == name { let _ = s.created.remove(i) catch { std.NotFound => break } } else { i += 1 }
+                }
+            }
+            .Sort { name, index } => { for c in mut s.created { if c.name == name { c.order = .Some(index) } } }
+        }
+    }
+}
+
+/// Applies what scripts changed in the layers. Every other property keeps its value.
+fn Scene.apply_changes(mut s: Scene, changes: Vec<guion.ChangedLayer>) {
+    for c in changes {
+        for x in mut s.created {
+            if x.name != c.layer { continue }
+            x.state.change(c.changes)
+            if c.changes.alignment is .Some(_) { x.pivot = alignment_pivot(c.changes.alignment) }
+            if !x.particles.is_empty() {
+                x.particles[0].particles.systems[0].color = x.state.color
+                x.particles[0].particles.systems[0].alpha = x.state.alpha
+            }
+        }
+        for n in 0..s.nodes.len() {
+            if s.nodes[n].name != c.layer { continue }
+            s.nodes[n].state.change(c.changes)
+            if c.changes.text is .Some(text) { s.show_text(n, text.clone()) }
+            if c.changes.solid is .Some(is_solid) { for t in mut s.cursor.targets { if t.node == n { t.is_solid = is_solid } } }
+            if c.changes.animations is .Some(list) && s.rig_of(n) is .Some(r) { s.rigs[r].set_animations([rig_animation(a) for a in list]) }
+            if s.nodes[n].kind is .Image { at } { s.images[at].change(c.changes) }
+        }
+    }
+}
+
+priv fn rig_animation(a: guion.Animation) -> simulacion.Animation {
+    simulacion.Animation {
+        source: a.source, clip: a.clip, additive: a.additive, controlled: a.controlled, visible: a.visible, blend: a.blend
+        frame: a.frame, speed: a.speed, since: a.since, once: a.once, fades: a.fades
+    }
+}
+
+fn LayerState.change(mut s: LayerState, c: guion.LayerChanges) {
+    if c.visible is .Some(on) { s.visible = on }
+    if c.alpha is .Some(x) { s.set(.Alpha, .Float(x)) }
+    if c.color is .Some(x) { s.set(.Color, .Vec3(x)) }
+    if c.origin is .Some(x) { s.set(.Origin, .Vec3(x)) }
+    if c.scale is .Some(x) { s.set(.Scale, .Vec3(x)) }
+    if c.angles is .Some(x) { s.set(.Angles, .Vec3(x)) }
+}
+
+fn ImageLayer.change(mut l: ImageLayer, c: guion.LayerChanges) {
+    if c.alignment is .Some(_) {
+        let pivot = alignment_pivot(c.alignment)
+        l.shift = [(pivot[0] - l.pivot[0]) * l.size[0], (pivot[1] - l.pivot[1]) * l.size[1]]
+    }
+    if c.tex_frame is .Some(frame) && l.sheet is .Some(x) { l.sheet = .Some(SheetUse { sheet: x.sheet, forced: .Some(frame) }) }
+    if c.effects is .Some(shown) { for e in mut l.effects { if e.index < shown.len() { e.shown = shown[e.index] } } }
+}
+
+// ---- timelines ---------------------------------------------------------------------------------
+
+/// Moves the camera along its timelines: the ones that follow the clock, or with `frames`, the ones
+/// that scripts play.
+fn Scene.step_camera(mut s: Scene, time: f32, frames: Option<[f32]>) {
+    for t in mut s.camera.zoom_track {
+        if t.track.frame_due(time, frames) is .Some(frame) { s.camera.zoom = std.f32.max(t.track.track.eval_f32(frame, t.base[0]), MIN_ZOOM) }
+    }
+    for t in mut s.camera.offset_track {
+        if t.track.frame_due(time, frames) is .Some(frame) {
+            let at = t.track.track.eval_vec3(frame, t.base)
+            s.camera.offset = [at[0], at[1]]
+        }
+    }
+}
+
+fn Scene.step_timelines(mut s: Scene, time: f32, frames: Option<[f32]>) {
+    s.step_camera(time, frames)
+    for n in 0..s.nodes.len() {
+        if s.nodes[n].tweens.is_empty() { continue }
+        let state = s.nodes[n].state
+        state.step(mut s.nodes[n].tweens, time, frames)
+        s.nodes[n].state = state
+    }
+}
+
+/// Tells scripts the values that timelines gave to the layers.
+fn Scene.share_timelines(mut s: Scene) needs { guion.Js } {
+    for n in 0..s.nodes.len() {
+        if s.nodes[n].tweens.is_empty() { continue }
+        let now = s.nodes[n].animated_values()
+        if now == s.nodes[n].told { continue }
+        s.scripts[0].set_layer_values(s.nodes[n].name, now)
+        s.nodes[n].told = now
+    }
+}
+
+/// The properties that timelines move, as they are now.
+fn Node.animated_values(n: Node) -> guion.LayerChanges {
+    let out = guion.LayerChanges {}
+    for t in n.tweens {
+        match t.property {
+            .Visible => { out.visible = .Some(n.state.visible) }
+            .Alpha => { out.alpha = .Some(n.state.alpha) }
+            .Color => { out.color = .Some(n.state.color) }
+            .Origin => { out.origin = .Some(n.state.origin) }
+            .Scale => { out.scale = .Some(n.state.scale) }
+            .Angles => { out.angles = .Some(to_degrees3(n.state.angles)) }
+        }
+    }
+    out
+}
+
+/// Tells scripts the size of the texts that have changed.
+fn Scene.share_text_sizes(mut s: Scene) needs { guion.Js } {
+    let changed: Vec<guion.LayerSize> = []
+    for n in 0..s.nodes.len() {
+        let .Some(told) = s.nodes[n].told_size else { continue }
+        let .Some(at) = s.text_of(n) else { continue }
+        let size = s.texts[at].text.text_size()
+        if size == told { continue }
+        s.nodes[n].told_size = .Some(size)
+        changed.push(guion.LayerSize { layer: s.nodes[n].name.clone(), size })
+    }
+    if !changed.is_empty() { s.scripts[0].set_layer_sizes(changed) }
+}
+
+// ---- a frame of the scripts --------------------------------------------------------------------
+
+/// Runs the scripts of a frame. All of them take one exchange with their process, and another one if
+/// a layer appears whose shader constants have scripts.
+fn Scene.run_scripts(mut s: Scene, pointer: [f32; 2], audio: guion.Spectrum) needs { guion.Js } {
+    let time = s.run.values.time
+    let camera = s.script_camera()
+    if s.run.told_camera != .Some(camera) {
+        s.scripts[0].set_camera(camera)
+        s.run.told_camera = .Some(camera)
+    }
+    s.share_poses(time)
+    s.scripts[0].begin_frame(s.run.values.frametime, time, audio, s.world_at(pointer))
+    if s.has_script_timelines {
+        let frames = s.scripts[0].timeline_frames()
+        if !frames.is_empty() {
+            s.step_timelines(time, .Some(frames))
+            s.run.script_frames = frames
+        }
+    }
+    s.share_timelines()
+    s.share_text_sizes()
+
+    s.collect_steps()
+    s.collect_constants()
+    let done = s.scripts[0].run_frame(s.run.steps)
+    s.apply_steps(done.values)
+    let guion.Frame { changes, ops, .. } = move done
+    s.take_scene_ops(move ops)
+    s.apply_layer_ops(time)
+    s.apply_changes(std.mem.take(mut s.pending.changes))
+    s.apply_changes(changes)
+
+    if s.has_scripted_constants {
+        s.update_shown()
+        s.run.steps.clear()
+        s.run.step_targets.clear()
+        s.collect_constants()
+        if !s.run.steps.is_empty() {
+            let more = s.scripts[0].run_frame(s.run.steps)
+            s.apply_steps(more.values)
+            let guion.Frame { changes: later, ops: later_ops, .. } = move more
+            s.take_scene_ops(move later_ops)
+            s.apply_changes(later)
+        }
+    }
+}
+
+fn FrameState.add_step(mut r: FrameState, target: StepTarget, script: guion.ScriptHandle, move current: guion.Value) {
+    r.steps.push(.Property { script, current: move current })
+    r.step_targets.push(target)
+}
+
+/// Lists the scripts of every property.
+fn Scene.collect_steps(mut s: Scene) {
+    s.run.steps.clear()
+    s.run.step_targets.clear()
+    if s.camera.zoom_script is .Some(script) { s.run.add_step(.Zoom, script, .Float(s.camera.zoom)) }
+    for i in 0..s.volumes.len() { s.run.add_step(.Volume { at: i }, s.volumes[i].script, .Float(s.volumes[i].volume)) }
+    for n in 0..s.nodes.len() {
+        let node: view Node = s.nodes[n]
+        if node.kind is .Image { at } {
+            for e in 0..s.images[at].effects.len() {
+                let x: view SwitchedEffect = s.images[at].effects[e]
+                if x.script is .Some(script) && x.handle is .Some(effect) {
+                    s.run.steps.push(.Effect { script, effect })
+                    s.run.step_targets.push(.Effect { image: at, effect: e })
+                }
+            }
+        }
+        for p in PROPERTIES { if node.scripts.of(p) is .Some(script) { s.run.add_step(.Layer { node: n, property: p }, script, node.state.script_value(p)) } }
+        for i in 0..node.scripts.blends.len() { s.run.add_step(.Blend { node: n, at: i }, node.scripts.blends[i].script, .Float(node.scripts.blends[i].value)) }
+        for i in 0..node.scripts.rates.len() { s.run.add_step(.Rate { node: n, at: i }, node.scripts.rates[i].script, .Float(node.scripts.rates[i].value)) }
+        if node.scripts.text is .Some(script) && (node.kind is .Text { .. } | .Image { .. }) {
+            s.run.add_step(.Text { node: n }, script, .Str(node.scripts.text_value.clone()))
+        }
+    }
+    for n in 0..s.nodes.len() {
+        for i in 0..s.nodes[n].scripts.hidden.len() {
+            let c: view ScriptedConstant = s.nodes[n].scripts.hidden[i]
+            s.run.add_step(.Hidden { node: n, at: i }, c.script, c.input(.None))
+        }
+    }
+    for l in mut s.images { for p in mut l.passes { p.is_stepped = false } }
+    for m in mut s.models { for p in mut m.parts { p.pass.is_stepped = false } }
+}
+
+/// Lists the scripts of the shader constants of the passes that this frame draws.
+fn Scene.collect_constants(mut s: Scene) {
+    if !s.has_scripted_constants { return }
+    for n in 0..s.nodes.len() {
+        match s.nodes[n].kind {
+            .Image { at } => {
+                // Its scripts go on while it waits for sound, for example to fade it in.
+                let waits = s.images[at].skip_when_silent && s.run.values.audio.is_silent()
+                if !waits && !s.draws_image(n, at) { continue }
+                let is_tinted = s.nodes[n].state.is_tinted()
+                for k in 0..s.images[at].passes.len() {
+                    if s.images[at].passes[k].is_stepped || s.images[at].passes[k].scripted.is_empty() { continue }
+                    if !waits && !s.images[at].runs(s.images[at].passes[k], is_tinted) { continue }
+                    s.images[at].passes[k].is_stepped = true
+                    let p: view Pass = s.images[at].passes[k]
+                    for c in 0..p.scripted.len() {
+                        let animated: Option<[f32; 4]> = if waits { .None } else { p.animated_value(p.scripted[c].key, s.run.values.time, s.run.script_frames) }
+                        s.run.add_step(.ImageConstant { image: at, pass: k, at: c }, p.scripted[c].script, p.scripted[c].input(animated))
+                    }
+                }
+            }
+            .Model { at } => {
+                if !s.nodes[n].state.is_shown() || s.nodes[n].state.alpha <= 1e-4 { continue }
+                for k in 0..s.models[at].parts.len() {
+                    if s.models[at].parts[k].pass.is_stepped { continue }
+                    s.models[at].parts[k].pass.is_stepped = true
+                    let p: view Pass = s.models[at].parts[k].pass
+                    for c in 0..p.scripted.len() {
+                        let animated = p.animated_value(p.scripted[c].key, s.run.values.time, s.run.script_frames)
+                        s.run.add_step(.ModelConstant { model: at, part: k, at: c }, p.scripted[c].script, p.scripted[c].input(animated))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Value of the timeline of a constant, if it has one.
+fn Pass.animated_value(p: Pass, key: str, time: f32, frames: [f32]) -> Option<[f32; 4]> {
+    for a in p.animated { if a.key == key { return .Some(a.track.track.eval_vec4(a.track.frame(time, frames), a.base)) } }
+    .None
+}
+
+/// Puts the results of the scripts where they belong.
+fn Scene.apply_steps(mut s: Scene, values: Vec<guion.Value>) {
+    let time = s.run.values.time
+    for i in 0..std.num.min(values.len(), s.run.step_targets.len()) {
+        let v: view guion.Value = values[i]
+        match s.run.step_targets[i] {
+            .Zoom => { if v is .Float(x) && std.f32.is_finite(x) { s.camera.zoom = std.f32.max(x, MIN_ZOOM) } }
+            .Volume { at } => {
+                if v is .Float(x) && std.f32.is_finite(x) {
+                    let volume = std.f32.clamp(x, 0.0, 1.0)
+                    if volume != s.volumes[at].volume {
+                        s.volumes[at].volume = volume
+                        s.pending.sounds.push(.Volume { layer: s.volumes[at].name.clone(), volume })
+                    }
+                }
+            }
+            .Layer { node, property } => s.nodes[node].state.set(property, v)
+            .Text { node } => { if v is .Str(text) { s.show_text(node, text.clone()) } }
+            .Effect { image, effect } => { if v is .Bool(on) { s.images[image].effects[effect].shown = on } }
+            .Blend { node, at } => { if v is .Float(x) && std.f32.is_finite(x) { s.nodes[node].scripts.blends[at].value = x } }
+            .Rate { node, at } => {
+                let .Float(speed) = v else { continue }
+                if !std.f32.is_finite(speed) { continue }
+                let .Some(r) = s.rig_of(node) else { continue }
+                let rate: view ScriptedRate = s.nodes[node].scripts.rates[at]
+                let position = if rate.last is .Some(last) { last.1 + std.f32.max(time - last.0, 0.0) * speed } else { time * speed }
+                let layer = rate.layer
+                s.nodes[node].scripts.rates[at] = ScriptedRate { layer, script: rate.script, value: speed, last: .Some((time, position)) }
+                s.rigs[r].set_layer_time(layer, position)
+            }
+            .Hidden { node, at } => s.nodes[node].scripts.hidden[at].set(v)
+            .ImageConstant { image, pass, at } => s.images[image].passes[pass].scripted[at].set(v)
+            .ModelConstant { model, part, at } => s.models[model].parts[part].pass.scripted[at].set(v)
+        }
+    }
+}
+
+// ---- the rest of the application ---------------------------------------------------------------
+
+/// Takes what scripts asked the sound layers to do since the last call.
+pub fn Scene.take_sound_ops(mut s: Scene) -> Vec<guion.SoundOp> { std.mem.take(mut s.pending.sounds) }
+
+/// Tells scripts that a sound layer started or ended without one of their calls.
+pub fn Scene.set_sound_playing(mut s: Scene, name: str, is_playing: bool) needs { guion.Js } {
+    if !s.scripts.is_empty() { s.scripts[0].set_sound_playing(name, is_playing) }
+}
+
+/// How a sound layer is doing.
+pub struct SoundState { pub name: str, pub is_playing: bool, pub volume: f32 }
+
+/// Tells a scene that was opened again about the sounds that kept playing meanwhile. What its scripts
+/// asked for when they started is dropped, so that the music does not start over.
+pub fn Scene.adopt_sounds(mut s: Scene, states: [SoundState]) needs { guion.Js } {
+    s.pending.sounds.clear()
+    if s.scripts.is_empty() { return }
+    for x in states { s.scripts[0].set_sound_state(x.name, x.is_playing, x.volume) }
+}
+
+/// Tells the scene what is playing: shows its cover, and tells the scripts. `picture` has the pixels of
+/// `media.cover`.
+pub fn Scene.set_media(mut s: Scene, mut g: grafica.Gpu, media: guion.Media, picture: Option<Cover>) needs { grafica.Metal, guion.Js } fails { Error } {
+    let known: Option<u64> = if s.run.cover is .Some(c) { .Some(c.id) } else { .None }
+    let new: Option<u64> = if picture is .Some(c) { .Some(c.id) } else { .None }
+    if known != new {
+        s.run.previous_cover = std.mem.replace(mut s.run.cover, picture.clone())
+        s.show_covers(mut g)?
+    }
+    s.run.media = .Some(media.clone())
+    if s.scripts.is_empty() { return }
+    s.scripts[0].dispatch_media(media)
+    s.take_news()
+}
+
+/// Puts the covers in the slots that show them.
+fn Scene.show_covers(mut s: Scene, mut g: grafica.Gpu) needs { grafica.Metal } fails { Error } {
+    for i in 0..s.textures.covers.len() {
+        let slot = s.textures.covers[i]
+        let next = slot.placeholder
+        let cover: view Option<Cover> = if slot.previous { s.run.previous_cover } else { s.run.cover }
+        if cover is .Some(c) && c.width > 0 && c.height > 0 && c.rgba.len() >= c.width.to_u64() * c.height.to_u64() * 4 {
+            let (w, h, pixels) = c.cropped(slot.aspect)
+            next = g.load_rgba_mipmapped(w, h, pixels, formatos.TEX_FLAG_CLAMP_UVS) catch { e => fail gpu_error(e) }
+        }
+        if next == slot.shown { continue }
+        for l in mut s.images {
+            for p in mut l.passes { p.replace_texture(g, slot.shown, next) }
+            for c in mut l.channels { c.pass.replace_texture(g, slot.shown, next) }
+        }
+        if slot.shown != slot.placeholder { g.free_texture(slot.shown) }
+        s.textures.covers[i].shown = next
+    }
+}
+
+/// The largest part in the middle of a cover with a shape, as width over height.
+fn Cover.cropped(c: Cover, aspect: f32) -> (u32, u32, std.bytes.Bytes) {
+    let (w, h) = (c.width, c.height)
+    let new_w = std.num.clamp(std.f32.round(h.to_f32() * aspect).to_u32(), 1, w)
+    let new_h = std.num.clamp(std.f32.round(w.to_f32() / aspect).to_u32(), 1, h)
+    let (x, y) = (((w - new_w) / 2).to_u64(), ((h - new_h) / 2).to_u64())
+    let row = new_w.to_u64() * 4
+    let out = std.bytes.Bytes.with_capacity(row * new_h.to_u64())
+    for j in 0..new_h.to_u64() {
+        let at = ((y + j) * w.to_u64() + x) * 4
+        out.push_bytes(c.rgba.view_of()[at..at + row])
+    }
+    (new_w, new_h, out)
+}
+
+/// Whether the scene follows the audio of the system.
+pub fn Scene.uses_audio(s: Scene) -> bool { s.uses.audio }
+
+/// Whether the scene shows what is playing, or its scripts listen to that.
+pub fn Scene.uses_media(s: Scene) -> bool { s.uses.media }
+
+/// Whether some shader looks at the buttons of the mouse.
+pub fn Scene.uses_buttons(s: Scene) -> bool { s.uses.buttons }
+
+/// Whether something follows the pointer: shaders, particles or the parallax.
+pub fn Scene.uses_pointer(s: Scene) -> bool { s.uses.pointer || s.camera.parallax.enabled }
+
+/// Whether scripts listen to the pointer over the layers.
+pub fn Scene.has_pointer_scripts(s: Scene) -> bool { if s.scripts.is_empty() { false } else { s.scripts[0].has_cursor_handlers() } }
+
+/// Takes what went wrong in the scripts, for a log.
+pub fn Scene.take_script_reports(mut s: Scene) -> Vec<str> { if s.scripts.is_empty() { [] } else { s.scripts[0].take_reports() } }
+
+/// Where the clock goes on when a scene is opened again at `time`. Its scripts start over, so one that
+/// was still in its opening plays it from the beginning.
+pub fn Scene.resume_time(s: Scene, time: f32) -> f32 {
+    let opening = std.f32.max(opening_seconds(s.camera.zoom_track), opening_seconds(s.camera.offset_track))
+    for n in s.nodes { opening = std.f32.max(opening, opening_seconds(n.tweens)) }
+    if !s.scripts.is_empty() && time < opening { 0.0 } else { time }
+}
+
+/// Whether every frame is the same, so that drawing one is enough.
+pub fn Scene.is_strictly_static(s: Scene) -> bool {
+    if !s.scripts.is_empty() || !s.textures.videos.is_empty() || !s.created.is_empty() || s.camera.parallax.enabled { return false }
+    if s.camera.path is .Some(_) || !s.camera.zoom_track.is_empty() || !s.camera.offset_track.is_empty() { return false }
+    if s.uses.audio || s.uses.media || s.uses.buttons { return false }
+    if s.stage.reflection is .Some(_) || s.stage.shadows is .Some(_) || s.stage.ssao is .Some(_) || s.stage.bloom is .Some(_) { return false }
+    for n in s.nodes {
+        let .Image { at } = n.kind else { return false }
+        let l: view ImageLayer = s.images[at]
+        if l.rig is .Some(_) || !l.channels.is_empty() || l.sheet is .Some(_) || l.text is .Some(_) || !n.tweens.is_empty() || l.passes.len() > 1 { return false }
+        for p in l.passes { if p.is_live || !p.animated.is_empty() || !p.scripted.is_empty() { return false } }
+    }
+    true
+}
+
+/// Stops or goes on. A paused scene keeps its last frame, and gives back the memory that its scripts no
+/// longer use.
+pub fn Scene.set_paused(mut s: Scene, is_paused: bool) needs { guion.Js } {
+    if s.run.is_paused == is_paused { return }
+    s.run.is_paused = is_paused
+    if is_paused && !s.scripts.is_empty() { s.scripts[0].collect_garbage() }
+}

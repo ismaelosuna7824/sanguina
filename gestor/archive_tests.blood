@@ -1,0 +1,97 @@
+namespace gestor
+
+test "a member cannot leave the folder" {
+    for bad in ["../evil.txt", "a/../../evil.txt", "/abs/path.txt", "C:/x", "..\\x", "__MACOSX/Hiyori/._a", "a/._b", "", ".", "/"] { assert safe_relative_path(bad) is .None }
+    assert safe_relative_path("Hiyori\\./Hiyori.model3.json") == .Some("Hiyori/Hiyori.model3.json")
+}
+
+/// Packs `dir` with the system's `bsdtar`.
+priv fn pack(dir: str, archive: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/bsdtar")
+    cmd.args = ["--no-xattrs", "--format", if archive.ends_with(".7z") { "7zip" } else { "zip" }, "-cf", archive.clone(), "-C", dir.clone(), "."]
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status == .Code(0)
+}
+
+test "a packed folder keeps its project file, from zip and 7z" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-pack")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let manifest = "{\"title\":\"Zipped Good\",\"type\":\"web\",\"file\":\"index.html\",\"tags\":[\"Abstract\"]}"
+        write_file("$root/src/My Wallpaper/project.json", manifest)?
+        write_file("$root/src/My Wallpaper/index.html", "<html></html>")?
+        write_file("$root/src/My Wallpaper/media/a.js", "//")?
+        std.sys.Fs.symlink("/etc/passwd", "$root/src/My Wallpaper/leak.txt")?
+        for name in ["folder.zip", "folder.7z"] {
+            pack("$root/src", "$root/$name")?
+            let got = import_archive("$root/$name", "$root/downloads")?
+            assert got.title == "Zipped Good" && got.kind == "Web"
+            assert std.sys.Fs.read_text("${got.dir}/project.json")? == manifest
+            assert is_file("${got.dir}/media/a.js")
+            // Links are not unpacked.
+            assert !exists("${got.dir}/leak.txt")
+        }
+    }
+}
+
+test "a model without a project file gets one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-model")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/src/Hiyori/runtime/Hiyori.model3.json", "{\"Version\":3}")?
+        pack("$root/src", "$root/HiyoriSample.zip")?
+        let got = import_archive("$root/HiyoriSample.zip", "$root/downloads")?
+        assert got.kind == "Live2D" && got.title == "Hiyori"
+        let p = biblioteca.WallpaperProject.load_from_dir(got.dir)?
+        assert p.wallpaper_type() is .Live2D && p.file == "Hiyori/runtime/Hiyori.model3.json"
+    }
+}
+
+test "a damaged archive keeps what an earlier import made" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-again")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/src/index.html", "<html>${"some text ".repeat(200)}</html>")?
+        pack("$root/src", "$root/web.zip")?
+        let first = import_archive("$root/web.zip", "$root/downloads")?
+        write_file("${first.dir}/old.txt", "old")?
+        let whole = std.sys.Fs.read("$root/web.zip")?
+        std.sys.Fs.write("$root/web.zip", whole[..whole.len() / 3].to_vec())?
+        assert (try import_archive("$root/web.zip", "$root/downloads")) is .Err(_)
+        assert is_file("${first.dir}/index.html")
+        std.sys.Fs.write("$root/web.zip", whole)?
+        let again = import_archive("$root/web.zip", "$root/downloads")?
+        assert again.dir == first.dir && !exists("${again.dir}/old.txt")
+        assert std.sys.Fs.list("$root/downloads")?.len() == 1
+    }
+}
+
+test "a broken project file is replaced, and programs alone are refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-broken")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/src/project.json", "{nope")?
+        write_file("$root/src/a.mp4", "video")?
+        pack("$root/src", "$root/clip.zip")?
+        let got = import_archive("$root/clip.zip", "$root/downloads")?
+        assert biblioteca.WallpaperProject.load_from_dir(got.dir)?.file == "a.mp4"
+        write_file("$root/exe/setup.exe", "x")?
+        pack("$root/exe", "$root/exe.zip")?
+        assert (try import_archive("$root/exe.zip", "$root/downloads")) is .Err(_)
+        assert (try import_archive("$root/none.zip", "$root/downloads")) is .Err(_)
+        write_file("$root/note.txt", "x")?
+        assert (try import_archive("$root/note.txt", "$root/downloads")) is .Err(_)
+        assert std.sys.Fs.list("$root/downloads")?.len() == 1
+    }
+}
+
+test "names of imports are short and plain" {
+    assert slug("My__Wallpaper (4K)!") == "my-wallpaper-4k"
+    assert slug("日本") == "archive"
+    assert slug("a".repeat(50)).len() == 32
+    assert derive_title("my_cool-clip", "a.mp4") == "my cool clip"
+}

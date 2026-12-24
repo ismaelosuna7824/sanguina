@@ -1,0 +1,208 @@
+/// Textures against what `formatos` decodes, and the files that must fail.
+namespace grafica
+
+fn load_error(mut g: Gpu, bytes: [u8], max: Option<u32>) -> str needs { Metal } fails { formatos.Error } {
+    let tex = formatos.TexFile.from_bytes(bytes)?
+    try { let t = g.load_tex(tex, 0, max)?; g.free_texture(t); "" } catch { Error.Texture { why } => why, e => "other: $e" }
+}
+
+test "every format looks like its decoding" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        // Format id, bytes per block or texel, whether it has blocks, and what the GPU has.
+        let formats: [(u32, u64, bool, Format); 6] = [(7, 8, true, .Bc1), (6, 16, true, .Bc2), (4, 16, true, .Bc3), (0, 4, false, .Rgba8), (8, 2, false, .Rg8), (9, 1, false, .R8)]
+        for f in formats {
+            let bytes = noise(if f.2 { 16 * f.1 } else { 256 * f.1 })
+            let file = tex_bytes(f.0, 2, (16, 16), -1, one_mip(16, 16, bytes), [])
+            let tex = formatos.TexFile.from_bytes(file)?
+            let t = g.load_tex(tex, 0, .Some(4))?
+            let .Some(info) = g.info(t) else { std.test.fail_msg("no info"); return }
+            assert info.format == f.3 && info.is_bc == f.2 && info.we_format_id == f.0 && info.levels == 1
+            let want = tex.decode_rgba(0)?.pixels
+            if !f.2 && f.0 != 0 {
+                // The GPU leaves the channels that are missing at 0, where the decoder repeats or fills.
+                for i in 0u64..256 {
+                    want[i * 4 + 2] = 0
+                    if f.0 == 9 { want[i * 4 + 1] = 0 }
+                }
+            }
+            // Metal rounds the colors in between in its own way.
+            let most: u8 = if f.2 { 3 } else { 0 }
+            std.test.assert_eq("format ${f.0}", gap(shown(mut g, t, 0, 16, 16, 1.0)?, want) <= most, true)
+        }
+    }
+}
+
+test "padding, sizes and samplers come from the header" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let block: [u8; 16] = [255, 0, 0, 0, 0, 0, 0, 0, 0x00, 0xf8, 0x00, 0x00, 0, 0, 0, 0]
+        let bytes: Vec<u8> = []
+        for _ in 0..4 { bytes.push_bytes(block) }
+        let tex = formatos.TexFile.from_bytes(tex_bytes(4, formatos.TEX_FLAG_CLAMP_UVS, (6, 6), -1, one_mip(8, 8, bytes), []))?
+        let t = g.load_tex(tex, 7, .None)?
+        let .Some(i) = g.info(t) else { std.test.fail_msg("no info"); return }
+        assert i.is_bc && i.texture_size == (8, 8) && i.image_size == (6, 6) && i.natural_size == (6, 6)
+        assert i.uv_scale[0] == 0.75 && i.uv_scale[1] == 0.75
+        assert i.resolution()[0] == 8.0 && i.resolution()[2] == 6.0 && i.texel()[1] == 0.125
+        assert i.sampler == g.sampler(SamplerDesc.CLAMP)
+        assert SamplerDesc.from_tex_flags(0) == SamplerDesc.REPEAT && SamplerDesc.from_tex_flags(3) == SamplerDesc.NEAREST_CLAMP
+        g.set_shader_size(t, .Some((100, 50)))
+        assert g.info(t) is .Some(j) && j.resolution()[2] == 100.0 && j.texel()[3] == 50.0
+        g.free_texture(t)
+        assert g.info(t) is .None
+        g.free_texture(t)
+        // Out of the block grid a picture is decoded, and cropped to what is visible.
+        let odd = formatos.TexFile.from_bytes(tex_bytes(4, 0, (5, 6), -1, one_mip(6, 6, bytes), []))?
+        let o = g.load_tex(odd, 0, .None)?
+        assert g.info(o) is .Some(k) && !k.is_bc && k.format == .Rgba8 && k.texture_size == (5, 6)
+    }
+}
+
+test "mipmaps are used while they halve" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let deep: Vec<Mip> = [Mip { width: 2, height: 2, bytes: Vec.filled(16, 200u8) }]
+        for _ in 1..32 { deep.push(Mip { width: 1, height: 1, bytes: [10, 20, 30, 40] }) }
+        let images: Vec<Vec<Mip>> = [move deep]
+        let t = g.load_tex(formatos.TexFile.from_bytes(tex_bytes(0, 0, (2, 2), -1, images, []))?, 0, .None)?
+        assert g.info(t) is .Some(i) && i.levels == 2
+        assert pixel(shown(mut g, t, 0, 2, 2, 1.0)?, 2, 1, 1) == [200, 200, 200, 200]
+        assert pixel(shown(mut g, t, 1, 1, 1, 1.0)?, 1, 0, 0) == [10, 20, 30, 40]
+        let blocks: Vec<Mip> = []
+        for _ in 0..32 { blocks.push(Mip { width: 4, height: 4, bytes: Vec.filled(8, 200u8) }) }
+        let small: Vec<Vec<Mip>> = [move blocks]
+        let b = g.load_tex(formatos.TexFile.from_bytes(tex_bytes(7, 0, (4, 4), -1, small, []))?, 0, .None)?
+        assert g.info(b) is .Some(j) && j.levels == 1
+    }
+}
+
+test "textures without pixels or beyond the GPU are errors" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let limit = MAX_SIDE + 1
+        for max in [Option<u32>.None, .Some(64)] {
+            for c in [(0u32, 0u32, 0u32), (0, 0, 4), (9, 4, 0), (7, 0, 0), (0, 0, 1)] {
+                assert load_error(mut g, tex_bytes(c.0, 0, (1, 1), -1, one_mip(c.1, c.2, [1, 2, 3, 4]), []), max)? == "the texture has no pixels"
+            }
+            for c in [(limit, 1u32), (1, limit)] {
+                let wide = tex_bytes(9, 0, c, -1, one_mip(c.0, c.1, Vec.filled(limit.to_u64(), 200u8)), [])
+                assert load_error(mut g, wide, max)?.contains("larger than the GPU limit")
+            }
+            // A width that wraps to a short row in 32 bits.
+            assert load_error(mut g, tex_bytes(0, 0, (1, 1), -1, one_mip(1 << 30, 1, Vec.zeroed_u8(16)), []), max)? != ""
+            assert load_error(mut g, tex_bytes(0, 0, (4, 4), -1, one_mip(4, 4, [1, 2, 3]), []), max)? != ""
+            assert load_error(mut g, tex_bytes(77, 0, (4, 4), -1, one_mip(4, 4, Vec.zeroed_u8(64)), []), max)? != ""
+        }
+        assert load_error(mut g, tex_bytes(0, 0, (4, 4), -1, [], []), .None)? == "the texture has no images"
+        assert (try g.load_rgba(2, 2, [1, 2, 3], 0)).is_err()
+        assert (try g.target(TargetDesc { width: 20_000, height: 1 })).is_err()
+        assert (try g.write_rgba(Texture.NONE, [])).is_err()
+        assert (try g.vertex_buffer([])).is_err()
+        assert (try g.read_rgba(Texture.NONE)).is_err()
+    }
+}
+
+test "embedded pictures are decoded and reduced" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let pixels: Vec<u8> = []
+        for _ in 0..32 { for x in 0..64 { pixels.push_bytes(if x < 32 { [250, 10, 20, 255] } else { [10, 200, 30, 255] }) } }
+        let png = formatos.TexFile.from_bytes(tex_bytes(0, 0, (64, 32), -1, one_mip(64, 32, pixels), []))?.encode_png(0)?
+        let tex = formatos.TexFile.from_bytes(tex_bytes(0, 0, (64, 32), 13, one_mip(64, 32, png), []))?
+        let whole = g.load_tex(tex, 0, .Some(64))?
+        assert g.info(whole) is .Some(i) && i.texture_size == (64, 32)
+        assert gap(g.read_rgba(whole)?, pixels) == 0
+        let t = g.load_tex(tex, 0, .Some(16))?
+        assert g.info(t) is .Some(j) && j.texture_size == (16, 8) && j.image_size == (16, 8) && j.natural_size == (64, 32)
+        let out = g.read_rgba(t)?
+        assert pixel(out, 16, 2, 3) == [250, 10, 20, 255] && pixel(out, 16, 13, 3) == [10, 200, 30, 255]
+        // The pages of an animation keep their size.
+        let frame = formatos.TexSpriteFrame { image_id: 0, frame_time: 0.1, x: 0.0, y: 0.0, width: 64.0, width_y: 0.0, height_x: 0.0, height: 32.0 }
+        let sheet = formatos.TexFile.from_bytes(tex_bytes(0, 0, (64, 32), 13, one_mip(64, 32, png), [frame]))?
+        let page = g.load_tex(sheet, 0, .Some(16))?
+        assert g.info(page) is .Some(k) && k.texture_size == (64, 32)
+    }
+}
+
+test "reducing keeps flat colors and never enlarges" {
+    assert reduced_size(3786, 2718, .Some(1440)) == (1440, 1034)
+    assert reduced_size(2160, 3840, .Some(1920)) == (1080, 1920)
+    assert reduced_size(1280, 720, .Some(1920)) == (1280, 720)
+    assert reduced_size(1280, 720, .None) == (1280, 720)
+    let flat_color: Vec<u8> = []
+    for _ in 0..77 { flat_color.push_bytes([9, 120, 255, 31]) }
+    let small = shrink_picture(flat_color, 11, 7, 3, 2)
+    assert small.len() == 24
+    for i in 0u64..6 { assert pixel(small, 6, i, 0) == [9, 120, 255, 31] }
+}
+
+test "paths that differ only in case and slashes are the same texture" {
+    assert texture_cache_key(" /Materials\\Effects\\Noise.TEX ") == "materials/effects/noise.tex"
+    assert texture_cache_key("materials/effects/noise.tex") == "materials/effects/noise.tex"
+}
+
+test "small pictures, mipmaps and the glow" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let s = g.solid([1, 2, 3, 4])?
+        assert pixel(g.read_rgba(s)?, 1, 0, 0) == [1, 2, 3, 4]
+        let checks: Vec<u8> = []
+        for y in 0..8 { for x in 0..8 { checks.push_bytes(if (x + y) % 2 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 255] }) } }
+        let m = g.load_rgba_mipmapped(8, 8, checks, 2)?
+        assert g.info(m) is .Some(i) && i.levels == 4
+        let half = shown(mut g, m, 1, 4, 4, 1.0)?
+        assert difference(half[0], 128) <= 1 && half[3] == 255
+        let glow = g.soft_glow(1)?
+        assert g.info(glow) is .Some(j) && j.texture_size == (16, 16)
+        let out = g.read_rgba(glow)?
+        assert pixel(out, 16, 0, 0) == [255, 255, 255, 0]
+        assert pixel(out, 16, 8, 8)[3] > 240
+    }
+}
+
+test "only large color targets are compact" {
+    let large = TargetDesc { width: 500, height: 500, compact: true }
+    assert is_compact(large) && is_compact(TargetDesc { format: .Rgba16f, ..large })
+    assert !is_compact(TargetDesc { compact: false, ..large }) && !is_compact(TargetDesc { width: 499, ..large })
+    assert !is_compact(TargetDesc { mipmaps: true, ..large }) && !is_compact(TargetDesc { format: .Depth32f, ..large })
+    assert !is_compact(TargetDesc { width: 0, ..large })
+}
+
+test "compact targets draw, copy and read like the others" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let f = Frame.new()
+        for format in [Format.Rgba8, .Bgra8, .R8, .Rg8, .Rgba16f] {
+            let start = g.stats().texture_bytes
+            let exact = g.target(TargetDesc { width: 1024, height: 512, format })?
+            let middle = g.stats().texture_bytes
+            let small = g.target(TargetDesc { width: 1024, height: 512, format, compact: true })?
+            // The same on a GPU without this compression.
+            assert g.stats().texture_bytes - middle <= middle - start
+            let p = ready(mut g, PipelineDesc { format, ..flat(Blend.ALPHA, .None) })
+            f.begin_pass(cleared(small, [0.0, 0.0, 0.0, 1.0]))
+            fill(mut f, p, [-1.0, -1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.5], 0.0)
+            f.end_pass()
+            f.copy_texture(small, exact)
+            f.copy_texture(exact, small)
+            let _ = g.submit(mut f)?
+            let out = shown(mut g, small, 0, 1024, 512, 1.0)?
+            assert difference(pixel(out, 1024, 100, 100)[0], 128) <= 3 && pixel(out, 1024, 900, 100)[0] <= 3
+            if format != .Rgba16f {
+                let read = g.read_rgba(small)?
+                assert gap(read, g.read_rgba(exact)?) <= 3 && difference(pixel(read, 1024, 100, 100)[0], 128) <= 3
+            }
+            g.free_texture(exact)
+            g.free_texture(small)
+        }
+        assert g.stats().faults == 0
+    }
+}

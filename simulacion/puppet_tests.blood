@@ -1,0 +1,292 @@
+namespace simulacion
+
+priv fn at(x: f32, y: f32) -> formatos.MdlBoneKeyframe {
+    formatos.MdlBoneKeyframe { position: [x, y, 0.0], rotation: [0.0; 3], scale: [1.0; 3] }
+}
+
+priv fn moved(x: f32, y: f32) -> [f32; 16] {
+    let m = IDENTITY
+    m[12] = x
+    m[13] = y
+    m
+}
+
+priv fn bone(parent: i32, x: f32, y: f32, constraints: str) -> formatos.MdlBone {
+    formatos.MdlBone { name: "", flags: 1, parent, bind_local_matrix: moved(x, y), constraints_json: constraints.clone() }
+}
+
+/// A clip that repeats and does nothing.
+priv fn clip(id: u32, fps: f32, frame_count: u32) -> formatos.MdlAnimation {
+    formatos.MdlAnimation {
+        id, name: "", mode: .Loop, fps, frame_count, bone_tracks: [], excluded_bones: [], controller_tracks: [],
+        extra_tracks: [], bone_alpha_tracks: [], morph_tracks: [],
+    }
+}
+
+priv fn mdl_of(move bones: Vec<formatos.MdlBone>, move animations: Vec<formatos.MdlAnimation>) -> formatos.MdlFile {
+    mdl_with(move bones, move animations, [])
+}
+
+priv fn mdl_with(
+    move bones: Vec<formatos.MdlBone>,
+    move animations: Vec<formatos.MdlAnimation>,
+    move controllers: Vec<formatos.MdlController>,
+) -> formatos.MdlFile {
+    formatos.MdlFile {
+        mdlv_version: 19, model_flags: 0, submeshes: [],
+        skeleton: .Some(formatos.MdlSkeleton { mdls_version: 2, bones: move bones, default_local_poses: .None, controllers: move controllers }),
+        attachments: [], animations: move animations, morphs: .None,
+    }
+}
+
+/// `layers` is the `animationlayers` of the scene object.
+priv fn rig_of(move mdl: formatos.MdlFile, layers: str) -> Rig fails { NotFound, std.json.Bad } {
+    let list: Vec<std.json.Value> = []
+    let parsed = std.json.Value.parse(layers)?
+    for i in 0..parsed.len() { if parsed.at_view(i) is .Some(x) { list.push(x.to_owned()) } }
+    let .Some(rig) = Rig.take_from(mut mdl, list, std.BTreeMap.new()) else { fail NotFound {} }
+    rig
+}
+
+/// Where the first bone is.
+priv fn bone_x(mut r: Rig, seconds: f32) -> f32 {
+    let out: Vec<u8> = Vec.filled(64, 0)
+    assert r.write_bones(seconds, [], mut out) == 64
+    std.f32.from_bits(std.bytes.load_u32_le(out, 48))
+}
+
+test "a transform survives its matrix" {
+    let t = BoneTrs { pos: [120.5, -44.25, 3.0], rot: [0.15, -0.22, 0.37], scale: [1.25, 0.85, 1.0] }
+    let m = t.to_matrix()
+    let back = BoneTrs.from_matrix(m)
+    for k in 0u64..3 {
+        assert near(t.pos[k], back.pos[k], 1e-4) && near(t.rot[k], back.rot[k], 1e-4) && near(t.scale[k], back.scale[k], 1e-4)
+    }
+    let product = multiply(m, invert(m))
+    for i in 0u64..16 { assert near(product[i], IDENTITY[i], 1e-4) }
+    assert invert([0.0; 16]) == IDENTITY
+}
+
+test "blend weights blend between frames" {
+    let c = clip(100, 10.0, 2)
+    c.extra_tracks = [[1.0, 0.5, 0.0]]
+    let r = rig_of(mdl_of([bone(-1, 0.0, 0.0, "")], [move c]), r#"[{ "animation": 100 }]"#)?
+    let w: Vec<f32> = []
+    r.blend_weights(0.0, [], mut w)
+    assert w.len() == 4 && near(w[0], 1.0, 1e-5)
+    r.blend_weights(0.05, [], mut w)
+    assert near(w[0], 0.75, 1e-5)
+    r.blend_weights(0.1, [.Some(0.5)], mut w)
+    assert near(w[0], 0.25, 1e-5)
+}
+
+test "bones fade, and a scripted speed keeps its own time" {
+    let c = clip(200, 10.0, 2)
+    c.bone_alpha_tracks = [[1.0, 0.6, 0.2]]
+    let r = rig_of(mdl_of([bone(-1, 0.0, 0.0, "")], [move c]), r#"[{ "animation": 200 }]"#)?
+    assert r.has_bone_alpha()
+    let alphas: Vec<f32> = []
+    r.bone_alphas(0.05, [], mut alphas)
+    assert alphas.len() == 1 && near(alphas[0], 0.8, 1e-5)
+    r.set_layer_time(0, 0.1)
+    r.set_layer_time(9, 0.1)
+    r.bone_alphas(7.3, [], mut alphas)
+    assert near(alphas[0], 0.6, 1e-5)
+}
+
+test "a clip moves only its own bones" {
+    for excluded in [true, false] {
+        let first = clip(1, 1.0, 1)
+        first.bone_tracks = [[at(20.0, 0.0), at(20.0, 0.0)]]
+        // It holds the bone at rest, but may leave it to the first clip.
+        let second = clip(2, 1.0, 1)
+        second.bone_tracks = [[at(0.0, 0.0), at(0.0, 0.0)]]
+        second.excluded_bones = [excluded]
+        let r = rig_of(mdl_of([bone(-1, 0.0, 0.0, "")], [move first, move second]), r#"[{ "animation": 1 }, { "animation": 2 }]"#)?
+        assert r.bone_transforms(0.0, [])[0][12] == (if excluded { 20.0 } else { 0.0 })
+    }
+}
+
+/// A leg that hangs from a hip, which is at the origin while the leg rests: the knee is at
+/// `(-3, -4)` and the foot at `(0, -8)`, where its target is. Gives the hip, the knee, the foot and
+/// the angle of the foot.
+priv fn bent_leg(hip: [f32; 2], target: [f32; 2], bends_to: f32) -> ([[f32; 2]; 3], f32) fails { NotFound, std.json.Bad } {
+    let ik = r#"{"ik":true,"ikd":2,"ikr":true,"ikrd":2}"#
+    let c = clip(7, 1.0, 0)
+    c.bone_tracks = [[at(hip[0], hip[1])], [at(0.0, 0.0)], [at(-3.0, -4.0)], [at(3.0, -4.0)]]
+    c.excluded_bones = [false, true, true, true]
+    c.controller_tracks = [
+        formatos.MdlControllerTrack { excluded: false, keyframes: [at(bends_to, -4.0)] },
+        formatos.MdlControllerTrack { excluded: false, keyframes: [at(target[0], target[1])] },
+    ]
+    let mdl = mdl_with(
+        [bone(-1, 0.0, 0.0, ""), bone(0, 0.0, 0.0, ""), bone(1, -3.0, -4.0, ""), bone(2, 3.0, -4.0, ik)],
+        [move c],
+        [
+            formatos.MdlController { bone: 3, kind: .Orientation, bind_matrix: IDENTITY },
+            formatos.MdlController { bone: 3, kind: .Target, bind_matrix: IDENTITY },
+        ],
+    )
+    let r = rig_of(move mdl, r#"[{ "animation": 7 }]"#)?
+    let locals = r.bone_transforms(0.0, []).to_vec()
+    let world = locals[0]
+    let places: [[f32; 2]; 3] = [[0.0; 2]; 3]
+    for i in 0u64..3 {
+        world = multiply(world, locals[i + 1])
+        places[i] = [world[12], world[13]]
+    }
+    (places, std.f32.atan2(world[1], world[0]))
+}
+
+test "a foot stays on its target while the hip moves" {
+    let close = 1e-3
+    let (rest, _) = bent_leg([0.0, 0.0], [0.0, -8.0], -10.0)?
+    assert near(rest[1][0], -3.0, close) && near(rest[1][1], -4.0, close) && near(rest[2][1], -8.0, close)
+    // The hip goes down 2: the knee sticks out more, and the bones keep their lengths.
+    let (bent, angle) = bent_leg([0.0, -2.0], [0.0, -8.0], -10.0)?
+    assert near(bent[0][1], -2.0, close) && near(bent[2][0], 0.0, close) && near(bent[2][1], -8.0, close)
+    assert near(bent[1][0], -4.0, close) && near(bent[1][1], -5.0, close)
+    assert near(angle, 0.0, 1e-4)
+    // The knee goes to the side of the other controller.
+    let (other, _) = bent_leg([0.0, -2.0], [0.0, -8.0], 10.0)?
+    assert near(other[1][0], 4.0, close) && near(other[1][1], -5.0, close)
+    // Out of reach: the leg is straight, and the foot points at the target.
+    let (straight, pointing) = bent_leg([0.0, 0.0], [0.0, -20.0], -10.0)?
+    assert near(straight[1][1], -5.0, close) && near(straight[2][1], -10.0, close)
+    assert near(pointing, -std.f32.HALF_PI, 1e-4)
+}
+
+/// The bone goes 10 units to the right in a second.
+priv fn slide(id: u32, name: str) -> formatos.MdlAnimation {
+    let c = clip(id, 10.0, 10)
+    c.name = name.clone()
+    let track: Vec<formatos.MdlBoneKeyframe> = []
+    for i in 0u32..=10 { track.push(at(i.to_f32(), 0.0)) }
+    c.bone_tracks = [move track]
+    c
+}
+
+test "scripts decide which clips move a puppet" {
+    let r = rig_of(
+        mdl_of([bone(-1, 0.0, 0.0, "")], [slide(1, "Sway"), slide(2, "Turn")]),
+        r#"["junk", {}, 4, { "animation": 1, "name": "Idle", "visible": false }, { "animation": 77 }]"#,
+    )?
+    assert bone_x(mut r, 0.5) == 0.0
+    let described = r.describe()
+    assert described.clips.len() == 2 && described.animations.len() == 1
+    assert !described.animations[0].visible && described.animations[0].source == 3
+
+    let shown = Animation { source: .Some(3), clip: 1, frame: 2.0, speed: 10.0, since: 1.0 }
+    // Added by a script: it stops at the end, although its clip repeats.
+    let added = Animation { clip: 2, blend: .Some(1.0), speed: 10.0, since: 1.0, once: true, fades: [0.5, 0.5] }
+    r.set_animations([shown])
+    assert bone_x(mut r, 1.5) == 7.0 && bone_x(mut r, 2.0) == 2.0
+    r.set_animations([shown, added])
+    assert r.active_clips(1.25) == [
+        ActiveClip { name: "Sway", frame: 4.5, weight: 1.0 },
+        ActiveClip { name: "Turn", frame: 2.5, weight: 0.5 },
+    ]
+    assert bone_x(mut r, 1.25) == 3.5
+    assert r.active_clips(1.5)[1].weight == 1.0
+    assert r.active_clips(2.5).len() == 1
+}
+
+test "morph weights add up over the layers and move the vertex" {
+    let first = clip(1, 10.0, 2)
+    first.morph_tracks = [formatos.MdlMorphTrack { hash: 9, target: 0, weights: [0.0, 1.0, 0.0] }]
+    let second = clip(2, 10.0, 2)
+    second.morph_tracks = [
+        formatos.MdlMorphTrack { hash: 9, target: 0, weights: [0.2, 0.2, 0.2] },
+        formatos.MdlMorphTrack { hash: 9, target: 1, weights: [1.0, 1.0, 1.0] },
+        // Of another set, and of a target that does not exist.
+        formatos.MdlMorphTrack { hash: 8, target: 1, weights: [5.0] },
+        formatos.MdlMorphTrack { hash: 9, target: 60000, weights: [5.0] },
+    ]
+    let mdl = mdl_of([bone(-1, 0.0, 0.0, "")], [move first, move second])
+    mdl.morphs = .Some(formatos.MdlMorphs { hash: 9, targets: [
+        formatos.MdlMorphTarget { name: "", offsets: [[0.0; 3], [10.0, 0.0, 0.0]] },
+        formatos.MdlMorphTarget { name: "", offsets: [[0.0; 3], [0.0, 4.0, 0.0]] },
+    ] })
+    let r = rig_of(move mdl, r#"[{ "animation": 1 }, { "animation": 2, "additive": true }]"#)?
+    let w: Vec<f32> = []
+    r.morph_weights(0.05, [.None, .Some(0.5)], mut w)
+    assert near(w[0], 0.6, 1e-5) && near(w[1], 0.5, 1e-5)
+    assert r.morph_offset(w, 0) == [0.0, 0.0, 0.0]
+    let offset = r.morph_offset(w, 1)
+    assert near(offset[0], 6.0, 1e-4) && near(offset[1], 2.0, 1e-4)
+    assert r.morph_offset(w, 4_000_000_000) == [0.0, 0.0, 0.0]
+}
+
+test "an attachment follows its chain of bones" {
+    let c = clip(300, 10.0, 1)
+    c.mode = .Single
+    c.bone_tracks = [[at(0.0, 100.0), at(10.0, 120.0)], [at(5.0, 150.0), at(5.0, 150.0)]]
+    let mdl = mdl_of([bone(-1, 0.0, 100.0, ""), bone(0, 5.0, 150.0, "")], [move c])
+    mdl.attachments = [
+        formatos.MdlAttachment { bone_index: 1, name: "head", local_matrix: moved(-30.0, 115.0) },
+        formatos.MdlAttachment { bone_index: 9, name: "lost", local_matrix: moved(1.0, 2.0) },
+    ]
+    let r = rig_of(move mdl, r#"[{ "animation": 300 }]"#)?
+    assert r.has_attachments()
+    let .Some(before) = r.attachment("Head", 0.0, []) else { fail NotFound {} }
+    assert near(before[12], -25.0, 1e-4) && near(before[13], 365.0, 1e-4)
+    let .Some(after) = r.attachment("head", 0.1, []) else { fail NotFound {} }
+    assert near(after[12], -15.0, 1e-4) && near(after[13], 385.0, 1e-4)
+    assert r.attachment("lost", 0.1, []) == .Some(moved(1.0, 2.0))
+    assert r.attachment("tail", 0.1, []) == .None
+}
+
+test "bones may come before their parents, in circles or without one" {
+    // 0 hangs from 2, 1 and 3 from each other, 4 from itself and 5 from nothing that exists.
+    let bones: Vec<formatos.MdlBone> = [bone(2, 1.0, 0.0, ""), bone(3, 10.0, 0.0, ""), bone(-1, 5.0, 0.0, ""), bone(1, 20.0, 0.0, ""), bone(4, 7.0, 0.0, ""), bone(99, 8.0, 0.0, "")]
+    let mdl = mdl_of(move bones, [])
+    let points: Vec<formatos.MdlAttachment> = []
+    for i in 0u16..6 { points.push(formatos.MdlAttachment { bone_index: i, name: "$i", local_matrix: IDENTITY }) }
+    mdl.attachments = move points
+    let r = rig_of(move mdl, "[]")?
+    let expected: [f32; 6] = [6.0, 40.0, 5.0, 30.0, 7.0, 8.0]
+    for i in 0u64..6 {
+        let .Some(m) = r.attachment("$i", 0.0, []) else { fail NotFound {} }
+        assert m[12] == expected[i]
+    }
+}
+
+test "bones out of the skeleton are kept inside, and short buffers get whole bones" {
+    let r = rig_of(mdl_of([bone(-1, 0.0, 0.0, ""), bone(0, 0.0, 0.0, "")], []), "[]")?
+    let vertex = formatos.MdlVertex {
+        position: [0.0; 3], normal: [0.0; 3], tangent: [0.0; 4], tex_coord: [0.0; 2], tex_coord_extra: [0.0; 2],
+        blend_indices: [0, 1, 2, 4_000_000_000], blend_weights: [1.0, 0.0, 0.0, 0.0],
+    }
+    let mesh = formatos.MdlSubmesh {
+        material_path: "", submesh_kind: 0, aabb_min: [0.0; 3], aabb_max: [0.0; 3], vertex_flags: 0,
+        vertices: [vertex], indices: [], morph_slots: [],
+    }
+    r.clamp_bones(mut mesh)
+    assert mesh.vertices[0].blend_indices == [0, 1, 1, 1]
+    let out: Vec<u8> = Vec.filled(127, 0)
+    assert r.write_bones(0.0, [], mut out) == 64
+}
+
+test "a model without bones has no rig" {
+    let mdl = mdl_of([], [])
+    assert Rig.take_from(mut mdl, [], std.BTreeMap.new()).is_none()
+    mdl.skeleton = .None
+    assert Rig.take_from(mut mdl, [], std.BTreeMap.new()).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pose_without_memory(mut r: Rig, mut out: Vec<u8>, mut w: Vec<f32>) {
+    for i in 0u32..30 {
+        let t = i.to_f32() * 0.1
+        let _ = r.write_bones(t, [], mut out)
+        r.bone_alphas(t, [], mut w)
+        r.blend_weights(t, [], mut w)
+    }
+}
+
+test "a frame of a puppet takes no memory" {
+    let r = rig_of(mdl_of([bone(-1, 0.0, 0.0, "")], [slide(1, "a name that does not fit inline")]), r#"[{ "animation": 1 }]"#)?
+    let out: Vec<u8> = Vec.filled(64, 0)
+    let w: Vec<f32> = Vec.with_capacity(8)
+    pose_without_memory(mut r, mut out, mut w)
+}

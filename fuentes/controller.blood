@@ -1,0 +1,166 @@
+/// State of the Steam screen. The app runs a [[Job]] on a worker with [[run_job]], sends its events
+/// to the thread that owns the [[Controller]], and stops the worker when the controller asks.
+namespace fuentes.steam
+
+@derive(Eq, Show)
+pub enum Job {
+    /// QR sign-in and ownership check.
+    SignIn
+    /// One Workshop item, by its ID.
+    Workshop { id: str }
+    /// The scene `assets/` of Wallpaper Engine.
+    WeFiles
+}
+
+/// `signIn`, `workshop:<id>` or `weFiles`.
+pub fn Job.key(job: Job) -> str {
+    match job {
+        .SignIn => "signIn",
+        .Workshop { id } => "workshop:$id",
+        .WeFiles => "weFiles",
+    }
+}
+
+/// Runs `job` to its end on the calling thread. `user` is the account name of an earlier sign-in,
+/// unused by [[Job.SignIn]].
+pub fn run_job(
+    job: Job,
+    paths: Paths,
+    user: str,
+    cancelled: || -> bool,
+    on_event: |Event| -> (),
+) -> Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process, WriteCounter } fails { fuentes.Error } {
+    match job {
+        .SignIn => sign_in(paths, cancelled, on_event)?,
+        .Workshop { id } => download_item(paths, user, id, cancelled, on_event)?,
+        .WeFiles => download_assets(paths, user, cancelled, on_event)?,
+    }
+}
+
+/// What the Steam screen shows.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UiState {
+    /// Signed-in account name.
+    pub user: Option<str>
+    /// Whether the account owns Wallpaper Engine; `.None` until a job finds out.
+    pub owned: Option<bool>
+    /// Rows of the QR code while sign-in waits for a scan.
+    pub qr: Vec<str>
+    /// The scene files are present.
+    pub we_files: bool
+    /// [[Job.key]] of the running job.
+    pub job: Option<str>
+    /// Percent of the running job.
+    pub progress: Option<f64>
+    /// DepotDownloader itself is being downloaded.
+    pub installing: bool
+    /// The last item downloaded in this session.
+    pub last_item: Option<str>
+    pub store_url: str
+}
+
+/// A finished job.
+pub struct Finished {
+    pub job: Job
+    /// The account name the job reported, to be saved for later downloads.
+    pub account: Option<str>
+    pub result: Result<Outcome, fuentes.Error>
+}
+
+/// Follows at most one running job.
+pub struct Controller {
+    priv job: Option<Job> = .None
+    priv stop: bool = false
+    priv account: Option<str> = .None
+    priv progress: Option<f64> = .None
+    priv qr: Vec<str> = []
+    priv last_item: Option<str> = .None
+    priv owned: Option<bool> = .None
+    priv sign_out_after: bool = false
+}
+
+pub fn Controller.new() -> Controller { Controller {} }
+
+/// Whether a job is running.
+pub fn Controller.busy(c: Controller) -> bool { c.job.is_some() }
+
+/// Records that `job` starts. Fails while another one runs.
+pub fn Controller.begin(mut c: Controller, job: Job) fails { fuentes.Error } {
+    if c.busy() { fail .Refused { why: "a Steam download is already running" } }
+    c.job = .Some(job.clone())
+    c.stop = false
+    c.account = .None
+    c.progress = .None
+    c.qr.clear()
+}
+
+/// Asks the running job to stop.
+pub fn Controller.cancel(mut c: Controller) { c.stop = c.busy() }
+
+/// Whether the worker must stop: what its `cancelled` answers.
+pub fn Controller.stopping(c: Controller) -> bool { c.stop }
+
+/// Applies one event of the running job.
+pub fn Controller.apply(mut c: Controller, event: Event) {
+    match event {
+        // Output and disk samples both report progress; it never goes back.
+        .Progress { percent } => c.progress = .Some(std.num.max(c.progress ?? percent, percent)),
+        .QrStart => c.qr.clear(),
+        .QrLine { row } => if c.qr.len() < 200 { c.qr.push(row.clone()) },
+        .Account { name } => {
+            c.account = .Some(name.clone())
+            c.qr.clear()
+        },
+        _ => {},
+    }
+}
+
+/// Ends the running job with its result.
+pub fn Controller.finish(mut c: Controller, paths: Paths, move result: Result<Outcome, fuentes.Error>) -> Option<Finished> needs { std.sys.Fs } {
+    let job = std.mem.replace(mut c.job, .None)?
+    c.progress = .None
+    c.qr.clear()
+    c.stop = false
+    let account = std.mem.replace(mut c.account, .None)
+    let ended = result
+    if c.sign_out_after {
+        c.sign_out_after = false
+        sign_out(paths)
+        // The account name must not be saved again, and a sign-in that finished meanwhile counts as
+        // cancelled.
+        account = .None
+        if job == .SignIn { ended = .Err(.Cancelled) }
+    } else {
+        if ended == .Ok(.Done) { c.owned = .Some(true) }
+        if ended == .Ok(.NotOwned) { c.owned = .Some(false) }
+    }
+    if ended == .Ok(.Done) && job is .Workshop { id } { c.last_item = .Some(id.clone()) }
+    .Some(Finished { job, account, result: ended })
+}
+
+/// Forgets the sign-in, after the running job, if any, has stopped.
+pub fn Controller.sign_out(mut c: Controller, paths: Paths) needs { std.sys.Fs } {
+    if c.busy() {
+        c.stop = true
+        c.sign_out_after = true
+    } else {
+        sign_out(paths)
+    }
+    c.owned = .None
+}
+
+/// `user` is the saved account name, or empty.
+pub fn Controller.state(c: Controller, paths: Paths, user: str) -> UiState needs { std.sys.Fs } {
+    UiState {
+        user: try { .Some(valid_user(user)?) } catch { _ => .None }
+        owned: c.owned
+        qr: c.qr.clone()
+        we_files: is_dir(we_assets_dir(paths.library_root))
+        job: match c.job { .None => .None, .Some(job) => .Some(job.key()) }
+        progress: c.progress
+        installing: c.busy() && !is_file(std.path.join(paths.install_dir, BIN_NAME))
+        last_item: c.last_item.clone()
+        store_url: STORE_URL
+    }
+}

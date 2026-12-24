@@ -1,0 +1,83 @@
+/// Turns a moment into a picture: the wallpaper of that moment, then the shot drawn several times while the shutter is
+/// open, and the mean of their light.
+namespace trailer
+
+/// Part of a frame that the shutter stays open, and how many times the shot is drawn meanwhile. It opens at the
+/// frame's own time, so that no picture mixes what is before and after a cut.
+priv const SHUTTER: f64 = 0.5
+priv const TAPS: u64 = 16
+
+pub struct Studio {
+    pub canvas: Canvas
+    pub walls: Walls
+    pub props: Props
+    priv size: (u32, u32)
+    priv one: grafica.Texture
+    priv light: grafica.Texture
+    priv result: grafica.Texture
+    priv gather: grafica.Pipeline
+    priv resolve: grafica.Pipeline
+    priv frame: grafica.Frame
+}
+
+/// `scale` is 1 for 1920x1080. Without `material` there are no captures nor videos, only their places.
+pub fn Studio.open(mut g: grafica.Gpu, root: str, material: Option<str>, scale: f32) -> Studio
+    needs { grafica.Metal, Mac, std.sys.Fs } fails { grafica.Error, shader.Error, std.sys.IoError, MacError, std.Malformed } {
+    let width = std.f32.round(WIDTH * scale).to_u32()
+    let height = std.f32.round(HEIGHT * scale).to_u32()
+    let light_blend = grafica.BlendPart { src: .One, dst: .One }
+    let s = Studio {
+        canvas: Canvas.open(mut g, "$root/gestor/assets/fonts", scale)?
+        walls: Walls.open(mut g, root, material, width, height)?
+        props: Props.open(mut g, material)?
+        size: (width, height)
+        one: g.target(grafica.TargetDesc { width, height })?
+        light: g.target(grafica.TargetDesc { width, height, format: .Rgba16f })?
+        result: g.target(grafica.TargetDesc { width, height })?
+        gather: g.pipeline(grafica.PipelineDesc { msl: LIGHT_MSL, vertex: "full_vertex", fragment: "gather_fragment", format: .Rgba16f, blend: grafica.Blend { color: light_blend, alpha: light_blend } })
+        resolve: g.pipeline(grafica.PipelineDesc { msl: LIGHT_MSL, vertex: "full_vertex", fragment: "resolve_fragment" })
+        frame: grafica.Frame.new()
+    }
+    g.wait_pipelines()
+    for p in [s.canvas.pipeline, s.walls.sky, s.gather, s.resolve] {
+        if g.pipeline_state(p) is .Failed { log } { fail MacError { why: log } }
+    }
+    s
+}
+
+pub fn Studio.close(s: Studio) needs { Mac } { s.walls.close() }
+
+/// Rows of RGBA8 of the picture at `t`, which starts a frame.
+pub fn Studio.shoot(mut s: Studio, mut g: grafica.Gpu, t: f64) -> Vec<u8> needs { grafica.Metal, Mac } fails { grafica.Error, MacError } {
+    let wall = if wall_at(t) is .Some(w) { s.walls.show(mut g, w, t)? } else { grafica.Texture.NONE }
+    let tap = SHUTTER / FPS.to_f64() / TAPS.to_f64()
+    s.frame.clear()
+    draw_shot(mut s.canvas, mut g, s.props, wall, t)?
+    let first = std.bytes.Bytes.new()
+    first.push_bytes(s.canvas.shapes)
+    draw_shot(mut s.canvas, mut g, s.props, wall, t + tap * (TAPS - 1).to_f64())?
+    // Most of the film stands still: then one drawing is all of them.
+    let taps = if s.canvas.shapes.view_of() == first.view_of() { 1 } else { TAPS }
+    let share = std.bytes.Bytes.new()
+    put(mut share, [1.0 / taps.to_f32(), 0.0, 0.0, 0.0])
+    for i in 0..taps {
+        if taps > 1 { draw_shot(mut s.canvas, mut g, s.props, wall, t + tap * i.to_f64())? }
+        s.canvas.record(mut s.frame, if taps == 1 { s.result } else { s.one })
+        if taps == 1 { break }
+        s.frame.begin_pass(grafica.Pass { color: s.light, load: if i == 0 { .Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } } else { .Keep } })
+        s.frame.set_pipeline(s.gather)
+        s.frame.set_uniforms(.Fragment, share)
+        s.frame.set_texture(.Fragment, 0, s.one)
+        s.frame.draw(3, 1)
+        s.frame.end_pass()
+    }
+    if taps > 1 {
+        s.frame.begin_pass(grafica.Pass { color: s.result, load: .DontCare })
+        s.frame.set_pipeline(s.resolve)
+        s.frame.set_texture(.Fragment, 0, s.light)
+        s.frame.draw(3, 1)
+        s.frame.end_pass()
+    }
+    let _ = g.submit(mut s.frame)?
+    g.read_rgba(s.result)?
+}

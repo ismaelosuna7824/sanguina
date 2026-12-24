@@ -1,0 +1,116 @@
+/// The GPU and everything that lives in it.
+///
+/// Objects are known by small numbers that are never reused, so a mistake with a freed one is
+/// refused instead of drawing something else. What the renderer asks about a texture is kept here,
+/// so that only work for the GPU crosses the bridge.
+namespace grafica
+
+/// Longest side of a texture.
+pub const MAX_SIDE: u32 = 16_384
+/// Longest side of a 3D texture, and bytes of its largest level.
+pub const MAX_VOLUME_SIDE: u32 = 2048
+pub const MAX_VOLUME_BYTES: u64 = 268_435_456
+
+@derive(Copy, Eq, Show)
+pub struct Texture { priv id: u32 }
+@derive(Copy, Eq, Show)
+pub struct Sampler { priv id: u32 }
+@derive(Copy, Eq, Show)
+pub struct Buffer { priv id: u32 }
+@derive(Copy, Eq, Show)
+pub struct Pipeline { priv id: u32 }
+@derive(Copy, Eq, Show)
+pub struct Font { priv id: u32 }
+@derive(Copy, Eq, Show)
+pub struct Video { priv id: u32 }
+
+pub const Texture.NONE: Texture = Texture { id: 0 }
+pub const Sampler.NONE: Sampler = Sampler { id: 0 }
+pub const Buffer.NONE: Buffer = Buffer { id: 0 }
+pub const Pipeline.NONE: Pipeline = Pipeline { id: 0 }
+pub const Font.NONE: Font = Font { id: 0 }
+pub const Video.NONE: Video = Video { id: 0 }
+
+pub fn Texture.is_none(h: Texture) -> bool { h.id == 0 }
+pub fn Sampler.is_none(h: Sampler) -> bool { h.id == 0 }
+pub fn Buffer.is_none(h: Buffer) -> bool { h.id == 0 }
+pub fn Pipeline.is_none(h: Pipeline) -> bool { h.id == 0 }
+pub fn Font.is_none(h: Font) -> bool { h.id == 0 }
+pub fn Video.is_none(h: Video) -> bool { h.id == 0 }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The Mac has no GPU that Metal can use.
+    NoDevice
+    Texture { why: str }
+    /// A freed or foreign handle, or one that cannot do what was asked.
+    BadHandle { what: str }
+    /// A frame was refused. `index` counts its commands.
+    BadCommand { index: u64, why: str }
+    Video { why: str }
+    Font { why: str }
+    Layer { why: str }
+}
+
+pub linear struct Gpu {
+    priv host: u64
+    /// By the slot in the low bits of the handle.
+    priv textures: Vec<TextureEntry> = []
+    priv samplers: Vec<(SamplerDesc, Sampler)> = []
+    priv pipelines: Vec<PipelineEntry> = []
+    priv videos: Vec<VideoEntry> = []
+    priv fonts: Vec<FontEntry> = []
+    /// The system font for characters that a font lacks, once one was needed.
+    priv fallback: Option<Font> = .None
+}
+
+@derive(Copy, Show)
+pub struct Stats {
+    /// Finished by the GPU, readbacks included.
+    pub frames: u64
+    /// GPU time of the last one.
+    pub gpu_ms: f64
+    /// GPU time of all of them.
+    pub gpu_seconds: f64
+    /// What Metal allocated for the textures alive in this process.
+    pub texture_bytes: u64
+    pub buffer_bytes: u64
+    /// Frames that the GPU gave up on.
+    pub faults: u64
+}
+
+pub fn Gpu.open() -> Gpu needs { Metal } fails { Error } {
+    let host = Metal.open()
+    if host == 0 { fail .NoDevice }
+    Gpu { host }
+}
+
+/// Waits for the GPU and frees everything.
+pub fn Gpu.close(move g: Gpu) needs { Metal } {
+    let Gpu { host, .. } = move g
+    Metal.close(host)
+}
+
+/// Waits until the GPU has finished every frame.
+pub fn Gpu.wait_idle(mut g: Gpu) needs { Metal } { Metal.idle(g.host) }
+
+pub fn Gpu.stats(mut g: Gpu) -> Stats needs { Metal } {
+    let s = GraficaStats { gpu_last: 0.0, gpu_total: 0.0, frames: 0, texture_bytes: 0, buffer_bytes: 0, faults: 0 }
+    Metal.stats(g.host, mut s)
+    Stats {
+        frames: s.frames
+        gpu_ms: s.gpu_last * 1000.0
+        gpu_seconds: s.gpu_total
+        texture_bytes: s.texture_bytes
+        buffer_bytes: s.buffer_bytes
+        faults: s.faults
+    }
+}
+
+/// Why the GPU gave up on a frame, such as a shader that never ends. Each fault is told once.
+pub fn Gpu.take_fault(mut g: Gpu) -> Option<str> needs { Metal } {
+    if Metal.fault(g.host) == 0 { .None } else { .Some(message(g.host)) }
+}
+
+/// The part of a handle that says where the object is.
+priv fn slot_of(id: u32) -> u64 { (id & 0xf_ffff).to_u64() }

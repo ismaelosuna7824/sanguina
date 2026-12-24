@@ -1,0 +1,89 @@
+namespace gestor
+
+priv fn plain_status() -> Status {
+    Status { state: "stopped", active_path: .None, playing_paths: [], active_title: .None, worker_count: 0, pid: .None, memory_mb: .None, music_active: false, paused: false, muted: false, last_error: .None }
+}
+
+test "the state has the names the page reads" {
+    provide { std.sys.MemFs } {
+        let s = biblioteca.AppSettings { allow_web_redirects: true, allow_web_pointer_input: true }
+        s.set_audio_override_for_path("/w", true, .Some(30))
+        s.set_wallpaper_music("/w", .Some("/music/song.mp3"))
+        let _ = s.toggle_favorite("/w")
+        s.set_monitor_wallpaper("7", "/w")
+        s.set_monitor_playlist("7", biblioteca.MonitorPlaylistConfig { playlist_id: .Some("__off__") })
+        let json = state_json(ViewParts {
+            library: [LibraryItem { key: "wp_1", id: "1", title: "A \"b\"", kind: "Live2D", source: "Custom", path: "/w", norm_key: "/w", preview: .Some("/gone.gif") }],
+            scanned_roots: ["/r"],
+            displays: [Display { id: "7", x: -10, y: 0, width: 1000, height: 500, pixel_width: 2000, pixel_height: 1000, primary: true }],
+            catalog: [],
+            status: plain_status(),
+            settings_path: "/s.json",
+            we_installed: false,
+            languages: [Language { code: "en", name: "English" }],
+            toast: .Some(Toast.ok("hi")),
+        }, s, Texts { language: "es" })
+        let v = std.json.Value.parse(json)?
+        assert at(v, "settings.platform").as_str() == .Some("macos")
+        assert at(v, "settings.language").as_str() == .Some("es")
+        assert at(v, "settings.allowWebRedirects").as_bool() == .Some(true)
+        assert at(v, "settings.allowWebPointerInput").as_bool() == .Some(true)
+        assert at(v, "settings.monitorPlaylists.7.playlistId").as_str() == .Some("__off__")
+        assert at(v, "settings.music.sourceFilter").as_str() == .Some("all")
+        assert at(v, "status.activePath").is_null()
+        assert at(v, "toast.kind").as_str() == .Some("ok")
+        let item = at(v, "library.0")
+        assert at(item, "title").as_str() == .Some("A \"b\"")
+        assert at(item, "previewUrl").as_str() == .Some("sanguina://localhost/preview/wp_1")
+        assert at(item, "previewThumbUrl").as_str() == .Some("sanguina://localhost/preview/wp_1?mode=thumb")
+        assert at(item, "previewIsAnimated").as_bool() == .Some(true)
+        assert at(item, "alignment").as_str() == .Some("contain")
+        assert at(item, "isFavorite").as_bool() == .Some(true)
+        assert at(item, "audioVolume").as_u64() == .Some(30)
+        assert at(item, "musicName").as_str() == .Some("song.mp3")
+        let display = at(v, "monitors.0")
+        assert at(display, "x").as_i64() == .Some(-10)
+        assert at(display, "dpiPercent").as_u64() == .Some(200)
+        assert at(display, "assignedPath").as_str() == .Some("/w")
+        assert at(display, "label").as_str() == .Some("monitor.displayName")
+        assert at(v, "settings.languages.0.name").as_str() == .Some("English")
+    }
+}
+
+test "a failed save is shown instead of done" {
+    assert with_save_error(.None, .None) is .None
+    assert with_save_error(.Some(Toast.ok("Imported")), .None) == .Some(Toast.ok("Imported"))
+    assert with_save_error(.Some(Toast.ok("Imported")), .Some("disk full")) == .Some(Toast.error("disk full"))
+    assert with_save_error(.None, .Some("disk full")) == .Some(Toast.error("disk full"))
+    assert with_save_error(.Some(Toast.error("Delete failed")), .Some("disk full")) == .Some(Toast.error("Delete failed"))
+}
+
+test "the agent starts the program that it names" {
+    let plist = launch_agent("/A & B/<x>/gestor")
+    assert plist.starts_with("<?xml")
+    assert plist.contains("<string>/A &amp; B/&lt;x&gt;/gestor</string>")
+    assert agent_program(plist) == .Some("/A & B/<x>/gestor")
+    assert agent_program("nope") is .None
+}
+
+test "starting with the session writes one file, repairs it and removes it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-agent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path().clone()
+        let here = "$home/gestor"
+        std.sys.write_text(here, "x")?
+        // Nothing is written while the user did not ask.
+        repair_autostart(home, here)
+        assert !exists(launch_agent_path(home))
+        set_autostart(home, "$home/moved", true)?
+        repair_autostart(home, here)
+        assert agent_program(std.sys.Fs.read_text(launch_agent_path(home))?) == .Some(here.clone())
+        // One that works is left alone.
+        repair_autostart(home, "$home/other")
+        assert agent_program(std.sys.Fs.read_text(launch_agent_path(home))?) == .Some(here.clone())
+        set_autostart(home, here, false)?
+        set_autostart(home, here, false)?
+        assert !exists(launch_agent_path(home))
+    }
+}

@@ -1,0 +1,273 @@
+/// Scene wallpapers.
+namespace fondo
+
+priv fn spectrum_of(s: audio.Spectrum) -> guion.Spectrum { guion.Spectrum { left: s.left, right: s.right, peak: s.peak } }
+
+priv fn media_of(t: audio.Track, position: f64) -> guion.Media {
+    let cover: Option<guion.Cover> = if t.cover is .Some(c) {
+        .Some(guion.Cover { id: t.artwork_rev, primary: c.colors.primary, secondary: c.colors.secondary, tertiary: c.colors.tertiary, text: c.colors.text, high_contrast: c.colors.high_contrast })
+    } else { .None }
+    let state: guion.MediaState = match t.state { .Stopped => .Stopped, .Playing => .Playing, .Paused => .Paused }
+    guion.Media { title: t.title.clone(), artist: t.artist.clone(), album_title: t.album.clone(), album_artist: t.album_artist.clone(), state, position, duration: t.duration, cover }
+}
+
+/// Sound around a scene: what it hears and what it plays.
+priv struct SceneSound {
+    capture: audio.Capture = audio.Capture.new()
+    players: audio.Players = audio.Players.new(audio.PlayersOptions {})
+    revision: u64 = 0
+    /// The sound layers until they can be heard; decoding them any sooner would be wasted memory.
+    waiting: Vec<audio.SoundSpec> = []
+    voices: Option<audio.SoundPlayer> = .None
+}
+
+/// Takes the sound layers of a scene that was opened, unless they already play.
+priv fn SceneSound.load(mut a: SceneSound, mut scene: escena.Scene) needs { audio.Voices } {
+    let specs: Vec<audio.SoundSpec> = []
+    for x in move scene.take_sounds() {
+        let mode: audio.SoundMode = match x.mode { .Loop => .Loop, .Random => .Random, .Single => .Single }
+        specs.push(audio.SoundSpec {
+            name: x.name.clone(), volume: x.volume, mode, start_silent: x.start_silent, min_delay: x.delays.0, max_delay: x.delays.1
+            tracks: [t.view_of().to_vec() for t in x.tracks]
+        })
+    }
+    if a.voices is .Some(v) {
+        let same = v.layer_count() == specs.len()
+        for s in v.layer_states() {
+            let found = false
+            for spec in specs { if spec.name == s.name { found = true } }
+            if !found { same = false }
+        }
+        if same { return }
+    }
+    a.stop()
+    a.waiting = move specs
+}
+
+priv fn SceneSound.stop(mut a: SceneSound) needs { audio.Voices } {
+    if move std.mem.replace(mut a.voices, .None) is .Some(v) { v.stop() }
+}
+
+/// There is nothing to play, now or later.
+priv fn SceneSound.is_silent(a: SceneSound) -> bool { a.voices is .None && a.waiting.is_empty() }
+
+priv fn SceneSound.states(a: SceneSound) -> Vec<escena.SoundState> needs { audio.Voices } {
+    let out: Vec<escena.SoundState> = []
+    if a.voices is .Some(v) { for s in v.layer_states() { out.push(escena.SoundState { name: s.name.clone(), is_playing: s.playing, volume: s.volume }) } }
+    out
+}
+
+/// Moves the sound along and returns what the scene hears.
+priv fn SceneSound.step(mut a: SceneSound, mut scene: escena.Scene, mut g: grafica.Gpu, x: Session) -> guion.Spectrum needs {
+    audio.Taps, audio.Processes, audio.Tools, audio.Voices, grafica.Metal, guion.Js
+} fails { escena.Error } {
+    let now = x.s.now
+    let running = x.w.running()
+    let heard = guion.Spectrum {}
+    let hears = x.now.listen && scene.uses_audio()
+    a.capture.set_listening(hears)
+    if hears {
+        a.capture.set_paused(!running)
+        a.capture.tick(now)
+        heard = spectrum_of(a.capture.spectrum())
+    }
+    let reads = x.now.listen && scene.uses_media()
+    a.players.set_paused(!running || !reads)
+    if reads {
+        a.players.tick(now)
+        if a.players.revision() != a.revision {
+            a.revision = a.players.revision()
+            let t = a.players.track()
+            let picture: Option<escena.Cover> = if t.cover is .Some(c) {
+                .Some(escena.Cover { id: t.artwork_rev, width: c.width, height: c.height, rgba: c.rgba.clone() })
+            } else { .None }
+            scene.set_media(mut g, media_of(t, a.players.position(now)), picture)?
+        }
+    }
+    let ops = scene.take_sound_ops()
+    let level = x.sound.level
+    if level > 0.0 && a.voices is .None && !a.waiting.is_empty() {
+        let specs = std.mem.take(mut a.waiting)
+        a.voices = .Some(audio.SoundPlayer.start(specs, level.to_f32(), false, 1, now))
+    }
+    if move std.mem.replace(mut a.voices, .None) is .Some(v) {
+        if level > 0.0 { v.set_master_volume(level.to_f32()) }
+        v.set_paused(level <= 0.0, now)
+        for op in ops {
+            match op {
+                .Play { layer } => v.play(layer)
+                .Stop { layer } => v.stop_layer(layer)
+                .Pause { layer } => v.pause_layer(layer)
+                .Volume { layer, volume } => v.set_layer_volume(layer, volume)
+            }
+        }
+        v.tick(now)
+        for change in v.playing_changes() { scene.set_sound_playing(change.name, change.playing) }
+        a.voices = .Some(v)
+    }
+    heard
+}
+
+priv fn point_scene(mut scene: escena.Scene, stage: Stage, mut at: Option<[f32; 2]>, events: [PointerEvent], is_held: bool) needs { guion.Js } {
+    for e in events {
+        // Parallax follows the cursor over windows too, as in Wallpaper Engine; buttons do not.
+        let p = stage.map(e.display, e.at)
+        at = .Some(p)
+        if e.over {
+            if e.kind == 0 { scene.pointer_move(p) }
+            if e.kind == 1 { scene.pointer_down(p) }
+            if e.kind == 2 { scene.pointer_up(p) }
+        }
+        scene.set_buttons(is_held, e.kind == 1 && e.over)
+        scene.pointer_follow(if e.over { .Some(p) } else { .None })
+    }
+}
+
+/// The quality of a scene drawn at `size`. `authored` is the size of its own canvas.
+pub fn scene_quality(s: Settings, size: (u32, u32), density: f64, authored: Option<(u32, u32)>) -> escena.Quality {
+    escena.Quality {
+        render_scale_percent: std.f64.round((s.scale ?? 1.0) * 100.0).to_u8()
+        particle_density_percent: std.f64.round(s.quality.particles * 100.0).to_u8()
+        bloom: s.quality.bloom, shadow_side: s.quality.shadows, reflections: s.quality.reflections, ssao: s.quality.occlusion
+        alignment: match s.fit { .Fill => .Cover, .Fit => .Contain, .Stretch => .Stretch, .Center => .Center }
+        color: escena.ColorAdjustments {
+            saturation: s.colors.saturation.to_f32(), hue: s.colors.hue.to_f32(), brightness: s.colors.brightness.to_f32()
+            contrast: s.colors.contrast.to_f32(), gamma: s.colors.gamma.to_f32(), flip_x: s.flip_x, flip_y: s.flip_y
+        }
+        scene_scale: authored_scale(size, density, authored).to_f32()
+    }
+}
+
+/// The size of a scene's own canvas, if `scene.json` gives one.
+priv fn authored_size(path: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let files = escena.Assets.open(path, .None, std.BTreeMap.new()) catch { _ => return .None }
+    let .Some(text) = files.read_scene() else { return .None }
+    let doc = biblioteca.SceneDocument.parse(std.bytes.of_str(text)) catch { _ => return .None }
+    let .Some(p) = doc.general.orthogonalprojection else { return .None }
+    if p.width > 0 && p.height > 0 { .Some((p.width, p.height)) } else { .None }
+}
+
+/// The least dense of the displays: where a scene can lose most pixels unseen.
+priv fn density_of(panels: [Panel]) -> f64 {
+    let k = std.f64.INFINITY
+    for p in panels { k = std.f64.min(k, p.scale) }
+    if k.is_finite() { k } else { 1.0 }
+}
+
+priv fn scene_options(x: Session, src: Source, assets: Option<str>, authored: Option<(u32, u32)>) -> escena.OpenOptions {
+    let panels = x.w.panels()
+    let size = picture_size(panels, x.now.layout, x.now.fit == .Center)
+    escena.OpenOptions {
+        path: src.path.clone(), assets: assets.clone(), properties: src.choices(x.now.properties)
+        // Without a display there is no size yet; one that comes later opens the scene again.
+        viewport: .Some(if panels.is_empty() { (1920, 1080) } else { size })
+        quality: scene_quality(x.now, size, density_of(panels), authored)
+    }
+}
+
+priv fn find_assets(x: Session, steam: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let chosen: Option<str> = if x.now.assets.is_empty() { .None } else { .Some(x.now.assets.clone()) }
+    biblioteca.resolve_we_assets_dir(chosen, steam)
+}
+
+/// Plays a scene until the end, or until its memory may go.
+pub fn run_scene(mut x: Session, mut g: grafica.Gpu, src: Source, steam: [str], c: Changes, mut kept: Kept) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, grafica.Metal, guion.Js, std.sys.Env, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    let assets = find_assets(x, steam)
+    let authored = authored_size(src.path)
+    let scene = escena.Scene.open(mut g, scene_options(x, src, assets, authored)) catch { e =>
+        fail failure(if assets is .None { .MissingAssets } else { .SceneFailed }, "$e")
+    }
+    if kept.was_open {
+        kept.offset = scene.resume_time((x.clock.t + kept.offset).to_f32()).to_f64() - x.clock.t
+        scene.adopt_sounds(kept.sounds)
+    } else if assets is .None { x.note(.NeedsAssets, []) }
+    let result = try scene_loop(mut scene, mut g, mut x, src, steam, c, assets, authored, mut kept)
+    scene.close(mut g)
+    if result is .Err(e) { fail failure(e.cause, e.detail) }
+}
+
+/// Frames that a still scene draws, so that whatever loads in the background gets there.
+priv const STILL_FRAMES: u64 = 30
+
+priv fn scene_loop(mut scene: escena.Scene, mut g: grafica.Gpu, mut x: Session, src: Source, steam: [str], first: Changes, found: Option<str>, authored: Option<(u32, u32)>, mut kept: Kept) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, grafica.Metal, guion.Js, std.sys.Env, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    let c = first
+    let assets = found.clone()
+    let stage = Stage {}
+    let sound = SceneSound {}
+    let at: Option<[f32; 2]> = .None
+    let size = picture_size(x.w.panels(), x.now.layout, x.now.fit == .Center)
+    let is_opened = true
+    let is_paused = false
+    let drawn: u64 = 0
+    let is_still = false
+    while !x.is_over() {
+        if c.assets && !is_opened { assets = find_assets(x, steam) }
+        if c.displays || c.layout || c.fit { stage.sync(mut g, x, x.now.fit == .Center)? }
+        let wanted = picture_size(x.w.panels(), x.now.layout, x.now.fit == .Center)
+        let has_new_size = x.w.count > 0 && wanted != size
+        if !is_opened && (has_new_size || c.fit || c.flip || c.colors || c.scale || c.quality || c.properties || c.assets) {
+            let time = (x.clock.t + kept.offset).to_f32()
+            let again = try scene.reopen(mut g, scene_options(x, src, assets, authored), sound.states(), time)
+            match again {
+                .Ok(resumed) => {
+                    kept.offset = resumed.to_f64() - x.clock.t
+                    is_opened = true
+                }
+                .Err(e) => {
+                    x.note(.NotReopened, ["$e"])
+                    x.refuse()
+                }
+            }
+            size = wanted
+        }
+        if is_opened {
+            is_opened = false
+            is_still = scene.is_strictly_static()
+            drawn = 0
+            if !kept.was_open { for line in scene.report().problems { x.note(.Warning, [line.clone()]) } }
+            if !kept.was_open && !x.now.listen && (scene.uses_audio() || scene.uses_media()) { x.note(.NeedsListening, []) }
+            sound.load(mut scene)
+            x.follows_cursor = scene.uses_pointer() || scene.uses_buttons() || scene.has_pointer_scripts()
+            x.w.redraw()
+        }
+        if c.displays || c.layout { drawn = 0 }
+        // A paused scene draws nothing, and some display may still need a frame.
+        let pauses = !x.w.any_due()
+        if pauses != is_paused { scene.set_paused(pauses) }
+        is_paused = pauses
+        let heard = sound.step(mut scene, mut g, x) catch { e => fail failure(.SceneFailed, "$e") }
+        point_scene(mut scene, stage, mut at, read_pointer(mut x.hover, x.w, x.s.now), x.hover.held)
+        Host.still(int(is_still && drawn >= STILL_FRAMES))
+        if x.ticked() && !(is_still && drawn >= STILL_FRAMES) {
+            let shots = stage.shots(x)
+            for shot in shots {
+                scene.frame(mut g, shot.to, escena.Input { time: (x.clock.t + kept.offset).to_f32(), pointer: at, audio: heard.clone(), is_repeat: shot.is_repeat }) catch {
+                    e => fail failure(.SceneFailed, "$e")
+                }
+            }
+            if !shots.is_empty() {
+                stage.finish(mut g, mut x)?
+                drawn += 1
+            }
+            for line in scene.take_script_reports() { x.note(.Script, [line.clone()]) }
+        }
+        x.rests = is_still && drawn >= STILL_FRAMES && sound.is_silent()
+        c = x.turn(std.f64.INFINITY)
+        // A display that comes back needs a frame even from a still scene.
+        if c.paused { drawn = 0 }
+        if x.may_free() { break }
+    }
+    kept.was_open = true
+    kept.sounds = sound.states()
+    sound.stop()
+    sound.capture.set_listening(false)
+    sound.players.stop()
+    if !x.is_over() { return }
+    let st = g.stats()
+    x.note(.GpuTime, ["${st.frames}", std.text.show(st.gpu_seconds)])
+    x.note(.TextureMemory, ["${st.texture_bytes / 1048576}"])
+}

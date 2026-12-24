@@ -1,0 +1,79 @@
+/// Reads the output pipes of a running DepotDownloader.
+namespace fuentes.steam
+
+/// Splits one output stream on `\n` and `\r`.
+priv struct Lines {
+    pending: std.bytes.Bytes
+}
+
+@derive(Eq, Show)
+priv enum Piece {
+    Line { text: str }
+    /// What is left without a line end after a read.
+    Partial { text: str }
+}
+
+priv const MAX_LINE: u64 = 8192
+
+priv fn new_lines() -> Lines { Lines { pending: std.bytes.Bytes.new() } }
+
+priv fn feed_lines(mut l: Lines, chunk: [u8], mut out: Vec<Piece>) {
+    for b in chunk {
+        if b == '\n' || b == '\r' {
+            end_line(mut l, mut out)
+        } else if l.pending.len() < MAX_LINE {
+            l.pending.push_byte(b)
+        }
+    }
+    if !l.pending.is_empty() { out.push(.Partial { text: std.text.from_utf8_lossy(l.pending) }) }
+}
+
+/// Takes the pending text as a complete line.
+priv fn end_line(mut l: Lines, mut out: Vec<Piece>) {
+    if !l.pending.is_empty() {
+        out.push(.Line { text: std.text.from_utf8_lossy(l.pending) })
+        l.pending.clear()
+    }
+}
+
+/// Both output pipes of a child, split into lines.
+priv struct Streams {
+    out: Lines
+    err: Lines
+    out_open: bool
+    err_open: bool
+}
+
+priv fn new_streams() -> Streams {
+    Streams { out: new_lines(), err: new_lines(), out_open: true, err_open: true }
+}
+
+priv fn any_open(s: Streams) -> bool { s.out_open || s.err_open }
+
+/// Waits up to `wait_ns` for output.
+priv fn read_streams(mut s: Streams, mut child: std.sys.IoChild, wait_ns: u64) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let buffer = std.bytes.Bytes.new()
+    // Waiting on one pipe also empties the other, so neither can fill up.
+    let err_wait = if s.out_open { 0u64 } else { wait_ns }
+    if s.out_open {
+        s.out_open = is_open(try child.read_stdout_within(mut buffer, wait_ns))
+        feed_lines(mut s.out, buffer, mut pieces)
+        if !s.out_open { end_line(mut s.out, mut pieces) }
+        buffer.clear()
+    }
+    if s.err_open {
+        s.err_open = is_open(try child.read_stderr_within(mut buffer, err_wait))
+        feed_lines(mut s.err, buffer, mut pieces)
+        if !s.err_open { end_line(mut s.err, mut pieces) }
+    }
+    pieces
+}
+
+/// Whether a pipe can still send something: not at its end and not broken.
+priv fn is_open(read: Result<u64, std.sys.IoError>) -> bool {
+    match read {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind == .TimedOut,
+    }
+}

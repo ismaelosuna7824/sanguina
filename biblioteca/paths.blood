@@ -1,0 +1,53 @@
+/// Where the application keeps its own files: `~/Library/Application Support/sanguina`, or any
+/// other root that the caller names.
+namespace biblioteca
+
+/// The folder of the application in `~/Library/Application Support`.
+pub const APP_DIR: str = "sanguina"
+
+/// The files and folders under one data root. Naming them creates nothing.
+pub struct DataPaths {
+    pub root: str,
+}
+
+pub fn DataPaths.new(root: str) -> DataPaths { DataPaths { root: root.clone() } }
+
+/// The user's own data root; `.None` without a `HOME`.
+pub fn DataPaths.for_user() -> Option<DataPaths> needs { std.sys.Env } {
+    let .Some(support) = app_support() else { return .None }
+    .Some(DataPaths { root: std.path.join(support, APP_DIR) })
+}
+
+/// Wallpapers downloaded from the web, one folder or file each.
+pub fn DataPaths.downloads(d: DataPaths) -> str { std.path.join(d.root, "downloads") }
+
+/// Wallpapers of the built-in free catalog.
+pub fn DataPaths.catalog(d: DataPaths) -> str { std.path.join(d.root, "catalog") }
+
+/// Steam-style library filled by our own Workshop downloads
+/// (`steamapps/workshop/content/431960`, `steamapps/common/wallpaper_engine`).
+pub fn DataPaths.steam(d: DataPaths) -> str { std.path.join(d.root, "steam") }
+
+/// The built-in "now playing" wallpaper.
+pub fn DataPaths.music(d: DataPaths) -> str { std.path.join(d.root, "music") }
+
+pub fn DataPaths.settings(d: DataPaths) -> str { std.path.join(d.root, "settings.json") }
+
+priv fn user_library() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if std.path.is_abs(home) { .Some(std.path.join(home, "Library")) } else { .None }
+}
+
+priv fn in_user_library(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(library) = user_library() else { return .None }
+    .Some(std.path.join(library, name))
+}
+
+/// `~/Library/Application Support`.
+pub fn app_support() -> Option<str> needs { std.sys.Env } { in_user_library("Application Support") }
+
+/// `~/Library/Logs`.
+pub fn logs() -> Option<str> needs { std.sys.Env } { in_user_library("Logs") }
+
+/// `~/Library/Caches`: thumbnails and web view data.
+pub fn caches() -> Option<str> needs { std.sys.Env } { in_user_library("Caches") }

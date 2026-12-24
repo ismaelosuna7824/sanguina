@@ -1,0 +1,314 @@
+/// The shots: what is on the picture at every moment. Nothing here remembers the moment before.
+namespace trailer
+
+/// What must stay inside: 5 % of the picture on every side is free.
+pub const LEFT: f32 = 96.0
+pub const RIGHT: f32 = 1824.0
+pub const TOP: f32 = 54.0
+pub const BOTTOM: f32 = 1026.0
+
+/// The black strip under the desktop.
+priv const STRIP: f32 = 806.0
+
+priv fn body(px: f32, align: Align = .Left) -> Type { Type { face: .Kinky, px, align } }
+priv fn heading(px: f32, align: Align = .Left) -> Type { Type { face: .Cond, px, tracking: 0.02, align } }
+
+/// Draws the shot of `t` on an empty canvas. `wall` is the picture of the wallpaper of that moment.
+pub fn draw_shot(mut c: Canvas, mut g: grafica.Gpu, p: Props, wall: grafica.Texture, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    c.clear()
+    match shot_at(t).0 {
+        .Hook => draw_hook(mut c, mut g, t)?
+        .What => draw_what(mut c, mut g, wall, t)?
+        .Use => draw_use(mut c, mut g, p, wall, t)?
+        .Pause => draw_pause(mut c, mut g, wall, t)?
+        .Results => draw_results(mut c, mut g, p, t)?
+        .End => draw_end(mut c, mut g, t)?
+    }
+}
+
+/// A stamp that comes down at `at`: large before, and still right after.
+priv fn slam(mut c: Canvas, mut g: grafica.Gpu, t: f64, at: f64, text: str, px: f32, x: f32, y: f32, seed: u32) needs { grafica.Metal } fails { grafica.Error } {
+    let fall = 0.10
+    if t < at - fall { return }
+    let before = c.view
+    let alpha = c.alpha
+    let k = ramp(t, at - fall, fall)
+    // It speeds up on its way down, and gives a little when it touches.
+    let size = if t < at { 1.0 + 0.9 * (1.0 - k * k) } else { 1.0 - 0.035 * std.f32.exp(-22.0 * (t - at).to_f32()) }
+    c.view = before.around(size, x, y)
+    c.alpha = alpha * std.f32.min(k * 2.5, 1.0)
+    c.stamp(mut g, text, px, x, y, seed)?
+    c.view = before
+    c.alpha = alpha
+}
+
+/// How far the picture jumps when something lands at `at`.
+priv fn jolt(t: f64, at: f64, size: f32) -> f32 {
+    if t < at { return 0.0 }
+    let s = (t - at).to_f32()
+    size * std.f32.exp(-16.0 * s) * std.f32.cos(52.0 * s)
+}
+
+// ---- 1. the hook -------------------------------------------------------------------------------
+
+priv fn draw_hook(mut c: Canvas, mut g: grafica.Gpu, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    c.view = View { y: jolt(t, HOOK_STAMP, 9.0) }
+    let big = heading(318.0)
+    c.write(mut g, big, "I REWROTE", LEFT - 14.0, 290.0, INK)?
+    c.write(mut g, big, "FRAME-RUST", LEFT - 14.0, 566.0, INK)?
+    c.write(mut g, big, "IN", LEFT - 14.0, 842.0, INK)?
+    let px: f32 = 186.0
+    let how = Type { face: .Bold, px, tracking: 0.04, align: .Center }
+    let w = c.measure(mut g, how, "BLOOD")? + px * 0.76
+    let x = LEFT + c.measure(mut g, big, "IN")? + 62.0 + w * 0.5
+    let y: f32 = 731.0
+    if t < HOOK_STAMP { c.void_bar([x - w * 0.5, y - px * 0.65, w, px * 1.3], 4.0) }
+    slam(mut c, mut g, t, HOOK_STAMP, "BLOOD", px, x, y, 11)?
+    c.write(mut g, body(52.0), "frame-rust is a live wallpaper app.", LEFT, 984.0, QUIET)?
+}
+
+// ---- 2. what it is -----------------------------------------------------------------------------
+
+priv const KIND_TABS: [str; 4] = ["SHADERS", "WEB PAGES", "NOW PLAYING", "VIDEOS"]
+priv const KIND_NOTES: [str; 4] = ["our own shader", "from the free catalog", "a made-up track", "NASA / SDO"]
+
+/// A row of words over lines. The red one is under the word chosen last, and stretches on its way to the next.
+priv fn draw_tabs(mut c: Canvas, mut g: grafica.Gpu, names: [str], starts: [f64], t: f64, px: f32, y: f32) needs { grafica.Metal } fails { grafica.Error } {
+    let how = heading(px)
+    let gap = px * 0.95
+    let lefts: Vec<Key> = []
+    let rights: Vec<Key> = []
+    let x = LEFT
+    let chosen: u64 = 0
+    for i in 0..names.len() { if t >= starts[i] { chosen = i } }
+    for i in 0..names.len() {
+        let w = c.measure(mut g, how, names[i])?
+        c.write(mut g, how, names[i], x, y, if i == chosen { INK } else { QUIET })?
+        c.fill([x, y + px * 0.38, w, 2.0], RULE)
+        lefts.push(Key { at: starts[i], to: x })
+        rights.push(Key { at: starts[i], to: x + w })
+        x += w + gap
+    }
+    let a = follow(t, lefts, motion.TRAIL.enter)
+    let b = follow(t, rights, motion.LEAD.enter)
+    c.ink_block([std.f32.min(a, b), y + px * 0.34, (b - a).abs(), px * 0.13], RED, 1.6, 5)
+}
+
+/// The desktop of a Mac: the wallpaper, the menu bar and two folders.
+priv fn draw_desktop(mut c: Canvas, mut g: grafica.Gpu, wall: grafica.Texture, program: str) needs { grafica.Metal } fails { grafica.Error } {
+    c.picture(wall, [0.0, 0.0, WIDTH, HEIGHT], 0.0)
+    c.fill([0.0, 0.0, WIDTH, 38.0], [0.0392, 0.0392, 0.0392, 0.62])
+    c.write(mut g, Type { face: .Bold, px: 21.0 }, program, 34.0, 26.0, INK)?
+    let x = 34.0 + c.measure(mut g, Type { face: .Bold, px: 21.0 }, program)? + 30.0
+    c.write(mut g, body(21.0), "Edit   Window", x, 26.0, INK)?
+    for i in 0u64..2 {
+        let y = 92.0 + 150.0 * i.to_f32()
+        c.fill([1762.0, y, 40.0, 16.0], [0.949, 0.949, 0.949, 0.92], 5.0)
+        c.fill([1762.0, y + 9.0, 92.0, 62.0], [0.949, 0.949, 0.949, 0.92], 6.0)
+        c.write(mut g, body(21.0, .Center), if i == 0 { "Work" } else { "Photos" }, 1808.0, y + 98.0, INK)?
+    }
+}
+
+priv fn draw_what(mut c: Canvas, mut g: grafica.Gpu, wall: grafica.Texture, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    draw_desktop(mut c, mut g, wall, "Finder")?
+    let y = go(t, WHAT, HEIGHT - STRIP, 0.0, TRAVEL)
+    c.view = View { y }
+    c.fill([0.0, STRIP, WIDTH, HEIGHT], GROUND)
+    c.write(mut g, heading(112.0), "LIVE WALLPAPERS FOR YOUR MAC", LEFT - 3.0, 916.0, INK)?
+    let starts: Vec<f64> = []
+    for i in 0u64..4 { starts.push(WHAT + KIND_LENGTH * i.to_f64()) }
+    draw_tabs(mut c, mut g, KIND_TABS, starts, t, 46.0, 1000.0)?
+    let i = std.num.min(((t - WHAT) / KIND_LENGTH + 1e-6).to_u64(), 3)
+    c.write(mut g, body(36.0, .Right), KIND_NOTES[i], RIGHT, 1000.0, QUIET)?
+}
+
+// ---- 3. how it is used -------------------------------------------------------------------------
+
+/// The window on the desktop: its corner, and pixels per point.
+priv const WINDOW_AT: [f32; 2] = [300.0, 112.0]
+priv const POINT: f32 = 1.1
+
+/// The middle of a part of the window, on the desktop.
+priv fn middle(r: [f32; 4]) -> [f32; 2] { [WINDOW_AT[0] + (r[0] + r[2] * 0.5) * POINT, WINDOW_AT[1] + (r[1] + r[3] * 0.5) * POINT] }
+
+/// The camera at a place of the desktop, never beyond its edges.
+priv fn lens(zoom: f32, x: f32, y: f32) -> View {
+    let half_w = WIDTH * 0.5 / zoom
+    let half_h = HEIGHT * 0.5 / zoom
+    let cx = std.f32.clamp(x, half_w, WIDTH - half_w)
+    let cy = std.f32.clamp(y, half_h, HEIGHT - half_h)
+    View { scale: zoom, x: WIDTH * 0.5 - cx * zoom, y: HEIGHT * 0.5 - cy * zoom }
+}
+
+/// 1 while a button of the mouse is down at `at`, with its way down and up.
+priv fn press(t: f64, at: f64) -> f32 { if t < at { ramp(t, at - 0.07, 0.07) } else { 1.0 - ramp(t, at + 0.04, 0.14) } }
+
+/// Large words on black in the lower left corner, from `from` to `to`.
+priv fn draw_caption(mut c: Canvas, mut g: grafica.Gpu, t: f64, from: f64, to: f64, text: str) needs { grafica.Metal } fails { grafica.Error } {
+    if t < from || t >= to { return }
+    let how = heading(84.0)
+    let w = c.measure(mut g, how, text)?
+    let before = c.view
+    let open = rise(t, from, QUICK)
+    c.view = View {}
+    c.clip = [LEFT, 0.0, LEFT + (w + 64.0) * open, HEIGHT]
+    c.fill([LEFT, 906.0, w + 64.0, 120.0], GROUND)
+    c.fill([LEFT, 906.0, 10.0, 120.0], RED)
+    c.write(mut g, how, text, LEFT + 38.0, 996.0, INK)?
+    c.clip = NO_CLIP
+    c.view = before
+}
+
+priv fn draw_use(mut c: Canvas, mut g: grafica.Gpu, p: Props, wall: grafica.Texture, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    let tab = middle(TAB_DISCOVER)
+    let card = middle(FIRST_RESULT)
+    let button = middle(APPLY_BUTTON)
+    let zoom = follow(t, [Key { at: USE, to: 1.0 }, Key { at: 9.0, to: 1.62 }, Key { at: PRESS_APPLY - 1.2, to: 1.72 }, Key { at: PULL_BACK, to: 1.0 }], LENS)
+    let look_x = follow(t, [Key { at: USE, to: 960.0 }, Key { at: 9.0, to: tab[0] + 60.0 }, Key { at: PRESS_DISCOVER + 0.1, to: card[0] + 330.0 }, Key { at: PRESS_RESULT + 0.25, to: button[0] }, Key { at: PULL_BACK, to: 960.0 }], LENS)
+    let look_y = follow(t, [Key { at: USE, to: 540.0 }, Key { at: 9.0, to: tab[1] + 180.0 }, Key { at: PRESS_DISCOVER + 0.1, to: card[1] + 130.0 }, Key { at: PRESS_RESULT + 0.25, to: button[1] + 60.0 }, Key { at: PULL_BACK, to: 540.0 }], LENS)
+    let camera = lens(zoom, look_x, look_y).moved(0.0, jolt(t, APPLIED, 7.0))
+    c.view = camera
+    draw_desktop(mut c, mut g, wall, "Sanguina")?
+
+    let away = go(t, USE, 1000.0, 0.0, TRAVEL) + go(t, WINDOW_LEAVES, 0.0, 1040.0, TRAVEL)
+    c.view = camera.moved(0.0, away)
+    let r: [f32; 4] = [WINDOW_AT[0], WINDOW_AT[1], WINDOW[0] * POINT, WINDOW[1] * POINT]
+    c.picture(p.window_at(t), r, 11.0 * POINT)
+    c.outline(r, [0.42, 0.42, 0.42, 1.0], 1.0, 11.0 * POINT)
+    let down = press(t, PRESS_APPLY)
+    if down > 0.0 && t < PRESS_APPLY + 0.1 { c.fill(on_window(APPLY_BUTTON, 0.0), [0.0392, 0.0392, 0.0392, 0.28 * down]) }
+    for (at, part) in [(PRESS_DISCOVER, TAB_DISCOVER), (PRESS_RESULT, FIRST_RESULT), (PRESS_APPLY, APPLY_BUTTON)] {
+        let shown = 1.0 - ramp(t, at + 0.18, 0.3)
+        if t < at || shown <= 0.0 { continue }
+        let wide = 5.0 + 7.0 * rise(t, at, QUICK)
+        c.outline(on_window(part, wide), [RED[0], RED[1], RED[2], shown], 3.0)
+    }
+
+    let x = follow(t, [Key { at: USE, to: 1560.0 }, Key { at: PRESS_DISCOVER - 0.85, to: tab[0] + 8.0 }, Key { at: PRESS_RESULT - 0.85, to: card[0] + 34.0 }, Key { at: PRESS_APPLY - 0.9, to: button[0] + 118.0 }, Key { at: APPLIED + 0.2, to: 1500.0 }], HAND)
+    let y = follow(t, [Key { at: USE, to: 1120.0 }, Key { at: PRESS_DISCOVER - 0.85, to: tab[1] - 1.0 }, Key { at: PRESS_RESULT - 0.85, to: card[1] + 20.0 }, Key { at: PRESS_APPLY - 0.9, to: button[1] + 9.0 }, Key { at: APPLIED + 0.2, to: 1130.0 }], HAND)
+    c.view = camera
+    c.pointer(x, y, 27.0 * (1.0 - 0.16 * std.f32.max(std.f32.max(press(t, PRESS_DISCOVER), press(t, PRESS_RESULT)), down)))
+
+    draw_caption(mut c, mut g, t, USE + 0.35, PRESS_RESULT, "FIND A WALLPAPER")?
+    draw_caption(mut c, mut g, t, PRESS_RESULT + 0.5, APPLIED, "PRESS ONE BUTTON")?
+    draw_caption(mut c, mut g, t, APPLIED, PAUSE, "IT IS ON YOUR DESKTOP")?
+}
+
+/// A part of the window, on the desktop, `more` pixels larger on every side.
+priv fn on_window(r: [f32; 4], more: f32) -> [f32; 4] {
+    [WINDOW_AT[0] + r[0] * POINT - more, WINDOW_AT[1] + r[1] * POINT - more, r[2] * POINT + 2.0 * more, r[3] * POINT + 2.0 * more]
+}
+
+// ---- 4. the pause ------------------------------------------------------------------------------
+
+priv fn draw_pause(mut c: Canvas, mut g: grafica.Gpu, wall: grafica.Texture, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    draw_desktop(mut c, mut g, wall, "Finder")?
+    let x = go(t, COVERED - 0.6, WIDTH + 20.0, 0.0, motion.Spring { duration: 0.5, bounce: 0.0 })
+    c.view = View { x }
+    c.fill([0.0, 38.0, WIDTH, STRIP], [0.0392, 0.0392, 0.0392, 0.64])
+    c.fill([0.0, 38.0, WIDTH, 52.0], [0.0745, 0.0745, 0.0745, 1.0])
+    for i in 0u64..3 { c.fill([34.0 + 34.0 * i.to_f32(), 55.0, 18.0, 18.0], RULE, 9.0) }
+    c.write(mut g, body(26.0, .Center), "any window", 960.0, 73.0, QUIET)?
+    c.outline([-2.0, 38.0, WIDTH + 4.0, STRIP], RULE, 2.0)
+    c.view = View { y: jolt(t, COVERED, 6.0) }
+    slam(mut c, mut g, t, COVERED, "PAUSED", 170.0, 960.0, 450.0, 21)?
+
+    c.view = View { y: go(t, PAUSE, HEIGHT - STRIP, 0.0, TRAVEL) }
+    c.fill([0.0, STRIP, WIDTH, HEIGHT], GROUND)
+    c.write(mut g, heading(84.0), "COVER THE DESKTOP", LEFT - 3.0, 906.0, INK)?
+    c.write(mut g, heading(84.0), "AND IT PAUSES", LEFT - 3.0, 1004.0, INK)?
+    // One number per frame, or the shutter would mix them.
+    let cpu = go(time_of(frame_at(t)), COVERED, PLAYING_CPU.to_f32(), COVERED_CPU.to_f32(), motion.Spring { duration: 0.55, bounce: 0.0 })
+    let lines: [str; 3] = ["CPU,", "720p NASA video", "100 % is one core"]
+    for i in 0u64..3 { c.write(mut g, body(30.0, .Right), lines[i], 1206.0, 906.0 + 49.0 * i.to_f32(), QUIET)? }
+    c.write(mut g, heading(212.0, .Right), "${fixed(std.f32.max(cpu, 0.0).to_f64(), 1)} %", RIGHT, 1000.0, if t < COVERED { INK } else { RED })?
+}
+
+// ---- 5. the results ----------------------------------------------------------------------------
+
+priv const RESULT_TABS: [str; 4] = ["MEMORY", "CPU", "ENERGY", "SIZE"]
+priv const BARS_X: f32 = 760.0
+/// Width of a whole bar: what frame-rust needs.
+priv const BARS_WIDTH: f32 = 680.0
+priv const RATIO_PX: f32 = 172.0
+
+priv fn draw_results(mut c: Canvas, mut g: grafica.Gpu, p: Props, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    draw_tabs(mut c, mut g, RESULT_TABS, RESULTS, t, 60.0, 132.0)?
+    let now: u64 = 0
+    for i in 0..RESULTS.len() { if t >= RESULTS[i] { now = i } }
+    let all = cases()
+    let (ours, theirs): (f64, f64) = if now < 3 { means(all, MEASURES[now]) } else { (SANGUINA_SIZE, FRAME_RUST_SIZE) }
+    let words: [str; 4] = ["LESS MEMORY", "LESS CPU", "LESS ENERGY", "SMALLER APP"]
+    let notes: [[str; 2]; 4] = [
+        ["mean of ${all.len()} wallpapers", "while they play"]
+        ["mean of ${all.len()} wallpapers", "100 % is one core"]
+        ["mean of ${all.len()} wallpapers", "processor, not the GPU"]
+        ["on disk, installed", ""]
+    ]
+    let ratio = ratio_text(ours, theirs)
+    let w = c.measure(mut g, Type { face: .Bold, px: RATIO_PX, tracking: 0.04, align: .Center }, ratio)? + RATIO_PX * 0.76
+    if t < RESULTS[now] + RATIO_LANDS { c.void_bar([LEFT, 412.0 - RATIO_PX * 0.65, w, RATIO_PX * 1.3], 3.0) }
+    c.view = View { y: jolt(t, RESULTS[now] + RATIO_LANDS, 5.0) }
+    slam(mut c, mut g, t, RESULTS[now] + RATIO_LANDS, ratio, RATIO_PX, LEFT + w * 0.5, 412.0, 31 + now.to_u32())?
+    c.view = View {}
+    c.write(mut g, heading(98.0), words[now], LEFT - 3.0, 664.0, INK)?
+    c.write(mut g, body(38.0), notes[now][0], LEFT, 742.0, QUIET)?
+    c.write(mut g, body(38.0), notes[now][1], LEFT, 794.0, QUIET)?
+    if now < 3 { draw_cases(mut c, mut g, all, now, t)? } else { draw_sizes(mut c, mut g, t)? }
+    c.write(mut g, body(29.0), "${p.machine}.", LEFT, 972.0, QUIET)?
+    c.write(mut g, body(29.0), NOTE, LEFT, 1012.0, QUIET)?
+}
+
+/// One bar per case.
+priv fn draw_cases(mut c: Canvas, mut g: grafica.Gpu, all: [Case], now: u64, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    let m = MEASURES[now]
+    c.write(mut g, body(32.0), "Sanguina", BARS_X, 250.0, RED)?
+    c.write(mut g, body(32.0, .Right), "frame-rust = 100 %", BARS_X + BARS_WIDTH, 250.0, QUIET)?
+    for i in 0..SHOWN[now].len() {
+        let y = 306.0 + 112.0 * i.to_f32()
+        let row: view Case = all[SHOWN[now][i]]
+        let keys: Vec<Key> = [Key { at: RESULTS[0], to: 0.0 }]
+        for k in 0..now + 1 { keys.push(Key { at: RESULTS[k] + 0.045 * i.to_f64(), to: part(all[SHOWN[k][i]], MEASURES[k]).to_f32() }) }
+        let full = std.f32.max(follow(t, keys, motion.Spring { duration: 0.55, bounce: 0.0 }), 0.0)
+        c.write(mut g, heading(38.0), row.name, BARS_X, y, INK)?
+        if is_tie(row, m) { c.write(mut g, heading(38.0, .Right), "A TIE", BARS_X + BARS_WIDTH, y, INK)? }
+        c.void_bar([BARS_X, y + 14.0, BARS_WIDTH, 40.0], 2.2)
+        c.full_bar([BARS_X, y + 14.0, BARS_WIDTH * full, 40.0], RED, 2.2)
+        c.write(mut g, heading(42.0, .Right), reading_text(m, row.sanguina.of(m)), 1640.0, y + 50.0, INK)?
+        c.write(mut g, heading(42.0, .Right), reading_text(m, row.frame_rust.of(m)), RIGHT, y + 50.0, QUIET)?
+    }
+}
+
+priv fn draw_sizes(mut c: Canvas, mut g: grafica.Gpu, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    let sizes: [(str, f64); 2] = [("SANGUINA", SANGUINA_SIZE), ("FRAME-RUST", FRAME_RUST_SIZE)]
+    let largest = std.f64.max(SANGUINA_SIZE, FRAME_RUST_SIZE)
+    for i in 0u64..2 {
+        let y = 400.0 + 270.0 * i.to_f32()
+        let (name, size) = sizes[i]
+        let w = (RIGHT - BARS_X) * (size / largest).to_f32()
+        let grown = rise(t, RESULTS[3] + 0.08 * i.to_f64(), motion.Spring { duration: 0.6, bounce: 0.0 })
+        c.write(mut g, heading(72.0), name, BARS_X, y, INK)?
+        c.write(mut g, heading(72.0, .Right), "${fixed(size, 1)} MB", RIGHT, y, if i == 0 { INK } else { QUIET })?
+        c.outline([BARS_X, y + 28.0, w, 104.0], RULE, 2.0)
+        if i == 0 { c.full_bar([BARS_X, y + 28.0, w * grown, 104.0], RED, 3.4) } else { c.void_bar([BARS_X, y + 28.0, w * grown, 104.0], 3.4) }
+    }
+}
+
+// ---- 6. the end --------------------------------------------------------------------------------
+
+pub const ADDRESS: str = "github.com/ismaelosuna7824/sanguina"
+
+priv fn draw_end(mut c: Canvas, mut g: grafica.Gpu, t: f64) needs { grafica.Metal } fails { grafica.Error } {
+    c.view = View { y: jolt(t, END, 8.0) + jolt(t, END_STAMP, 8.0) }
+    c.write(mut g, Type { face: .Anton, px: 440.0, tracking: 0.01, ink: 3.0 }, "SANGUINA", LEFT - 8.0, 452.0, RED)?
+    let open = rise(t, END + 0.12, TRAVEL)
+    c.clip = [0.0, 0.0, LEFT + 1740.0 * open, HEIGHT]
+    c.write(mut g, heading(90.0), "LIVE WALLPAPERS FOR macOS", LEFT - 3.0, 584.0, INK)?
+    c.write(mut g, heading(90.0), "FREE AND OPEN SOURCE", LEFT - 3.0, 686.0, QUIET)?
+    c.clip = [0.0, 0.0, LEFT + 1740.0 * rise(t, END + 0.3, TRAVEL), HEIGHT]
+    c.write(mut g, body(64.0), ADDRESS, LEFT, 824.0, INK)?
+    c.fill([LEFT, 848.0, c.measure(mut g, body(64.0), ADDRESS)?, 3.0], RED)
+    c.clip = NO_CLIP
+    c.write(mut g, body(34.0), "this video was also rendered by a Blood program.", LEFT, 1000.0, QUIET)?
+    slam(mut c, mut g, t, END_STAMP, "MADE IN BLOOD", 78.0, 1468.0, 966.0, 41)?
+}

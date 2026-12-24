@@ -1,0 +1,177 @@
+/// Where a wallpaper goes on one or several displays. Displays line up as in System Settings, in
+/// points, so displays of different density match on the desk; the gaps between them are not shown.
+namespace fondo
+
+/// Longest side of a picture shared by several displays.
+pub const MAX_PICTURE_SIDE: f64 = 8192.0
+
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// The wallpaper on every display.
+    Each
+    /// The same, drawn or decoded once when the displays allow it.
+    Clone
+    /// One picture across every display.
+    Span
+}
+
+/// A display for the layout: its frame in points and its pixels.
+@derive(Copy, Eq, Show)
+pub struct Panel { pub bounds: Rect, pub px: (u32, u32), pub scale: f64 = 1.0 }
+
+/// A part of a picture, from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Part { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 1.0, pub h: f64 = 1.0 }
+
+/// One picture that several displays show.
+@derive(Eq, Show)
+pub struct Picture {
+    pub size: (u32, u32)
+    /// What each display shows of it.
+    pub parts: Vec<Part>
+}
+
+/// The frame around every display.
+pub fn union_of(panels: [Panel]) -> Rect {
+    if panels.is_empty() { return Rect.new(0, 0, 0, 0) }
+    let u = panels[0].bounds
+    for p in panels {
+        u = Rect {
+            left: std.num.min(u.left, p.bounds.left), top: std.num.min(u.top, p.bounds.top)
+            right: std.num.max(u.right, p.bounds.right), bottom: std.num.max(u.bottom, p.bounds.bottom)
+        }
+    }
+    u
+}
+
+pub fn Rect.width(r: Rect) -> f64 { r.right.to_f64() - r.left.to_f64() }
+pub fn Rect.height(r: Rect) -> f64 { r.bottom.to_f64() - r.top.to_f64() }
+
+/// Displays of one shape show the same picture; content at its own size also needs one size.
+priv fn look_alike(panels: [Panel], is_unscaled: bool) -> bool {
+    let (w, h) = panels[0].px
+    for p in panels {
+        if is_unscaled {
+            if p.px != panels[0].px { return false }
+            continue
+        }
+        // Within one percent, so that 2560x1440 and 1366x768 count as one shape.
+        let a = p.px.0.to_u64() * h.to_u64()
+        let b = p.px.1.to_u64() * w.to_u64()
+        if (if a > b { a - b } else { b - a }) * 100 > b { return false }
+    }
+    true
+}
+
+/// The picture that the displays share, or `.None` when each one is drawn by itself: a single
+/// display, or displays that would crop the wallpaper differently.
+pub fn shared_picture(panels: [Panel], layout: Layout, is_unscaled: bool) -> Option<Picture> {
+    if panels.len() < 2 { return .None }
+    if layout != .Span {
+        if !look_alike(panels, is_unscaled) { return .None }
+        return .Some(Picture { size: largest(panels), parts: [Part {} for _ in panels] })
+    }
+    let u = union_of(panels)
+    if u.width() <= 0.0 || u.height() <= 0.0 { return .None }
+    let density = 1.0
+    for p in panels { density = std.f64.max(density, p.scale) }
+    let k = std.f64.min(density, MAX_PICTURE_SIDE / std.f64.max(u.width(), u.height()))
+    let size = (std.num.max(std.f64.round(u.width() * k).to_u32(), 1), std.num.max(std.f64.round(u.height() * k).to_u32(), 1))
+    .Some(Picture { size, parts: [Part {
+        x: (p.bounds.left.to_f64() - u.left.to_f64()) / u.width(), y: (p.bounds.top.to_f64() - u.top.to_f64()) / u.height()
+        w: p.bounds.width() / u.width(), h: p.bounds.height() / u.height()
+    } for p in panels] })
+}
+
+/// The size of the display with the most pixels.
+pub fn largest(panels: [Panel]) -> (u32, u32) {
+    let best: (u32, u32) = (1, 1)
+    for p in panels { if p.px.0.to_u64() * p.px.1.to_u64() > best.0.to_u64() * best.1.to_u64() { best = p.px } }
+    best
+}
+
+/// A point of a part, from 0 to 1, as a point of the whole picture.
+pub fn Part.to_picture(p: Part, at: [f32; 2]) -> [f32; 2] {
+    [(p.x + at[0].to_f64() * p.w).to_f32(), (p.y + at[1].to_f64() * p.h).to_f32()]
+}
+
+/// The part that a mirrored display takes, so that the whole picture ends up mirrored.
+pub fn Part.mirrored(p: Part, flip_x: bool, flip_y: bool) -> Part {
+    Part { x: if flip_x { 1.0 - p.x - p.w } else { p.x }, y: if flip_y { 1.0 - p.y - p.h } else { p.y }, ..p }
+}
+
+/// The area that the wallpaper fills, in pixels of `p` from its top left corner: the display itself,
+/// or the frame around every display.
+pub fn stage_of(p: Panel, panels: [Panel], layout: Layout) -> Placement {
+    if layout != .Span || panels.len() < 2 { return Placement { x: 0, y: 0, w: p.px.0, h: p.px.1 } }
+    let u = union_of(panels)
+    Placement {
+        x: std.f64.round((u.left.to_f64() - p.bounds.left.to_f64()) * p.scale).to_i32()
+        y: std.f64.round((u.top.to_f64() - p.bounds.top.to_f64()) * p.scale).to_i32()
+        w: std.f64.round(u.width() * p.scale).to_u32()
+        h: std.f64.round(u.height() * p.scale).to_u32()
+    }
+}
+
+/// Where media of `mw` x `mh` pixels goes on one display.
+pub fn place_media(fit: Fit, mw: u32, mh: u32, stage: Placement) -> Placement {
+    let at = fit.place(mw, mh, stage.w, stage.h)
+    Placement { x: at.x + stage.x, y: at.y + stage.y, ..at }
+}
+
+/// How to decode a still image: its longest side, and the size of the part around its center that
+/// some display shows. Pixels that no display shows are not kept.
+@derive(Copy, Eq, Show)
+pub struct Decode { pub side: u32, pub size: (u32, u32), pub keep: (u32, u32) }
+
+pub fn decode_plan(fit: Fit, mw: u32, mh: u32, panels: [Panel], layout: Layout) -> Decode {
+    let k = 0.0
+    // The part of the image that shows, as a fraction of it.
+    let seen: (f64, f64) = (0.0, 0.0)
+    for p in panels {
+        let stage = stage_of(p, panels, layout)
+        let at = fit.place(mw, mh, stage.w, stage.h)
+        k = std.f64.max(k, std.f64.max(at.w.to_f64() / mw.to_f64(), at.h.to_f64() / mh.to_f64()))
+        let w = std.f64.min(stage.w.to_f64() / at.w.to_f64(), 1.0)
+        let h = std.f64.min(stage.h.to_f64() / at.h.to_f64(), 1.0)
+        seen = (std.f64.max(seen.0, w), std.f64.max(seen.1, h))
+    }
+    if k <= 0.0 {
+        k = 1.0
+        seen = (1.0, 1.0)
+    }
+    let longest = std.num.max(mw, mh).to_f64()
+    let side = std.f64.max(std.f64.min(std.f64.ceil(longest * std.f64.min(k, 1.0)), MAX_PICTURE_SIDE), 1.0)
+    let size = (std.num.max(std.f64.round(mw.to_f64() * side / longest).to_u32(), 1), std.num.max(std.f64.round(mh.to_f64() * side / longest).to_u32(), 1))
+    // Even differences, so that the center stays between the same pixels.
+    let keep = (kept(size.0, seen.0), kept(size.1, seen.1))
+    Decode { side: side.to_u32(), size, keep }
+}
+
+priv fn kept(side: u32, seen: f64) -> u32 {
+    let n = std.num.min(std.f64.ceil(side.to_f64() * seen).to_u32(), side)
+    if (side - n) % 2 == 1 { n + 1 } else { n }
+}
+
+/// Where the kept part goes, given where the whole image does.
+pub fn Decode.shrink(d: Decode, whole: Placement) -> Placement {
+    if d.keep == d.size { return whole }
+    let w = whole.w.to_f64() * d.keep.0.to_f64() / d.size.0.to_f64()
+    let h = whole.h.to_f64() * d.keep.1.to_f64() / d.size.1.to_f64()
+    Placement {
+        x: std.f64.round(whole.x.to_f64() + (whole.w.to_f64() - w) * 0.5).to_i32()
+        y: std.f64.round(whole.y.to_f64() + (whole.h.to_f64() - h) * 0.5).to_i32()
+        w: std.f64.round(w).to_u32()
+        h: std.f64.round(h).to_u32()
+    }
+}
+
+/// How large to draw a scene authored at `authored` pixels, relative to a picture of `size`: one
+/// smaller than the display is drawn at its own size, but never below the display's size in points.
+pub fn authored_scale(size: (u32, u32), density: f64, authored: Option<(u32, u32)>) -> f64 {
+    let .Some(a) = authored else { return 1.0 }
+    if a.0 == 0 || a.1 == 0 { return 1.0 }
+    let least = if density > 1.0 { 1.0 / density } else { 1.0 }
+    let k = std.f64.max(a.0.to_f64() / std.num.max(size.0, 1).to_f64(), a.1.to_f64() / std.num.max(size.1, 1).to_f64())
+    std.f64.clamp(k, std.f64.max(least, 0.25), 1.0)
+}

@@ -1,0 +1,111 @@
+/// Where layers are: the tree of parents and the bones that children follow.
+namespace escena
+
+/// Parents to follow before taking the tree for a cycle.
+priv const MAX_CHAIN: u64 = 64
+
+/// The skeleton of a layer, if it has one.
+fn Scene.rig_of(s: Scene, node: u64) -> Option<u64> {
+    match s.nodes[node].kind {
+        .Image { at } => s.images[at].rig
+        .Model { at } => s.models[at].rig
+        _ => .None
+    }
+}
+
+/// What scripts say of the weight of each animation of a rig. Empty if they say nothing.
+priv fn fill_blends(scripts: LayerScripts, count: u64, mut out: Vec<Option<f32>>) {
+    out.clear()
+    if scripts.blends.is_empty() { return }
+    for _ in 0..count { out.push(.None) }
+    for b in scripts.blends { if b.layer < count { out[b.layer] = .Some(b.value) } }
+}
+
+/// Finds which layers have a hidden parent.
+fn Scene.update_shown(mut s: Scene) {
+    for n in 0..s.nodes.len() {
+        // The images that other layers sample are drawn even if the layer is not.
+        if s.nodes[n].kind is .Image { at } && s.images[at].composite is .Some(_) { continue }
+        let next = s.nodes[n].parent
+        let shown = true
+        for _ in 0..MAX_CHAIN {
+            let .Some(id) = next else { break }
+            let .Some(at) = s.place_of.get_cloned(id) else { break }
+            shown = if s.places[at].node is .Some(k) { s.nodes[k].state.visible } else { s.places[at].visible }
+            if !shown { break }
+            next = s.places[at].parent
+        }
+        s.nodes[n].state.parents_shown = shown
+    }
+}
+
+/// Updates the transforms that layers get from their parents. `parallax` is how far the camera moves
+/// the ones of depth 1.
+fn Scene.update_transforms(mut s: Scene, time: f32, parallax: [f32; 2]) {
+    if !s.has_parents { return }
+    s.update_shown()
+    for p in mut s.places { p.seen = 0 }
+    let chain: Vec<u64> = []
+    for n in 0..s.nodes.len() {
+        let .Some(id) = s.nodes[n].parent else { continue }
+        let .Some(at) = s.place_of.get_cloned(id) else { continue }
+        let world = s.world_of(at, time, parallax, mut chain)
+        let bone = if s.nodes[n].attachment is .Some(name) { s.attachment(at, name.clone(), time) } else { IDENTITY }
+        s.nodes[n].state.parent = world.mul(bone)
+    }
+}
+
+/// Where an object of the tree is in the scene.
+fn Scene.world_of(mut s: Scene, at: u64, time: f32, parallax: [f32; 2], mut chain: Vec<u64>) -> Mat4 {
+    chain.clear()
+    let next: Option<u64> = .Some(at)
+    let world: Option<Mat4> = .None
+    // Up to the first parent whose place is known, and then back down.
+    loop {
+        let .Some(k) = next else { break }
+        if s.places[k].seen == 2 {
+            world = .Some(s.places[k].world)
+            break
+        }
+        if s.places[k].seen == 1 {
+            // A cycle: that one stands for itself.
+            world = .Some(s.local_of(k, parallax))
+            break
+        }
+        s.places[k].seen = 1
+        chain.push(k)
+        next = if s.places[k].parent is .Some(id) { s.place_of.get_cloned(id) } else { .None }
+        if next == .Some(k) { next = .None }
+    }
+    for i in 0..chain.len() {
+        let k = chain[chain.len() - 1 - i]
+        let local = s.local_of(k, parallax)
+        if world is .Some(w) {
+            let bone = IDENTITY
+            if s.places[k].attachment is .Some(name) && s.places[k].parent is .Some(id) && s.place_of.get_cloned(id) is .Some(parent) {
+                bone = s.attachment(parent, name.clone(), time)
+            }
+            local = w.mul(bone).mul(local)
+        }
+        s.places[k].world = local
+        s.places[k].seen = 2
+        world = .Some(local)
+    }
+    world ?? IDENTITY
+}
+
+fn Scene.local_of(s: Scene, at: u64, parallax: [f32; 2]) -> Mat4 {
+    let p: view Place3 = s.places[at]
+    let shift: [f32; 2] = [parallax[0] * p.depth[0], parallax[1] * p.depth[1]]
+    if p.node is .Some(n) { return s.nodes[n].state.local(shift) }
+    Mat4.translate(shift[0], shift[1], 0.0).mul(p.own)
+}
+
+/// Where a bone of an object is from the object itself.
+fn Scene.attachment(mut s: Scene, at: u64, name: str, time: f32) -> Mat4 {
+    let .Some(n) = s.places[at].node else { return IDENTITY }
+    let .Some(r) = s.rig_of(n) else { return IDENTITY }
+    if !s.rigs[r].has_attachments() { return IDENTITY }
+    fill_blends(s.nodes[n].scripts, s.rigs[r].layer_sources().len(), mut s.run.blends)
+    if s.rigs[r].attachment(name, time, s.run.blends) is .Some(m) { Mat4 { m } } else { IDENTITY }
+}

@@ -1,0 +1,108 @@
+namespace formatos
+
+/// Builds a valid archive of `files`, stored back to back.
+fn build_pkg(magic: str, files: [(str, Vec<u8>)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(magic.len().to_u32())
+    out.push_str(magic)
+    out.push_u32_le(files.len().to_u32())
+    let offset: u32 = 0
+    for file in files {
+        out.push_u32_le(file.0.len().to_u32())
+        out.push_str(file.0)
+        out.push_u32_le(offset)
+        out.push_u32_le(file.1.len().to_u32())
+        offset += file.1.len().to_u32()
+    }
+    for file in files { out.push_bytes(file.1) }
+    out
+}
+
+fn pkg_error(move bytes: Vec<u8>) -> str {
+    try { let _ = PkgArchive.from_bytes(move bytes)?; "" } catch { e => "$e" }
+}
+
+fn is_safe(path: str) -> bool {
+    try { let _ = safe_relative_path(path)?; true } catch { _ => false }
+}
+
+test "pkg round trips a synthetic PKGV0002 archive" {
+    let files: Vec<(str, Vec<u8>)> = [
+        ("scene.json", std.bytes.of_str("{\"objects\":[]}")),
+        ("materials\\bg.tex", std.bytes.of_str("TEXV0005\0dummy")),
+    ]
+    let archive = PkgArchive.from_bytes(build_pkg("PKGV0002", files))?
+    assert archive.version() == PkgVersion { number: 2 }
+    assert archive.magic() == "PKGV0002"
+    assert archive.entries().len() == 2
+    let .Some(scene) = archive.get_view("scene.json") else { assert false; return }
+    assert std.bytes.eq(scene, "{\"objects\":[]}")
+    let .Some(tex) = archive.get_view("materials/bg.tex") else { assert false; return }
+    assert std.bytes.eq(tex, "TEXV0005\0dummy")
+    let .Some(same) = archive.get_view("./materials\\bg.tex") else { assert false; return }
+    assert std.bytes.eq(same, "TEXV0005\0dummy")
+    assert archive.get_view("missing.json") is .None
+    assert archive.entry_bytes(2) is .None
+}
+
+test "pkg lookup returns the last of several entries with one path" {
+    let files: Vec<(str, Vec<u8>)> = [("b", [1]), ("a", [2]), ("/b", [3]), ("c", [4])]
+    let archive = PkgArchive.from_bytes(build_pkg("PKGV0020", files))?
+    assert archive.find("b") == .Some(2)
+    assert archive.find("a") == .Some(1)
+    assert archive.find("c") == .Some(3)
+    assert archive.find("") is .None
+    assert archive.find("d") is .None
+}
+
+test "pkg rejects unsupported versions and path traversal" {
+    for magic in ["NOTAPKG!", "PKGV0000", "PKGV002", "PKGV00020", "PKGV00a0"] {
+        assert pkg_error(build_pkg(magic, [])).starts_with("Unsupported .pkg version")
+    }
+    assert !is_safe("../escape.txt")
+    assert !is_safe("a/../../escape.txt")
+    assert !is_safe("C:/windows/win.ini")
+    assert !is_safe("C:relative.txt")
+    assert !is_safe("/etc/passwd")
+    assert !is_safe("a\0b")
+    assert !is_safe("")
+    assert !is_safe("./.")
+    assert is_safe("materials/normal.tex")
+}
+
+test "pkg entries only give safe relative paths" {
+    for path in ["../escape.txt", "..\\escape.txt", "C:/escape.txt", "C:escape.txt", "/escape.txt", "\\server\\share\\escape.txt"] {
+        let files: Vec<(str, Vec<u8>)> = [(path.clone(), [1])]
+        let archive = PkgArchive.from_bytes(build_pkg("PKGV0002", files))?
+        let refused = try { let _ = archive.entries()[0].safe_relative_path()?; false } catch {
+            Error.UnsafeEntryPath { .. } => true,
+            _ => false,
+        }
+        assert refused
+    }
+    let files: Vec<(str, Vec<u8>)> = [("materials\\.\\Mixed Case.tex", [1])]
+    let archive = PkgArchive.from_bytes(build_pkg("PKGV0002", files))?
+    assert archive.entries()[0].safe_relative_path()? == "materials/Mixed Case.tex"
+}
+
+test "pkg rejects damaged tables" {
+    let files: Vec<(str, Vec<u8>)> = [("scene.json", [1, 2, 3, 4])]
+    let good = build_pkg("PKGV0002", files)
+    // Every cut leaves a table or a payload that does not fit.
+    for cut in 0..good.len() {
+        assert pkg_error(good.view_of()[..cut].to_vec()) != ""
+    }
+    let many = good.clone()
+    many.put_u32_le(12, 250_001)
+    assert pkg_error(move many).contains("exceeds cap 250000")
+    let long_path = good.clone()
+    long_path.put_u32_le(16, 4097)
+    assert pkg_error(move long_path).contains("exceeds cap 4096")
+    let far = good.clone()
+    far.put_u32_le(30, 0xffff_ffff)
+    far.put_u32_le(34, 0xffff_ffff)
+    assert pkg_error(move far).contains("exceeds archive size")
+    let not_text = good.clone()
+    not_text[20] = 0xff
+    assert pkg_error(move not_text).starts_with("Invalid UTF-8")
+}

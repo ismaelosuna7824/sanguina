@@ -1,0 +1,146 @@
+/// Draw order: groups that sort the meshes and parts in them, in a tree that starts at the first one.
+namespace live2d
+
+/// Deepest tree of groups. Real models have a few levels.
+priv const MAX_GROUP_DEPTH: u64 = 256
+
+@derive(Copy, Eq)
+priv enum ObjectKind { Mesh, Part, Other }
+
+@derive(Copy)
+priv struct GroupObject { kind: ObjectKind, index: u64, group: u64 }
+
+@derive(Copy)
+priv struct DrawGroup { objects: Span, total: i64, min: i32, max: i32 }
+
+priv struct DrawGroups { groups: Vec<DrawGroup>, objects: Vec<GroupObject> }
+
+/// `.None` for a model without groups.
+priv fn read_groups(s: Sections) -> Option<DrawGroups> fails { Error } {
+    let count = count_of(s, N_GROUPS)
+    let object_count = count_of(s, N_GROUP_OBJECTS)
+    if count == 0 || object_count == 0 { return .None }
+    let begins = ints(s, 81, count)?
+    let counts = ints(s, 82, count)?
+    let totals = ints(s, 83, count)?
+    let max = ints(s, 84, count)?
+    let min = ints(s, 85, count)?
+    let types = ints(s, 86, object_count)?
+    let indices = ints(s, 87, object_count)?
+    let children = ints(s, 88, object_count)?
+    let groups: Vec<DrawGroup> = [DrawGroup {
+        objects: Span { from: natural(begins[i]), count: natural(counts[i]) }, total: std.num.max(totals[i], 0).to_i64(), min: min[i], max: max[i]
+    } for i in 0..count]
+    let objects: Vec<GroupObject> = [GroupObject {
+        kind: match types[i] { 0 => .Mesh, 1 => .Part, _ => .Other }, index: natural(indices[i]), group: natural(children[i])
+    } for i in 0..object_count]
+    .Some(DrawGroups { groups: move groups, objects: move objects })
+}
+
+priv fn natural(i: i32) -> u64 { std.num.max(i, 0).to_u64() }
+
+/// Checks that the groups are a tree and that their objects exist, so that [[render_orders]] ends.
+/// `ranks` is how many meshes and offscreens there are.
+priv fn check_groups(g: DrawGroups, meshes: u64, ranks: u64) fails { Error } {
+    let seen: Vec<bool> = Vec.filled(g.objects.len(), false)
+    let pending: Vec<(u64, u64)> = [(0, 0)]
+    while pending.try_pop() is .Some(next) {
+        let (group, depth) = next
+        if depth > MAX_GROUP_DEPTH { fail damaged("draw order groups are nested too deep") }
+        let own = g.groups[group].objects
+        if span_end(own) > g.objects.len() { fail damaged("draw order group range is outside of its section") }
+        for i in own.from..span_end(own) {
+            if seen[i] { fail damaged("draw order groups are not a tree") }
+            seen[i] = true
+            let o = g.objects[i]
+            match o.kind {
+                .Mesh => { if o.index >= meshes { fail damaged("draw order of an art mesh that does not exist") } }
+                .Other => { if o.index >= ranks { fail damaged("draw order of an object that does not exist") } }
+                .Part => { if o.group < g.groups.len() && o.group != group { pending.push((o.group, depth + 1)) } }
+            }
+        }
+    }
+}
+
+/// What decides the order of the objects now.
+priv struct DrawOrders {
+    meshes: Vec<i32> = [],
+    /// `.None` for a part that takes the order of its group.
+    parts: Vec<Option<i32>> = [],
+    /// Scratch: the objects of each group, sorted.
+    sorted: Vec<u64> = [],
+    /// Rank of each mesh, and then of each offscreen.
+    ranks: Vec<i32> = [],
+}
+
+/// Ranks the meshes and the offscreens, `count` in all.
+priv fn render_orders(g: DrawGroups, parts: [Part], count: u64, mut o: DrawOrders) {
+    if o.sorted.len() != g.objects.len() { refill(mut o.sorted, g.objects.len(), 0) }
+    refill(mut o.ranks, count, 0)
+    rank_group(g, parts, 0, 0, mut o)
+}
+
+priv fn rank_group(g: DrawGroups, parts: [Part], at: u64, first_rank: i64, mut o: DrawOrders) {
+    let group = g.groups[at]
+    let own = group.objects
+    let last = std.num.max(group.max.to_i64() - group.min.to_i64(), 0)
+    for i in own.from..span_end(own) {
+        let object = g.objects[i]
+        let order = match object.kind {
+            .Mesh => o.meshes[object.index]
+            .Part => if object.index < o.parts.len() { o.parts[object.index] ?? group.min } else { group.min }
+            .Other => group.min
+        }
+        // Objects of the same order stay as they are in the file.
+        o.sorted[i] = (std.num.clamp(order.to_i64() - group.min.to_i64(), 0, last).to_u64() << 32) | i
+    }
+    let mine = o.sorted.slice_mut(own.from, span_end(own))
+    std.slice.sort_u64(mut mine)
+    let rank = first_rank
+    for k in own.from..span_end(own) {
+        let object = g.objects[o.sorted[k] & 0xffff_ffff]
+        if object.kind != .Part {
+            o.ranks[object.index] = rank.to_i32()
+            rank += 1
+            continue
+        }
+        if object.index < parts.len() && parts[object.index].offscreen is .Some(offscreen) {
+            o.ranks[o.meshes.len() + offscreen] = rank.to_i32()
+            rank += 1
+        }
+        if object.group < g.groups.len() && object.group != at {
+            rank_group(g, parts, object.group, rank, mut o)
+            rank += g.groups[object.group].total
+        }
+    }
+}
+
+/// The whole number that a draw order means.
+priv fn whole_draw_order(raw: f32) -> i32 { std.num.clamp(std.f32.trunc(raw + 0.001).to_i32(), 0, 1000) }
+
+/// Whether `ranks` puts the meshes in an order other than that of the file.
+priv fn is_ranking(ranks: [i32], mut seen: Vec<bool>) -> bool {
+    refill(mut seen, ranks.len(), false)
+    let moved = false
+    for i in 0..ranks.len() {
+        if ranks[i] < 0 || ranks[i].to_u64() >= ranks.len() || seen[ranks[i].to_u64()] { return false }
+        seen[ranks[i].to_u64()] = true
+        if ranks[i].to_u64() != i { moved = true }
+    }
+    moved
+}
+
+/// Sorts the meshes from back to front into `out`: by rank, or by draw order when the ranks do not
+/// tell. `keys` is scratch.
+priv fn sort_meshes(draw_orders: [f32], ranks: [i32], mut seen: Vec<bool>, mut keys: Vec<(i32, i32, u64)>, mut out: Vec<u64>) {
+    out.clear()
+    if is_ranking(ranks, mut seen) {
+        refill(mut out, ranks.len(), 0)
+        for i in 0..ranks.len() { out[ranks[i].to_u64()] = i }
+        return
+    }
+    keys.clear()
+    for i in 0..ranks.len() { keys.push((whole_draw_order(draw_orders[i]), ranks[i], i)) }
+    keys.sort_unstable_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)) }
+    for k in keys { out.push(k.2) }
+}

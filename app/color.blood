@@ -1,0 +1,62 @@
+/// The user's colour adjustments, as one curve and one matrix for the bridge and as a CSS filter for
+/// pages. The formula is that of the last pass of scenes.
+namespace fondo
+
+@derive(Copy, Eq, Show)
+pub struct Colors {
+    /// 0 (gray) to 2.
+    pub saturation: f64 = 1.0
+    /// Degrees, -180 to 180.
+    pub hue: f64 = 0.0
+    /// 0 to 2.
+    pub brightness: f64 = 1.0
+    /// 0 to 2.
+    pub contrast: f64 = 1.0
+    /// 0.25 to 2.5; more brightens the middle tones.
+    pub gamma: f64 = 1.0
+}
+
+pub fn Colors.neutral(c: Colors) -> bool {
+    std.f64.abs(c.saturation - 1.0) <= 1e-3 && std.f64.abs(c.hue) <= 0.1 && std.f64.abs(c.brightness - 1.0) <= 1e-3
+        && std.f64.abs(c.contrast - 1.0) <= 1e-3 && std.f64.abs(c.gamma - 1.0) <= 1e-3
+}
+
+/// Exponent of the curve, the matrix by rows, and what is added at the end; empty when nothing
+/// changes. The values are sRGB as stored, from 0 to 1.
+pub fn Colors.matrix(c: Colors) -> Vec<f32> {
+    if c.neutral() { return [] }
+    let out: Vec<f32> = [(1.0 / std.f64.max(c.gamma, 0.05)).to_f32()]
+    let luma: [f64; 3] = [0.2126, 0.7152, 0.0722]
+    let angle = c.hue * 3.141592653589793 / 180.0
+    let (sin, cos) = std.f64.sin_cos(angle)
+    let k = 0.5773502691896258
+    // Rotation around the gray axis.
+    let same = cos + (1.0 - cos) / 3.0
+    let next = (1.0 - cos) / 3.0 - sin * k
+    let last = (1.0 - cos) / 3.0 + sin * k
+    let turn: [[f64; 3]; 3] = [[same, next, last], [last, same, next], [next, last, same]]
+    for row in turn {
+        for j in 0u64..3 {
+            // Gray keeps its value under both, so each row still adds up to 1.
+            let v = c.saturation * row[j] + (1.0 - c.saturation) * luma[j]
+            out.push((v * c.brightness * c.contrast).to_f32())
+        }
+    }
+    out.push((0.5 - 0.5 * c.contrast).to_f32())
+    out
+}
+
+priv fn rounded(x: f64, unit: f64) -> f64 { std.f64.round(x / unit) * unit }
+
+/// The CSS `filter` of a page; empty when nothing changes. CSS has no gamma, so it goes to the
+/// brightness.
+pub fn Colors.css(c: Colors) -> str {
+    if c.neutral() { return "" }
+    let parts: Vec<str> = []
+    let light = std.f64.clamp(c.brightness * std.f64.pow(c.gamma, 0.45), 0.0, 3.0)
+    if std.f64.abs(light - 1.0) > 1e-3 { parts.push("brightness(${std.text.show(rounded(light * 1000.0, 1.0) / 1000.0)})") }
+    if std.f64.abs(c.contrast - 1.0) > 1e-3 { parts.push("contrast(${std.text.show(rounded(c.contrast * 1000.0, 1.0) / 1000.0)})") }
+    if std.f64.abs(c.saturation - 1.0) > 1e-3 { parts.push("saturate(${std.text.show(rounded(c.saturation * 1000.0, 1.0) / 1000.0)})") }
+    if std.f64.abs(c.hue) > 0.1 { parts.push("hue-rotate(${std.text.show(rounded(c.hue * 10.0, 1.0) / 10.0)}deg)") }
+    std.text.join(parts, " ")
+}

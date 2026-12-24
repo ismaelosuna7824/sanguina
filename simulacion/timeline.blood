@@ -1,0 +1,289 @@
+/// Keyframe animations that a `scene.json` attaches to the properties of its objects.
+namespace simulacion
+
+@derive(Copy, Eq, Show)
+pub enum TrackMode {
+    Loop,
+    /// Forwards and then backwards.
+    Mirror,
+    /// Once, holding the last value.
+    Single,
+}
+
+/// Event that scripts are told of when the timeline reaches it.
+@derive(Eq, Show)
+pub struct TrackEvent {
+    pub frame: f32,
+    pub name: str,
+}
+
+/// Control point of a curve, relative to its keyframe.
+@derive(Copy)
+priv struct Handle {
+    enabled: bool = false,
+    dx: f32 = 0.0,
+    dy: f32 = 0.0,
+}
+
+@derive(Copy)
+priv struct Key {
+    frame: f32,
+    value: f32,
+    front: Handle,
+    back: Handle,
+}
+
+/// Longest timeline that [[Track.largest_f32]] samples.
+priv const MAX_SAMPLED_FRAMES: f32 = 10_000.0
+
+/// An `"animation"` object: up to four numbers that change over time.
+pub struct Track {
+    /// Name given in the editor, or an empty string.
+    pub name: str,
+    /// Frames per second, above 0.
+    pub fps: f32,
+    /// Frames until it ends or repeats.
+    pub length: f32,
+    pub mode: TrackMode,
+    /// Whether the last keyframe blends into the first one.
+    pub wrap_loop: bool,
+    /// Whether the values add to those of the property.
+    pub relative: bool,
+    /// Whether it stays on its first frame until a script plays it.
+    pub starts_paused: bool,
+    /// Property of the same object whose timeline this one follows.
+    pub linked_to: Option<str>,
+    pub events: Vec<TrackEvent>,
+    /// Keyframes of `c0` to `c3`, by frame.
+    priv channels: Vec<Vec<Key>>,
+}
+
+/// `.None` if there are no keyframes.
+pub fn Track.from_json(animation: std.json.Value) -> Option<Track> {
+    let channels: Vec<Vec<Key>> = Vec.with_capacity(4)
+    let last_frame: f32 = 0.0
+    let any = false
+    for name in ["c0", "c1", "c2", "c3"] {
+        let keys = read_keys(animation.get_view(name))
+        if !keys.is_empty() {
+            any = true
+            last_frame = std.f32.max(last_frame, keys[keys.len() - 1].frame)
+        }
+        channels.push(move keys)
+    }
+    if !any { return .None }
+
+    let options = if animation.get_view("options") is .Some(o) { o.to_owned() } else { std.json.Value.Null }
+    let fps = json_f32(options, "fps") ?? 30.0
+    let length = json_f32(options, "length") ?? 0.0
+    if !(length > 0.0) { length = std.f32.max(last_frame, 0.0) }
+    let linked_to: Option<str> = if options.get_view("parent") is .Some(parent) { json_str(parent, "key") } else { .None }
+    let events: Vec<TrackEvent> = []
+    if options.get_view("events") is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(event) && json_f32(event, "frame") is .Some(frame) && json_str(event, "name") is .Some(name) {
+                events.push(TrackEvent { frame, name })
+            }
+        }
+    }
+    .Some(Track {
+        name: json_str(options, "name") ?? "",
+        fps: if fps > 0.0 { fps } else { 30.0 },
+        length,
+        mode: track_mode(json_str(options, "mode") ?? ""),
+        wrap_loop: json_bool(options, "wraploop"),
+        relative: json_bool(animation, "relative"),
+        starts_paused: json_bool(options, "startpaused"),
+        linked_to: move linked_to,
+        events: move events,
+        channels: move channels,
+    })
+}
+
+/// Anything unknown is a loop.
+priv fn track_mode(name: str) -> TrackMode {
+    if std.text.eq_ignore_ascii_case(name, "mirror") { return .Mirror }
+    if std.text.eq_ignore_ascii_case(name, "single") { return .Single }
+    .Loop
+}
+
+/// Entries without a frame or a value are left out.
+priv fn read_keys(list: Option<view std.json.Value>) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    let .Some(items) = list else { return keys }
+    if !items.is_array() { return keys }
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) && json_f32(item, "frame") is .Some(frame) && json_f32(item, "value") is .Some(value) {
+            keys.push(Key { frame, value, front: read_handle(item.get_view("front")), back: read_handle(item.get_view("back")) })
+        }
+    }
+    keys.sort_by { a, b => by_number(a.frame, b.frame) }
+    keys
+}
+
+priv fn by_number(a: f32, b: f32) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn read_handle(v: Option<view std.json.Value>) -> Handle {
+    let .Some(h) = v else { return Handle {} }
+    Handle { enabled: json_bool(h, "enabled"), dx: json_f32(h, "x") ?? 0.0, dy: json_f32(h, "y") ?? 0.0 }
+}
+
+/// The frame, from 0 to `length`, that shows at `seconds`.
+pub fn Track.frame_at(t: Track, seconds: f32) -> f32 {
+    if t.length <= 0.0 { return 0.0 }
+    let raw = std.f32.max(seconds * t.fps, 0.0)
+    match t.mode {
+        .Single => std.f32.min(raw, t.length),
+        .Loop => raw.rem_euclid(t.length),
+        .Mirror => {
+            let p = raw.rem_euclid(t.length * 2.0)
+            if p <= t.length { p } else { t.length * 2.0 - p }
+        }
+    }
+}
+
+priv fn Track.eval_channel(t: Track, channel: u64, frame: f32, base: f32) -> f32 {
+    if t.channels[channel].is_empty() { return base }
+    let v = eval_keys(t.channels[channel], frame, t.length, t.wrap_loop)
+    if t.relative { base + v } else { v }
+}
+
+/// The value of the first channel at `frame`, which is a frame and not a time.
+pub fn Track.eval_f32(t: Track, frame: f32, base: f32) -> f32 { t.eval_channel(0, frame, base) }
+
+/// The values at `frame`. A channel without keyframes keeps its `base`.
+pub fn Track.eval_vec2(t: Track, frame: f32, base: [f32; 2]) -> [f32; 2] {
+    [t.eval_channel(0, frame, base[0]), t.eval_channel(1, frame, base[1])]
+}
+
+/// See [[Track.eval_vec2]].
+pub fn Track.eval_vec3(t: Track, frame: f32, base: [f32; 3]) -> [f32; 3] {
+    [t.eval_channel(0, frame, base[0]), t.eval_channel(1, frame, base[1]), t.eval_channel(2, frame, base[2])]
+}
+
+/// See [[Track.eval_vec2]].
+pub fn Track.eval_vec4(t: Track, frame: f32, base: [f32; 4]) -> [f32; 4] {
+    [
+        t.eval_channel(0, frame, base[0]),
+        t.eval_channel(1, frame, base[1]),
+        t.eval_channel(2, frame, base[2]),
+        t.eval_channel(3, frame, base[3]),
+    ]
+}
+
+/// The value that a number keeps once the timeline ends, if it does.
+pub fn Track.resting_f32(t: Track, base: f32) -> Option<f32> {
+    if t.mode == .Single { .Some(t.eval_f32(t.length, base)) } else { .None }
+}
+
+/// The largest value that a number takes, sampled at every frame.
+pub fn Track.largest_f32(t: Track, base: f32) -> f32 {
+    let last = limit(t.length, 0.0, MAX_SAMPLED_FRAMES).to_u32()
+    let largest = std.f32.MIN
+    for frame in 0..=last { largest = std.f32.max(largest, t.eval_f32(frame.to_f32(), base)) }
+    largest
+}
+
+/// `keys` has at least one keyframe.
+priv fn eval_keys(keys: [Key], frame: f32, length: f32, wrap_loop: bool) -> f32 {
+    let first = keys[0]
+    let last = keys[keys.len() - 1]
+    if keys.len() == 1 { return first.value }
+    let wraps = wrap_loop && length > last.frame
+    if frame <= first.frame {
+        return if wraps { eval_segment(Key { frame: last.frame - length, ..last }, first, frame) } else { first.value }
+    }
+    if frame >= last.frame {
+        return if wraps { eval_segment(last, Key { frame: first.frame + length, ..first }, frame) } else { last.value }
+    }
+    let lo: u64 = 0
+    let hi = keys.len() - 1
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if keys[mid].frame <= frame { lo = mid } else { hi = mid }
+    }
+    eval_segment(keys[lo], keys[lo + 1], frame)
+}
+
+/// A cubic Bezier curve if either end has a handle, and a straight line if not.
+priv fn eval_segment(a: Key, b: Key, frame: f32) -> f32 {
+    let span = b.frame - a.frame
+    if span <= 1e-6 { return b.value }
+    let t = limit((frame - a.frame) / span, 0.0, 1.0)
+    let front = a.front
+    let back = b.back
+    if !front.enabled && !back.enabled { return a.value + (b.value - a.value) * t }
+
+    // With the handles inside the segment, X never goes back and has one solution.
+    let x1 = if front.enabled { limit(a.frame + front.dx, a.frame, b.frame) } else { a.frame + span / 3.0 }
+    let y1 = if front.enabled { a.value + front.dy } else { a.value + (b.value - a.value) / 3.0 }
+    let x2 = if back.enabled { limit(b.frame + back.dx, a.frame, b.frame) } else { b.frame - span / 3.0 }
+    let y2 = if back.enabled { b.value + back.dy } else { b.value - (b.value - a.value) / 3.0 }
+
+    // Newton's method, with bisection when it leaves the interval.
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let u = t
+    for _ in 0..8 {
+        let err = bezier(a.frame, x1, x2, b.frame, u) - frame
+        if err.abs() <= 1e-5 * std.f32.max(span, 1.0) { break }
+        if err < 0.0 { lo = u } else { hi = u }
+        let slope = bezier_slope(a.frame, x1, x2, b.frame, u)
+        let next = if slope.abs() > 1e-6 { u - err / slope } else { 0.5 * (lo + hi) }
+        u = if next > lo && next < hi { next } else { 0.5 * (lo + hi) }
+    }
+    bezier(a.value, y1, y2, b.value, u)
+}
+
+priv fn bezier(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
+    let v = 1.0 - u
+    let v2 = v * v
+    let u2 = u * u
+    v2 * v * p0 + 3.0 * v2 * u * p1 + 3.0 * v * u2 * p2 + u2 * u * p3
+}
+
+priv fn bezier_slope(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
+    let v = 1.0 - u
+    3.0 * v * v * (p1 - p0) + 6.0 * v * u * (p2 - p1) + 3.0 * u * u * (p3 - p2)
+}
+
+/// A timeline and what plays it: the time of the scene, or scripts.
+pub struct BoundTrack {
+    pub track: Track,
+    /// Its number in the script engine, if scripts can play it.
+    pub scripted: Option<u64>,
+    /// Whether it, or the timeline it follows, waits for a script.
+    pub starts_paused: bool,
+    /// Frame last returned by [[BoundTrack.frame_due]].
+    priv written: Option<f32>,
+}
+
+/// `leader` is the timeline that [[Track]]`.linked_to` names, if the object has it.
+pub fn BoundTrack.new(move track: Track, leader: Option<Track>, scripted: Option<u64>) -> BoundTrack {
+    let starts_paused = if leader is .Some(l) { l.starts_paused } else { track.starts_paused }
+    BoundTrack { track: move track, scripted, starts_paused, written: .None }
+}
+
+/// Seconds that it plays by itself when the scene opens, if it plays once.
+pub fn BoundTrack.opening_sec(b: BoundTrack) -> f32 {
+    if b.track.mode == .Single && !b.starts_paused { b.track.length / b.track.fps } else { 0.0 }
+}
+
+/// The frame to show: where the scripts left it, or the one for `seconds`.
+pub fn BoundTrack.frame(b: BoundTrack, seconds: f32, script_frames: [f32]) -> f32 {
+    if b.scripted is .Some(number) { return if number < script_frames.len() { script_frames[number] } else { 0.0 } }
+    if b.starts_paused { 0.0 } else { b.track.frame_at(seconds) }
+}
+
+/// The frame to write to a layer property, if any. Without `script_frames` only the timelines that
+/// follow the time of the scene are due; with them, only the scripted ones. One at rest is due
+/// once, so that scripts can set the property themselves.
+pub fn BoundTrack.frame_due(mut b: BoundTrack, seconds: f32, script_frames: Option<[f32]>) -> Option<f32> {
+    if b.scripted.is_some() != script_frames.is_some() { return .None }
+    let frame = if script_frames is .Some(frames) { b.frame(seconds, frames) } else { b.frame(seconds, []) }
+    let repeated = b.written == .Some(frame)
+    b.written = .Some(frame)
+    if repeated && (b.scripted.is_some() || b.starts_paused) { .None } else { .Some(frame) }
+}

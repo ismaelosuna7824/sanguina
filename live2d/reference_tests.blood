@@ -1,0 +1,84 @@
+/// What Mocari and the Rust renderer make of three of the models of [[random_moc]], moved in the same
+/// way: `reference_data_tests.blood` has their numbers and one of their pictures.
+namespace live2d
+
+/// Seed, version of the file and whether it is big-endian.
+const REFERENCES: [(u64, u8, bool, str); 3] = [(3, 4, false, REFERENCE_3), (11, 6, true, REFERENCE_11), (0, 1, false, REFERENCE_0)]
+const REFERENCE_SIZE: (u32, u32) = (96, 72)
+
+/// All that the drawing takes from a model, by rows.
+fn describe(m: Model) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = [m.values.clone()]
+    let seen: Vec<bool> = []
+    let keys: Vec<(i32, i32, u64)> = []
+    let order: Vec<u64> = []
+    sort_meshes([s.draw_order for s in m.meshes], [s.render_order for s in m.meshes], mut seen, mut keys, mut order)
+    out.push([i.to_f32() for i in order])
+    for i in 0..m.meshes.len() {
+        let s = m.meshes[i]
+        let row: Vec<f32> = [s.opacity, s.draw_order, s.render_order.to_f32(), s.multiply[0], s.multiply[1], s.multiply[2], s.screen[0], s.screen[1], s.screen[2]]
+        for v in m.vertices.view_of()[m.firsts[i]..m.firsts[i] + m.moc.meshes.items[i].vertices] {
+            row.push(v[0])
+            row.push(v[1])
+        }
+        out.push(move row)
+    }
+    for n in m.offscreens {
+        out.push([n.opacity, n.render_order.to_f32(), if n.parent is .Some(p) { p.to_f32() } else { -1.0 }, n.multiply[0], n.multiply[1], n.multiply[2], n.screen[0], n.screen[1], n.screen[2]])
+    }
+    out
+}
+
+fn run_steps(mut a: Actor, count: u64, seconds: f32) { for _ in 0..count { step_actor(mut a, seconds) } }
+
+/// Moves the model as the reference was moved: `step 30 0.016666668`, `cursor 0.8 0.3`,
+/// `step 100 0.016666668`, `dump`, `tap 0.5 0.5`, `expression smile.exp3.json`, `step 25 0.04`, `dump`.
+fn perform(mut a: Actor) -> Vec<Vec<f32>> {
+    run_steps(mut a, 30, 0.016666668)
+    look_at(mut a, [0.8, 0.3])
+    run_steps(mut a, 100, 0.016666668)
+    let out = describe(a.model)
+    // The reference had not drawn anything yet, so it takes the tap as a point of the model.
+    tap_actor(mut a, [0.0, 0.0])
+    let _ = express(mut a, .Some("smile"))
+    run_steps(mut a, 25, 0.04)
+    for row in describe(a.model) { out.push(row.clone()) }
+    out
+}
+
+test "vertices, opacities, colors and orders are those of the reference" {
+    provide { std.sys.Host } {
+        for r in REFERENCES {
+            let tmp = std.r#test.TempDir.with_prefix("live2d-reference")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let (a, _) = read_actor(write_model(tmp.path(), random_model(r.0, r.1, r.2, 8, 1)?)?)?
+            let rows = perform(mut a)
+            let lines = r.3.trim().split("\n")
+            assert rows.len() == lines.len()
+            for i in 0..rows.len() {
+                let wanted: Vec<f32> = []
+                for word in std.text.split_whitespace(lines[i]) { wanted.push(std.num.parse_f64(word)?.to_f32()) }
+                assert rows[i].len() == wanted.len()
+                for k in 0..wanted.len() { assert (rows[i][k] - wanted[k]).abs() <= 1e-4 * std.f32.max(wanted[k].abs(), 1.0) }
+            }
+        }
+    }
+}
+
+test "the picture is that of the reference" {
+    provide { std.sys.Host, grafica.Metal } {
+        let tmp = std.r#test.TempDir.with_prefix("live2d-picture")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let (w, h) = REFERENCE_SIZE
+        let p = Player.open(mut g, write_model(tmp.path(), random_model(11, 6, true, 8, 1)?)?, w, h, Options {})?
+        let _ = perform(mut p.actor)
+        let own = picture(mut p, mut g, w, h)?
+        p.close(mut g)
+        let reference = image.png_decode(std.enc.base64_decode_vec(std.bytes.of_str(REFERENCE_PICTURE), .Standard)?, PICTURE_CAPS, .Libpng)?
+        assert reference.w == w && reference.h == h
+        let c = grafica.compare_rgba(w, h, reference.pixels, own)?
+        assert c.max <= 3 && c.mae < 0.1
+    }
+}

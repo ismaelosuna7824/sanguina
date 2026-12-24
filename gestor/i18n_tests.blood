@@ -1,0 +1,151 @@
+namespace gestor
+
+priv const ASSETS: str = "gestor/assets"
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn names_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split_views(text, "{") {
+        let end = part.find("}") catch { NotFound => continue }
+        out.push(part[..end].clone())
+    }
+    out.sort()
+    out
+}
+
+test "the languages are the files, English first" {
+    provide { std.sys.SystemFs } {
+        assert languages(ASSETS) == [Language { code: "en", name: "English" }, Language { code: "es", name: "Español" }]
+        let known = languages(ASSETS)
+        assert pick_language("es", known) == "es" && pick_language("en", known) == "en"
+        for other in ["auto", "tr", "ar", "", "../en"] { assert pick_language(other, known) == "en" }
+    }
+}
+
+test "both languages have the same keys and names to fill in" {
+    provide { std.sys.SystemFs } {
+        let english = read_texts(ASSETS, "en")
+        let spanish = read_texts(ASSETS, "es")
+        assert english.keys_cloned() == spanish.keys_cloned() && english.len() > 700
+        for key in english.keys_cloned() {
+            assert names_in(english.get_cloned(key) ?? "") == names_in(spanish.get_cloned(key) ?? "")
+            assert !(spanish.get_cloned(key) ?? "").is_empty()
+        }
+    }
+}
+
+/// Whether `word` has the form of a key: names joined by dots, not a file or a host.
+priv fn is_key(word: str) -> bool {
+    if !word.contains(".") || word.len() > 60 { return false }
+    for b in std.bytes.of_str(word) { if !(is_letter(b) || (b >= '0' && b <= '9') || b == '.' || b == '_') { return false } }
+    for end in [".json", ".js", ".css", ".png", ".svg", ".html", ".log", ".com", ".sig", ".zip", "."] { if word.ends_with(end) { return false } }
+    !word.starts_with(".")
+}
+
+test "every key that the page and the program use is there, and every key is used" {
+    provide { std.sys.SystemFs } {
+        let texts = read_texts(ASSETS, "en")
+        let groups: Set<str> = Set.new()
+        for key in texts.keys_cloned() { for g in std.text.split_views(key, ".") { let _ = groups.insert(g.to_owned()); break } }
+        let used: Set<str> = Set.new()
+        let missing: Vec<str> = []
+        for folder in [ASSETS, "gestor"] {
+            for e in std.sys.Fs.list(folder)? {
+                let file: str = e.name.clone()
+                if file.ends_with("_tests.blood") || !(file.ends_with(".js") || file.ends_with(".html") || file.ends_with(".blood")) { continue }
+                let source = std.sys.Fs.read_text(std.path.join(folder, file))?
+                for word in std.text.split_views(source, "\"") {
+                    if !is_key(word) { continue }
+                    let key: str = word.to_owned()
+                    let first: str = key[..key.find(".")?].clone()
+                    if !groups.contains(first) { continue }
+                    if !texts.contains(word) { missing.push(word.to_owned()) }
+                    let _ = used.insert(word.to_owned())
+                }
+            }
+        }
+        assert missing == []
+        let idle: Vec<str> = []
+        for key in texts.keys_cloned() {
+            let made = key.ends_with(".one")
+            // These are put together from a name.
+            for start in ["error.", "phrase.", "worker.", "catalog.", "language.", "update.error."] { if key.starts_with(start) { made = true } }
+            if !made && !used.contains(key) { idle.push(key.clone()) }
+        }
+        assert idle == []
+    }
+}
+
+test "the page has no words of its own" {
+    provide { std.sys.SystemFs } {
+        // Names, which are the same in every language.
+        let names: Vec<str> = ["YouTube", "Spotify", "Apple Music", "frame-rust", "frame-rust-for-mac", "Mocari", "brew install yt-dlp"]
+        let html = std.sys.Fs.read_text("$ASSETS/index.html")?
+        let rest = html[html.find("<body>")?..].clone()
+        let comment = false
+        let found: Vec<str> = []
+        for part in std.text.split_views(rest, "<") {
+            if part.starts_with("!--") { comment = true }
+            let close = part.find(">") catch { NotFound => continue }
+            if comment { if part.contains("-->") { comment = false }; continue }
+            let words = trim(part[close + 1..]).to_owned()
+            let letters: u64 = 0
+            let most: u64 = 0
+            for b in std.bytes.of_str(words) {
+                if is_letter(b) { letters += 1 } else { letters = 0 }
+                most = std.num.max(most, letters)
+            }
+            // Units such as "MB", "FPS" and "4K" are not words.
+            if most <= 3 || words.ends_with("Mbps") || words.contains("HD)") { continue }
+            if !names.contains(words) { found.push(words) }
+        }
+        assert found == []
+    }
+}
+
+test "a phrase gives back what it quotes" {
+    assert match_phrase("plain", "plain") is .Some(f) && f.is_empty()
+    assert match_phrase("plain", "plain text") is .None
+    assert match_phrase("{a}: {b}", "x: y: z") == .Some([("a", "x"), ("b", "y: z")])
+    assert match_phrase("cannot open `{uri}`", "cannot open `https://x/`") == .Some([("uri", "https://x/")])
+    assert match_phrase("cannot open `{uri}`", "cannot open `") is .None
+    assert match_phrase("{host} returned HTTP {status}", "a.b returned HTTP 503") == .Some([("host", "a.b"), ("status", "503")])
+    for odd in ["", "{", "ñ", "cannot open `ñ"] { let _ = match_phrase("cannot open `{uri}`", odd) }
+}
+
+test "errors of other parts are explained in the language in use" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let t = Texts.load(ASSETS, "es")
+        assert t.explain("cannot save settings: /a/s.json: No space left on device") == "no se pueden guardar los ajustes: /a/s.json: No queda espacio en el disco"
+        assert t.explain("wallhaven.cc rate limit reached (HTTP 429). Please wait a few seconds and retry.").starts_with("wallhaven.cc alcanzó")
+        assert t.explain("General wallpaper on Wallhaven · 20 views · 3 favorites.") == "Fondo de Wallhaven (general) · 20 visitas · 3 favoritos."
+        assert t.with("toast.wallpaperFailed", [("error", "cannot start `/x/fondo`")]).contains("no se puede iniciar `/x/fondo`")
+        assert t.explain("something new") == "something new"
+        assert Texts.load(ASSETS, "en").explain("cannot start `x`") == "cannot start `x`"
+        assert t.get("no.such") == "no.such"
+        assert t.with("toast.restoredHidden", [("count", "1")]) == "Se restauró 1 fondo oculto"
+        assert t.with("toast.restoredHidden", [("count", "2")]) == "Se restauraron 2 fondos ocultos"
+        // An error of `fuentes` as it is made.
+        try { fuentes.workshop.open_link("ftp://x")? } catch { e => assert t.explain(e.message()) == "tipo de enlace no admitido: `ftp://x`" }
+    }
+}
+
+test "every code of the player has a text" {
+    provide { std.sys.SystemFs } {
+        let t = Texts.load(ASSETS, "es")
+        for code in ["bad_argument", "missing_file", "unreadable_file", "bad_project", "missing_entry", "missing_preset_target", "windows_application", "unsupported_type", "unsupported_video", "broken_video", "unsupported_image", "missing_assets", "scene_failed", "model_failed", "music_failed", "shader_failed", "unknown_parameter", "no_display", "no_metal", "gpu_failed"] {
+            let said = t.complaint(Complaint { code: code.clone(), message: "in English", detail: "" })
+            assert said != "in English" && !said.ends_with(":") && !said.contains("{")
+        }
+    }
+}
+
+test "a wallpaper's failure is shown by its code, or as it came" {
+    let map = parse_texts("{\"worker.file_missing\":\"No está {detail}\"}")
+    let t = Texts.of("es", move map, parse_texts("{}"))
+    assert t.complaint(Complaint { code: "file_missing", message: "missing", detail: "a.mp4" }) == "No está a.mp4"
+    assert t.complaint(Complaint { code: "new_code", message: "Something new" }) == "Something new"
+    assert WorkerEvent.parse("{\"evento\":\"error\",\"codigo\":\"c\",\"mensaje\":\"m\",\"detalle\":\"d\"}") == .Some(.Error { codigo: "c", mensaje: "m", detalle: "d" })
+    assert WorkerEvent.parse("{\"evento\":\"error\",\"mensaje\":\"m\"}") == .Some(.Error { codigo: "", mensaje: "m", detalle: "" })
+}

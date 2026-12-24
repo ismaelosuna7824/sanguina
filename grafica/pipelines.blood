@@ -1,0 +1,173 @@
+/// Render pipelines: what a shader pair draws with, compiled once and in the background.
+namespace grafica
+
+@derive(Copy, Eq, Show)
+pub enum Factor { Zero, One, Src, OneMinusSrc, SrcAlpha, OneMinusSrcAlpha, Dst, OneMinusDst, DstAlpha, OneMinusDstAlpha }
+@derive(Copy, Eq, Show)
+pub enum BlendOp { Add, Subtract, ReverseSubtract, Min, Max }
+/// `Min` and `Max` ignore the factors.
+@derive(Copy, Eq, Show)
+pub struct BlendPart { pub src: Factor, pub dst: Factor, pub op: BlendOp = .Add }
+@derive(Copy, Eq, Show)
+pub struct Blend { pub color: BlendPart, pub alpha: BlendPart }
+
+priv const REPLACE_PART: BlendPart = BlendPart { src: .One, dst: .Zero, op: .Add }
+priv const OVER_PART: BlendPart = BlendPart { src: .One, dst: .OneMinusSrcAlpha, op: .Add }
+priv const ADD_PART: BlendPart = BlendPart { src: .One, dst: .One, op: .Add }
+/// The target keeps its own.
+priv const KEEP_PART: BlendPart = BlendPart { src: .Zero, dst: .One, op: .Add }
+
+pub const Blend.REPLACE: Blend = Blend { color: REPLACE_PART, alpha: REPLACE_PART }
+/// wgpu's `ALPHA_BLENDING`.
+pub const Blend.ALPHA: Blend = Blend { color: BlendPart { src: .SrcAlpha, dst: .OneMinusSrcAlpha, op: .Add }, alpha: OVER_PART }
+/// Normal Live2D parts.
+pub const Blend.PREMULTIPLIED: Blend = Blend { color: OVER_PART, alpha: OVER_PART }
+/// Opaque 3D materials, whose alpha is a mask of something else.
+pub const Blend.OPAQUE_KEEP_ALPHA: Blend = Blend { color: REPLACE_PART, alpha: KEEP_PART }
+/// Bloom, and additive Live2D parts.
+pub const Blend.ADD_KEEP_ALPHA: Blend = Blend { color: ADD_PART, alpha: KEEP_PART }
+/// Multiplicative Live2D parts.
+pub const Blend.MULTIPLY_KEEP_ALPHA: Blend = Blend { color: BlendPart { src: .Dst, dst: .OneMinusSrcAlpha, op: .Add }, alpha: KEEP_PART }
+
+/// Blending of a material by its name in Wallpaper Engine. Unknown names are `translucent`.
+pub fn Blend.from_we(name: str) -> Blend {
+    match std.text.ascii_lower_str(name) {
+        "additive" => Blend { color: BlendPart { src: .SrcAlpha, dst: .One, op: .Add }, alpha: ADD_PART }
+        "multiply" => Blend { color: BlendPart { src: .Dst, dst: .OneMinusSrcAlpha, op: .Add }, alpha: OVER_PART }
+        "screen" => Blend { color: BlendPart { src: .One, dst: .OneMinusSrc, op: .Add }, alpha: OVER_PART }
+        "lighten" => Blend { color: BlendPart { src: .One, dst: .One, op: .Max }, alpha: OVER_PART }
+        "darken" => Blend { color: BlendPart { src: .One, dst: .One, op: .Min }, alpha: OVER_PART }
+        _ => Blend.ALPHA
+    }
+}
+
+/// The same for particles, which leave the alpha of the scene alone when they add.
+pub fn Blend.from_particle(name: str) -> Blend {
+    match std.text.ascii_lower_str(name) {
+        "additive" => Blend { color: BlendPart { src: .SrcAlpha, dst: .One, op: .Add }, alpha: KEEP_PART }
+        "screen" => Blend { color: BlendPart { src: .One, dst: .OneMinusSrc, op: .Add }, alpha: OVER_PART }
+        _ => Blend.ALPHA
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Compare { Always, LessEqual, Less, Never }
+@derive(Copy, Eq, Show)
+pub struct Depth { pub compare: Compare = .LessEqual, pub write: bool = false, pub bias: f32 = 0.0, pub bias_slope: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub enum VertexFormat { Float, Float2, Float3, Float4, UInt4 }
+/// Where an attribute comes from: buffer 30, a step per vertex, or buffer 29, a step per instance.
+@derive(Copy, Eq, Show)
+pub enum Stream { Vertex, Instance }
+@derive(Copy, Eq, Show)
+pub struct Attribute { pub location: u32, pub format: VertexFormat, pub offset: u32, pub stream: Stream = .Vertex }
+/// Without attributes the shader makes its vertices from their number.
+pub struct VertexLayout { pub attributes: Vec<Attribute> = [], pub stride: u32 = 0, pub instance_stride: u32 = 0 }
+
+pub struct PipelineDesc {
+    pub msl: str
+    /// Entry points of the two stages.
+    pub vertex: str
+    pub fragment: str
+    pub layout: VertexLayout = VertexLayout {}
+    /// Format of the color target.
+    pub format: Format = .Rgba8
+    pub blend: Blend = Blend.REPLACE
+    /// Red 1, green 2, blue 4, alpha 8.
+    pub write_mask: u8 = 15
+    /// Present exactly when the pass has a depth target.
+    pub depth: Option<Depth> = .None
+    /// Front faces are counter-clockwise.
+    pub cull_back: bool = false
+}
+
+@derive(Eq, Show)
+pub enum PipelineState { Compiling, Ready, Failed { log: str } }
+
+@derive(Copy)
+priv struct PipelineEntry { key: [u8; 32], pipeline: Pipeline, uses: u32 }
+
+priv fn factor_code(f: Factor) -> u32 {
+    match f {
+        .Zero => 0, .One => 1, .Src => 2, .OneMinusSrc => 3, .SrcAlpha => 4, .OneMinusSrcAlpha => 5
+        .Dst => 6, .OneMinusDst => 7, .DstAlpha => 8, .OneMinusDstAlpha => 9
+    }
+}
+
+priv fn op_code(o: BlendOp) -> u32 { match o { .Add => 0, .Subtract => 1, .ReverseSubtract => 2, .Min => 3, .Max => 4 } }
+priv fn compare_code(c: Compare) -> u32 { match c { .Always => 0, .LessEqual => 1, .Less => 2, .Never => 3 } }
+priv fn vertex_code(f: VertexFormat) -> u32 { match f { .Float => 0, .Float2 => 1, .Float3 => 2, .Float4 => 3, .UInt4 => 4 } }
+
+priv fn bridge_pipeline(d: PipelineDesc) -> GraficaPipeline {
+    let depth = d.depth ?? Depth {}
+    GraficaPipeline {
+        format: format_code(d.format)
+        blend: [factor_code(d.blend.color.src), factor_code(d.blend.color.dst), op_code(d.blend.color.op)
+            factor_code(d.blend.alpha.src), factor_code(d.blend.alpha.dst), op_code(d.blend.alpha.op)]
+        write_mask: d.write_mask.to_u32()
+        has_depth: flag(d.depth.is_some())
+        compare: compare_code(depth.compare)
+        depth_write: flag(depth.write)
+        cull_back: flag(d.cull_back)
+        stride: d.layout.stride
+        instance_stride: d.layout.instance_stride
+        bias: depth.bias
+        bias_slope: depth.bias_slope
+    }
+}
+
+/// Same bytes only for the same pipeline.
+priv fn pipeline_key(d: PipelineDesc, p: GraficaPipeline, attributes: [GraficaAttribute]) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(256)
+    for s in [d.msl.len(), d.vertex.len(), d.fragment.len(), attributes.len()] { b.push_u64_le(s) }
+    for w in p.blend { b.push_u32_le(w) }
+    for w in [p.format, p.write_mask, p.has_depth, p.compare, p.depth_write, p.cull_back, p.stride, p.instance_stride
+        std.f32.to_bits(p.bias), std.f32.to_bits(p.bias_slope)] { b.push_u32_le(w) }
+    for a in attributes { for w in [a.location, a.format, a.offset, a.stream] { b.push_u32_le(w) } }
+    b.push_str(d.vertex)
+    b.push_str(d.fragment)
+    let h = std.hash.Blake3.new()
+    h.update(b)
+    h.update(std.bytes.of_str(d.msl))
+    h.finish()
+}
+
+/// Starts to compile a pipeline and returns at once. Equal descriptions share one, so each call
+/// here needs its own [[Gpu.release_pipeline]].
+pub fn Gpu.pipeline(mut g: Gpu, d: PipelineDesc) -> Pipeline needs { Metal } {
+    let c = bridge_pipeline(d)
+    let attributes: Vec<GraficaAttribute> = Vec.with_capacity(d.layout.attributes.len())
+    for a in d.layout.attributes {
+        attributes.push(GraficaAttribute { location: a.location, format: vertex_code(a.format), offset: a.offset, stream: if a.stream == .Vertex { 0 } else { 1 } })
+    }
+    let key = pipeline_key(d, c, attributes)
+    for i in 0..g.pipelines.len() {
+        if g.pipelines[i].key == key {
+            g.pipelines[i].uses += 1
+            return g.pipelines[i].pipeline
+        }
+    }
+    let pipeline = Pipeline { id: Metal.pipeline(g.host, d.msl, d.vertex, d.fragment, c, attributes) }
+    if !pipeline.is_none() { g.pipelines.push(PipelineEntry { key, pipeline, uses: 1 }) }
+    pipeline
+}
+
+pub fn Gpu.pipeline_state(mut g: Gpu, p: Pipeline) -> PipelineState needs { Metal } {
+    match Metal.pipeline_state(g.host, p.id) {
+        0 => .Compiling
+        1 => .Ready
+        _ => .Failed { log: message(g.host) }
+    }
+}
+
+/// Waits for the pipelines that are still compiling: the end of a load.
+pub fn Gpu.wait_pipelines(mut g: Gpu) needs { Metal } { Metal.pipelines_wait(g.host) }
+
+pub fn Gpu.release_pipeline(mut g: Gpu, p: Pipeline) needs { Metal } {
+    let .Some(i) = g.pipelines.view_of().find_index { e => e.pipeline == p } else { return }
+    g.pipelines[i].uses -= 1
+    if g.pipelines[i].uses > 0 { return }
+    let _ = g.pipelines.try_remove(i)
+    Metal.free(g.host, p.id)
+}

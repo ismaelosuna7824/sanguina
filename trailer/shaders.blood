@@ -1,0 +1,141 @@
+/// The shaders of the canvas, and those that turn several moments into one picture.
+namespace trailer
+
+/// Every shape is an instance of the same quad; `how` says which one and its measures, in pixels.
+priv const SHAPE_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct In {
+    float4 rect [[attribute(0)]];
+    float4 color [[attribute(1)]];
+    float4 how [[attribute(2)]];
+    float4 clip [[attribute(3)]];
+};
+struct Out {
+    float4 at [[position]];
+    float4 rect [[flat]];
+    float4 color [[flat]];
+    float4 how [[flat]];
+    float4 clip [[flat]];
+};
+
+vertex Out shape_vertex(uint i [[vertex_id]], In v [[stage_in]], constant float4 &size [[buffer(0)]]) {
+    float2 c = float2(i == 1 || i == 2 || i == 4, i == 2 || i == 4 || i == 5);
+    float pad = 2.0 + ((int(v.how.x) == 1 || int(v.how.x) == 5) ? v.how.y : 0.0);
+    float2 p = v.rect.xy - pad + c * (v.rect.zw + 2.0 * pad);
+    return {float4(p / size.xy * float2(2, -2) + float2(-1, 1), 0, 1), v.rect, v.color, v.how, v.clip};
+}
+
+static float hash(int2 p, uint seed) {
+    uint h = uint(p.x) * 374761393u + uint(p.y) * 668265263u + seed * 2246822519u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return float((h ^ (h >> 16)) & 0xffffffu) / 16777215.0;
+}
+
+static float value_noise(float2 p, uint seed) {
+    float2 f = floor(p), u = p - f;
+    int2 i = int2(f);
+    u = u * u * (3.0 - 2.0 * u);
+    return mix(mix(hash(i, seed), hash(i + int2(1, 0), seed), u.x), mix(hash(i + int2(0, 1), seed), hash(i + int2(1, 1), seed), u.x), u.y);
+}
+
+// How worn ink moves away from where it should be, from -1 to 1: slow bends, and small tears.
+static float2 wear(float2 p, uint seed) {
+    float2 a = float2(value_noise(p, seed), value_noise(p, seed + 7u));
+    float2 b = float2(value_noise(p * 3.1, seed + 13u), value_noise(p * 3.1, seed + 29u));
+    float2 c = float2(value_noise(p * 9.0, seed + 41u), value_noise(p * 9.0, seed + 53u));
+    return (a * 0.45 + b * 0.30 + smoothstep(0.55, 0.75, c) * 0.25) * 2.0 - 1.0;
+}
+
+// Part of the pixel around `p` that a box from `a` to `b` covers.
+static float box(float2 p, float2 a, float2 b) {
+    float2 c = clamp(min(p + 0.5, b) - max(p - 0.5, a), 0.0, 1.0);
+    return c.x * c.y;
+}
+
+static float rounded(float2 p, float4 r, float radius) {
+    if (radius <= 0.0) return box(p, r.xy, r.xy + r.zw);
+    float2 half_size = r.zw * 0.5, q = abs(p - r.xy - half_size) - half_size + radius;
+    return clamp(0.5 - (length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius), 0.0, 1.0);
+}
+
+// Parallel lines `width` thick, one every `period`, leaning as `side` says.
+static float lines(float2 p, float period, float width, float side) {
+    float x = (p.x + p.y * side) * 0.70710678, m = abs(x - period * (floor(x / period) + 0.5));
+    return clamp(0.5 + width * 0.5 - m, 0.0, 1.0);
+}
+
+// Distance to the arrow of the pointer, in its own units.
+static float arrow(float2 p) {
+    const float2 v[7] = {float2(0, 0), float2(0, 17), float2(3.9, 13.4), float2(6.5, 19.4), float2(9.1, 18.3), float2(6.5, 12.4), float2(11.9, 12.4)};
+    float d = dot(p - v[0], p - v[0]), s = 1.0;
+    for (int i = 0, j = 6; i < 7; j = i, i++) {
+        float2 e = v[j] - v[i], w = p - v[i], b = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
+        d = min(d, dot(b, b));
+        bool3 c = bool3(p.y >= v[i].y, p.y < v[j].y, e.x * w.y > e.y * w.x);
+        if (all(c) || all(not(c))) s = -s;
+    }
+    return s * sqrt(d);
+}
+
+fragment float4 shape_fragment(Out v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 p = v.at.xy, local = p - v.rect.xy;
+    float4 c = v.color;
+    float cover = 1.0;
+    switch (int(v.how.x)) {
+    case 1: {
+        float2 q = local + (v.how.y > 0.0 ? wear(local * v.how.z, uint(v.how.w)) * v.how.y : float2(0));
+        float2 k = q / v.rect.zw;
+        cover = t.sample(s, k, gradient2d(float2(1.0 / v.rect.z, 0), float2(0, 1.0 / v.rect.w))).a * all(k >= 0.0 && k <= 1.0);
+        break;
+    }
+    case 2: {
+        c *= t.sample(s, clamp(local / v.rect.zw, 0.0, 1.0), gradient2d(float2(1.0 / v.rect.z, 0), float2(0, 1.0 / v.rect.w)));
+        cover = rounded(p, v.rect, v.how.y);
+        break;
+    }
+    case 3:
+        // The dark lines of a full bar.
+        c.rgb = mix(c.rgb, float3(0.0392), 0.24 * lines(local, 3.0 * v.how.y, v.how.y, 1.0));
+        cover = box(p, v.rect.xy, v.rect.xy + v.rect.zw);
+        break;
+    case 4:
+        cover = lines(local, 5.0 * v.how.y, v.how.y, 1.0) * box(p, v.rect.xy, v.rect.xy + v.rect.zw);
+        break;
+    case 5: {
+        float2 q = p + wear(local * v.how.z * float2(1.0, 1.55), uint(v.how.w)) * v.how.y;
+        cover = rounded(q, v.rect, 0.5 * v.how.y);
+        break;
+    }
+    case 6: {
+        float w = v.how.y;
+        cover = rounded(p, v.rect, v.how.z) - rounded(p, float4(v.rect.xy + w, v.rect.zw - 2.0 * w), max(v.how.z - w, 0.0));
+        break;
+    }
+    case 7: {
+        float k = v.rect.z / 14.0, d = arrow(local / k - 1.2) * k;
+        cover = clamp(0.5 + 1.25 * k - d, 0.0, 1.0);
+        c.rgb = mix(float3(1.0), float3(0.0), clamp(0.5 - d, 0.0, 1.0));
+        break;
+    }
+    default: cover = rounded(p, v.rect, v.how.y);
+    }
+    return float4(c.rgb, c.a * cover * box(p, v.clip.xy, v.clip.zw));
+}
+"#
+
+/// Light adds up as light, not as the numbers of a screen.
+priv const LIGHT_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 full_vertex(uint i [[vertex_id]]) { return float4(float2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1); }
+static float3 to_light(float3 c) { return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045); }
+static float3 to_screen(float3 c) { return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308); }
+fragment float4 gather_fragment(float4 at [[position]], texture2d<float> t [[texture(0)]], constant float4 &share [[buffer(0)]]) {
+    return float4(to_light(t.read(uint2(at.xy)).rgb) * share.x, share.x);
+}
+fragment float4 resolve_fragment(float4 at [[position]], texture2d<float> t [[texture(0)]]) {
+    return float4(to_screen(clamp(t.read(uint2(at.xy)).rgb, 0.0, 1.0)), 1);
+}
+"#

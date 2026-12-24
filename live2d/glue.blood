@@ -1,0 +1,69 @@
+/// Glue: pairs of vertices of two meshes that attract each other, to hide the seam between them.
+namespace live2d
+
+@derive(Copy)
+priv struct Glue { band: i32, keyforms: Span, a: u64, b: u64, pairs: Span }
+
+priv struct Glues {
+    items: Vec<Glue>,
+    /// One after the other, those of mesh `a` and of mesh `b`.
+    weights: Vec<f32>,
+    vertices: Vec<u16>,
+    intensities: Vec<f32>,
+}
+
+priv fn read_glues(s: Sections, meshes: [Mesh]) -> Glues fails { Error } {
+    let count = count_of(s, N_GLUES)
+    let bands = ints(s, 91, count)?
+    let begins = ints(s, 92, count)?
+    let counts = ints(s, 93, count)?
+    let first = ints(s, 94, count)?
+    let second = ints(s, 95, count)?
+    let pair_begins = ints(s, 96, count)?
+    let pair_counts = ints(s, 97, count)?
+    let weights = floats(s, 98, count_of(s, N_GLUE_INFO))?
+    let vertices = shorts(s, 99, count_of(s, N_GLUE_INFO))?
+    let intensities = floats(s, 100, count_of(s, N_GLUE_KEYFORMS))?
+    let items: Vec<Glue> = Vec.with_capacity(count)
+    for i in 0..count {
+        let pairs = span_in(pair_begins[i], pair_counts[i], weights.len(), "glue vertex")?
+        let keyforms = span_in(begins[i], counts[i], intensities.len(), "glue keyform")?
+        if pairs.count == 0 { continue }
+        if pairs.count % 2 != 0 { fail damaged("glue $i has a vertex without its pair") }
+        if first[i] < 0 || second[i] < 0 || first[i] == second[i] || first[i].to_u64() >= meshes.len() || second[i].to_u64() >= meshes.len() {
+            fail damaged("glue $i does not join two art meshes")
+        }
+        let a = first[i].to_u64()
+        let b = second[i].to_u64()
+        for k in 0..pairs.count {
+            if vertices[pairs.from + k].to_u64() >= meshes[if k % 2 == 0 { a } else { b }].vertices { fail damaged("glue $i has a vertex that does not exist") }
+        }
+        items.push(Glue { band: bands[i], keyforms, a, b, pairs })
+    }
+    Glues { items: move items, weights: move weights, vertices: move vertices, intensities: move intensities }
+}
+
+/// Pulls together the vertices of the pairs of meshes where one has changed. `firsts` has the first
+/// vertex of each mesh. False if the model is damaged.
+priv fn apply_glues(g: Glues, bands: Bands, values: [f32], changed: [bool], firsts: [u64], mut vertices: Vec<[f32; 2]>, mut slots: Vec<Slot>) -> bool {
+    for glue in g.items {
+        if !changed[glue.a] && !changed[glue.b] { continue }
+        if !band_slots(bands, glue.band, glue.keyforms.count, values, mut slots) { return false }
+        let intensity: f32 = 0.0
+        for s in slots { intensity += g.intensities[glue.keyforms.from + s.index] * s.weight }
+        let k = glue.pairs.from
+        while k < span_end(glue.pairs) {
+            let at_a = firsts[glue.a] + g.vertices[k].to_u64()
+            let at_b = firsts[glue.b] + g.vertices[k + 1].to_u64()
+            let (a, b) = attract(vertices[at_a], vertices[at_b], g.weights[k], g.weights[k + 1], intensity)
+            vertices[at_a] = a
+            vertices[at_b] = b
+            k += 2
+        }
+    }
+    true
+}
+
+priv fn attract(a: [f32; 2], b: [f32; 2], weight_a: f32, weight_b: f32, intensity: f32) -> ([f32; 2], [f32; 2]) {
+    (mix(a, b, weight_a * intensity), mix(b, a, weight_b * intensity))
+}

@@ -1,0 +1,133 @@
+/// Web wallpapers: the page's start-up script, its messages, and the cursor.
+namespace fondo
+
+pub struct WebOptions {
+    pub fps: f64 = 30.0
+    /// 0 to 1.
+    pub volume: f64 = 0.0
+    /// 0.5 to 1: lowers `devicePixelRatio`, so canvases draw fewer pixels.
+    pub scale: f64 = 1.0
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+    pub colors: Colors = Colors {}
+    /// The page tells by itself when its first picture is up.
+    pub paints_itself: bool = false
+    /// The `applyUserProperties` object, as JSON.
+    pub user: str = "{}"
+}
+
+/// JSON that is also safe inside a script: `<` cannot open a tag and U+2028/9 cannot end a line.
+priv fn js_string(s: str) -> str {
+    std.json.encode(s.clone()).replace("<", "\\u003c").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+/// Mirrors and colours the page. `page_point` mirrors the cursor around the same center.
+priv const LOOK: str = """
+;(function(){var t='',f='',set=function(){var r=document.documentElement;if(!r)return;r.style.transform=t;r.style.transformOrigin=t?(innerWidth/2)+'px '+(innerHeight/2)+'px':'';r.style.filter=f;};
+window.__frameLook=function(a,b){t=a;f=b;set();};document.addEventListener('DOMContentLoaded',set,{once:true});addEventListener('resize',set);})();
+"""
+
+/// Tells when the first picture of the page is up. It runs before the page can replace anything.
+priv const PAINTED: str = """
+(function(){var r=window.requestAnimationFrame.bind(window),done=false,go=function(){if(done)return;done=true;r(function(){r(function(){window.ipc.postMessage('{"type":"painted"}');});});};
+addEventListener('load',go);document.addEventListener('DOMContentLoaded',function(){setTimeout(go,8000);});})();
+"""
+
+/// Gives the page its mirroring and its colours.
+pub fn look_js(flip_x: bool, flip_y: bool, colors: Colors) -> str {
+    let t = if flip_x && flip_y { "scale(-1, -1)" } else if flip_x { "scaleX(-1)" } else if flip_y { "scaleY(-1)" } else { "" }
+    "window.__frameLook && window.__frameLook('$t', '${colors.css()}');"
+}
+
+pub fn web_preload(o: WebOptions) -> str {
+    let general = "{\"fps\":${o.fps},\"language\":\"en-us\",\"__frameMuted\":${o.volume <= 0.0},\"__frameVolume\":${o.volume}}"
+    let s = if o.paints_itself { "" } else { PAINTED.clone() }
+    // The user object goes last: its text may hold anything, including a mark.
+    s.push(WEB_SHIM.replace("__SCALE__", "${std.num.clamp(o.scale, 0.5, 1.0)}")
+        .replace("__LOW_POWER__", "true")
+        .replace("__GENERAL__", general)
+        .replace("__USER__", o.user))
+    s.push(LOOK)
+    s.push(look_js(o.flip_x, o.flip_y, o.colors))
+    s
+}
+
+priv fn object_fit(fit: Fit) -> str { match fit { .Fill => "cover", .Fit => "contain", .Stretch => "fill", .Center => "none" } }
+
+/// Applies the settings of a page made by [[video_page]]. One pixel of the video is one of the
+/// display when it is not scaled, as with every other video.
+pub fn video_look_js(fit: Fit, rate: f64) -> str {
+    "var v=document.getElementById('v');if(v){v.style.objectFit='${object_fit(fit)}';v.style.zoom=${if fit == .Center { "1/devicePixelRatio" } else { "1" }};v.style.width=v.style.height=${if fit == .Center { "(100*devicePixelRatio)+'%'" } else { "'100%'" }};v.defaultPlaybackRate=v.playbackRate=$rate;}"
+}
+
+/// A page that loops one video file of the served folder, for formats AVFoundation cannot open.
+pub fn video_page(file: str, fit: Fit, is_muted: bool, rate: f64) -> str {
+    let s = "<!doctype html><meta charset=\"utf-8\"><style>html,body{margin:0;height:100%;background:#000;overflow:hidden}video{display:block}</style><video id=\"v\" loop autoplay playsinline"
+    if is_muted { s.push(" muted") }
+    s.push("></video><script>")
+    s.push(video_look_js(fit, rate))
+    s.push("(function(){var say=function(t){window.ipc.postMessage(JSON.stringify({type:t}))};v.onerror=function(){say('mediaError')};v.requestVideoFrameCallback(function(){say('painted')});v.src=encodeURIComponent(")
+    s.push(js_string(file))
+    s.push(");v.play().catch(function(){});})();</script>")
+    s
+}
+
+/// What one page has asked for so far.
+@derive(Copy, Eq, Show)
+pub struct WebState { pub loaded: bool = false, pub wants_audio: bool = false, pub wants_media: bool = false, pub media_failed: bool = false, pub painted: bool = false, pub resync: bool = false }
+
+priv const BRIDGE: str = "window.__frameBridge && window.__frameBridge."
+
+pub fn paused_js(paused: bool) -> str { "${BRIDGE}setPaused($paused);" }
+
+pub fn volume_js(volume: f64) -> str { "${BRIDGE}setVolume($volume);" }
+
+/// Takes one page message; returns a script to answer with, or an empty one.
+pub fn WebState.message(mut w: WebState, raw: [u8], paused: bool, volume: f64) -> str {
+    let m = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => return "" }
+    let kind = text_field(m, "type")
+    if kind == "domReady" {
+        // Scripts sent before the page existed were lost, so send the state again.
+        w.loaded = true
+        w.resync = true
+        return "${paused_js(paused)}${volume_js(volume)}"
+    }
+    if kind == "listenerRegistered" {
+        let which = text_field(m, "kind")
+        if which == "audio" { w.wants_audio = true }
+        if which == "media" {
+            w.wants_media = true
+            w.resync = true
+        }
+    }
+    if kind == "mediaError" { w.media_failed = true }
+    if kind == "painted" { w.painted = true }
+    if kind == "requestRandomFile" {
+        // No folder property is bound, so the page's callback gets an empty path.
+        let id = if m.get_view("id") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        return "${BRIDGE}resolveRandomFile($id, ${js_string(text_field(m, "propertyName"))}, \"\");"
+    }
+    ""
+}
+
+priv fn text_field(m: std.json.Value, key: str) -> str {
+    if m.get_view(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
+
+/// Whether a point is on the empty desktop: in a work area and under no window.
+pub fn on_desktop(x: i32, y: i32, screens: [Screen], windows: [AppWindow]) -> bool {
+    for w in windows { if w.bounds.contains(x, y) { return false } }
+    for s in screens { if s.work.contains(x, y) { return true } }
+    false
+}
+
+/// A cursor point as the page sees it: physical pixels of the display, mirrored with the page.
+pub fn page_point(s: Screen, scale: f64, x: f64, y: f64, flip_x: bool, flip_y: bool) -> (i64, i64) {
+    let w = std.f64.round((s.bounds.right - s.bounds.left).to_f64() * scale).to_i64()
+    let h = std.f64.round((s.bounds.bottom - s.bounds.top).to_f64() * scale).to_i64()
+    let px = std.f64.floor((x - s.bounds.left.to_f64()) * scale).to_i64()
+    let py = std.f64.floor((y - s.bounds.top.to_f64()) * scale).to_i64()
+    (if flip_x { w - 1 - px } else { px }, if flip_y { h - 1 - py } else { py })
+}

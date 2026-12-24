@@ -1,0 +1,370 @@
+/// The "Browse folder" picker: a bounded scan of a folder, or of dropped paths, for wallpapers that
+/// can play, and the files behind its `browse/<session>/<index>/<role>` addresses. Nothing is
+/// copied; adding stores paths.
+namespace gestor
+
+/// Largest video that the page loads whole to preview it; a bigger one shows a still.
+pub const MAX_MEDIA_BYTES: u64 = 268_435_456
+
+/// One thing the user can tick.
+@derive(std.Json)
+pub struct FoundItem {
+    /// The file or folder that adding stores.
+    pub path: str
+    /// Resolved folder, or lone file, that its served files must stay in.
+    pub root: str
+    pub title: str
+    /// Its folder below the scanned one; empty at the top.
+    pub folder: str = ""
+    /// `Video`, `GIF`, `Image`, `Scene`, `Web` or `Live2D`.
+    pub kind: str
+    /// Picture, or video to take a still from.
+    pub preview: Option<str> = .None
+    pub media: Option<str> = .None
+    pub known: bool = false
+}
+
+/// Bounds of one scan.
+@derive(Copy)
+pub struct ScanLimits {
+    /// Folder levels below the chosen one.
+    pub max_depth: u64 = 8,
+    pub max_items: u64 = 2000,
+    pub max_dirs: u64 = 20_000,
+}
+
+@derive(std.Json)
+pub struct ScanReport {
+    /// In folder and name order.
+    pub items: Vec<FoundItem> = []
+    /// Folders below `max_depth` were left out.
+    pub depth_limit_hit: bool = false
+    pub item_limit_hit: bool = false
+    pub dir_limit_hit: bool = false
+    /// Folders that could not be read.
+    pub unreadable: u64 = 0
+    /// Links that lead outside the chosen folder.
+    pub skipped_links: u64 = 0
+}
+
+/// `project.json`, `scene.json` and a `.pkg` stand for their folder.
+priv fn means_its_folder(path: str) -> bool {
+    let name = std.text.ascii_lower_str(file_name(path))
+    name == "project.json" || name == "scene.json" || extension(path) == "pkg"
+}
+
+/// The item for a lone file; `.None` when it is not a wallpaper.
+priv fn file_item(path: str, root: str, folder: str) -> Option<FoundItem> {
+    let name = file_name(path)
+    let kind = match extension(path) {
+        "gif" => "GIF",
+        "html" | "htm" => "Web",
+        "pkg" => "Scene",
+        _ => if std.text.ascii_lower_str(name).ends_with(".model3.json") { "Live2D" }
+            else if is_video(path) { "Video" }
+            else if is_image(path) { "Image" }
+            else { return .None },
+    }
+    let title = file_stem(path)
+    if trim(title).is_empty() { title = name }
+    .Some(FoundItem {
+        path: path.clone(),
+        root: root.clone(),
+        title,
+        folder: folder.clone(),
+        kind,
+        preview: if is_video(path) || is_image(path) { .Some(path.clone()) } else { .None },
+        media: if is_video(path) { .Some(path.clone()) } else { .None },
+    })
+}
+
+/// Whether playing the folder `dir` could start a program. A preset counts: what it starts is named
+/// elsewhere.
+priv fn runs_a_program(dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(p) = biblioteca.WallpaperProject.load_or_infer_from_dir(dir) else { return false }
+    match p.wallpaper_type() {
+        .Application | .Preset => true,
+        _ => extension(p.file) == "exe",
+    }
+}
+
+priv fn first_file(dir: str, names: [str]) -> Option<str> needs { std.sys.Fs } {
+    for n in names {
+        let path = std.path.join(dir, n)
+        if is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// The item for a wallpaper folder; `.None` for one that runs a program.
+priv fn project_item(dir: str, root: str, folder: str) -> Option<FoundItem> needs { std.sys.Fs } {
+    if runs_a_program(dir) { return .None }
+    let kind = "Scene"
+    let title = file_name(dir)
+    let media: Option<str> = .None
+    let preview: Option<str> = .None
+    try {
+        let entry = biblioteca.WallpaperLibraryEntry.from_dir(dir, .CustomFolder)?
+        kind = match entry.wallpaper_type {
+            .Video => "Video",
+            .Web => "Web",
+            .Live2D => "Live2D",
+            _ => "Scene",
+        }
+        if !trim(entry.project.title).is_empty() { title = trim(entry.project.title).to_owned() }
+        if kind == "Video" && entry.entry_file is .Some(f) && is_file(f) && is_video(f) { media = .Some(f.clone()) }
+        preview = entry.preview_path.clone()
+    } catch {
+        _ => {
+            if first_file(dir, ["index.html", "index.htm"]).is_some() { kind = "Web" }
+            else if has_live2d_model(dir) { kind = "Live2D" }
+        }
+    }
+    if preview is .None { preview = first_file(dir, ["preview.gif", "preview.jpg", "preview.png"]) }
+    if preview is .Some(p) && !is_image(p) { preview = .None }
+    if preview is .None { preview = media.clone() }
+    .Some(FoundItem { path: dir.clone(), root: root.clone(), title, folder: folder.clone(), kind, preview, media })
+}
+
+priv fn has_live2d_model(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries { if std.text.ascii_lower_str(e.name).ends_with(".model3.json") { return true } }
+    false
+}
+
+/// Whether the chosen folder itself is one wallpaper. A stray `index.html` beside videos does not
+/// turn a collection into one.
+priv fn chosen_is_project(dir: str) -> bool needs { std.sys.Fs } {
+    if is_file(std.path.join(dir, "project.json")) { return true }
+    if !biblioteca.is_single_wallpaper_project_dir(dir) { return false }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return true }
+    for e in entries { if is_video(e.name) { return false } }
+    true
+}
+
+priv struct Walk {
+    limits: ScanLimits,
+    report: ScanReport,
+    seen_dirs: Set<str>,
+    seen_items: Set<str>,
+    dirs_read: u64,
+}
+
+priv fn Walk.stopped(w: Walk) -> bool { w.report.item_limit_hit || w.report.dir_limit_hit }
+
+priv fn Walk.push(mut w: Walk, move item: FoundItem, on_found: |u64| -> ()) {
+    if !w.seen_items.insert(biblioteca.normalize_wallpaper_key(item.path)) { return }
+    if w.report.items.len() >= w.limits.max_items {
+        w.report.item_limit_hit = true
+        return
+    }
+    w.report.items.push(item)
+    on_found(w.report.items.len())
+}
+
+/// `path` below `top`, `""` for `top` itself.
+priv fn below(path: str, top: str) -> str {
+    if path.len() <= top.len() + 1 || !path.starts_with(top) { return "" }
+    path[top.len() + 1..].clone()
+}
+
+/// Lists `dir`, which lies `depth` levels below `top`; `root` is `top` resolved.
+priv fn Walk.folder(mut w: Walk, dir: str, top: str, root: str, depth: u64, on_found: |u64| -> ()) needs { std.sys.Fs } {
+    if w.stopped() { return }
+    let .Some(real) = real_path(dir) else {
+        w.report.unreadable += 1
+        return
+    }
+    if !w.seen_dirs.insert(real) { return }
+    if w.dirs_read >= w.limits.max_dirs {
+        w.report.dir_limit_hit = true
+        return
+    }
+    w.dirs_read += 1
+    if if depth == 0 { chosen_is_project(dir) } else { biblioteca.is_single_wallpaper_project_dir(dir) } {
+        let folder = if depth > 0 && parent_dir(dir) is .Some(p) { below(p, top) } else { "" }
+        if project_item(dir, root, folder) is .Some(item) { w.push(item, on_found) }
+        return
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => {
+        w.report.unreadable += 1
+        return
+    } }
+    let files: Vec<str> = []
+    let dirs: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let path = std.path.join(dir, e.name)
+        let kind = e.kind
+        if kind is .Symlink {
+            // Only links that stay inside the chosen folder: nothing else may be served.
+            let .Some(target) = real_path(path) else { continue }
+            if !is_within(target, root) {
+                w.report.skipped_links += 1
+                continue
+            }
+            let .Some(k) = kind_at(target) else { continue }
+            kind = k
+        }
+        if kind is .Dir { dirs.push(path) } else if kind is .File { files.push(path) }
+    }
+    files.sort_by { a, b => std.text.ascii_lower_str(file_name(a)).cmp(std.text.ascii_lower_str(file_name(b))) }
+    dirs.sort_by { a, b => std.text.ascii_lower_str(file_name(a)).cmp(std.text.ascii_lower_str(file_name(b))) }
+
+    let folder = below(dir, top)
+    let items: Vec<FoundItem> = []
+    let only_previews = true
+    for f in files {
+        if file_item(f, root, folder) is .Some(item) {
+            if !is_preview_still(item.path) { only_previews = false }
+            items.push(item)
+        }
+    }
+    for item in move items {
+        if w.stopped() { return }
+        if only_previews || !is_preview_still(item.path) { w.push(item, on_found) }
+    }
+    for sub in dirs {
+        if depth >= w.limits.max_depth {
+            w.report.depth_limit_hit = true
+            return
+        }
+        w.folder(sub, top, root, depth + 1, on_found)
+    }
+}
+
+priv fn is_preview_still(path: str) -> bool { is_image(path) && std.text.eq_ignore_ascii_case(file_stem(path), "preview") }
+
+/// Scans the chosen folder, or the dropped files and folders; `on_found` gets the running count.
+pub fn scan(inputs: [str], limits: ScanLimits, on_found: |u64| -> ()) -> ScanReport needs { std.sys.Fs } {
+    let w = Walk { limits, report: ScanReport {}, seen_dirs: Set.new(), seen_items: Set.new(), dirs_read: 0 }
+    for input in inputs {
+        if w.stopped() { break }
+        let path = input.clone()
+        if means_its_folder(path) && is_file(path) && parent_dir(path) is .Some(p) { path = p }
+        let .Some(root) = real_path(path) else { continue }
+        if is_dir(path) { w.folder(path, path, root, 0, on_found) }
+        else if file_item(path, root, "") is .Some(item) { w.push(item, on_found) }
+    }
+    w.report
+}
+
+/// The keys of wallpapers already in the library, as listed and with links resolved.
+pub fn library_keys(paths: [str]) -> Set<str> needs { std.sys.Fs } {
+    let keys: Set<str> = Set.new()
+    for path in paths {
+        let _ = keys.insert(biblioteca.normalize_wallpaper_key(path))
+        if real_path(path) is .Some(real) { let _ = keys.insert(biblioteca.normalize_wallpaper_key(real)) }
+    }
+    keys
+}
+
+/// Whether `path` is one of [[library_keys]].
+pub fn in_library(keys: Set<str>, path: str) -> bool needs { std.sys.Fs } {
+    keys.contains(biblioteca.normalize_wallpaper_key(path))
+        || (real_path(path) is .Some(real) && keys.contains(biblioteca.normalize_wallpaper_key(real)))
+}
+
+/// Adds the paths that still exist and can play to the imported wallpapers; returns how many are new.
+pub fn add_to_library(mut settings: biblioteca.AppSettings, paths: [str]) -> u64 needs { std.sys.Fs } {
+    let added: u64 = 0
+    for path in paths {
+        let listable = if is_dir(path) { !runs_a_program(path) } else { is_file(path) && file_item(path, path, "").is_some() }
+        if listable && settings.add_imported_wallpaper(path) { added += 1 }
+    }
+    added
+}
+
+/// Whether dropped `paths` open the picker: a folder or several files. One file is imported at once,
+/// and archives alone are unpacked.
+pub fn opens_picker(paths: [str]) -> bool needs { std.sys.Fs } {
+    if paths.len() == 0 { return false }
+    if paths.len() == 1 { return is_dir(paths[0]) }
+    for p in paths { if !is_supported_archive(p) || is_dir(p) { return true } }
+    false
+}
+
+/// The files of the open picker. Its addresses name only a session and an index, so no path from
+/// the page is ever opened.
+pub struct Picker {
+    /// 0 is no session.
+    pub session: u64 = 0,
+    priv last: u64 = 0,
+    pub items: Vec<FoundItem> = [],
+}
+
+/// Starts to serve `items`; returns the session.
+pub fn Picker.open(mut p: Picker, move items: Vec<FoundItem>) -> u64 {
+    p.last += 1
+    p.session = p.last
+    p.items = items
+    p.session
+}
+
+/// Stops serving anything.
+pub fn Picker.close(mut p: Picker) {
+    p.session = 0
+    p.items.clear()
+}
+
+/// The resolved file of item `index`, if it is still media inside the folder the user chose.
+pub fn Picker.resolve(p: Picker, session: u64, index: u64, media: bool) -> Option<str> needs { std.sys.Fs } {
+    if p.session == 0 || p.session != session || index >= p.items.len() { return .None }
+    let item = p.items[index]
+    let wanted = if media { item.media.clone() } else { item.preview.clone() }
+    let .Some(path) = wanted else { return .None }
+    let .Some(real) = real_path(path) else { return .None }
+    let playable = is_video(real) || (!media && is_image(real))
+    if playable && is_file(real) && is_within(real, item.root) { .Some(real) } else { .None }
+}
+
+/// The paths to store for the ticked `indices`.
+pub fn Picker.paths(p: Picker, session: u64, indices: [u64]) -> Vec<str> {
+    if p.session == 0 || p.session != session { return [] }
+    [p.items[i].path.clone() for i in indices if i < p.items.len()]
+}
+
+/// The message that shows the finished scan.
+pub fn Picker.ready_json(p: Picker, report: ScanReport, folder: str) -> str needs { std.sys.Fs } {
+    let limits = ScanLimits {}
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("state", "ready")
+    w.field_u64("session", p.session)
+    w.field_str("folder", folder)
+    w.key("items")
+    w.begin_array()
+    for i in 0..p.items.len() {
+        let item = p.items[i]
+        let base = "$ORIGIN/browse/${p.session}/$i"
+        let preview = p.resolve(p.session, i, false)
+        let media = p.resolve(p.session, i, true)
+        let still = preview is .Some(s) && !is_video(s)
+        let too_large = media is .Some(m) && file_size(m) > MAX_MEDIA_BYTES
+        w.begin_object()
+        w.field_u64("id", i)
+        w.field_str("title", item.title)
+        w.field_str("folder", item.folder)
+        w.field_str("kind", item.kind)
+        w.field_opt("thumb", if preview.is_some() { .Some("$base/thumb") } else { .None })
+        w.field_opt("full", if still { .Some("$base/full") } else { .None })
+        w.field_opt("media", if media.is_some() && !too_large { .Some("$base/media") } else { .None })
+        w.field_bool("tooLarge", too_large)
+        // The picture of a project says nothing about the size of the wallpaper itself.
+        w.field_bool("ownPicture", still && is_file(item.path))
+        w.field_bool("inLibrary", item.known)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_opt("itemLimit", if report.item_limit_hit { .Some(limits.max_items) } else { .None })
+    w.field_opt("depthLimit", if report.depth_limit_hit { .Some(limits.max_depth) } else { .None })
+    w.field_opt("folderLimit", if report.dir_limit_hit { .Some(limits.max_dirs) } else { .None })
+    w.field_u64("unreadable", report.unreadable)
+    w.field_u64("skippedLinks", report.skipped_links)
+    w.end_object()
+    w.finish()
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len } catch { std.sys.IoError { .. } => 0 }
+}

@@ -1,0 +1,65 @@
+/// Video textures: the MP4 file inside a `.tex`, shown at the time of the scene.
+namespace grafica
+
+@derive(Copy)
+priv struct VideoEntry { video: Video, texture: Texture, seconds: f64 }
+
+/// Opens a video, whose sound is ignored, reduced to `max_dim` on its longest side. It shows nothing
+/// until [[Gpu.request_video]] asks for a time.
+pub fn Gpu.open_video(mut g: Gpu, mp4: [u8], flags: u32, max_dim: Option<u32>) -> Video needs { Metal } fails { Error } {
+    let width: u32 = 0
+    let height: u32 = 0
+    let seconds: f64 = 0.0
+    let video = Video { id: Metal.video(g.host, mp4, mut width, mut height, mut seconds) }
+    if video.is_none() { fail Error.Video { why: message(g.host) } }
+    let size = reduced_size(width, height, max_dim)
+    // The frames replace this transparent texel.
+    let texture = g.load_rgba(1, 1, [0, 0, 0, 0], flags) catch { e => {
+        Metal.video_free(g.host, video.id)
+        fail e
+    } }
+    if Metal.video_start(g.host, video.id, texture.id, size.0, size.1) < 0 {
+        let why = message(g.host)
+        Metal.video_free(g.host, video.id)
+        g.free_texture(texture)
+        fail Error.Video { why }
+    }
+    let sampler = g.sampler(SamplerDesc.from_tex_flags(flags))
+    g.textures[slot_of(texture.id)].info = TextureInfo { natural_size: (width, height), ..plain_info(size.0, size.1, .Bgra8, flags, sampler) }
+    g.videos.push(VideoEntry { video, texture, seconds })
+    video
+}
+
+priv fn video_at(g: Gpu, v: Video) -> Option<u64> { g.videos.view_of().find_index { e => e.video == v } }
+
+/// The same handle for the life of the video.
+pub fn Gpu.video_texture(g: Gpu, v: Video) -> Texture {
+    let .Some(i) = video_at(g, v) else { return Texture.NONE }
+    g.videos[i].texture
+}
+
+pub fn Gpu.video_seconds(g: Gpu, v: Video) -> f64 {
+    let .Some(i) = video_at(g, v) else { return 0.0 }
+    g.videos[i].seconds
+}
+
+/// Asks for the frame at `seconds` of scene time, which starts again when the video ends. The next
+/// submit after it is decoded shows it. A video that nobody asks does no work.
+pub fn Gpu.request_video(mut g: Gpu, v: Video, seconds: f64) needs { Metal } {
+    let .Some(i) = video_at(g, v) else { return }
+    if !std.f64.is_finite(seconds) { return }
+    Metal.video_request(g.host, v.id, std.f64.rem_euclid(seconds, g.videos[i].seconds))
+}
+
+pub fn Gpu.video_has_started(mut g: Gpu, v: Video) -> bool needs { Metal } { Metal.video_started(g.host, v.id) != 0 }
+
+/// Waits for the frames asked for, two seconds at most: for rendering that is not live.
+pub fn Gpu.wait_videos(mut g: Gpu) needs { Metal } { Metal.videos_wait(g.host) }
+
+/// Frees the video and its texture.
+pub fn Gpu.free_video(mut g: Gpu, v: Video) needs { Metal } {
+    let .Some(i) = video_at(g, v) else { return }
+    let .Some(e) = g.videos.try_remove(i) else { return }
+    Metal.video_free(g.host, v.id)
+    g.free_texture(e.texture)
+}

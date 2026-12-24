@@ -1,0 +1,2 @@
+"NSAudioCaptureUsageDescription" = "@NAME@ listens to the sound of your Mac so that wallpapers can move with it. Nothing is recorded or sent.";
+"NSAppleEventsUsageDescription" = "@NAME@ reads the current song from your music player or browser so that wallpapers can show it.";

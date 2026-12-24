@@ -1,0 +1,435 @@
+namespace gestor
+
+priv const HOLA: str = "{\"evento\":\"hola\"}"
+priv const LISTO: str = "{\"evento\":\"listo\"}"
+
+priv fn new_supervisor() -> Supervisor { Supervisor { program: "/x/fondo", displays: ["D1", "D2", "D3"] } }
+
+/// Shows `/a` everywhere, with a process that reads its input and has drawn.
+priv fn on_all_displays(s: biblioteca.AppSettings) -> Supervisor needs { Children, ChildrenControl, std.sys.Clock } fails { CannotStart } {
+    let sup = new_supervisor()
+    sup.apply(ALL_DISPLAYS, "/a", "A", s)?
+    draw(1)
+    let _ = sup.poll(s)
+    sup
+}
+
+priv fn draw(child: u64) needs { ChildrenControl } {
+    ChildrenControl.say(child, HOLA)
+    ChildrenControl.say(child, LISTO)
+}
+
+/// Every process draws.
+priv fn draw_all(mut sup: Supervisor, s: biblioteca.AppSettings) needs { Children, ChildrenControl, std.sys.Clock } {
+    for c in 1..ChildrenControl.started() + 1 { if !ChildrenControl.stopped(c) { draw(c) } }
+    let _ = sup.poll(s)
+}
+
+priv fn shown(sup: Supervisor) -> str {
+    let out: Vec<str> = []
+    sup.slots.for_each { k, slot => out.push("$k=${slot.path}") }
+    std.text.join(out, " ")
+}
+
+priv fn audible(sup: Supervisor, path: str) -> u64 {
+    let n: u64 = 0
+    sup.slots.for_each { _, slot => if !slot.quiet && slot.path == path { n += 1 } }
+    n
+}
+
+/// The process of one display; 0 without one.
+priv fn child_of(sup: Supervisor, key: str) -> u64 {
+    let .Some(slot) = sup.slots.get_view(key) else { return 0 }
+    slot.child ?? 0
+}
+
+priv fn has_line(child: u64, wanted: str) -> bool needs { ChildrenControl } { ChildrenControl.sent(child).contains(wanted) }
+
+test "without wallpapers it is stopped" {
+    provide { FakeChildren, std.sys.SystemFs } {
+        let st = new_supervisor().status(biblioteca.AppSettings {}, Texts {})
+        assert st.state == "stopped"
+        assert st.worker_count == 0
+        assert st.pid is .None
+        assert !st.paused
+    }
+}
+
+test "the old wallpaper stays until the new one has drawn" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply(ALL_DISPLAYS, "/b", "B", s)?
+        let _ = sup.poll(s)
+        assert !ChildrenControl.stopped(1)
+        assert sup.settling()
+        draw(2)
+        assert sup.poll(s)
+        assert ChildrenControl.stopped(1)
+        assert sup.take_ready_titles() == ["A", "B"]
+        assert !sup.settling()
+    }
+}
+
+test "the old wallpaper waits a minute, not forever" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply(ALL_DISPLAYS, "/b", "B", s)?
+        ChildrenControl.say(2, HOLA)
+        pass_ms(59_000)
+        let _ = sup.poll(s)
+        assert !ChildrenControl.stopped(1)
+        pass_ms(2_000)
+        let _ = sup.poll(s)
+        assert ChildrenControl.stopped(1)
+        assert !ChildrenControl.stopped(2)
+    }
+}
+
+test "a replacement that fails before it draws gives the old wallpaper back" {
+    provide { FakeChildren, std.sys.Clock.Test, std.sys.SystemFs } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply(ALL_DISPLAYS, "/b", "B", s)?
+        ChildrenControl.finish(2, false, "no puedo leer /b")
+        assert sup.poll(s)
+        assert shown(sup) == "default=/a"
+        assert child_of(sup, ALL_DISPLAYS) == 1
+        assert !ChildrenControl.stopped(1)
+        let st = sup.status(s, Texts {})
+        assert st.state == "running"
+        assert st.last_error == .Some("no puedo leer /b")
+    }
+}
+
+test "a process that dies starts again, later each time" {
+    provide { FakeChildren, std.sys.Clock.Test, std.sys.SystemFs } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        ChildrenControl.finish(1, false, "x")
+        let _ = sup.poll(s)
+        assert ChildrenControl.started() == 1
+        assert sup.status(s, Texts {}).state == "error"
+        pass_ms(1_000)
+        let _ = sup.poll(s)
+        assert ChildrenControl.started() == 2
+        ChildrenControl.finish(2, false, "x")
+        let _ = sup.poll(s)
+        pass_ms(1_500)
+        let _ = sup.poll(s)
+        assert ChildrenControl.started() == 2
+        pass_ms(600)
+        let _ = sup.poll(s)
+        assert ChildrenControl.started() == 3
+        // A long run forgets the failures.
+        draw(3)
+        let _ = sup.poll(s)
+        pass_ms(61_000)
+        let _ = sup.poll(s)
+        ChildrenControl.finish(3, false, "x")
+        let _ = sup.poll(s)
+        pass_ms(1_000)
+        let _ = sup.poll(s)
+        assert ChildrenControl.started() == 4
+    }
+}
+
+test "a wallpaper that never drew is not tried forever" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = new_supervisor()
+        sup.apply(ALL_DISPLAYS, "/bad", "Bad", s)?
+        for _ in 0..200 {
+            let last = ChildrenControl.started()
+            ChildrenControl.finish(last, false, "x")
+            let _ = sup.poll(s)
+            pass_ms(1_000)
+        }
+        assert ChildrenControl.started() == 3
+        assert retry_wait_ns(1) == 1_000_000_000
+        assert retry_wait_ns(5) == 16_000_000_000
+        assert retry_wait_ns(40) == 60_000_000_000
+    }
+}
+
+test "assigning one display keeps what the others show" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply("D2", "/b", "B", s)?
+        assert shown(sup) == "D1=/a D2=/b D3=/a"
+        assert audible(sup, "/a") == 1
+        // The shared process stays until every replacement has drawn.
+        for c in [2u64, 3] {
+            draw(c)
+            let _ = sup.poll(s)
+            assert !ChildrenControl.stopped(1)
+        }
+        draw(4)
+        let _ = sup.poll(s)
+        assert ChildrenControl.stopped(1)
+    }
+}
+
+test "a failed split puts the shared process back" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply("D2", "/b", "B", s)?
+        ChildrenControl.finish(2, false, "x")
+        let _ = sup.poll(s)
+        assert shown(sup) == "default=/a"
+        assert child_of(sup, ALL_DISPLAYS) == 1
+        assert ChildrenControl.stopped(3) && ChildrenControl.stopped(4)
+    }
+}
+
+test "a split waits for the newest wallpaper of each display" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply("D2", "/b", "B", s)?
+        sup.apply("D2", "/c", "C", s)?
+        draw(3)
+        draw(4)
+        let _ = sup.poll(s)
+        assert !ChildrenControl.stopped(1)
+        draw(child_of(sup, "D2"))
+        let _ = sup.poll(s)
+        assert ChildrenControl.stopped(1) && ChildrenControl.stopped(2)
+        assert shown(sup) == "D1=/a D2=/c D3=/a"
+    }
+}
+
+test "one display given the shared wallpaper adds no process" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply("D2", "/a", "A", s)?
+        assert shown(sup) == "default=/a"
+    }
+}
+
+test "a wallpaper on three displays is heard once, also after that one changes" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply("D2", "/b", "B", s)?
+        draw_all(mut sup, s)
+        sup.apply("D1", "/c", "C", s)?
+        draw_all(mut sup, s)
+        assert shown(sup) == "D1=/c D2=/b D3=/a"
+        assert audible(sup, "/a") == 1
+        assert audible(sup, "/b") == 1
+        assert has_line(child_of(sup, "D3"), "{\"op\":\"silencio\",\"activo\":false}")
+        sup.apply(ALL_DISPLAYS, "/a", "A", s)?
+        assert audible(sup, "/a") == 1
+    }
+}
+
+test "a pause keeps the processes that listen" {
+    provide { FakeChildren, std.sys.Clock.Test, std.sys.SystemFs } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.set_paused(true, s)
+        assert ChildrenControl.started() == 1 && !ChildrenControl.stopped(1)
+        assert has_line(1, "{\"op\":\"pausa\",\"activa\":true}")
+        assert sup.status(s, Texts {}).state == "paused"
+        sup.set_paused(false, s)
+        assert has_line(1, "{\"op\":\"pausa\",\"activa\":false}")
+        assert ChildrenControl.started() == 1
+    }
+}
+
+test "a pause ends the processes that do not listen" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = new_supervisor()
+        sup.apply(ALL_DISPLAYS, "/a", "A", s)?
+        pass_ms(4_000)
+        let _ = sup.poll(s)
+        sup.set_paused(true, s)
+        assert ChildrenControl.stopped(1)
+        sup.set_paused(false, s)
+        assert ChildrenControl.started() == 2
+        assert shown(sup) == "default=/a"
+    }
+}
+
+test "choosing on one display while paused resumes the others" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply("D2", "/b", "B", s)?
+        draw_all(mut sup, s)
+        sup.set_paused(true, s)
+        sup.apply("D2", "/c", "C", s)?
+        assert !sup.paused()
+        assert shown(sup) == "D1=/a D2=/c D3=/a"
+        assert sup.running_count() == 3
+        assert audible(sup, "/a") == 1
+        assert has_line(child_of(sup, "D1"), "{\"op\":\"pausa\",\"activa\":false}")
+    }
+}
+
+test "stopping one wallpaper leaves the other displays running" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply("D2", "/b", "B", s)?
+        assert sup.stop_wallpaper("/b", s) == ["D2"]
+        assert shown(sup) == "D1=/a D3=/a"
+        assert sup.stop_wallpaper("/b", s).is_empty()
+        assert sup.stop_wallpaper("/a", s) == ["D1", "D3"]
+        assert sup.keys().is_empty()
+        for c in 1..ChildrenControl.started() + 1 { assert ChildrenControl.stopped(c) }
+    }
+}
+
+test "going back shows again what each display had" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply("D2", "/b", "B", s)?
+        sup.apply("D3", "/c", "C", s)?
+        draw_all(mut sup, s)
+        let before = sup.snapshot()
+        sup.apply(ALL_DISPLAYS, "/t", "T", s)?
+        draw_all(mut sup, s)
+        sup.restore(before, s)
+        assert shown(sup) == "D1=/a D2=/b D3=/c"
+        assert sup.snapshot() == before
+        draw_all(mut sup, s)
+        assert sup.retiring.is_empty()
+    }
+}
+
+test "going back from one display restores the shared process" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        let before = sup.snapshot()
+        sup.apply("D2", "/t", "T", s)?
+        sup.restore(before, s)
+        assert shown(sup) == "default=/a"
+        assert sup.has_live("/a") && !sup.has_live("/t")
+    }
+}
+
+test "going back leaves untouched displays alone" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.apply("D2", "/b", "B", s)?
+        draw_all(mut sup, s)
+        let before = sup.snapshot()
+        let kept = child_of(sup, "D3")
+        sup.apply("D2", "/t", "T", s)?
+        sup.restore(before, s)
+        assert child_of(sup, "D3") == kept
+        assert sup.snapshot() == before
+    }
+}
+
+test "going back restores a pause, and nothing at all" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        sup.set_paused(true, s)
+        let before = sup.snapshot()
+        assert before.paused
+        sup.apply(ALL_DISPLAYS, "/t", "T", s)?
+        sup.restore(before, s)
+        assert sup.paused()
+        assert sup.running_count() == 0
+        assert sup.snapshot() == before
+        sup.stop()
+        let nothing = sup.snapshot()
+        sup.apply(ALL_DISPLAYS, "/t", "T", s)?
+        sup.restore(nothing, s)
+        assert sup.keys().is_empty() && sup.retiring.is_empty()
+    }
+}
+
+test "changes reach a process that listens, and replace one that does not" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        s.muted = true
+        sup.update(s)
+        assert has_line(1, "{\"op\":\"silencio\",\"activo\":true}")
+        assert ChildrenControl.started() == 1
+        s.target_fps = 60
+        sup.update(s)
+        assert ChildrenControl.sent(1).len() == 3
+        ChildrenControl.say(1, "{\"evento\":\"no_aplicado\"}")
+        let _ = sup.poll(s)
+        assert ChildrenControl.started() == 2
+        assert !ChildrenControl.stopped(1)
+        // The second one never says that it listens.
+        pass_ms(4_000)
+        let _ = sup.poll(s)
+        assert ChildrenControl.stopped(1)
+        s.muted = false
+        sup.update(s)
+        assert ChildrenControl.started() == 3
+        assert ChildrenControl.argv(3).contains("fps=60")
+    }
+}
+
+test "what a process cannot start with is told and changes nothing" {
+    provide { FakeChildren, std.sys.Clock.Test } {
+        let s = biblioteca.AppSettings {}
+        let sup = on_all_displays(s)?
+        ChildrenControl.break_starts()
+        assert (try sup.apply(ALL_DISPLAYS, "/b", "B", s)) is .Err(_)
+        assert shown(sup) == "default=/a"
+        assert !ChildrenControl.stopped(1)
+    }
+}
+
+test "only a live process counts as playing" {
+    provide { FakeChildren, std.sys.Clock.Test, std.sys.SystemFs } {
+        let s = biblioteca.AppSettings {}
+        let sup = new_supervisor()
+        sup.apply("D1", "/one", "1", s)?
+        sup.apply("D2", "/two", "2", s)?
+        ChildrenControl.finish(2, false, "x")
+        let _ = sup.poll(s)
+        let st = sup.status(s, Texts {})
+        assert st.playing_paths == ["/one"]
+        assert st.worker_count == 1
+        assert st.active_title == .Some("status.displaysActive")
+    }
+}
+
+/// The figure for `path` alone on the displays.
+priv fn figure(path: str) -> Option<f64> needs { Children, std.sys.Clock, std.sys.Fs } fails { CannotStart } {
+    let s = biblioteca.AppSettings {}
+    let sup = new_supervisor()
+    sup.apply(ALL_DISPLAYS, path, "x", s)?
+    sup.status(s, Texts {}).memory_mb
+}
+
+test "memory is told only when it is all of it" {
+    provide { FakeChildren, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-memory")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        for (name, kind, file) in [("web", "web", "index.html"), ("webm", "video", "a.WEBM"), ("mkv", "video", "a.mkv"), ("mp4", "video", "a.mp4"), ("scene", "scene", "scene.json")] {
+            write_file("$root/$name/project.json", "{\"title\":\"x\",\"type\":\"$kind\",\"file\":\"$file\"}")?
+            write_file("$root/$name/$file", "x")?
+        }
+        std.sys.Fs.make_dir_all("$root/empty")?
+        for hidden in ["web", "webm", "mkv", "empty", "web/index.html", "webm/a.WEBM"] { assert figure("$root/$hidden")? is .None }
+        for told in ["mp4", "scene", "mp4/a.mp4", "photo.png"] { assert figure("$root/$told")? == .Some(10.0) }
+        // One of them among others spoils the sum.
+        let s = biblioteca.AppSettings {}
+        let sup = new_supervisor()
+        sup.apply("D1", "$root/mp4", "1", s)?
+        assert sup.status(s, Texts {}).memory_mb == .Some(10.0)
+        sup.apply("D2", "$root/web", "2", s)?
+        assert sup.status(s, Texts {}).memory_mb is .None
+    }
+}

@@ -1,0 +1,64 @@
+namespace live2d
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "live2d"
+
+/// Why a model could not be opened or drawn.
+@derive(Eq)
+pub enum Error {
+    /// There is no `.model3.json` at `path`.
+    NoModel { path: str },
+    /// A file that the model needs cannot be read, or is outside of the model's folder.
+    File { path: str, why: str },
+    /// `format` is `model3.json`, `physics3.json`...
+    Json { format: str, why: str },
+    Version { format: str, version: u64 },
+    /// The `.moc3` is damaged.
+    Moc { why: str },
+    Texture { path: str, why: str },
+    Graphics { cause: grafica.Error },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NoModel { path } => s.push("no `.model3.json` Live2D model found at `$path`"),
+            .File { path, why } => s.push("cannot read `$path`: $why"),
+            .Json { format, why } => s.push("invalid $format: $why"),
+            .Version { format, version } => s.push("unsupported $format version $version"),
+            .Moc { why } => s.push("invalid moc3: $why"),
+            .Texture { path, why } => s.push("cannot use the texture `$path`: $why"),
+            .Graphics { cause } => s.push("$cause"),
+        }
+    }
+}
+
+@cold
+priv fn damaged(why: str) -> Error { .Moc { why: why.clone() } }
+
+/// A run of elements of some table.
+@derive(Copy, Eq, Show)
+priv struct Span { from: u64 = 0, count: u64 = 0 }
+
+@inline
+priv fn span_end(s: Span) -> u64 { s.from + s.count }
+
+/// `x` between `lo` and `hi`. NaN stays, and crossed bounds do not trap: `hi` wins.
+@inline
+priv fn limit(x: f32, lo: f32, hi: f32) -> f32 {
+    let y = if x < lo { lo } else { x }
+    if y > hi { hi } else { y }
+}
+
+@inline
+priv fn unit(x: f32) -> f32 { limit(x, 0.0, 1.0) }
+
+/// Writes `x` at byte `at` of `out`.
+@inline
+priv fn put(mut out: [u8], at: u64, x: f32) { std.bytes.store_u32_le_slice(mut out, at, x.to_bits()) }
+
+/// Sets the length of a scratch list, with every element `x`.
+priv fn refill<T: std.Copy>(mut v: Vec<T>, count: u64, x: T) {
+    v.clear()
+    for _ in 0..count { v.push(x.clone()) }
+}

@@ -1,0 +1,215 @@
+/// The command line: `buscar` lists a source, `bajar` downloads one wallpaper, and the `steam-*`
+/// commands sign in and download through DepotDownloader.
+namespace fuentes
+
+priv const USAGE: str = """
+    usage:
+      fuentes buscar <wallhaven|nasa|wikimedia|motionbgs|wallsflow|steam> [text] [--pagina N]
+      fuentes bajar <wallhaven|nasa|wikimedia|motionbgs> <id-or-item-json> --raiz <folder>
+      fuentes steam-entrar --raiz <folder>
+      fuentes steam-bajar <id> --raiz <folder>
+      fuentes steam-escenas --raiz <folder>
+    """
+/// Account name of the last sign-in, inside the data folder.
+priv const USER_FILE: str = "steam-user.txt"
+
+/// A command line that was understood.
+@derive(Eq, Show)
+pub enum Command {
+    Help
+    Search { source: str, text: str, page: u32 }
+    Download { source: str, what: str, root: str }
+    SteamSignIn { root: str }
+    SteamItem { id: str, root: str }
+    SteamAssets { root: str }
+}
+
+/// Reads the arguments; `.None` is a usage error.
+pub fn parse_command(args: Vec<str>) -> Option<Command> {
+    let words: Vec<str> = []
+    let page: Option<str> = .None
+    let root = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" { return .Some(.Help) }
+        if arg == "--pagina" || arg == "--raiz" {
+            if i + 1 == args.len() { return .None }
+            if arg == "--raiz" { root = args[i + 1].clone() } else { page = .Some(args[i + 1].clone()) }
+            i += 2
+            continue
+        }
+        if arg.starts_with("--") { return .None }
+        words.push(arg)
+        i += 1
+    }
+    if words.is_empty() { return .None }
+    let verb = words[0].clone()
+    if verb == "buscar" {
+        if words.len() < 2 || !root.is_empty() || !(is_source(words[1]) || words[1] == "steam") { return .None }
+        let number = match page { .None => 1u64, .Some(p) => fuentes.text.parse_u64(p)? }
+        if number == 0 || number > std.u32.MAX.to_u64() { return .None }
+        return .Some(.Search { source: words[1].clone(), text: std.text.join(words.slice(2, words.len()), " "), page: number.to_u32() })
+    }
+    if root.is_empty() || page.is_some() { return .None }
+    if verb == "bajar" && words.len() == 3 && is_source(words[1]) {
+        return .Some(.Download { source: words[1].clone(), what: words[2].clone(), root })
+    }
+    if verb == "steam-bajar" && words.len() == 2 { return .Some(.SteamItem { id: words[1].clone(), root }) }
+    if verb == "steam-entrar" && words.len() == 1 { return .Some(.SteamSignIn { root }) }
+    if verb == "steam-escenas" && words.len() == 1 { return .Some(.SteamAssets { root }) }
+    .None
+}
+
+priv fn is_source(s: str) -> bool {
+    s == "wallhaven" || s == "nasa" || s == "wikimedia" || s == "motionbgs" || s == "wallsflow"
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, fuentes.steam.WriteCounter
+} {
+    let .Some(command) = parse_command(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        match command {
+            .Help => print_line(USAGE)?,
+            .Search { source, text, page } => run_search(source, text, page)?,
+            .Download { source, what, root } => run_download(source, what, absolute(root)?)?,
+            .SteamSignIn { root } => run_steam(.SignIn, absolute(root)?)?,
+            .SteamItem { id, root } => run_steam(.Workshop { id: fuentes.steam.parse_workshop_id(id)? }, absolute(root)?)?,
+            .SteamAssets { root } => run_steam(.WeFiles, absolute(root)?)?,
+        }
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("fuentes: ${e.message()}")
+            1
+        },
+    }
+}
+
+/// DepotDownloader runs in another folder, so a relative path would mean something else there.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.resolve(path)? } catch { e => fail Error.local("cannot use the data folder", e) }
+}
+
+priv fn print_line(line: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail Error.local("cannot write the output", e) }
+}
+
+priv fn run_search(source: str, text: str, page: u32) needs { std.sys.Process, std.sys.Stdio } fails { Error } {
+    let installed: Set<str> = Set.new()
+    if source == "steam" {
+        for item in fuentes.workshop.search(fuentes.workshop.Query { search: text.clone(), page }, installed)?.items {
+            print_line(std.json.encode(item))?
+        }
+        return
+    }
+    for item in search(Query { source: source.clone(), search: text.clone(), page }, installed)?.items {
+        print_line(std.json.encode(item))?
+    }
+}
+
+/// Interrupting the program must also stop curl and DepotDownloader, which run in their own process
+/// groups, and leave no partial file.
+priv fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Error } {
+    try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { e => fail Error.local("cannot watch signals", e) }
+}
+
+priv fn unwatch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try w.close()
+}
+
+priv fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try { std.sys.Signals.try_recv(w)?.is_some() } catch { std.sys.IoError { .. } => false }
+}
+
+/// Shows progress only to a person: a file or pipe on stderr gets errors alone.
+priv fn show_percent(percent: u64) needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(2) { let _ = try std.sys.Stdio.write_err_bytes("\r$percent%\u{1b}[K") }
+}
+
+priv fn end_percent() needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(2) { let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[K") }
+}
+
+priv fn run_download(source: str, what: str, root: str) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
+} fails { Error } {
+    let item = if fuentes.text.trim(what).starts_with("{") {
+        try { std.json.decode<Item>(what)? } catch { e => fail .Refused { why: "Invalid item JSON: ${e.format()}" } }
+    } else {
+        find_item(source, what)?
+    }
+    if item.source != source { fail .Refused { why: "the item belongs to `${item.source}`, not `$source`" } }
+    let w = watch_signals()?
+    defer unwatch(move w)
+    let stop = false
+    let result = try download(root, item, || {
+        stop = stop || interrupted(w)
+        stop
+    }, { p => show_percent(p.percent) })
+    end_percent()
+    match result {
+        .Ok(folder) => print_line(folder)?,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn run_steam(job: fuentes.steam.Job, root: str) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, fuentes.steam.WriteCounter
+} fails { Error } {
+    let .Some(home) = std.sys.home_dir() else { fail .Local { why: "no home directory" } }
+    let paths = fuentes.steam.Paths.new(root, home)
+    let user_file = std.path.join(root, USER_FILE)
+    let user = ""
+    if job != .SignIn {
+        user = try { std.sys.Fs.read_text(user_file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        if user.is_empty() { fail login_required() }
+    }
+    let w = watch_signals()?
+    defer unwatch(move w)
+    let stop = false
+    let account = ""
+    let result = try fuentes.steam.run_job(job, paths, user, || {
+        stop = stop || interrupted(w)
+        stop
+    }, { event =>
+        match event {
+            .QrStart => { let _ = try print_line("Scan this code with the Steam Mobile App:") },
+            .QrLine { row } => { let _ = try print_line(row) },
+            .Account { name } => account = name.clone(),
+            .Progress { percent } => show_percent(percent.to_u64()),
+            _ => {},
+        }
+    })
+    end_percent()
+    if !account.is_empty() && account != user {
+        try { std.sys.write_text(user_file, account)? } catch { e => fail Error.local("cannot save the account name", e) }
+    }
+    let outcome = match result { .Ok(o) => o.clone(), .Err(e) => fail e.clone() }
+    match outcome {
+        .Failed { line } => fail .Network { why: "Steam: $line" },
+        .NotOwned => fail .Refused { why: "This Steam account does not own Wallpaper Engine (${fuentes.steam.STORE_URL})" },
+        .LoginRequired => {
+            fuentes.steam.sign_out(paths)
+            let _ = try std.sys.Fs.remove(user_file)
+            fail login_required()
+        },
+        .Done => match job {
+            .SignIn => if account.is_empty() {
+                fail .Network { why: "Steam sign-in did not report the account name; try again" }
+            } else {
+                print_line(account)?
+            },
+            .Workshop { id } => print_line(fuentes.steam.item_dir(paths.library_root, id))?,
+            .WeFiles => print_line(fuentes.steam.we_assets_dir(paths.library_root))?,
+        },
+    }
+}
+
+priv fn login_required() -> Error {
+    .Refused { why: "No Steam sign-in, or it expired; run `fuentes steam-entrar`" }
+}

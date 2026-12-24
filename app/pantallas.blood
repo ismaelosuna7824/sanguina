@@ -1,0 +1,356 @@
+/// The displays: what the bridge says about them, which ones draw, and the cursor over them.
+namespace fondo
+
+priv const S_QUIT: u32 = 1
+priv const S_TICK: u32 = 2
+priv const S_CHANGED: u32 = 4
+priv const S_DISPLAYS: u32 = 8
+priv const S_INPUT: u32 = 16
+priv const D_ASLEEP: u32 = 1
+priv const D_OCCLUDED: u32 = 2
+priv const SYS_LOCKED: u32 = 1
+priv const SYS_LOW_POWER: u32 = 2
+priv const SYS_BATTERY: u32 = 4
+priv const MAX_DISPLAYS: u64 = 16
+priv const MAX_WINDOWS: u64 = 512
+/// Covering windows have no notification, so they are read at this rate (seconds).
+priv const WINDOW_POLL: f64 = 0.5
+/// Safety net while every display is hidden; becoming visible is notified at once.
+priv const HIDDEN_POLL: f64 = 5.0
+/// While a first frame is on its way.
+priv const FIRST_FRAME_POLL: f64 = 0.03
+/// A display that shows nothing of the wallpaper is not waited for longer than this.
+priv const UNSEEN_WAIT: f64 = 5.0
+
+/// Seconds in which a new window is taken for visible.
+priv const NEW_WINDOW: f64 = 0.4
+
+// These mirror the structs of the same name in `host_mac.m`.
+@repr(C) @derive(Copy)
+pub struct FondoState { now: f64, flags: u32, displays: u32 }
+@repr(C) @derive(Copy)
+pub struct FondoDisplayInfo {
+    id: u32, flags: u32
+    left: i32, top: i32, right: i32, bottom: i32
+    work_left: i32, work_top: i32, work_right: i32, work_bottom: i32
+    safe_top: i32
+    px_width: u32, px_height: u32
+    scale: f32
+}
+@repr(C) @derive(Copy)
+priv struct FondoWindowInfo { pid: i32, left: i32, top: i32, right: i32, bottom: i32, is_opaque: i32 }
+/// `kind`: 0 move, 1 press, 2 release.
+@repr(C) @derive(Copy)
+priv struct FondoMouse { x: f64, y: f64, kind: u32, pad: u32 }
+@repr(C) @derive(Copy)
+priv struct FondoStats { gpu_seconds: f64, gpu_frames: u64 }
+
+priv extern service Host {
+    fn clock() -> f64 = "fondo_clock"
+    fn input(timeout: f64, mut out: [u8]) -> i64 = "fondo_input"
+    fn init() -> i32 = "fondo_init"
+    fn target(id: u32) = "fondo_target"
+    fn shader(msl: [u8], fps: f64, mut err: [u8]) -> i32 = "fondo_shader"
+    fn free_shader() = "fondo_free_shader"
+    fn trim_layers() = "fondo_trim_layers"
+    fn image(path: [u8], mut w: u32, mut h: u32, mut frames: u32) -> i32 = "fondo_image"
+    fn image_show(side: u32, keep_w: u32, keep_h: u32) -> i32 = "fondo_image_show"
+    fn video(path: [u8], mut w: u32, mut h: u32) -> i32 = "fondo_video"
+    fn video_state() -> i32 = "fondo_video_state"
+    fn sound(volume: f64) = "fondo_sound"
+    fn rate(rate: f64) = "fondo_rate"
+    fn fps(fps: f64) = "fondo_fps"
+    fn colors(matrix: [f32]) = "fondo_colors"
+    fn wait(timeout: f64, mut s: FondoState) = "fondo_wait"
+    fn displays(mut out: [FondoDisplayInfo]) -> u64 = "fondo_displays"
+    fn windows(mut out: [FondoWindowInfo]) -> u64 = "fondo_windows"
+    fn system() -> u32 = "fondo_system"
+    fn front(mut name: [u8]) -> i32 = "fondo_front"
+    fn idle() -> f64 = "fondo_idle"
+    fn cover_icons(on: i32) = "fondo_cover_icons"
+    fn pause(id: u32, paused: i32) = "fondo_pause"
+    fn shown(id: u32) -> i32 = "fondo_shown"
+    fn painted(id: u32) = "fondo_painted"
+    fn reveal(id: u32) = "fondo_reveal"
+    fn place(id: u32, x: i32, y: i32, w: u32, h: u32, flip_x: i32, flip_y: i32) = "fondo_place"
+    fn surface(id: u32, w: u32, h: u32, x: u32, y: u32, cw: u32, ch: u32) = "fondo_surface"
+    fn draw(id: u32, frame: [u8], params: [u8]) = "fondo_draw"
+    fn web(root: [u8], entry: [u8], page: [u8], preload: [u8]) -> i32 = "fondo_web"
+    fn web_message(mut id: u32, mut out: [u8]) -> u64 = "fondo_web_message"
+    fn web_run(id: u32, js: [u8]) = "fondo_web_run"
+    fn web_redirects(on: i32) -> i32 = "fondo_web_redirects"
+    fn track_mouse(on: i32) = "fondo_track_mouse"
+    fn mouse(mut out: [FondoMouse]) -> u64 = "fondo_mouse"
+    fn canvas(fps: f64) = "fondo_canvas"
+    fn layer(id: u32) -> u64 = "fondo_layer"
+    fn release_layers() = "fondo_release_layers"
+    fn still(on: i32) = "fondo_still"
+    fn lean() = "fondo_lean"
+    fn stats(mut s: FondoStats) = "fondo_stats"
+}
+
+/// What the bridge answers when it fails.
+priv fn cause_of(status: i32) -> Cause {
+    match status {
+        1 => .NoDisplay
+        2 => .NoMetal
+        3 => .UnreadableFile
+        4 => .UnsupportedImage
+        5 => .UnsupportedVideo
+        6 => .BrokenVideo
+        7 => .MissingEntry
+        8 => .ShaderFailed
+        _ => .GpuFailed
+    }
+}
+
+priv fn check(status: i32, detail: str) fails { Failure } {
+    if status != 0 { fail failure(cause_of(status), detail) }
+}
+
+priv fn c_text(b: [u8]) -> str {
+    let n = std.bytes.find_byte_opt(b, 0u8) ?? b.len()
+    std.text.from_utf8_slice(b[0..n]) ?? ""
+}
+
+priv fn int(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+priv fn screen_of(d: FondoDisplayInfo) -> Screen {
+    Screen {
+        bounds: Rect.new(d.left, d.top, d.right, d.bottom)
+        work: Rect.new(d.work_left, d.work_top, d.work_right, d.work_bottom)
+        safe_top: d.safe_top
+        asleep: (d.flags & D_ASLEEP) != 0
+        occluded: (d.flags & D_OCCLUDED) != 0
+    }
+}
+
+priv fn app_windows() -> Vec<AppWindow> needs { Host } {
+    let raw: Vec<FondoWindowInfo> = Vec.filled(MAX_WINDOWS, FondoWindowInfo { pid: 0, left: 0, top: 0, right: 0, bottom: 0, is_opaque: 0 })
+    let n = Host.windows(mut raw)
+    [AppWindow { pid: w.pid, bounds: Rect.new(w.left, w.top, w.right, w.bottom), is_opaque: w.is_opaque != 0 } for w in raw[0..n]]
+}
+
+/// What a display has on screen.
+@derive(Copy, Eq, Show)
+priv struct Seen {
+    id: u32
+    since: f64
+    /// Its first frame arrived, and its window is visible.
+    is_shown: bool = false
+    /// What it shows is out of date, so it draws once more even if it is paused.
+    is_stale: bool = false
+    cover: Cover = Cover {}
+}
+
+/// The displays and why each one is paused, kept up to date from the bridge's signals.
+pub struct Watch {
+    raw: Vec<FondoDisplayInfo>
+    count: u64 = 0
+    reasons: Vec<Reason> = []
+    seen: Vec<Seen> = []
+    /// A rule of the app in front asks for silence.
+    is_muted: bool = false
+    sampled: f64 = -1000.0
+    /// No pixel of any wallpaper window is on screen.
+    hidden: bool = false
+}
+
+pub fn Watch.new() -> Watch {
+    Watch { raw: Vec.filled(MAX_DISPLAYS, FondoDisplayInfo {
+        id: 0, flags: 0, left: 0, top: 0, right: 0, bottom: 0, work_left: 0, work_top: 0, work_right: 0, work_bottom: 0
+        safe_top: 0, px_width: 0, px_height: 0, scale: 1.0
+    }) }
+}
+
+/// Seconds between two looks at the windows.
+fn Watch.poll(w: Watch) -> f64 { if w.hidden { HIDDEN_POLL } else { WINDOW_POLL } }
+
+/// Every display has its first frame and no other is asked for.
+pub fn Watch.is_settled(w: Watch) -> bool {
+    for s in w.seen { if !s.is_shown || s.is_stale { return false } }
+    true
+}
+
+pub fn Watch.running(w: Watch) -> bool {
+    for r in w.reasons { if !r.paused() { return true } }
+    false
+}
+
+/// Whether display `i` needs a frame: it runs, or what it shows is missing or old. Nothing is drawn
+/// where nobody would see it.
+pub fn Watch.is_due(w: Watch, i: u64) -> bool {
+    if !w.reasons[i].paused() { return true }
+    (!w.seen[i].is_shown || w.seen[i].is_stale) && (w.raw[i].flags & (D_OCCLUDED | D_ASLEEP)) == 0
+}
+
+pub fn Watch.any_due(w: Watch) -> bool {
+    for i in 0..w.count { if w.is_due(i) { return true } }
+    false
+}
+
+/// Every display has its first frame.
+pub fn Watch.all_shown(w: Watch) -> bool {
+    for s in w.seen { if !s.is_shown { return false } }
+    true
+}
+
+pub fn Watch.panels(w: Watch) -> Vec<Panel> {
+    [Panel { bounds: Rect.new(d.left, d.top, d.right, d.bottom), px: (d.px_width, d.px_height), scale: d.scale.to_f64() } for d in w.raw[0..w.count]]
+}
+
+/// Asks every display for a frame, for a change that a paused one has to show.
+pub fn Watch.redraw(mut w: Watch) needs { Host } {
+    for i in 0..w.count { w.seen[i].is_stale = true }
+    w.apply_pauses()
+}
+
+/// Notes that display `i` has the current frame.
+pub fn Watch.drew(mut w: Watch, i: u64) needs { Host } {
+    if !w.seen[i].is_stale { return }
+    w.seen[i].is_stale = false
+    if w.reasons[i].paused() { w.apply_pauses() }
+}
+
+fn Watch.apply_pauses(w: Watch) needs { Host } {
+    for i in 0..w.count { Host.pause(w.raw[i].id, int(w.reasons[i].paused() && !w.is_due(i))) }
+}
+
+/// Reads the signals when something happened or the poll is due, and pauses or resumes displays.
+/// While the wallpaper `rests` only the displays themselves matter. Returns whether one changed.
+pub fn Watch.update(mut w: Watch, s: FondoState, p: Policy, is_forced: bool, rests: bool, l: Language) -> bool needs { Host, std.sys.Stdio } {
+    let moved = (s.flags & S_DISPLAYS) != 0
+    if !moved && !is_forced && (rests || ((s.flags & S_CHANGED) == 0 && s.now - w.sampled < w.poll())) { return false }
+    w.count = Host.displays(mut w.raw)
+    let seen: Vec<Seen> = []
+    w.hidden = true
+    for i in 0..w.count {
+        let known = Seen { id: w.raw[i].id, since: s.now }
+        for old in w.seen { if old.id == known.id { known = old } }
+        seen.push(known)
+        // A new window counts as covered until the window server has looked at it.
+        if p.ignores_cover || (!known.is_shown && s.now - known.since < NEW_WINDOW) { w.raw[i].flags &= ~D_OCCLUDED }
+        if (w.raw[i].flags & D_OCCLUDED) == 0 { w.hidden = false }
+    }
+    let next = w.sample(p, mut seen, s.now)
+    let changed = moved
+    for i in 0..w.count {
+        let id = w.raw[i].id
+        if moved || i >= w.reasons.len() || w.reasons[i] != next[i] {
+            changed = true
+            std.sys.Stdio.eprintln("fondo: ${Note.Display.say(l, ["$id", next[i].note().say(l, [])])}")
+        }
+    }
+    w.seen = seen
+    w.reasons = next
+    w.sampled = s.now
+    // Also without a change: a paused display that was covered may be due now.
+    w.apply_pauses()
+    changed
+}
+
+/// Reads the live signals and returns one reason per display.
+fn Watch.sample(mut w: Watch, p: Policy, mut seen: Vec<Seen>, now: f64) -> Vec<Reason> needs { Host } {
+    let f = Host.system()
+    let sys = System { locked: (f & SYS_LOCKED) != 0, low_power: (f & SYS_LOW_POWER) != 0, battery: (f & SYS_BATTERY) != 0 }
+    let front: Option<Front> = .None
+    if !p.rules.is_empty() {
+        let name: Vec<u8> = Vec.filled(256, 0u8)
+        let pid = Host.front(mut name)
+        if pid != 0 { front = .Some(Front { pid, bundle_id: c_text(name) }) }
+    }
+    w.is_muted = rule_mutes(front, p)
+    let windows: Vec<AppWindow> = if p.needs_windows() { app_windows() } else { [] }
+    let out: Vec<Reason> = []
+    for i in 0..w.count {
+        let screen = screen_of(w.raw[i])
+        if p.needs_windows() && p.hidden_from < 100.0 {
+            seen[i].cover.step(hidden_share(screen.work, windows), p.hidden_from, now)
+            screen.hidden = seen[i].cover.is_hidden
+        } else { seen[i].cover = Cover {} }
+        out.push(decide(screen, windows, front, sys, p))
+    }
+    out
+}
+
+/// Makes the windows visible whose first frame has arrived.
+fn Watch.reveal(mut w: Watch, now: f64) needs { Host } {
+    let changed = false
+    for i in 0..w.count {
+        if w.seen[i].is_shown { continue }
+        let unseen = (w.raw[i].flags & (D_OCCLUDED | D_ASLEEP)) != 0 && now - w.seen[i].since > UNSEEN_WAIT
+        if !unseen && Host.shown(w.raw[i].id) == 0 { continue }
+        w.seen[i].is_shown = true
+        // Whatever covers it now, it has to be right when it comes back.
+        w.seen[i].is_stale = unseen
+        Host.reveal(w.raw[i].id)
+        changed = true
+    }
+    if changed { w.apply_pauses() }
+}
+
+// ---- the cursor --------------------------------------------------------------------------------
+
+/// How long a window list serves hover while the cursor moves (seconds).
+priv const HOVER_LIST_AGE: f64 = 0.25
+
+/// The cursor as wallpapers see it, between polls.
+pub struct Hover {
+    windows: Vec<AppWindow> = []
+    read_at: f64 = -1.0
+    /// A press on the empty desktop is held.
+    held: bool = false
+    /// The last event was on the empty desktop.
+    was_over: bool = false
+}
+
+/// One cursor event. `kind`: 0 move, 1 press, 2 release.
+@derive(Copy)
+pub struct PointerEvent {
+    /// The display under the cursor, by its place in the list.
+    display: u64
+    /// Global points, and the part of the display from 0 to 1.
+    x: f64, y: f64
+    at: [f32; 2]
+    kind: u32
+    /// On the empty desktop, or held since a press there.
+    over: bool
+    /// The first event after leaving the desktop: what was hovered has to know.
+    left: bool
+}
+
+/// The part of a display a global point falls on, from 0 to 1; `.None` outside of it.
+pub fn unit_point(s: Screen, x: f64, y: f64) -> Option<[f32; 2]> {
+    let u = (x - s.bounds.left.to_f64()) / s.bounds.width()
+    let v = (y - s.bounds.top.to_f64()) / s.bounds.height()
+    if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 { .Some([u.to_f32(), v.to_f32()]) } else { .None }
+}
+
+/// Takes the cursor events of the displays that run. A release always arrives, so that nothing is
+/// left pressed.
+priv fn read_pointer(mut hover: Hover, w: Watch, now: f64) -> Vec<PointerEvent> needs { Host } {
+    let events: Vec<FondoMouse> = Vec.filled(64, FondoMouse { x: 0.0, y: 0.0, kind: 0, pad: 0 })
+    let count = Host.mouse(mut events)
+    let out: Vec<PointerEvent> = []
+    if count == 0 { return out }
+    let screens: Vec<Screen> = [screen_of(d) for d in w.raw[0..w.count]]
+    for e in events[0..count] {
+        let x = std.f64.floor(e.x).to_i32()
+        let y = std.f64.floor(e.y).to_i32()
+        // A press is decided once, on a fresh list, and owns the cursor until its release.
+        if e.kind == 1 || (!hover.held && now - hover.read_at >= HOVER_LIST_AGE) {
+            hover.windows = app_windows()
+            hover.read_at = now
+        }
+        let over = hover.held || on_desktop(x, y, screens, hover.windows)
+        let left = hover.was_over && !over
+        hover.was_over = over
+        if e.kind == 1 { hover.held = over }
+        if e.kind == 2 { hover.held = false }
+        for i in 0..screens.len() {
+            if w.reasons[i].paused() && !(e.kind == 2 && over) { continue }
+            if unit_point(screens[i], e.x, e.y) is .Some(at) { out.push(PointerEvent { display: i, x: e.x, y: e.y, at, kind: e.kind, over, left }) }
+        }
+    }
+    out
+}

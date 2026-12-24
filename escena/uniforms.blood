@@ -1,0 +1,411 @@
+/// The uniform blocks of shaders. What a pass needs is worked out once, when it is built: constants
+/// are written then, and a frame only writes what changes.
+namespace escena
+
+/// Lights that shaders know of.
+priv const MAX_LIGHTS: u64 = 4
+
+@derive(Copy)
+priv struct Light {
+    position: [f32; 3]
+    angles: [f32; 3]
+    color: [f32; 3]
+    intensity: f32
+    radius: f32
+    casts_shadow: bool
+}
+
+/// What every draw of a frame shares.
+priv struct FrameValues {
+    time: f32 = 0.0
+    frametime: f32 = 0.0
+    eye: [f32; 3] = [0.0; 3]
+    right: [f32; 3] = [1.0, 0.0, 0.0]
+    up: [f32; 3] = [0.0, 1.0, 0.0]
+    forward: [f32; 3] = [0.0, 0.0, -1.0]
+    pointer: [f32; 2] = [0.5, 0.5]
+    pointer_last: [f32; 2] = [0.5, 0.5]
+    pointer_state: [f32; 4] = [0.0; 4]
+    /// (0.5, 0.5) while the camera is centered.
+    parallax: [f32; 2] = [0.5, 0.5]
+    ambient: [f32; 3] = [0.5; 3]
+    skylight: [f32; 3] = [0.5; 3]
+    fog_color: [f32; 3] = [0.0; 3]
+    fog_params: [f32; 4] = [0.0; 4]
+    /// At most [[MAX_LIGHTS]], with the ones that cast shadows first.
+    lights: Vec<Light> = []
+    shadow_matrices: [Mat4; 4] = [IDENTITY; 4]
+    shadow_atlas: [f32; 4] = [1.0, 1.0, 0.0, 0.0009765625]
+    ssao_texel: [f32; 4] = [1.0; 4]
+    audio: guion.Spectrum = guion.Spectrum {}
+}
+
+/// What a draw has of its own.
+@derive(Copy)
+struct DrawValues {
+    mvp: Mat4
+    /// Where the layer is on screen, also while its effects draw somewhere else.
+    effect_mvp: Mat4
+    model: Mat4
+    vp: Mat4
+    /// Projection of the layer onto its own images, if it has them.
+    ortho: Option<Mat4> = .None
+    color: [f32; 3] = [1.0; 3]
+    brightness: f32 = 1.0
+    alpha: f32 = 1.0
+    viewport: [f32; 2]
+    /// Size that `g_TexelSize` is about.
+    texel_viewport: [f32; 2]
+    frame_offset: [f32; 2] = [0.0; 2]
+    frame_axes: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+    /// `g_RenderVar0` and `g_RenderVar1` of particles.
+    render_vars: [[f32; 4]; 2] = [[0.0; 4]; 2]
+}
+
+/// The arrays of a draw. All of them can be empty.
+struct DrawArrays {
+    /// Bone matrices as `std140`.
+    bones: Vec<u8> = []
+    bone_alphas: Vec<f32> = []
+    blend_weights: Vec<f32> = []
+    /// Shader constants that scripts and timelines compute.
+    scripted: Vec<[f32; 4]> = []
+    animated: Vec<[f32; 4]> = []
+}
+
+fn DrawArrays.clear(mut a: DrawArrays) {
+    a.bones.clear()
+    a.bone_alphas.clear()
+    a.blend_weights.clear()
+    a.scripted.clear()
+    a.animated.clear()
+}
+
+@derive(Copy)
+priv enum Source {
+    Mvp, EffectMvp, EffectMvpInverse, TextureProjection, TextureProjectionInverse, Model, ModelInverse, NormalModel, ViewProjection
+    ShadowMatrix, ShadowMatrices, ShadowAtlas, SsaoTexel
+    Eye, Right, Up, Forward
+    Ambient, Skylight, FogColor, FogParams, LightPositions, LightColors, LightsPremultiplied
+    Bones, BoneAlphas, BlendMap
+    Audio { group: u64, right: bool }
+    FrameOffset, FrameAxes
+    Color4, Color3, Brightness, Alpha
+    Time, Frametime, Screen, TexelSize, TexelSizeHalf
+    Parallax, Pointer, PointerLast, PointerState
+    /// Size of the texture in a slot.
+    Resolution { slot: u64 }
+    Texel { slot: u64 }
+    Scripted { index: u64 }
+    Animated { index: u64 }
+    /// How the trail of a particle is drawn, and the shape of its texture.
+    TrailShape, TextureShape
+}
+
+@derive(Copy)
+priv struct LiveUniform { at: u64, size: u64, source: Source }
+
+/// The uniform block of one stage of a pass.
+struct StageBlock {
+    /// The block with its constants. Empty if the stage has no uniforms.
+    base: std.bytes.Bytes = std.bytes.Bytes.new()
+    live: Vec<LiveUniform> = []
+}
+
+/// The uniforms whose value the renderer knows by their name.
+priv fn builtin_source(name: str) -> Option<Source> {
+    if name.starts_with("g_AudioSpectrum") { return audio_source(name[15..].clone()) }
+    .Some(match name {
+        "g_ModelViewProjectionMatrix" => .Mvp
+        "g_EffectModelViewProjectionMatrix" => .EffectMvp
+        "g_EffectTextureProjectionMatrix" => .TextureProjection
+        "g_EffectTextureProjectionMatrixInverse" => .TextureProjectionInverse
+        // Effects map the pointer to the layer with these, also while they draw to an image, so they
+        // are always about the place of the layer in the scene.
+        "g_ModelViewProjectionMatrixInverse" | "g_EffectModelViewProjectionMatrixInverse" => .EffectMvpInverse
+        "g_ModelMatrixInverse" => .ModelInverse
+        "g_LayerModelMatrix" | "g_EffectModelMatrix" | "g_ModelMatrix" | "g_AltModelMatrix" => .Model
+        "g_NormalModelMatrix" | "g_AltNormalModelMatrix" => .NormalModel
+        "g_ViewProjectionMatrix" | "g_AltViewProjectionMatrix" => .ViewProjection
+        "g_ShadowMatrix" => .ShadowMatrix
+        "g_ShadowMatrices" => .ShadowMatrices
+        "g_ShadowAtlasInfo" => .ShadowAtlas
+        "g_TextureSSAOTexel" => .SsaoTexel
+        "g_BlendMap" => .BlendMap
+        "g_EyePosition" => .Eye
+        "g_ViewRight" | "g_OrientationRight" => .Right
+        "g_ViewUp" | "g_OrientationUp" => .Up
+        "g_ViewForward" | "g_OrientationForward" => .Forward
+        "g_LightAmbientColor" => .Ambient
+        "g_LightSkylightColor" => .Skylight
+        "g_FogDistanceColor" => .FogColor
+        "g_FogDistanceParams" => .FogParams
+        "g_LightsPosition" => .LightPositions
+        "g_LightsColorRadius" => .LightColors
+        "g_LightsColorPremultiplied" => .LightsPremultiplied
+        "g_Bones" => .Bones
+        "g_BonesAlpha" => .BoneAlphas
+        "g_Texture0Rotation" => .FrameAxes
+        "g_Texture0Translation" => .FrameOffset
+        "g_Color4" => .Color4
+        "g_Color" | "g_Color3" => .Color3
+        "g_Brightness" => .Brightness
+        "g_UserAlpha" | "g_Alpha" => .Alpha
+        "g_Time" => .Time
+        "g_Frametime" => .Frametime
+        "g_Screen" => .Screen
+        "g_TexelSize" => .TexelSize
+        "g_TexelSizeHalf" => .TexelSizeHalf
+        "g_ParallaxPosition" => .Parallax
+        "g_PointerPosition" => .Pointer
+        "g_PointerPositionLast" => .PointerLast
+        "g_PointerState" => .PointerState
+        _ => return texture_source(name)
+    })
+}
+
+/// The uniforms that the shaders of particles get. Any other one is a constant of the material.
+priv fn particle_source(name: str) -> Option<Source> {
+    match name {
+        "g_ModelViewProjectionMatrix" | "g_ModelMatrix" | "g_ViewProjectionMatrix" | "g_EyePosition" | "g_Time" => builtin_source(name)
+        "g_OrientationRight" | "g_ViewRight" | "g_OrientationUp" | "g_ViewUp" | "g_OrientationForward" | "g_ViewForward" => builtin_source(name)
+        "g_RenderVar0" => .Some(.TrailShape)
+        "g_RenderVar1" => .Some(.TextureShape)
+        _ => if name.ends_with("Resolution") { texture_source(name) } else { .None }
+    }
+}
+
+/// `16Left`, `64Right`...
+priv fn audio_source(rest: str) -> Option<Source> {
+    match rest {
+        "16Left" => .Some(.Audio { group: 4, right: false })
+        "16Right" => .Some(.Audio { group: 4, right: true })
+        "32Left" => .Some(.Audio { group: 2, right: false })
+        "32Right" => .Some(.Audio { group: 2, right: true })
+        "64Left" => .Some(.Audio { group: 1, right: false })
+        "64Right" => .Some(.Audio { group: 1, right: true })
+        _ => .None
+    }
+}
+
+/// `g_Texture3Resolution`, `g_Texture0Texel`...
+priv fn texture_source(name: str) -> Option<Source> {
+    if !name.starts_with("g_Texture") { return .None }
+    if name.ends_with("Resolution") { return .Some(.Resolution { slot: slot_number(name, 10) }) }
+    if name.ends_with("Texel") { return .Some(.Texel { slot: slot_number(name, 5) }) }
+    .None
+}
+
+/// The number between `g_Texture` and the last `suffix` bytes, or 0.
+priv fn slot_number(name: str, suffix: u64) -> u64 {
+    if name.len() <= 9 + suffix { return 0 }
+    std.num.parse_u64(name[9..name.len() - suffix].clone()) ?? 0
+}
+
+/// The texture slot that a sampler reads.
+priv fn sampler_slot(name: str) -> u64 { if name == "g_TextureSSAO" { 8 } else { slot_number(name, 0) } }
+
+/// Works out the block of a stage. `scripted` and `animated` name the constants that change; the
+/// others get their value now.
+fn StageBlock.new(info: traductor.StageInfo, constants: std.BTreeMap<str, std.json.Value>, scripted: [str], animated: [str], of_particles: bool) -> StageBlock {
+    let out = StageBlock {}
+    if info.uniforms.is_empty() { return out }
+    out.base.resize(std.num.max(info.uniform_size, 16).to_u64(), 0)
+    for u in info.uniforms {
+        let (at, size) = (u.offset.to_u64(), u.size.to_u64())
+        if of_particles && u.name == "g_ModelMatrixInverse" {
+            write_f32s(mut out.base, at, size, IDENTITY.m)
+            continue
+        }
+        if (if of_particles { particle_source(u.name) } else { builtin_source(u.name) }) is .Some(source) {
+            out.live.push(LiveUniform { at, size, source })
+            continue
+        }
+        if u.name == "g_Daytime" {
+            write_f32s(mut out.base, at, size, [0.5])
+            continue
+        }
+        if u.name == "g_TextureReductionScale" {
+            write_f32s(mut out.base, at, size, [1.0])
+            continue
+        }
+        let count = component_count(u.ty)
+        if constant_index(u, scripted) is .Some(index) {
+            out.live.push(LiveUniform { at, size: std.num.min(size, count * 4), source: .Scripted { index } })
+        } else if constant_index(u, animated) is .Some(index) {
+            out.live.push(LiveUniform { at, size: std.num.min(size, count * 4), source: .Animated { index } })
+        } else if constant_value(u, constants) is .Some(v) {
+            // A single number for a vector only sets the first component in particles.
+            if of_particles && v.is_number() { write_f32s(mut out.base, at, size, [(v.as_f64() ?? 0.0).to_f32()]) }
+            else { write_constant(mut out.base, at, size, u.ty, v) }
+        }
+    }
+    out
+}
+
+fn StageBlock.has_uniforms(b: StageBlock) -> bool { !b.base.is_empty() }
+
+/// Components of a vector; 1 for any other type.
+priv fn component_count(ty: str) -> u64 {
+    match ty {
+        "vec2" => 2
+        "vec3" => 3
+        "vec4" => 4
+        _ => 1
+    }
+}
+
+/// `raylength` for `g_raylength` or `u_raylength`.
+priv fn plain_name(name: str) -> Option<str> {
+    if name.starts_with("u_") || name.starts_with("g_") { .Some(name[2..].clone()) } else { .None }
+}
+
+/// The place in `keys` of the constant that sets a uniform.
+priv fn constant_index(u: traductor.Uniform, keys: [str]) -> Option<u64> {
+    let short = plain_name(u.name)
+    for i in 0..keys.len() {
+        if u.material is .Some(m) && m == keys[i] { return .Some(i) }
+        if keys[i] == u.name { return .Some(i) }
+        if short is .Some(s) && std.text.eq_ignore_ascii_case(s, keys[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn constant_value(u: traductor.Uniform, constants: std.BTreeMap<str, std.json.Value>) -> Option<std.json.Value> {
+    if u.material is .Some(m) && constants.get_cloned(m) is .Some(v) { return .Some(v) }
+    if constants.get_cloned(u.name) is .Some(v) { return .Some(v) }
+    if plain_name(u.name) is .Some(short) {
+        if constants.get_cloned(short) is .Some(v) { return .Some(v) }
+        if constants.get_cloned(std.text.ascii_lower_str(short)) is .Some(v) { return .Some(v) }
+    }
+    u.default.clone()
+}
+
+priv fn write_constant(mut out: std.bytes.Bytes, at: u64, size: u64, ty: str, v: std.json.Value) {
+    let count = component_count(ty)
+    match v {
+        .Number { .. } => {
+            let x = splat((v.as_f64() ?? 0.0).to_f32())
+            write_f32s(mut out, at, size, x[..count])
+        }
+        .Bool { value: on } => write_f32s(mut out, at, size, [if on { 1.0 } else { 0.0 }])
+        .Str { value: text } => {
+            let xs = numbers_in(text)
+            let limit = if ty == "float" || count > 1 { count } else { xs.len() }
+            write_f32s(mut out, at, size, xs.view_of()[..std.num.min(xs.len(), limit)])
+        }
+        _ => {}
+    }
+}
+
+/// Writes numbers at `at`, up to `size` bytes and the end of the block.
+priv fn write_f32s(mut out: std.bytes.Bytes, at: u64, size: u64, xs: [f32]) {
+    let end = std.num.min(at + size, out.len())
+    let i = at
+    for x in xs {
+        if i + 4 > end { return }
+        out.put_u32_le(i, x.to_bits())
+        i += 4
+    }
+}
+
+/// Writes the block for a draw into `out`, in place of what it held.
+fn StageBlock.write(b: StageBlock, f: FrameValues, d: DrawValues, a: DrawArrays, resolutions: [[f32; 4]], texels: [[f32; 4]], mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_bytes(b.base)
+    for u in b.live {
+        let (at, size) = (u.at, u.size)
+        match u.source {
+            .Mvp => write_f32s(mut out, at, size, d.mvp.m)
+            .EffectMvp => write_f32s(mut out, at, size, d.effect_mvp.m)
+            .EffectMvpInverse => write_f32s(mut out, at, size, d.effect_mvp.invert_or_identity().m)
+            .TextureProjection => write_f32s(mut out, at, size, d.texture_projection().m)
+            .TextureProjectionInverse => write_f32s(mut out, at, size, d.texture_projection().invert_or_identity().m)
+            .Model => write_f32s(mut out, at, size, d.model.m)
+            .ModelInverse => write_f32s(mut out, at, size, d.model.invert_or_identity().m)
+            .NormalModel => write_f32s(mut out, at, size, d.model.normal_columns())
+            .ViewProjection => write_f32s(mut out, at, size, d.vp.m)
+            .ShadowMatrix => write_f32s(mut out, at, size, f.shadow_matrices[0].m)
+            .ShadowMatrices => { for i in 0..std.num.min(size / 64, 4) { write_f32s(mut out, at + i * 64, 64, f.shadow_matrices[i].m) } }
+            .ShadowAtlas => write_f32s(mut out, at, size, f.shadow_atlas)
+            .SsaoTexel => write_f32s(mut out, at, size, f.ssao_texel)
+            .Eye => write_f32s(mut out, at, size, f.eye)
+            .Right => write_f32s(mut out, at, size, f.right)
+            .Up => write_f32s(mut out, at, size, f.up)
+            .Forward => write_f32s(mut out, at, size, f.forward)
+            .Ambient => write_f32s(mut out, at, size, f.ambient)
+            .Skylight => write_f32s(mut out, at, size, f.skylight)
+            .FogColor => write_f32s(mut out, at, size, f.fog_color)
+            .FogParams => write_f32s(mut out, at, size, f.fog_params)
+            .LightPositions | .LightColors => {
+                for i in 0..std.num.min(size / 16, MAX_LIGHTS) { write_f32s(mut out, at + i * 16, 16, light_row(f.lights, i, u.source is .LightColors)) }
+            }
+            .LightsPremultiplied => write_premultiplied(mut out, at, size, f.lights)
+            .Bones => {
+                let count = std.num.min(std.num.min(a.bones.len(), size), out.len() - std.num.min(at, out.len()))
+                for i in 0..count / 4 { out.put_u32_le(at + i * 4, std.bytes.load_u32_le(a.bones, i * 4)) }
+            }
+            .BoneAlphas => { for i in 0..size / 16 { write_f32s(mut out, at + i * 16, 4, [a.bone_alphas.get_cloned(i) ?? 1.0]) } }
+            .BlendMap => write_f32s(mut out, at, size, a.blend_weights)
+            .Audio { group, right } => {
+                for i in 0..std.num.min(size / 16, 64 / group) {
+                    let sum: f32 = 0.0
+                    for k in 0..group { sum += if right { f.audio.right[i * group + k] } else { f.audio.left[i * group + k] } }
+                    write_f32s(mut out, at + i * 16, 4, [sum / group.to_f32()])
+                }
+            }
+            .FrameOffset => write_f32s(mut out, at, size, d.frame_offset)
+            .FrameAxes => write_f32s(mut out, at, size, d.frame_axes)
+            .Color4 | .Color3 => write_f32s(mut out, at, size, [d.color[0] * d.brightness, d.color[1] * d.brightness, d.color[2] * d.brightness, d.alpha])
+            .Brightness => write_f32s(mut out, at, size, [d.brightness])
+            .Alpha => write_f32s(mut out, at, size, [d.alpha])
+            .Time => write_f32s(mut out, at, size, [f.time])
+            .Frametime => write_f32s(mut out, at, size, [f.frametime])
+            .Screen => write_f32s(mut out, at, size, [d.viewport[0], d.viewport[1], d.viewport[0] / std.f32.max(d.viewport[1], 1.0)])
+            .TexelSize => write_f32s(mut out, at, size, [1.0 / std.f32.max(d.texel_viewport[0], 1.0), 1.0 / std.f32.max(d.texel_viewport[1], 1.0)])
+            .TexelSizeHalf => write_f32s(mut out, at, size, [0.5 / std.f32.max(d.texel_viewport[0], 1.0), 0.5 / std.f32.max(d.texel_viewport[1], 1.0)])
+            .Parallax => write_f32s(mut out, at, size, f.parallax)
+            .Pointer => write_f32s(mut out, at, size, f.pointer)
+            .PointerLast => write_f32s(mut out, at, size, f.pointer_last)
+            .PointerState => write_f32s(mut out, at, size, f.pointer_state)
+            .Resolution { slot } => write_f32s(mut out, at, size, row_or_ones(resolutions, slot))
+            .Texel { slot } => write_f32s(mut out, at, size, row_or_ones(texels, slot))
+            .TrailShape => write_f32s(mut out, at, size, d.render_vars[0])
+            .TextureShape => write_f32s(mut out, at, size, d.render_vars[1])
+            .Scripted { index } => write_f32s(mut out, at, size, row_or_ones(a.scripted, index))
+            .Animated { index } => write_f32s(mut out, at, size, row_or_ones(a.animated, index))
+        }
+    }
+}
+
+priv fn row_or_ones(rows: [[f32; 4]], i: u64) -> [f32; 4] { if i < rows.len() { rows[i] } else { [1.0; 4] } }
+
+/// Position of a light, or its color and radius.
+priv fn light_row(lights: Vec<Light>, i: u64, is_color: bool) -> [f32; 4] {
+    if i >= lights.len() { return if is_color { [0.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1000.0, 0.0] } }
+    let l = lights[i]
+    if !is_color { return [l.position[0], l.position[1], l.position[2], 0.0] }
+    [l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity, std.f32.max(l.radius, 0.01)]
+}
+
+priv fn write_premultiplied(mut out: std.bytes.Bytes, at: u64, size: u64, lights: Vec<Light>) {
+    let rows: [[f32; 4]; 4] = [[0.0, 0.0, 0.0, 1.0]; 4]
+    for i in 0..std.num.min(lights.len(), MAX_LIGHTS) {
+        let l = lights[i]
+        let k = l.intensity * l.radius * l.radius
+        rows[i] = [l.color[0] * k, l.color[1] * k, l.color[2] * k, l.radius]
+    }
+    if size >= 64 {
+        for i in 0u64..4 { write_f32s(mut out, at + i * 16, 16, rows[i]) }
+        return
+    }
+    // `genericimage2.frag` packs four colors into three vectors, with the last one in their `w`.
+    for i in 0u64..3 { write_f32s(mut out, at + i * 16, 16, [rows[i][0], rows[i][1], rows[i][2], if lights.len() > 3 { rows[3][i] } else { 0.0 }]) }
+}
+
+/// From where the layer is drawn on its own images to where it is on screen.
+fn DrawValues.texture_projection(d: DrawValues) -> Mat4 {
+    let .Some(ortho) = d.ortho else { return IDENTITY }
+    let .Some(inverse) = ortho.invert() else { return IDENTITY }
+    d.effect_mvp.mul(inverse)
+}

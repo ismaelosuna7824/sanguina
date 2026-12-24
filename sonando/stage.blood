@@ -1,0 +1,111 @@
+/// Where everything goes, in pixels of the target. Wide margins keep the icons of the desktop legible.
+namespace sonando
+
+@derive(Copy, Eq, Show)
+pub enum Button { Previous, PlayPause, Next }
+
+@derive(Copy, Show)
+priv struct Stage {
+    /// x, y, side and radius of the corners.
+    cover: [f32; 4]
+    /// x, y, width and height, here and below.
+    info: [f32; 4]
+    progress: [f32; 4]
+    time: [f32; 4]
+    /// Center of the middle button, radius, and distance between centers.
+    controls: [f32; 4]
+    visualizer: [f32; 4]
+    is_centered: bool
+}
+
+priv fn gap(needed: bool, size: f32) -> f32 { if needed { size } else { 0.0 } }
+
+/// `size` limited to a range, or 0 for what is not shown.
+priv fn part(shown: bool, size: f32, low: f32, high: f32) -> f32 { if shown { std.f32.clamp(size, low, high) } else { 0.0 } }
+
+/// `can_control`: whether the player takes commands. The buttons take no room if not.
+priv fn stage_of(width: u32, height: u32, o: Options, can_control: bool = true) -> Stage {
+    let w = std.num.max(width, 1).to_f32()
+    let h = std.num.max(height, 1).to_f32()
+    if w / h < 1.15 { tall_stage(w, h, o, o.controls && can_control) } else { wide_stage(w, h, o, o.controls && can_control) }
+}
+
+/// One column in the middle.
+priv fn tall_stage(w: f32, h: f32, o: Options, has_buttons: bool) -> Stage {
+    let stage_w = std.f32.min(w * 0.78, 640.0)
+    let x = (w - stage_w) * 0.5
+    let art = part(o.cover, std.f32.min(w, h) * 0.40, 160.0, 420.0)
+    let info_h = part(o.info, h * 0.12, 88.0, 158.0)
+    let progress_h = gap(o.progress, 36.0)
+    let r = part(has_buttons, h * 0.022, 15.0, 22.0)
+    let controls_h = r * 2.4
+    let bars_h = part(o.visualizer, h * 0.13, 64.0, 150.0)
+    let after_cover = gap(o.cover && o.info, 26.0)
+    let after_info = gap(o.info && o.progress, 14.0)
+    let before_controls = gap((o.info || o.progress) && has_buttons, 14.0)
+    let before_bars = gap((o.cover || o.info || o.progress || has_buttons) && o.visualizer, 30.0)
+    let y = (h - (art + after_cover + info_h + after_info + progress_h + before_controls + controls_h + before_bars + bars_h)) * 0.5
+
+    let info_y = y + gap(o.cover, art + gap(o.info, 26.0))
+    let progress_y = info_y + gap(o.info, info_h + gap(o.progress, 14.0))
+    let controls_y = progress_y + gap(o.progress, progress_h + gap(has_buttons, 14.0))
+    let bars_y = controls_y + gap(has_buttons, controls_h + gap(o.visualizer, 30.0))
+    Stage {
+        cover: [(w - art) * 0.5, y, art, art * 0.07]
+        info: [x, info_y, stage_w, info_h]
+        progress: [x, progress_y, stage_w, 5.0]
+        time: [x, progress_y + 12.0, stage_w, 28.0]
+        controls: [w * 0.5, controls_y + r * 1.15, r, r * 3.1]
+        visualizer: [x, bars_y, stage_w, bars_h]
+        is_centered: true
+    }
+}
+
+/// The cover with the rest at its right, and the visualizer below.
+priv fn wide_stage(w: f32, h: f32, o: Options, has_buttons: bool) -> Stage {
+    let has_top = o.cover || o.info || o.progress || has_buttons
+    let stage_w = std.f32.min(std.f32.max(std.f32.min(w * 0.66, h * 1.38), w * 0.46), std.f32.max(w - 112.0, 0.0))
+    let stage_x = (w - stage_w) * 0.52
+    let art = std.f32.min(part(o.cover, h * 0.34, 160.0, 410.0), stage_w * 0.37)
+    let bars_h = part(o.visualizer, h * 0.165, 76.0, 186.0)
+    let before_bars = part(has_top && o.visualizer, h * 0.052, 26.0, 62.0)
+    let r = part(has_buttons, h * 0.019, 14.0, 21.0)
+    let controls_h = r * 2.25
+    let top_h = if o.cover { art } else { part(has_top, h * 0.25, 140.0, 270.0) }
+    let top_y = (h - (top_h + before_bars + bars_h)) * 0.5
+
+    let beside = std.f32.clamp(art * 0.145, 28.0, 58.0)
+    let info_x = if o.cover { stage_x + art + beside } else { stage_x }
+    let info_w = if o.cover { std.f32.max(stage_w - art - beside, 160.0) } else { stage_w }
+    let info_h = part(o.info, top_h * 0.56, 92.0, 200.0)
+    let progress_h = gap(o.progress, 40.0)
+    let stack = info_h + gap(o.info && o.progress, 14.0) + progress_h + gap((o.info || o.progress) && has_buttons, 14.0) + controls_h
+    let y = top_y + (top_h - stack) * 0.5
+    let progress_y = y + info_h + gap(o.info, 14.0)
+    let controls_y = progress_y + progress_h + gap(o.info || o.progress, 14.0)
+    Stage {
+        cover: [stage_x, top_y, art, art * 0.068]
+        info: [info_x, y, info_w, info_h]
+        progress: [info_x, progress_y, info_w, 5.0]
+        time: [info_x, progress_y + 12.0, info_w, 28.0]
+        controls: [if o.cover { info_x + r * 4.35 } else { info_x + info_w * 0.5 }, controls_y + r * 1.12, r, r * 3.05]
+        visualizer: [stage_x, if has_top { top_y + top_h + before_bars } else { (h - bars_h) * 0.5 }, stage_w, bars_h]
+        is_centered: !o.cover
+    }
+}
+
+/// The button at a point, a little larger than it looks.
+priv fn button_on(s: Stage, x: f32, y: f32) -> Option<Button> {
+    let r = s.controls[2]
+    if r <= 4.0 { return .None }
+    if is_near(s, 0.0, x, y, r * 1.32) { return .Some(.PlayPause) }
+    if is_near(s, -s.controls[3], x, y, r * 1.15) { return .Some(.Previous) }
+    if is_near(s, s.controls[3], x, y, r * 1.15) { return .Some(.Next) }
+    .None
+}
+
+priv fn is_near(s: Stage, offset: f32, x: f32, y: f32, r: f32) -> bool {
+    let dx = x - (s.controls[0] + offset)
+    let dy = y - s.controls[1]
+    dx * dx + dy * dy <= r * r
+}

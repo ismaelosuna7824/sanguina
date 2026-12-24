@@ -1,0 +1,60 @@
+/// How the bars follow the spectrum: they rise fast, fall slowly, and leave a peak that drops by itself.
+namespace sonando
+
+priv struct Bars {
+    left: [f32; 64] = [0.0; 64]
+    right: [f32; 64] = [0.0; 64]
+    peaks: [f32; 64] = [0.0; 64]
+    speeds: [f32; 64] = [0.0; 64]
+    bass: f32 = 0.0
+    /// The most that anything moves. At 0 there is nothing left to draw.
+    top: f32 = 0.0
+}
+
+/// Part of the way to go in `frames` sixtieths of a second, from the part in one.
+priv fn rate(per_frame: f32, frames: f32) -> f32 { 1.0 - std.f32.pow(1.0 - per_frame, frames) }
+
+/// Sixtieths of a second in `dt`, limited so that a late frame does not jump.
+priv fn frames_in(dt: f32) -> f32 { std.f32.clamp(dt * 60.0, 0.25, 2.5) }
+
+priv fn band(x: f32, weight: f32) -> f32 { if x > 0.0 { std.f32.min(x * weight, 1.15) } else { 0.0 } }
+
+/// Moves on by `dt` seconds. When not `active` the sound does not count: it is of something else.
+priv fn step_bars(mut b: Bars, s: Spectrum, active: bool, dt: f32) {
+    let frames = frames_in(dt)
+    let attack = rate(0.35, frames)
+    let decay = rate(0.12, frames)
+    let l: [f32; 64] = [0.0; 64]
+    let r: [f32; 64] = [0.0; 64]
+    for i in 0u64..64 {
+        // Voices weigh a little more, so that every part moves in any music.
+        let t = i.to_f32() / 63.0
+        let weight = 0.88 + 0.42 * std.f32.exp(-(t - 0.28) * (t - 0.28) / 0.12) + t * 0.25
+        let to_l = if active { band(s.left[i], weight) } else { 0.0 }
+        let to_r = if active { band(s.right[i], weight) } else { 0.0 }
+        l[i] = b.left[i] + (to_l - b.left[i]) * (if to_l > b.left[i] { attack } else { decay })
+        r[i] = b.right[i] + (to_r - b.right[i]) * (if to_r > b.right[i] { attack } else { decay })
+    }
+    let top: f32 = 0.0
+    for i in 0u64..64 {
+        let before = if i == 0 { 0 } else { i - 1 }
+        let after = std.num.min(i + 1, 63)
+        let x = l[before] * 0.20 + l[i] * 0.60 + l[after] * 0.20
+        let y = r[before] * 0.20 + r[i] * 0.60 + r[after] * 0.20
+        b.left[i] = if x < 0.002 { 0.0 } else { x }
+        b.right[i] = if y < 0.002 { 0.0 } else { y }
+        let level = std.f32.max(b.left[i], b.right[i])
+        top = std.f32.max(top, level)
+        if level >= b.peaks[i] {
+            b.peaks[i] = level
+            b.speeds[i] = 0.0
+        } else {
+            b.speeds[i] = std.f32.min(b.speeds[i] + 0.014 * frames, 0.16)
+            b.peaks[i] = std.f32.max(b.peaks[i] - b.speeds[i] * 0.16 * frames, level)
+        }
+    }
+    let low = if active { 0.25 * (band(s.left[0], 1.0) + band(s.left[1], 1.0) + band(s.right[0], 1.0) + band(s.right[1], 1.0)) } else { 0.0 }
+    let speed = if low > b.bass { attack * 1.1 } else { decay * 0.85 }
+    b.bass = std.f32.clamp(b.bass + (std.f32.min(low, 1.0) - b.bass) * speed, 0.0, 1.0)
+    b.top = std.f32.max(top, b.bass)
+}

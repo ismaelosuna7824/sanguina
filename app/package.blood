@@ -1,0 +1,26 @@
+/// `fondo`: plays a wallpaper of any kind behind the desktop icons.
+Package {
+    name: "fondo"
+    version: "0.1.0"
+    entry: "fondo.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "shader", source: .Blood }
+        Dep { name: "biblioteca", caps: [.Fs, .Env] }
+        Dep { name: "escena", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "live2d", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "sonando", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "grafica", allow_ffi: true }
+        Dep { name: "guion", allow_ffi: true }
+        Dep { name: "audio", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["fondo_*"]
+        macos: Link {
+            c_sources: ["host_mac.m", "host_web.m"]
+            include_dirs: ["."]
+            c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "AVFoundation", "CoreImage", "CoreMedia", "ImageIO", "IOKit", "IOSurface", "Metal", "QuartzCore", "UniformTypeIdentifiers", "WebKit"]
+        }
+    }
+}

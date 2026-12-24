@@ -1,0 +1,70 @@
+/// What keeps a model alive between motions: it blinks, breathes, and looks at the cursor.
+namespace live2d
+
+/// Moves the parameters of the group `EyeBlink`. Times in seconds.
+@derive(Copy)
+priv struct EyeBlink { elapsed: f32 = 0.0, interval: f32 = 4.0, closing: f32 = 0.1, closed: f32 = 0.05, opening: f32 = 0.15 }
+
+/// How open the eyes are after `seconds` more.
+priv fn next_blink(mut b: EyeBlink, seconds: f32) -> f32 {
+    b.elapsed = (b.elapsed + seconds) % (b.interval + b.closing + b.closed + b.opening)
+    let time = b.elapsed - b.interval
+    if time <= 0.0 { return 1.0 }
+    if time < b.closing { return 1.0 - time / b.closing }
+    if time < b.closing + b.closed { return 0.0 }
+    (time - b.closing - b.closed) / b.opening
+}
+
+/// A parameter that goes up and down.
+@derive(Copy)
+priv struct Breath { parameter: u64, offset: f32, amplitude: f32, period: f32, weight: f32 }
+
+priv fn breathe(breaths: [Breath], elapsed: f64, mut m: Model) {
+    for b in breaths {
+        let phase = std.f64.fract(elapsed / b.period.to_f64()) * std.f64.TAU
+        let value = b.offset + b.amplitude * std.f64.sin(phase).to_f32()
+        set_value(mut m, b.parameter, m.values[b.parameter] + value * b.weight)
+    }
+}
+
+/// How much a parameter moves as the model looks right and up.
+@derive(Copy)
+priv struct Gaze { parameter: u64, scale: [f32; 2] }
+
+/// Where the model looks, from -1 to 1. It follows `target` with some delay.
+priv struct LookAt { target: [f32; 2] = [0.0, 0.0], position: [f32; 2] = [0.0, 0.0], response: f32 = 12.0, gazes: Vec<Gaze> = [] }
+
+priv fn look(mut l: LookAt, seconds: f32, mut m: Model) {
+    let amount = 1.0 - std.f32.exp(-l.response * seconds)
+    for k in 0u64..2 { l.position[k] = l.position[k] + (l.target[k] - l.position[k]) * amount }
+    for g in l.gazes { set_value(mut m, g.parameter, m.values[g.parameter] + l.position[0] * g.scale[0] + l.position[1] * g.scale[1]) }
+}
+
+/// The first parameter with one of `names`, whatever their case: Cubism 2 wrote them in another way.
+priv fn find_parameter(m: Model, names: [str; 2]) -> Option<u64> {
+    for name in names {
+        for id in m.moc.parameter_ids { if std.text.eq_ignore_ascii_case(id, name) { return m.parameter_index.get_cloned(id) } }
+    }
+    .None
+}
+
+priv fn default_breaths(m: Model) -> Vec<Breath> {
+    let out: Vec<Breath> = []
+    if find_parameter(m, ["ParamBreath", "PARAM_BREATH"]) is .Some(parameter) {
+        out.push(Breath { parameter, offset: 0.5, amplitude: 0.5, period: 3.2, weight: 1.0 })
+    }
+    if find_parameter(m, ["ParamAngleZ", "PARAM_ANGLE_Z"]) is .Some(parameter) {
+        out.push(Breath { parameter, offset: 0.0, amplitude: 2.2, period: 6.4, weight: 0.6 })
+    }
+    out
+}
+
+priv fn default_look(m: Model) -> LookAt {
+    let specs: [([str; 2], [f32; 2]); 6] = [
+        (["ParamAngleX", "PARAM_ANGLE_X"], [26.0, 0.0]), (["ParamAngleY", "PARAM_ANGLE_Y"], [0.0, 22.0]), (["ParamAngleZ", "PARAM_ANGLE_Z"], [-7.0, 0.0])
+        (["ParamBodyAngleX", "PARAM_BODY_ANGLE_X"], [9.0, 0.0]), (["ParamEyeBallX", "PARAM_EYE_BALL_X"], [1.0, 0.0]), (["ParamEyeBallY", "PARAM_EYE_BALL_Y"], [0.0, 1.0])
+    ]
+    let gazes: Vec<Gaze> = []
+    for s in specs { if find_parameter(m, s.0) is .Some(parameter) { gazes.push(Gaze { parameter, scale: s.1 }) } }
+    LookAt { response: 7.5, gazes: move gazes }
+}

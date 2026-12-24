@@ -1,0 +1,334 @@
+/// Draws a model: its backdrop, the masks, and the meshes from back to front.
+namespace live2d
+
+/// Bytes of a vertex: position and texture coordinates.
+priv const VERTEX_BYTES: u64 = 16
+/// Bytes of the uniforms of the shaders: `Place` and `Paint`.
+priv const PLACE_BYTES: u64 = 32
+priv const PAINT_BYTES: u64 = 96
+
+/// How the model fits a target of other proportions.
+@derive(Copy, Eq, Show)
+pub enum Alignment {
+    /// Fills the target and crops what does not fit.
+    Cover,
+    /// Shows it all.
+    Contain,
+    Stretch,
+    /// The same as `.Contain`: a model has no size of its own.
+    Center,
+}
+
+/// Reads the alignment of the settings. Unknown names are `.Cover`.
+pub fn Alignment.parse(name: str) -> Alignment {
+    match std.text.ascii_lower_str(name.trim()) {
+        "contain" | "fit" => .Contain
+        "stretch" => .Stretch
+        "center" | "unscaled" => .Center
+        _ => .Cover
+    }
+}
+
+/// Everything of a model in the GPU.
+priv struct Painter {
+    frame: grafica.Frame,
+    textures: Vec<grafica.Texture>,
+    /// 1x1 without a picture.
+    backdrop: grafica.Texture,
+    backdrop_size: Option<(u32, u32)>,
+    color: [f32; 3],
+    indices: grafica.Buffer,
+    atlas: grafica.Texture,
+    atlas_side: u32,
+    backdrop_pipeline: grafica.Pipeline,
+    mask_pipeline: grafica.Pipeline,
+    /// Normal, additive and multiplicative; then the same with a mask.
+    mesh_pipelines: [grafica.Pipeline; 6],
+    vertices: Vec<u8>,
+    sets: Vec<MaskSet>,
+    set_of_mesh: Vec<Option<u64>>,
+    // Scratch.
+    masks: Vec<Mask> = [],
+    mask_of_set: Vec<Option<u64>> = [],
+    order: Vec<u64> = [],
+    draw_orders: Vec<f32> = [],
+    ranks: Vec<i32> = [],
+    seen: Vec<bool> = [],
+    keys: Vec<(i32, i32, u64)> = [],
+}
+
+priv fn graphics(e: grafica.Error) -> Error { .Graphics { cause: e.clone() } }
+
+priv fn mesh_pipeline(fragment: str, format: grafica.Format, blend: grafica.Blend) -> grafica.PipelineDesc {
+    grafica.PipelineDesc {
+        msl: MESH_MSL, vertex: "mesh_vertex", fragment: fragment.clone(), format, blend
+        layout: grafica.VertexLayout {
+            attributes: [grafica.Attribute { location: 0, format: .Float2, offset: 0 }, grafica.Attribute { location: 1, format: .Float2, offset: 8 }]
+            stride: VERTEX_BYTES.to_u32()
+        }
+    }
+}
+
+/// Uploads the textures at `names`, one after the other, and compiles the shaders.
+priv fn new_painter(
+    mut g: grafica.Gpu, m: Model, folder: str, names: [str], found: Found, format: grafica.Format,
+) -> Painter needs { grafica.Metal, std.sys.Fs } fails { Error } {
+    let (sets, set_of_mesh) = mask_sets(m.moc.meshes)
+    let p = Painter {
+        frame: grafica.Frame.new(), textures: [], backdrop: grafica.Texture.NONE, backdrop_size: .None, color: found.color
+        indices: grafica.Buffer.NONE, atlas: grafica.Texture.NONE, atlas_side: 0
+        backdrop_pipeline: grafica.Pipeline.NONE, mask_pipeline: grafica.Pipeline.NONE, mesh_pipelines: [grafica.Pipeline.NONE; 6]
+        vertices: vertex_bytes(m), sets: move sets, set_of_mesh: move set_of_mesh
+    }
+    let filled = try fill_painter(mut p, mut g, m, folder, names, found, format)
+    if filled is .Err(e) {
+        let why = e.clone()
+        free_painter(p, mut g)
+        fail why
+    }
+    p
+}
+
+priv fn fill_painter(
+    mut p: Painter, mut g: grafica.Gpu, m: Model, folder: str, names: [str], found: Found, format: grafica.Format,
+) needs { grafica.Metal, std.sys.Fs } fails { Error } {
+    let add = grafica.BlendPart { src: .One, dst: .One, op: .Add }
+    let blends: [grafica.Blend; 3] = [grafica.Blend.PREMULTIPLIED, grafica.Blend.ADD_KEEP_ALPHA, grafica.Blend.MULTIPLY_KEEP_ALPHA]
+    p.backdrop_pipeline = g.pipeline(grafica.PipelineDesc { msl: BACKDROP_MSL, vertex: "backdrop_vertex", fragment: "backdrop_fragment", format })
+    p.mask_pipeline = g.pipeline(mesh_pipeline("mask_fragment", .Rgba8, grafica.Blend { color: add, alpha: add }))
+    for i in 0u64..3 {
+        p.mesh_pipelines[i] = g.pipeline(mesh_pipeline("mesh_fragment", format, blends[i]))
+        p.mesh_pipelines[i + 3] = g.pipeline(mesh_pipeline("masked_fragment", format, blends[i]))
+    }
+
+    let budget = MAX_TEXTURE_BYTES
+    for name in names {
+        let path = std.path.join(folder, name)
+        let picture = read_texture(read_inner(folder, name)?, path, mut budget)?
+        p.textures.push(g.load_rgba(picture.w, picture.h, picture.pixels, CLAMP_UVS) catch { e => fail graphics(e) })
+    }
+    let backdrop: Option<image.Image> = if found.background is .Some(path) { read_background(path) } else { .None }
+    if backdrop is .Some(picture) {
+        p.backdrop = g.load_rgba(picture.w, picture.h, picture.pixels, CLAMP_UVS) catch { e => fail graphics(e) }
+        p.backdrop_size = .Some((picture.w, picture.h))
+    } else {
+        p.backdrop = g.solid([0, 0, 0, 255]) catch { e => fail graphics(e) }
+    }
+    if !m.moc.meshes.indices.is_empty() { p.indices = g.index_buffer(m.moc.meshes.indices) catch { e => fail graphics(e) } }
+
+    g.wait_pipelines()
+    for pipeline in [p.backdrop_pipeline, p.mask_pipeline] { check_pipeline(mut g, pipeline)? }
+    for pipeline in p.mesh_pipelines { check_pipeline(mut g, pipeline)? }
+}
+
+priv fn check_pipeline(mut g: grafica.Gpu, p: grafica.Pipeline) needs { grafica.Metal } fails { Error } {
+    if g.pipeline_state(p) is .Failed { log } { fail Error.Graphics { cause: .BadHandle { what: log } } }
+}
+
+priv fn free_painter(p: Painter, mut g: grafica.Gpu) needs { grafica.Metal } {
+    for t in p.textures { g.free_texture(t) }
+    g.free_texture(p.backdrop)
+    g.free_texture(p.atlas)
+    g.free_buffer(p.indices)
+    g.release_pipeline(p.backdrop_pipeline)
+    g.release_pipeline(p.mask_pipeline)
+    for pipeline in p.mesh_pipelines { g.release_pipeline(pipeline) }
+}
+
+/// The vertices of every mesh, still without positions.
+priv fn vertex_bytes(m: Model) -> Vec<u8> {
+    let out = Vec.zeroed_u8(m.vertices.len() * VERTEX_BYTES)
+    for i in 0..m.meshes.len() {
+        let mesh = m.moc.meshes.items[i]
+        for k in 0..mesh.vertices {
+            let at = (m.firsts[i] + k) * VERTEX_BYTES
+            put(mut out, at + 8, m.moc.meshes.uvs[mesh.uvs + k * 2])
+            put(mut out, at + 12, m.moc.meshes.uvs[mesh.uvs + k * 2 + 1])
+        }
+    }
+    out
+}
+
+/// Scale and offset from the model to a target, which shows `frame` as `alignment` says.
+priv fn view_of(frame: [f32; 4], width: u32, height: u32, alignment: Alignment) -> [f32; 4] {
+    let w = std.f32.max(frame[2] - frame[0], 0.1)
+    let h = std.f32.max(frame[3] - frame[1], 0.1)
+    let aspect = std.num.max(width, 1).to_f32() / std.num.max(height, 1).to_f32()
+    let is_wide = aspect >= w / h
+    let by_height = match alignment { .Cover => !is_wide, .Contain | .Center => is_wide, .Stretch => false }
+    let x = 2.0 / w
+    let y = 2.0 / h
+    if by_height { x = y / aspect } else if alignment != .Stretch { y = x * aspect }
+    [x, y, -((frame[0] + frame[2]) * 0.5) * x, -((frame[1] + frame[3]) * 0.5) * y]
+}
+
+/// Part of a picture that covers a target: scale and offset of the texture coordinates.
+priv fn crop_of(picture: (u32, u32), width: u32, height: u32) -> [f32; 4] {
+    let target = width.to_f32() / height.to_f32()
+    let own = picture.0.to_f32() / picture.1.to_f32()
+    if target > own { return [1.0, own / target, 0.0, (1.0 - own / target) * 0.5] }
+    [target / own, 1.0, (1.0 - target / own) * 0.5, 0.0]
+}
+
+/// Records a frame of the model as it is now, still without submitting it.
+priv fn paint(mut p: Painter, mut g: grafica.Gpu, mut m: Model, target: grafica.Texture, width: u32, height: u32, view: [f32; 4])
+    needs { grafica.Metal } fails { Error } {
+    p.frame.clear()
+    take_vertices(mut p, mut m)
+    plan_masks(mut p, m)
+    if !p.masks.is_empty() {
+        let side = if p.masks.len() > ATLAS_MASKS { LARGE_ATLAS_SIDE } else { ATLAS_SIDE }
+        if p.atlas_side < side {
+            g.free_texture(p.atlas)
+            p.atlas = g.target(grafica.TargetDesc { width: side, height: side }) catch { e => fail graphics(e) }
+            p.atlas_side = side
+        }
+        paint_masks(mut p, m)
+    }
+    p.frame.begin_pass(grafica.Pass { color: target, load: .Clear { r: p.color[0], g: p.color[1], b: p.color[2], a: 1.0 } })
+    paint_backdrop(mut p, std.num.max(width, 1), std.num.max(height, 1))
+    paint_meshes(mut p, m, view)
+    p.frame.end_pass()
+}
+
+/// Copies the positions of the meshes that have changed.
+priv fn take_vertices(mut p: Painter, mut m: Model) {
+    for i in 0..m.fresh.len() {
+        if !m.fresh[i] { continue }
+        m.fresh[i] = false
+        for k in m.firsts[i]..m.firsts[i] + m.moc.meshes.items[i].vertices {
+            put(mut p.vertices, k * VERTEX_BYTES, m.vertices[k][0])
+            put(mut p.vertices, k * VERTEX_BYTES + 4, m.vertices[k][1])
+        }
+    }
+}
+
+priv fn is_visible(m: Model, i: u64) -> bool { m.meshes[i].opacity > 0.0 && m.moc.meshes.items[i].vertices > 0 }
+
+/// Finds the masks that the visible meshes need, and what each one has to cover.
+priv fn plan_masks(mut p: Painter, m: Model) {
+    p.masks.clear()
+    refill(mut p.mask_of_set, p.sets.len(), .None)
+    for i in 0..m.meshes.len() {
+        let .Some(set) = p.set_of_mesh[i] else { continue }
+        if !is_visible(m, i) { continue }
+        let b = mesh_bounds(m, i) ?? [0.0, 0.0, 0.0, 0.0]
+        // The far sides as origin plus size, which is how the reference rounds them.
+        b = [b[0], b[1], b[0] + (b[2] - b[0]), b[1] + (b[3] - b[1])]
+        if p.mask_of_set[set] is .Some(k) {
+            let a = p.masks[k].bounds
+            p.masks[k].bounds = [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1]), std.f32.max(a[2], b[2]), std.f32.max(a[3], b[3])]
+        } else {
+            p.mask_of_set[set] = .Some(p.masks.len())
+            p.masks.push(Mask { set, bounds: b })
+        }
+    }
+    place_masks(mut p.masks)
+}
+
+priv fn put4(mut out: [u8], at: u64, v: [f32; 4]) { for i in 0u64..4 { put(mut out, at + i * 4, v[i]) } }
+
+priv fn place_bytes(target: [f32; 4], mask: [f32; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    put4(mut out, 0, target)
+    put4(mut out, 16, mask)
+    out
+}
+
+/// One in a channel and zero in the others.
+priv fn channel_flag(channel: u64) -> [f32; 4] {
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    out[channel] = 1.0
+    out
+}
+
+/// The texture of a mesh, if it can be drawn.
+priv fn texture_of(p: Painter, m: Model, i: u64) -> Option<grafica.Texture> {
+    let mesh = m.moc.meshes.items[i]
+    if mesh.vertices == 0 || mesh.indices.count == 0 || mesh.texture < 0 || mesh.texture.to_u64() >= p.textures.len() { return .None }
+    .Some(p.textures[mesh.texture.to_u64()])
+}
+
+priv fn draw_mesh(mut f: grafica.Frame, m: Model, i: u64) {
+    let indices = m.moc.meshes.items[i].indices
+    f.draw_indexed(indices.from.to_u32(), indices.count.to_u32(), m.firsts[i].to_u32(), 1)
+}
+
+priv fn paint_masks(mut p: Painter, m: Model) {
+    p.frame.begin_pass(grafica.Pass { color: p.atlas, load: .Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } })
+    p.frame.set_pipeline(p.mask_pipeline)
+    p.frame.set_vertices(p.vertices)
+    p.frame.set_index_buffer(p.indices)
+    for mask in p.masks {
+        let t = mask.tile
+        let paint: [u8; 96] = [0; 96]
+        put4(mut paint, 32, channel_flag(mask.channel))
+        put4(mut paint, 48, [t[0] * 2.0 - 1.0, t[1] * 2.0 - 1.0, (t[0] + t[2]) * 2.0 - 1.0, (t[1] + t[3]) * 2.0 - 1.0])
+        p.frame.set_uniforms(.Vertex, place_bytes(mask.to_target, mask.to_target))
+        p.frame.set_uniforms(.Fragment, paint)
+        for i in p.sets[mask.set].meshes {
+            let .Some(texture) = texture_of(p, m, i) else { continue }
+            p.frame.set_texture(.Fragment, 0, texture)
+            draw_mesh(mut p.frame, m, i)
+        }
+    }
+    p.frame.end_pass()
+}
+
+priv fn paint_backdrop(mut p: Painter, width: u32, height: u32) {
+    let c = p.color
+    let crop: [f32; 4] = if p.backdrop_size is .Some(size) { crop_of(size, width, height) } else { [1.0, 1.0, 0.0, 0.0] }
+    let bytes: [u8; 64] = [0; 64]
+    put4(mut bytes, 0, [std.f32.min(c[0] + 0.07, 1.0), std.f32.min(c[1] + 0.08, 1.0), std.f32.min(c[2] + 0.10, 1.0), 1.0])
+    put4(mut bytes, 16, [c[0] * 0.65, c[1] * 0.65, c[2] * 0.65, 1.0])
+    put4(mut bytes, 32, crop)
+    put(mut bytes, 48, if p.backdrop_size.is_some() { 1.0 } else { 0.0 })
+    p.frame.set_pipeline(p.backdrop_pipeline)
+    p.frame.set_uniforms(.Fragment, bytes)
+    p.frame.set_texture(.Fragment, 0, p.backdrop)
+    p.frame.draw(3, 1)
+}
+
+priv fn paint_meshes(mut p: Painter, m: Model, view: [f32; 4]) {
+    p.draw_orders.clear()
+    p.ranks.clear()
+    for s in m.meshes {
+        p.draw_orders.push(s.draw_order)
+        p.ranks.push(s.render_order)
+    }
+    sort_meshes(p.draw_orders, p.ranks, mut p.seen, mut p.keys, mut p.order)
+    p.frame.set_vertices(p.vertices)
+    p.frame.set_index_buffer(p.indices)
+    p.frame.set_uniforms(.Vertex, place_bytes(view, [0.0, 0.0, 0.0, 0.0]))
+    let half = 0.5 / std.num.max(p.atlas_side, 1).to_f32()
+    for i in p.order {
+        if !is_visible(m, i) { continue }
+        let .Some(texture) = texture_of(p, m, i) else { continue }
+        let s = m.meshes[i]
+        let flags = m.moc.meshes.items[i].flags
+        let mode: u64 = if flags & FLAG_ADDITIVE != 0 { 1 } else if flags & FLAG_MULTIPLICATIVE != 0 { 2 } else { 0 }
+        let paint: [u8; 96] = [0; 96]
+        put4(mut paint, 0, [s.multiply[0], s.multiply[1], s.multiply[2], s.opacity])
+        put4(mut paint, 16, [s.screen[0], s.screen[1], s.screen[2], 0.0])
+        let mask: Option<u64> = if p.set_of_mesh[i] is .Some(set) { p.mask_of_set[set] } else { .None }
+        if mask is .Some(k) {
+            let t = p.masks[k].tile
+            // The rows of a texture go down, and those of the tile up.
+            let left = t[0]
+            let top = 1.0 - (t[1] + t[3])
+            let right = t[0] + t[2]
+            let bottom = 1.0 - t[1]
+            put4(mut paint, 32, channel_flag(p.masks[k].channel))
+            put4(mut paint, 48, [left, top, right, bottom])
+            put4(mut paint, 64, [std.f32.min(left + half, right), std.f32.min(top + half, bottom), std.f32.max(right - half, left), std.f32.max(bottom - half, top)])
+            put(mut paint, 80, if p.sets[p.masks[k].set].inverted { 1.0 } else { 0.0 })
+            p.frame.set_uniforms(.Vertex, place_bytes(view, p.masks[k].to_texture))
+            p.frame.set_texture(.Fragment, 1, p.atlas)
+            mode += 3
+        }
+        p.frame.set_pipeline(p.mesh_pipelines[mode])
+        p.frame.set_uniforms(.Fragment, paint)
+        p.frame.set_texture(.Fragment, 0, texture)
+        draw_mesh(mut p.frame, m, i)
+    }
+}

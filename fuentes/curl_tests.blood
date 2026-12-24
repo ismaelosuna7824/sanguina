@@ -1,0 +1,73 @@
+namespace fuentes.curl
+
+priv fn refused(url: str) -> bool {
+    try { check_url(url)?; false } catch { fuentes.Error.Refused { .. } => true, _ => false }
+}
+
+priv fn has_pair(a: Vec<str>, x: str, y: str) -> bool {
+    for i in 1..a.len() {
+        if a[i - 1] == x && a[i] == y { return true }
+    }
+    false
+}
+
+test "only https urls are requested" {
+    assert !refused("https://steamcommunity.com/workshop/")
+    for bad in ["http://steamcommunity.com/", "file:///etc/passwd", "-K/etc/passwd", "https://a.b/ -o x", "https://a.b/\nx"] {
+        assert refused(bad)
+    }
+}
+
+test "the url follows the end of options and curlrc is never read" {
+    let a = args("https://example.com/x", 30, [])
+    assert a[0] == "-q"
+    assert a.filter { s => s == "-q" }.len() == 1
+    assert a[a.len() - 2] == "--"
+    assert a[a.len() - 1] == "https://example.com/x"
+    assert has_pair(a, "--proto", "=https")
+    assert has_pair(a, "--proto-redir", "=https")
+    assert has_pair(a, "--max-time", "30")
+}
+
+test "a form post reads the body from stdin" {
+    let a = post_form_args("https://example.com/x", 30)
+    assert a[0] == "-q"
+    assert a[a.len() - 2] == "--"
+    assert a[a.len() - 1] == "https://example.com/x"
+    assert has_pair(a, "--data-binary", "@-")
+}
+
+test "the length is the one of the last response" {
+    let notes = "HTTP/2 302 \r\ncontent-length: 7\r\n\r\nHTTP/2 200 \r\nContent-Length: 1234\r\n\r\n"
+    assert content_length(notes) == 1234
+    assert content_length("HTTP/2 302 \r\ncontent-length: 7\r\n\r\nHTTP/2 200 \r\n\r\n") == 0
+    assert content_length("HTTP/2 200\r\ncontent-length: -5\r\n") == 0
+}
+
+test "the final url and errors come from curl's own lines" {
+    let ok = "HTTP/2 200 \r\nfuentes-final 200 https://evil.example/\r\n\r\n\nfuentes-final 200 https://a.b/c\n"
+    assert outcome("https://a.b/", ok, true)? == "https://a.b/c"
+    for (notes, want) in [
+        ("curl: (22) The requested URL returned error: 429\n\nfuentes-final 429 https://a.b/\n", "a.b rate limit reached (HTTP 429). Please wait a few seconds and retry."),
+        ("\nfuentes-final 503 https://a.b/\n", "a.b returned HTTP 503"),
+        ("curl: (6) Could not resolve host: a.b\n\nfuentes-final 000 https://a.b/\n", "download of `https://a.b/` failed: curl: (6) Could not resolve host: a.b"),
+    ] {
+        let got = try { outcome("https://a.b/", notes, false)? } catch { e => e.message() }
+        assert got == want
+    }
+}
+
+test "a failed download names its reason and leaves no file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fuentes-curl")?
+        defer tmp.close()?
+        let dest = std.path.join(tmp.path(), "a.tmp")
+        // Nothing listens on port 1.
+        let got = try { download("https://127.0.0.1:1/a.mp4", dest, 100, 0, 5, || false, { _p => () })? } catch { e => e.message() }
+        assert got.starts_with("download of `https://127.0.0.1:1/a.mp4` failed: curl: (7)")
+        assert !std.sys.Fs.exists(dest)?
+        let cancelled = try { download("https://127.0.0.1:1/a.mp4", dest, 100, 0, 5, || true, { _p => () })? } catch { e => e.message() }
+        assert cancelled == "cancelled"
+        assert !std.sys.Fs.exists(dest)?
+    }
+}

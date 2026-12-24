@@ -1,0 +1,40 @@
+namespace simulacion
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "simulacion"
+
+/// `x` between `lo` and `hi`. NaN stays, and crossed bounds do not trap: `hi` wins.
+@inline
+priv fn limit(x: f32, lo: f32, hi: f32) -> f32 {
+    let y = if x < lo { lo } else { x }
+    if y > hi { hi } else { y }
+}
+
+/// Writes `x` at byte `at` of `out`.
+@inline
+priv fn put(mut out: [u8], at: u64, x: f32) {
+    std.bytes.store_u32_le_slice(mut out, at, x.to_bits())
+}
+
+priv fn put_vec4(mut out: [u8], at: u64, v: [f32; 4]) {
+    for i in 0u64..4 { put(mut out, at + i * 4, v[i]) }
+}
+
+priv fn put_mat4(mut out: [u8], at: u64, m: [f32; 16]) {
+    for i in 0u64..16 { put(mut out, at + i * 4, m[i]) }
+}
+
+/// The JSON number at `key` of `v`; a numeric string does not count.
+priv fn json_f32(v: std.json.Value, key: str) -> Option<f32> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let .Some(n) = x.as_f64() else { return .None }
+    .Some(n.to_f32())
+}
+
+priv fn json_bool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}

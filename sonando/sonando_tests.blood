@@ -1,0 +1,183 @@
+/// Options, words, colors, places, bars and the command line.
+namespace sonando
+
+test "styles by their names" {
+    for c in [("gradient", Backdrop.Gradient), ("mesh", Backdrop.Gradient), (" Minimal ", Backdrop.Minimal), ("dark", Backdrop.Minimal), ("blur", Backdrop.Blur), ("?", Backdrop.Blur)] {
+        assert Backdrop.parse(c.0) == c.1
+    }
+    for c in [("mirror", Style.Mirror), ("mirrored", Style.Mirror), ("silk", Style.Wave), ("WAVE", Style.Wave), ("bars", Style.Bars), ("", Style.Bars)] {
+        assert Style.parse(c.0) == c.1
+    }
+}
+
+test "durations" {
+    assert duration_text(0.0) == "0:00" && duration_text(65.9) == "1:05" && duration_text(3723.0) == "1:02:03"
+    assert duration_text(-4.0) == "0:00" && duration_text(std.f64.NAN) == "0:00" && duration_text(std.f64.INFINITY) == "0:00"
+}
+
+test "the words of a track" {
+    let t = Track { title: "Midnight City", artist: "M83", album: "Midnight City", player: "Spotify", state: .Playing }
+    assert lines_of(t, Texts {}) == Lines { title: "Midnight City", artist: "M83", badge: "NOW PLAYING  ·  SPOTIFY" }
+    t.album = "Hurry Up"
+    t.state = .Paused
+    assert lines_of(t, Texts {}).badge == "PAUSED  ·  SPOTIFY  ·  HURRY UP"
+    let bare = Track { title: "  ", artist: "Someone", state: .Stopped }
+    assert lines_of(bare, Texts {}) == Lines { title: "Unknown Title", artist: "Someone", badge: "STOPPED" }
+    assert lines_of(Track { title: "Song", album_artist: "Various" }, Texts {}).artist == "Various"
+    // Nothing plays, whatever else is known.
+    assert lines_of(Track { album: "Album", state: .Playing }, Texts {}).badge == "IDLE"
+}
+
+priv fn all_of(t: Texts) -> [str; 7] {
+    let Texts { playing, paused, stopped, idle, waiting, hint, untitled } = t.clone()
+    [playing, paused, stopped, idle, waiting, hint, untitled]
+}
+
+test "both languages have every text, and none in common" {
+    let en = all_of(Texts.english())
+    let es = all_of(Texts.spanish())
+    for i in 0u64..7 { assert !en[i].trim().is_empty() && !es[i].trim().is_empty() && en[i] != es[i] }
+    assert Texts.english() == Texts {} && Options {}.texts == Texts.english()
+    for code in ["es", "ES", " es-MX "] { assert Texts.of_language(code) == .Some(Texts.spanish()) }
+    assert Texts.of_language("en-GB") == .Some(Texts.english())
+    for code in ["", "auto", "fr", "est"] { assert Texts.of_language(code) is .None }
+}
+
+test "the words in Spanish" {
+    let es = Texts.spanish()
+    assert lines_of(Track {}, es) == Lines { title: "Esperando música…", artist: "Pon algo en Spotify o Apple Music", badge: "EN ESPERA" }
+    let t = Track { artist: "Alguien", player: "Spotify", state: .Playing }
+    assert lines_of(t, es) == Lines { title: "Sin título", artist: "Alguien", badge: "SONANDO  ·  SPOTIFY" }
+    t.state = .Paused
+    assert lines_of(t, es).badge == "EN PAUSA  ·  SPOTIFY"
+    t.state = .Stopped
+    assert lines_of(t, es).badge == "DETENIDO  ·  SPOTIFY"
+}
+
+test "the grain is always the same and has light and dark" {
+    let a = grain_pixels()
+    assert a.len() == 128 * 128 * 4 && a == grain_pixels()
+    let dark = false
+    let light = false
+    for i in 0u64..128 * 128 {
+        if a[i * 4] < 80 { dark = true }
+        if a[i * 4] > 180 { light = true }
+    }
+    assert dark && light
+}
+
+test "a white cover is luminous and its base is dark" {
+    let p = palette_of(Vec.filled(32 * 32 * 4, 248u8))
+    assert p.luminance > 0.55 && luminance(p.base) <= 0.16
+}
+
+test "the accent is the vivid color and the base the dark one" {
+    let pixels: Vec<u8> = []
+    for i in 0u64..1024 { pixels.push_bytes(if i % 8 == 0 { [230, 90, 40, 255] } else if i % 8 == 1 { [40, 80, 200, 255] } else { [12, 14, 30, 255] }) }
+    let p = palette_of(pixels)
+    assert p.accent[0] > p.accent[2] * 2.0 && p.mid[2] > p.mid[0] && luminance(p.base) < 0.09
+    assert palette_of([]) == Palette {}
+}
+
+test "the colors that pages get" {
+    let red: Vec<u8> = []
+    for _ in 0u64..64 { red.push_bytes([200, 30, 30, 255]) }
+    // What the reference answers to the same picture.
+    assert web_colors(Cover { width: 8, height: 8, rgba: red }) == .Some(["#D22828", "#444E16", "#420A0A", "#FA6060", "#FFFFFF"])
+    assert web_colors(Cover { width: 8, height: 9, rgba: red }) is .None
+}
+
+test "a blur keeps flat colors and mixes edges" {
+    let flat: Vec<u8> = Vec.filled(16 * 16 * 4, 77u8)
+    blur(mut flat, 16)
+    for i in 0u64..256 { assert flat[i * 4] == 77 && flat[i * 4 + 3] == 255 }
+    let half: Vec<u8> = []
+    for i in 0u64..256 { half.push_bytes(if i % 16 < 8 { [0, 0, 0, 255] } else { [240, 240, 240, 255] }) }
+    blur(mut half, 16)
+    for x in 1u64..16 { assert half[x * 4] >= half[(x - 1) * 4] && half[x * 4] == half[(15 * 16 + x) * 4] }
+    assert half[0] < 20 && half[7 * 4] > 80 && half[8 * 4] < 160
+}
+
+test "the buttons are where they are drawn" {
+    for size in [(1920u32, 1080u32), (1080, 1920), (3440, 1440)] {
+        let s = stage_of(size.0, size.1, Options {})
+        let (x, y, gap) = (s.controls[0], s.controls[1], s.controls[3])
+        assert button_on(s, x, y) == .Some(.PlayPause)
+        assert button_on(s, x - gap, y) == .Some(.Previous)
+        assert button_on(s, x + gap, y) == .Some(.Next)
+        assert button_on(s, 10.0, 10.0) is .None
+        assert button_on(s, x, y + gap) is .None && button_on(s, std.f32.NAN, y) is .None
+        assert button_on(stage_of(size.0, size.1, Options { controls: false }), x, y) is .None
+    }
+}
+
+test "the stage fits its target and nothing overlaps" {
+    for size in [(1280u32, 720u32), (1920, 1080), (3024, 1964), (3440, 1440), (1080, 1920), (1200, 1200)] {
+        let (w, h) = (size.0.to_f32(), size.1.to_f32())
+        for bits in 1u32..64 {
+            let o = Options { visualizer: bits & 1 != 0, cover: bits & 2 != 0, info: bits & 4 != 0, progress: bits & 8 != 0, controls: bits & 16 != 0 }
+            let s = stage_of(size.0, size.1, o)
+            for r in [s.info, s.progress, s.visualizer] { assert r[0] >= 0.0 && r[0] + r[2] <= w }
+            assert s.cover[1] >= 0.0 && s.cover[1] + s.cover[2] <= h
+            assert !o.visualizer || (s.visualizer[1] >= 0.0 && s.visualizer[1] + s.visualizer[3] <= h)
+            assert !(o.visualizer && o.controls) || s.controls[1] + s.controls[2] < s.visualizer[1]
+            assert !(o.info && o.progress) || s.info[1] + s.info[3] <= s.progress[1]
+        }
+    }
+    // Sizes that no display has.
+    let _ = stage_of(0, 0, Options {})
+    let _ = stage_of(1, 16384, Options {})
+    let _ = stage_of(16384, 1, Options {})
+}
+
+test "bars rise fast, fall slowly and hold their peaks" {
+    let b = Bars {}
+    let loud = Spectrum { peak: 0.9 }
+    loud.left[0] = 0.9
+    loud.right[0] = 0.9
+    loud.left[10] = 0.8
+    for _ in 0..8 { step_bars(mut b, loud, true, 1.0 / 60.0) }
+    assert b.bass > 0.35 && b.peaks[10] >= b.left[10]
+    let before = b.peaks[10]
+    step_bars(mut b, Spectrum {}, false, 1.0 / 60.0)
+    assert b.peaks[10] <= before && b.peaks[10] >= b.left[10]
+    for _ in 0..200 { step_bars(mut b, loud, false, 1.0 / 60.0) }
+    assert b.top == 0.0 || b.top < 0.005
+}
+
+test "a broken spectrum does not stay in the bars" {
+    let b = Bars {}
+    let bad = Spectrum { left: [std.f32.NAN; 64], right: [std.f32.INFINITY; 64], peak: std.f32.NAN }
+    assert bad.is_silent()
+    step_bars(mut b, bad, true, 1.0 / 60.0)
+    for i in 0u64..64 { assert std.f32.is_finite(b.left[i]) && b.right[i] <= 1.15 }
+    assert std.f32.is_finite(b.bass)
+}
+
+test "the command line" {
+    let c = parse_command(["--tamano", "800x600", "--tiempo", "1.5", "--estilo", "wave", "--fondo", "minimal", "--salida", "a.png", "--pausada"])
+    assert c == .Some(Command { out: "a.png", width: 800, height: 600, seconds: 1.5, options: Options { style: .Wave, backdrop: .Minimal }, is_paused: true })
+    for bad in ["--salida", "--tamano 800x600", "--salida a --tamano 0x5", "--salida a --tamano 99999x9", "--salida a --tiempo nan", "--salida a --idioma fr", "--salida a --otro 1"] {
+        assert parse_command(bad.split(" ")) is .None
+    }
+}
+
+test "the command speaks English unless told otherwise" {
+    assert !in_spanish([]) && !in_spanish(["--idioma"]) && !in_spanish(["--idioma", "fr"]) && !in_spanish(["--salida", "es"])
+    assert in_spanish(["--otro", "--idioma", "es"]) && in_spanish(["--idioma", "es-MX", "--tamano", "bad"])
+    assert usage(false).starts_with("usage:") && usage(true).starts_with("uso:")
+    assert cannot_write(false, "a.png", "NotFound") == "sonando: cannot write a.png: NotFound"
+    assert cannot_write(true, "a.png", "NotFound") == "sonando: no puedo escribir a.png: NotFound"
+    assert cannot_encode(false) != cannot_encode(true) && cannot_draw(false, "x") != cannot_draw(true, "x")
+    // Both name every argument.
+    for name in ["--salida", "--tamano", "--tiempo", "--estilo", "--fondo", "--idioma", "--cambio", "--pausada", "--sin-pista"] { assert usage(false).contains(name) && usage(true).contains(name) }
+}
+
+test "the badge is in upper case in any alphabet" {
+    for c in [("Canción", "CANCIÓN"), ("Straße", "STRASSE"), ("Niño Ünïcode", "NIÑO ÜNÏCODE"), ("Кино", "КИНО"), ("夜 ok", "夜 OK")] {
+        assert lines_of(Track { title: "T", album: c.0.clone(), state: .Playing }, Texts {}).badge == "NOW PLAYING  ·  ${c.1}"
+    }
+    // An accent apart from its letter ends up in it, in both cases.
+    assert chars_of(capitals("cancio\u{301}n")) == chars_of("CANCIÓN") && chars_of("cancio\u{301}n") == chars_of("canción")
+    assert chars_of("\u{301}a") == [0x301, 0x61] && chars_of("x\u{301}") == [0x78, 0x301]
+}

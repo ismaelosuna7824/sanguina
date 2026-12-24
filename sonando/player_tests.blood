@@ -1,0 +1,345 @@
+/// When it draws, and what comes out of the GPU.
+namespace sonando
+
+priv const W: u32 = 960
+priv const H: u32 = 540
+
+priv fn song() -> Track {
+    Track { title: "Song", artist: "Band", album: "Record", player: "Apple Music", state: .Playing, position: 30.0, duration: 120.0, cover_rev: 1 }
+}
+
+priv fn flat_cover(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0u64..64 * 64 { out.push_bytes([r, g, b, 255]) }
+    out
+}
+
+priv fn sound() -> Spectrum { Spectrum { left: [0.6; 64], right: [0.6; 64], peak: 0.6 } }
+
+/// Calls `update` at 60 Hz for some seconds and counts the frames it asks for.
+priv fn play(mut p: Player, mut g: grafica.Gpu, from: f64, seconds: f64, track: Track, sound: Spectrum) -> u64 needs { grafica.Metal } fails { grafica.Error } {
+    let frames: u64 = 0
+    let at = track.position
+    let t = track.clone()
+    for i in 0..(seconds * 60.0).to_u64() {
+        let time = from + i.to_f64() / 60.0
+        if t.state == .Playing { t.position = at + time - from }
+        if p.update(mut g, Input { time, spectrum: sound.clone() }, t, .None)? { frames += 1 }
+    }
+    frames
+}
+
+/// The picture as it is now.
+priv fn shot(mut p: Player, mut g: grafica.Gpu) -> Vec<u8> needs { grafica.Metal } fails { grafica.Error } {
+    let target = g.target(grafica.TargetDesc { width: W, height: H })?
+    g.wait_pipelines()
+    let drawn = p.draw(mut g, target, W, H)?
+    assert drawn.skipped_draws == 0
+    let out = g.read_rgba(target)?
+    g.free_texture(target)
+    out
+}
+
+priv fn pixel(picture: [u8], x: f32, y: f32) -> [u8; 3] {
+    let at = (y.to_u64() * W.to_u64() + x.to_u64()) * 4
+    [picture[at], picture[at + 1], picture[at + 2]]
+}
+
+/// Nearly white pixels in a rectangle.
+priv fn white_in(picture: [u8], r: [f32; 4]) -> u64 {
+    let n: u64 = 0
+    for y in r[1].to_u64()..(r[1] + r[3]).to_u64() {
+        for x in r[0].to_u64()..(r[0] + r[2]).to_u64() {
+            let c = pixel(picture, x.to_f32(), y.to_f32())
+            if c[0] > 180 && c[1] > 180 && c[2] > 180 { n += 1 }
+        }
+    }
+    n
+}
+
+test "both shaders compile" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let p = Player.open(mut g, W, H, Options {}, .Rgba8)?
+        g.wait_pipelines()
+        assert g.pipeline_state(p.stage_pipeline) is .Ready && g.pipeline_state(p.text_pipeline) is .Ready
+        p.close(mut g)
+    }
+}
+
+test "a paused track draws until it settles, and then nothing" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let p = Player.open(mut g, W, H, Options {}, .Rgba8)?
+        assert play(mut p, mut g, 100.0, 3.0, song(), sound())? == 180
+        let paused = Track { state: .Paused, ..song() }
+        let settling = play(mut p, mut g, 103.0, 3.0, paused, sound())?
+        assert settling > 10 && settling < 100
+        // The sound of other programs does not count.
+        assert play(mut p, mut g, 106.0, 5.0, paused, sound())? == 0 && p.next_frame() is .None
+        assert p.ease == 0.0
+        // But a jump, a button, an option, a size and another title do.
+        paused.position = 60.0
+        assert p.update(mut g, Input { time: 111.0, spectrum: sound() }, paused, .None)?
+        assert !p.update(mut g, Input { time: 111.1, spectrum: sound() }, paused, .None)?
+        assert p.update(mut g, Input { time: 111.2, spectrum: sound(), hovered: .Some(.Next) }, paused, .None)?
+        assert !p.update(mut g, Input { time: 111.3, spectrum: sound(), hovered: .Some(.Next) }, paused, .None)?
+        assert p.update(mut g, Input { time: 111.4, spectrum: sound() }, paused, .None)?
+        p.set_options(Options { style: .Wave })
+        assert p.update(mut g, Input { time: 111.5, spectrum: sound() }, paused, .None)?
+        p.set_options(Options { style: .Wave })
+        p.resize(W, H)
+        assert !p.update(mut g, Input { time: 111.6, spectrum: sound() }, paused, .None)?
+        p.resize(W, H + 2)
+        assert p.update(mut g, Input { time: 111.7, spectrum: sound() }, paused, .None)?
+        paused.title = "Other"
+        assert p.update(mut g, Input { time: 111.8, spectrum: sound() }, paused, .None)?
+        assert !p.update(mut g, Input { time: 111.9, spectrum: sound() }, paused, .None)?
+        p.close(mut g)
+    }
+}
+
+test "without the visualizer only the progress moves, once a second" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let p = Player.open(mut g, W, H, Options { visualizer: false }, .Rgba8)?
+        let _ = play(mut p, mut g, 0.0, 3.0, song(), sound())?
+        let later = Track { position: 33.0, ..song() }
+        let frames = play(mut p, mut g, 3.0, 10.0, later, sound())?
+        assert frames >= 9 && frames <= 11
+        let next = p.next_frame() ?? 9.0
+        assert next > 0.0 && next <= 1.0
+        // A tab of a browser has no duration, and so no progress.
+        let _ = play(mut p, mut g, 13.0, 1.0, Track { duration: 0.0, ..song() }, sound())?
+        assert play(mut p, mut g, 14.0, 5.0, Track { duration: 0.0, ..song() }, sound())? == 0
+        p.close(mut g)
+    }
+}
+
+test "without a track it rests" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let p = Player.open(mut g, W, H, Options {}, .Rgba8)?
+        assert play(mut p, mut g, 5.0, 2.0, Track {}, Spectrum {})? == 1
+        let s = stage_of(W, H, Options {})
+        assert white_in(shot(mut p, mut g)?, s.info) > 300
+        p.close(mut g)
+    }
+}
+
+test "covers replace each other little by little" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let p = Player.open(mut g, W, H, Options { backdrop: .Minimal }, .Rgba8)?
+        let s = stage_of(W, H, Options {})
+        let (x, y) = (s.cover[0] + s.cover[2] * 0.5, s.cover[1] + s.cover[2] * 0.5)
+        let red = flat_cover(200, 20, 20)
+        let blue = flat_cover(20, 20, 200)
+        let quiet = Spectrum {}
+        let _ = p.update(mut g, Input { time: 0.0 }, song(), .Some(Cover { width: 64, height: 64, rgba: red }))?
+        let _ = play(mut p, mut g, 0.0, 2.0, song(), quiet)?
+        let first = pixel(shot(mut p, mut g)?, x, y)
+        assert first[0] > 190 && first[2] < 30
+
+        let next = Track { title: "Next", cover_rev: 2, ..song() }
+        let _ = p.update(mut g, Input { time: 2.0 }, next, .Some(Cover { width: 64, height: 64, rgba: blue }))?
+        let _ = p.update(mut g, Input { time: 2.225 }, next, .None)?
+        let half = pixel(shot(mut p, mut g)?, x, y)
+        assert half[0] > 80 && half[0] < 140 && half[2] > 80 && half[2] < 140
+        let _ = play(mut p, mut g, 2.3, 2.0, next, quiet)?
+        let second = pixel(shot(mut p, mut g)?, x, y)
+        assert second[0] < 30 && second[2] > 190
+        // The corners of the card are round: the backdrop shows there.
+        assert pixel(shot(mut p, mut g)?, s.cover[0] + 1.0, s.cover[1] + 1.0)[2] < 110
+        p.close(mut g)
+    }
+}
+
+test "covers with a wrong size are no cover" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let p = Player.open(mut g, W, H, Options {}, .Rgba8)?
+        let few = flat_cover(9, 9, 9)
+        for c in [(64u32, 65u32), (0, 0), (0, 64), (std.u32.MAX, std.u32.MAX), (4097, 1)] {
+            let t = Track { cover_rev: p.track.cover_rev + 1, ..song() }
+            let _ = p.update(mut g, Input { time: 0.0 }, t, .Some(Cover { width: c.0, height: c.1, rgba: few }))?
+            assert !p.now.is_cover
+        }
+        // Larger than the card, and very long.
+        let large: Vec<u8> = Vec.filled(1024 * 8 * 4, 90u8)
+        let _ = p.update(mut g, Input { time: 0.0 }, Track { cover_rev: 9, ..song() }, .Some(Cover { width: 1024, height: 8, rgba: large }))?
+        assert p.now.is_cover && p.now.aspect == 2.5 && g.info(p.now.card).is_some()
+        let .Some(info) = g.info(p.now.card) else { return }
+        assert info.texture_size == (512, 4)
+        p.close(mut g)
+    }
+}
+
+test "the progress, the bars and the buttons are drawn where they go" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let p = Player.open(mut g, W, H, Options { backdrop: .Minimal }, .Rgba8)?
+        let _ = play(mut p, mut g, 0.0, 2.0, song(), sound())?
+        let s = stage_of(W, H, Options {})
+        let picture = shot(mut p, mut g)?
+        let y = s.progress[1] + 2.5
+        // 32 of 120 seconds.
+        assert pixel(picture, s.progress[0] + s.progress[2] * 0.2, y)[1] > 180 && pixel(picture, s.progress[0] + s.progress[2] * 0.4, y)[1] < 110
+        assert white_in(picture, s.time) > 20 && white_in(picture, s.info) > 200
+        assert white_in(picture, s.visualizer) > 300
+        let around: [f32; 4] = [s.controls[0] - s.controls[2], s.controls[1] - s.controls[2], s.controls[2] * 2.0, s.controls[2] * 2.0]
+        assert white_in(picture, around) > 20
+        let at: [f32; 2] = [s.controls[0] / W.to_f32(), s.controls[1] / H.to_f32()]
+        assert p.button_at(W, H, at) == .Some(.PlayPause)
+
+        // A browser takes no commands.
+        let tab = Track { can_control: false, ..song() }
+        let _ = p.update(mut g, Input { time: 2.0, spectrum: sound() }, tab, .None)?
+        assert white_in(shot(mut p, mut g)?, around) == 0 && p.button_at(W, H, at) is .None
+
+        p.set_options(Options { backdrop: .Minimal, visualizer: false, cover: false, info: false, progress: false, controls: false })
+        assert white_in(shot(mut p, mut g)?, [0.0, 0.0, W.to_f32(), H.to_f32()]) == 0
+        p.close(mut g)
+    }
+}
+
+test "one call per frame for a single display" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let p = Player.open(mut g, W, H, Options {}, grafica.Gpu.LAYER_FORMAT)?
+        let target = g.target(grafica.TargetDesc { width: W, height: H, format: grafica.Gpu.LAYER_FORMAT })?
+        let paused = Track { state: .Paused, cover_rev: 0, ..song() }
+        let s = stage_of(W, H, Options {})
+        let on_next: [f32; 2] = [(s.controls[0] + s.controls[3]) / W.to_f32(), s.controls[1] / H.to_f32()]
+        assert p.frame(mut g, target, 7.0, paused, .None, Spectrum {}, .None)?
+        assert !p.frame(mut g, target, 7.1, paused, .None, Spectrum {}, .Some([0.01, 0.01]))?
+        assert p.frame(mut g, target, 7.2, paused, .None, Spectrum {}, .Some(on_next))? && p.hovered == .Some(.Next)
+        assert !p.frame(mut g, target, 7.3, paused, .None, Spectrum {}, .Some(on_next))?
+        p.close(mut g)
+    }
+}
+
+test "long texts end in an ellipsis inside of their room" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let font = g.system_font("Arial Bold.ttf")?
+        let ink = Ink { px: 40.0, tracking: -0.8, rgb: [255, 255, 255], opacity: 1.0 }
+        let whole = fitted(mut g, font, ink, "Short", 400.0)
+        assert whole.len() == 5
+        let dots = g.glyphs(font, 40.0, [ELLIPSIS])
+        for text in ["A title that does not fit at all in here", "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "夜に駆ける 夜に駆ける 夜に駆ける 夜に駆ける"] {
+            let cut = fitted(mut g, font, ink, text, 400.0)
+            assert cut.len() > 5 && cut[cut.len() - 1].id == dots[0].id && width_of(cut, ink.tracking) <= 400.0
+        }
+        // Not even the ellipsis fits.
+        assert fitted(mut g, font, ink, "Word", 3.0).len() == 1
+        // Line breaks of a tag become spaces, and no text is endless.
+        assert chars_of("a\nb\tc") == [0x61, 32, 0x62, 32, 0x63]
+        let endless = "x"
+        for _ in 0..12 { endless.push(endless.clone()) }
+        assert chars_of(endless).len() == 512
+        g.free_font(font)
+    }
+}
+
+test "a resting wallpaper and one that plays do not allocate per frame" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let p = Player.open(mut g, W, H, Options {}, .Rgba8)?
+        let target = g.target(grafica.TargetDesc { width: W, height: H })?
+        g.wait_pipelines()
+        // The time stands still, so that its text does not change.
+        let t = Track { duration: 0.0, ..song() }
+        let s = sound()
+        for i in 0u64..120 { let _ = p.frame(mut g, target, i.to_f64() / 60.0, t, .None, s, .None)? }
+        let before = std.perf.heap_allocs()
+        for i in 120u64..180 { assert p.frame(mut g, target, i.to_f64() / 60.0, t, .None, s, .None)? }
+        assert std.perf.heap_allocs() == before
+        p.close(mut g)
+    }
+}
+
+test "the texts of both languages fit whole" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let regular = g.system_font("Arial.ttf")?
+        let bold = g.system_font("Arial Bold.ttf")?
+        for size in [(1280u32, 720u32), (1440, 932), (1470, 956), (1920, 1080), (2560, 1600), (3024, 1964), (3440, 1440), (1080, 1920), (720, 1280)] {
+            for has_cover in [true, false] {
+                let room = stage_of(size.0, size.1, Options { cover: has_cover }).info
+                let (badge, title, artist) = inks(room[3])
+                for texts in [Texts.english(), Texts.spanish()] {
+                    for text in [texts.waiting.clone(), texts.untitled.clone()] { assert width_of(measured(mut g, bold, title, chars_of(text)), title.tracking) <= room[2] }
+                    assert width_of(measured(mut g, regular, artist, chars_of(texts.hint)), 0.0) <= room[2]
+                    for state in [texts.playing.clone(), texts.paused.clone(), texts.stopped.clone(), texts.idle.clone()] {
+                        let line = measured(mut g, regular, badge, chars_of("$state  ·  APPLE MUSIC"))
+                        assert dot_of(badge.px).1 + width_of(line, badge.tracking) <= room[2]
+                        // The fallback font would show another shape among the others.
+                        for c in line { assert c.id != 0 && c.font == regular }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "another language is drawn at once, also at rest" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // Without the bars, which breathe.
+        let options = Options { visualizer: false }
+        let p = Player.open(mut g, W, H, options, .Rgba8)?
+        assert play(mut p, mut g, 0.0, 1.0, Track {}, Spectrum {})? == 1
+        let english = shot(mut p, mut g)?
+        p.set_options(Options { visualizer: false, texts: Texts.spanish() })
+        assert p.next_frame() == .Some(0.0)
+        assert play(mut p, mut g, 1.0, 1.0, Track {}, Spectrum {})? == 1
+        assert shot(mut p, mut g)? != english
+        p.set_options(options)
+        assert play(mut p, mut g, 2.0, 1.0, Track {}, Spectrum {})? == 1
+        assert shot(mut p, mut g)? == english
+        p.close(mut g)
+    }
+}
+
+test "an accent takes no room and goes over its letter" {
+    provide { grafica.Metal } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let font = g.system_font("Arial.ttf")?
+        let ink = Ink { px: 40.0, tracking: 5.0, rgb: [255, 255, 255], opacity: 1.0 }
+        // No character has both.
+        let plain = g.glyphs(font, 40.0, chars_of("xx"))
+        let marked = g.glyphs(font, 40.0, chars_of("x\u{301}x\u{301}"))
+        assert marked.len() == 4 && width_of(marked, 5.0) == width_of(plain, 5.0)
+        let sheet = new_sheet(100, 60)
+        draw_line(mut g, mut sheet, font, ink, marked[0..2], 10.0, 5.0, 100.0)?
+        let middle = 10.0 + marked[0].x + marked[0].width * 0.5
+        let (left, right): (u32, u32) = (100, 0)
+        // Above the letter there is only the accent.
+        let top = 5.0 + g.line_metrics(font, 40.0).ascent - marked[0].height - 2.0
+        for y in 0u32..top.to_u32() {
+            for x in 0u32..100 {
+                if sheet.rgba[(y.to_u64() * 100 + x.to_u64()) * 4 + 3] == 0 { continue }
+                left = std.num.min(left, x)
+                right = std.num.max(right, x + 1)
+            }
+        }
+        assert left < right && ((left + right).to_f32() * 0.5 - middle).abs() <= 1.5
+        // Room for the first letter and the ellipsis only: its accent stays.
+        let cut = fitted(mut g, font, ink, "x\u{301}x\u{301}x\u{301}x\u{301}", 66.0)
+        assert cut.len() == 3 && is_mark(cut[1])
+    }
+}

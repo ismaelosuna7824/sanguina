@@ -1,0 +1,85 @@
+/// Measures a running download. DepotDownloader prints a percentage only when a whole file is done,
+/// so one large video would jump from 0 to 100. It creates each file at full length before it
+/// writes it, so the file lengths under the target folder are the size of the download, and the
+/// bytes the process has written since then are the part already done.
+namespace fuentes.steam
+
+/// `RUSAGE_INFO_V4` of `<libproc.h>`.
+priv const RUSAGE_INFO_V4: i32 = 4
+/// Index of `ri_logical_writes` in `rusage_info_v4` read as `u64` words (the 16-byte UUID is words 0
+/// and 1).
+priv const RI_LOGICAL_WRITES: u64 = 29
+/// Disk progress stays below this until DepotDownloader reports the end.
+pub const DISK_PROGRESS_CAP: f64 = 99.0
+priv const MAX_DEPTH: u64 = 16
+
+shareable extern service ProcSys {
+    fn proc_pid_rusage(pid: i32, flavor: i32, @ptr mut info: [u64]) -> i32 = "proc_pid_rusage"
+}
+
+/// What the kernel counts for a running process.
+pub shareable service WriteCounter default WriteCounter.Live {
+    /// Bytes the process has written to files, page cache included; `.None` when it is gone.
+    fn written(pid: u32) -> Option<u64>
+}
+
+pub layer WriteCounter.Live: WriteCounter needs { ProcSys } {
+    fn written(pid: u32) -> Option<u64> {
+        if pid > 0x7FFF_FFFF { return .None }
+        // Larger than the 37 words of `rusage_info_v4`, so later fields never write past it.
+        let info: [u64; 64] = [0; 64]
+        let code = ProcSys.proc_pid_rusage(pid.to_i32(), RUSAGE_INFO_V4, mut info)
+        if code == 0 { .Some(info[RI_LOGICAL_WRITES]) } else { .None }
+    }
+}
+
+/// Sum of the file lengths under `dir`, without DepotDownloader's `.DepotDownloader` state folder
+/// and without following links.
+pub fn files_total(dir: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    let folders: Vec<(str, u64)> = [(dir.clone(), 0)]
+    while !folders.is_empty() {
+        let (folder, depth) = folders.pop() ?? ("", 0)
+        let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => [] }
+        for entry in entries {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind == .Dir {
+                if depth < MAX_DEPTH && entry.name != ".DepotDownloader" { folders.push((path, depth + 1)) }
+            } else if entry.kind == .File {
+                total += try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+            }
+        }
+    }
+    total
+}
+
+/// Percent done, capped below 100 until the run ends; `.None` while the size is unknown.
+pub fn write_percent(written: u64, total: u64) -> Option<f64> {
+    if total == 0 { return .None }
+    .Some(std.num.min(written.to_f64() / total.to_f64() * 100.0, DISK_PROGRESS_CAP))
+}
+
+priv struct DiskMeter {
+    dir: str
+    pid: u32
+    last_written: u64
+    /// Bytes written before the first file appeared (manifests, caches).
+    base: Option<u64>
+}
+
+/// Watches the process `pid` write into `dir`, which may not exist yet.
+priv fn new_disk_meter(dir: str, pid: u32) -> DiskMeter {
+    DiskMeter { dir: dir.clone(), pid, last_written: 0, base: .None }
+}
+
+/// The progress, and whether more bytes were written since the last sample.
+priv fn sample_disk(mut m: DiskMeter) -> (Option<f64>, bool) needs { std.sys.Fs, WriteCounter } {
+    let .Some(written) = WriteCounter.written(m.pid) else { return (.None, false) }
+    let grew = written > m.last_written
+    m.last_written = written
+    let total = files_total(m.dir)
+    if total == 0 { return (.None, grew) }
+    let base = m.base ?? written
+    m.base = .Some(base)
+    (write_percent(written - std.num.min(base, written), total), grew)
+}

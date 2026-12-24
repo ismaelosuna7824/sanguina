@@ -1,0 +1,23 @@
+/// `trailer`: the launch video of Sanguina, drawn frame by frame with `grafica` and written as MP4.
+Package {
+    name: "trailer"
+    version: "0.1.0"
+    entry: "trailer.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "grafica", allow_ffi: true }
+        Dep { name: "sonando", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "shader", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["trailer_*"]
+        macos: Link {
+            c_sources: ["film_mac.m", "sources_mac.m"]
+            include_dirs: ["."]
+            c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "AVFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "ImageIO", "IOKit", "VideoToolbox", "WebKit"]
+        }
+    }
+}

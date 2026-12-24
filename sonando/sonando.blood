@@ -1,0 +1,168 @@
+/// The "Now Playing" wallpaper. Ported from frame-rust's `music.rs`, `music_palette.rs` and
+/// `music_shader.wgsl`.
+///
+/// This file has what the caller gives: options, track, cover and spectrum. It knows nothing about
+/// where they come from.
+namespace sonando
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "sonando"
+
+/// What is behind the stage.
+@derive(Copy, Eq, Show)
+pub enum Backdrop {
+    /// The cover, blurred, under drifting lights.
+    Blur
+    /// Only the lights, in the colors of the cover.
+    Gradient
+    /// Nearly black, with a faint halo.
+    Minimal
+}
+
+/// Reads the name in the settings. Unknown names are `.Blur`.
+pub fn Backdrop.parse(name: str) -> Backdrop {
+    match std.text.ascii_lower_str(name.trim()) {
+        "gradient" | "mesh" => .Gradient
+        "minimal" | "dark" => .Minimal
+        _ => .Blur
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Style {
+    /// Bars with a reflection below and dots that hold the peaks.
+    Bars
+    /// Bars that grow both ways from the middle.
+    Mirror
+    /// Three ribbons.
+    Wave
+}
+
+/// Reads the name in the settings. Unknown names are `.Bars`.
+pub fn Style.parse(name: str) -> Style {
+    match std.text.ascii_lower_str(name.trim()) {
+        "mirror" | "mirrored" => .Mirror
+        "wave" | "waveform" | "silk" => .Wave
+        _ => .Bars
+    }
+}
+
+/// The words that the wallpaper says by itself. The default is English.
+@derive(Eq, Show)
+pub struct Texts {
+    pub playing: str = "NOW PLAYING"
+    pub paused: str = "PAUSED"
+    pub stopped: str = "STOPPED"
+    /// Instead of the three above, the title and the artist while nothing plays.
+    pub idle: str = "IDLE"
+    pub waiting: str = "Waiting for music…"
+    pub hint: str = "Play a track on Spotify or Apple Music"
+    /// For a track that only has an artist.
+    pub untitled: str = "Unknown Title"
+}
+
+pub fn Texts.english() -> Texts { Texts {} }
+
+pub fn Texts.spanish() -> Texts {
+    Texts {
+        playing: "SONANDO", paused: "EN PAUSA", stopped: "DETENIDO", idle: "EN ESPERA", waiting: "Esperando música…"
+        hint: "Pon algo en Spotify o Apple Music", untitled: "Sin título"
+    }
+}
+
+/// The set for a language code such as `es` or `es-MX`; `.None` if there is none.
+pub fn Texts.of_language(code: str) -> Option<Texts> {
+    let low = std.text.ascii_lower_str(code.trim())
+    if low == "en" || low.starts_with("en-") { return .Some(Texts.english()) }
+    if low == "es" || low.starts_with("es-") { return .Some(Texts.spanish()) }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Options {
+    pub backdrop: Backdrop = .Blur
+    /// Without the visualizer the spectrum is not looked at, so nobody has to listen to the sound.
+    pub visualizer: bool = true
+    pub style: Style = .Bars
+    pub cover: bool = true
+    pub info: bool = true
+    pub progress: bool = true
+    pub controls: bool = true
+    pub texts: Texts = Texts {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Stopped, Playing, Paused }
+
+/// What plays. The default, without title or artist, is nothing.
+pub struct Track {
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub album_artist: str = ""
+    /// Name of the player, for people.
+    pub player: str = ""
+    pub state: State = .Stopped
+    /// Seconds, at the moment of the call.
+    pub position: f64 = 0.0
+    /// Seconds; 0 if unknown.
+    pub duration: f64 = 0.0
+    /// Another number whenever the cover changes. 0 while there has been none.
+    pub cover_rev: u64 = 0
+    /// Whether its player takes commands. The buttons hide if not.
+    pub can_control: bool = true
+}
+
+pub fn Track.has_info(t: Track) -> bool { !t.title.trim().is_empty() || !t.artist.trim().is_empty() }
+
+/// Whether something else than the position and the duration differs.
+priv fn differs(a: Track, b: Track) -> bool {
+    a.state != b.state || a.cover_rev != b.cover_rev || a.can_control != b.can_control || a.title != b.title
+        || a.artist != b.artist || a.album != b.album || a.album_artist != b.album_artist || a.player != b.player
+}
+
+/// Rows of RGBA8 pixels, only lent for the call.
+@derive(Copy)
+pub struct Cover { pub width: u32, pub height: u32, pub rgba: view Vec<u8> }
+
+/// 64 bands per channel from low to high, usually from 0 to 1.
+pub struct Spectrum { pub left: [f32; 64] = [0.0; 64], pub right: [f32; 64] = [0.0; 64], pub peak: f32 = 0.0 }
+
+pub fn Spectrum.is_silent(s: Spectrum) -> bool { !(s.peak >= 1e-4) }
+
+/// Negative, infinite and undefined times are 0.
+priv fn seconds(x: f64) -> f64 { if std.f64.is_finite(x) && x > 0.0 { x } else { 0.0 } }
+
+// ---- the words ---------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct Lines { title: str, artist: str, badge: str }
+
+priv fn lines_of(t: Track, texts: Texts) -> Lines {
+    if !t.has_info() {
+        return Lines { title: texts.waiting.clone(), artist: texts.hint.clone(), badge: texts.idle.clone() }
+    }
+    let title = if t.title.trim().is_empty() { texts.untitled.clone() } else { t.title.trim().clone() }
+    let artist = if t.artist.trim().is_empty() { t.album_artist.trim().clone() } else { t.artist.trim().clone() }
+    let badge = match t.state { .Playing => texts.playing.clone(), .Paused => texts.paused.clone(), .Stopped => texts.stopped.clone() }
+    let album = t.album.trim()
+    // Singles carry the name of their song.
+    for part in [t.player.trim(), if std.text.eq_ignore_ascii_case(album, title) { "" } else { album }] {
+        if !part.is_empty() { badge.push("  ·  ${capitals(part)}") }
+    }
+    Lines { title, artist, badge }
+}
+
+/// Upper case, with the only letter of European languages that becomes two.
+priv fn capitals(text: str) -> str { std.text.upper(text.replace("ß", "ss")) }
+
+/// `m:ss`, or `h:mm:ss` from an hour on.
+priv fn duration_text(x: f64) -> str {
+    let total = seconds(x).to_u64()
+    let h = total / 3600
+    let m = total % 3600 / 60
+    let s = total % 60
+    if h > 0 { "$h:${two_digits(m)}:${two_digits(s)}" } else { "$m:${two_digits(s)}" }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

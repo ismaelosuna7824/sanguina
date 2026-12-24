@@ -1,0 +1,403 @@
+/// Text layers: a texture with the text, made again only when the text changes, and the quad that
+/// shows it. Color, alpha and place are uniforms.
+namespace grafica
+
+/// Wallpaper Engine draws points at 300 dots per inch.
+priv const PX_PER_POINT: f32 = 300.0 / 72.0
+/// Lines that a script can write in a text that does not limit them, when its texture cannot grow.
+priv const LIVE_ROWS: u32 = 4
+priv const MAX_TEXT_WIDTH: u32 = 4096
+priv const MAX_TEXT_HEIGHT: u32 = 2048
+priv const MIN_TEXT_SIDE: u32 = 16
+
+/// Bytes of a vertex of the quad: position and texture coordinates.
+priv const TEXT_STRIDE: u32 = 20
+priv const TEXT_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Uniforms { float4x4 mvp; float4 tint; };
+struct In { float3 at [[attribute(0)]]; float2 uv [[attribute(1)]]; };
+struct Out { float4 at [[position]]; float2 uv; };
+vertex Out text_vertex(In in [[stage_in]], constant Uniforms &u [[buffer(0)]]) { return {u.mvp * float4(in.at, 1), in.uv}; }
+fragment float4 text_fragment(Out in [[stage_in]], constant Uniforms &u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return t.sample(s, in.uv) * u.tint;
+}
+"#
+
+/// A text object of a scene, with its user properties and conditions already resolved.
+pub struct TextConfig {
+    /// The first text, which decides how much room to make.
+    pub text: str = ""
+    /// `size`, in scene pixels.
+    pub box_size: [f32; 2] = [256.0, 64.0]
+    /// Room around the text for effects.
+    pub padding: f32 = 0.0
+    pub point_size: f32 = 24.0
+    pub align_h: AlignH = .Center
+    pub align_v: AlignV = .Center
+    /// Color times brightness, if the background is opaque.
+    pub background: Option<[f32; 3]> = .None
+    /// `maxwidth`, if `limitwidth`.
+    pub max_width: Option<f32> = .None
+    /// `maxrows`, if `limitrows`.
+    pub max_rows: Option<u32> = .None
+    pub ellipsis: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextRoom {
+    /// The texture is replaced by a larger one when the text needs it.
+    Grows
+    /// The texture never changes, because effects read it. `local_effects`: they look the same with
+    /// any size. `scripted`: a script writes the text.
+    Fixed { local_effects: bool, scripted: bool }
+}
+
+pub struct Text {
+    priv config: TextConfig
+    priv font: Font
+    priv px: f32
+    priv is_fixed: bool
+    priv texture: Texture
+    priv width: u32
+    priv height: u32
+    /// Size of the text, without the room around it.
+    priv size: [f32; 2]
+    /// The text and the tint in the texture.
+    priv shown: Option<str> = .None
+    priv tint: [u8; 3] = [0, 0, 0]
+}
+
+/// The values that the reference lets through.
+priv fn cleaned(move c: TextConfig) -> TextConfig {
+    c.box_size = [at_least(c.box_size[0], 8.0), at_least(c.box_size[1], 8.0)]
+    c.padding = if std.f32.is_nan(c.padding) { 0.0 } else { std.f32.clamp(c.padding, 0.0, 256.0) }
+    c.point_size = std.f32.clamp(if std.f32.is_nan(c.point_size) { 24.0 } else { c.point_size }, 4.0, 512.0)
+    let width = c.max_width ?? 0.0
+    if !(width > 0.0) { c.max_width = .None }
+    if c.max_rows is .Some(rows) { c.max_rows = .Some(std.num.max(rows, 1)) }
+    c
+}
+
+/// `low` for what is smaller or not a number.
+priv fn at_least(x: f32, low: f32) -> f32 { if x > low { x } else { low } }
+
+/// Sides of the texture that a text starts with. `line` is the height of one, and `needed` the size of
+/// the first text.
+priv fn first_room(c: TextConfig, room: TextRoom, px: f32, line: f32, needed: [f32; 2]) -> (u32, u32) {
+    let w = c.box_size[0]
+    let h = c.box_size[1]
+    match room {
+        .Grows => {
+            w = if c.max_width is .Some(max) { at_least(max, w) } else { at_least(w * 1.25, px * 2.0) }
+            h = if c.max_rows is .Some(rows) { at_least(line * rows.to_f32() + 12.0, h) } else { at_least(h, line + 8.0) }
+        }
+        .Fixed { local_effects, scripted } => {
+            w = at_least(w + c.padding * 2.0, px * 2.0)
+            h = at_least(h + c.padding * 2.0, line + 8.0)
+            if c.max_width.is_none() && !c.text.is_empty() {
+                // Room for days and months with longer names.
+                w = at_least(w, needed[0] * 1.35 + c.padding * 2.0 + 32.0)
+                h = at_least(h, needed[1] + c.padding * 2.0 + 16.0)
+            }
+            if local_effects {
+                if c.max_width is .Some(max) { w = at_least(w, max + c.padding * 2.0) }
+                if scripted { h = at_least(h, line * (c.max_rows ?? LIVE_ROWS).to_f32() + 8.0) }
+            }
+        }
+    }
+    (texture_side(w, MAX_TEXT_WIDTH), texture_side(h, MAX_TEXT_HEIGHT))
+}
+
+priv fn texture_side(x: f32, max: u32) -> u32 { std.num.clamp(std.f32.ceil(x).to_u32(), MIN_TEXT_SIDE, max) }
+
+/// Makes the texture of a text layer and draws its first text. The font must outlive it.
+pub fn Text.new(mut g: Gpu, font: Font, move config: TextConfig, room: TextRoom) -> Text needs { Metal } fails { Error } {
+    if font_at(g, font).is_none() { fail Error.BadHandle { what: "font" } }
+    let size = config.box_size
+    let c = cleaned(move config)
+    let px = std.f32.clamp(c.point_size * PX_PER_POINT, 6.0, 1024.0)
+    let line = std.f32.max(line_metrics(g, font, px).height, px)
+    let needed = measure(mut g, font, px, c.text)
+    let (width, height) = first_room(c, room, px, line, needed)
+    let first = c.text.clone()
+    let texture = text_texture(mut g, width, height)?
+    let t = Text { config: move c, font, px, is_fixed: !(room is .Grows), texture, width, height, size }
+    let _ = t.sync(mut g, first)?
+    t
+}
+
+pub fn Text.free(move t: Text, mut g: Gpu) needs { Metal } { g.free_texture(t.texture) }
+
+priv fn text_texture(mut g: Gpu, width: u32, height: u32) -> Texture needs { Metal } fails { Error } {
+    let sampler = g.sampler(SamplerDesc.TEXT)
+    make_texture(mut g, plain_info(width, height, .Rgba8, 0, sampler), false)?
+}
+
+/// Replaced when a text that grows needs more room.
+pub fn Text.texture(t: Text) -> Texture { t.texture }
+pub fn Text.text_size(t: Text) -> [f32; 2] { t.size }
+
+/// The quad, as (x0, x1, y0, y1) in the space of the layer.
+pub fn Text.quad_bounds(t: Text) -> [f32; 4] { aligned(t.config, t.width.to_f32(), t.height.to_f32()) }
+
+/// Like [[Text.quad_bounds]], without the empty room around the text.
+pub fn Text.text_bounds(t: Text) -> [f32; 4] { aligned(t.config, t.size[0], t.size[1]) }
+
+priv fn aligned(c: TextConfig, w: f32, h: f32) -> [f32; 4] {
+    let (x0, x1): (f32, f32) = match c.align_h { .Left => (0.0, w), .Right => (-w, 0.0), .Center => (-w * 0.5, w * 0.5) }
+    let (y0, y1): (f32, f32) = match c.align_v { .Bottom => (0.0, h), .Top => (-h, 0.0), .Center => (-h * 0.5, h * 0.5) }
+    [x0, x1, y0, y1]
+}
+
+/// Shows `text` in white. True if there is something to draw.
+pub fn Text.sync(mut t: Text, mut g: Gpu, text: str) -> bool needs { Metal } fails { Error } {
+    t.sync_tinted(mut g, text, [1.0, 1.0, 1.0])?
+}
+
+/// Shows `text` in a color, for effects that read the texture and know no other color. Nothing
+/// happens unless the text or the color changed.
+pub fn Text.sync_tinted(mut t: Text, mut g: Gpu, text: str, rgb: [f32; 3]) -> bool needs { Metal } fails { Error } {
+    let has_pixels = !text.is_empty() || t.config.background.is_some()
+    let tint = [byte_of(rgb[0]), byte_of(rgb[1]), byte_of(rgb[2])]
+    let is_same = if t.shown is .Some(before) { before == text } else { false }
+    if is_same && t.tint == tint { return has_pixels }
+    if !is_same && t.config.max_width.is_none() {
+        t.size = measure(mut g, t.font, t.px, text)
+        if !t.is_fixed && !text.is_empty() {
+            let width = std.num.max(t.width, std.num.clamp(std.f32.ceil(t.size[0]).to_u32() + 16, MIN_TEXT_SIDE, MAX_TEXT_WIDTH))
+            let height = std.num.max(t.height, std.num.clamp(std.f32.ceil(t.size[1]).to_u32() + 12, MIN_TEXT_SIDE, MAX_TEXT_HEIGHT))
+            if width > t.width || height > t.height {
+                let larger = text_texture(mut g, width, height)?
+                g.free_texture(t.texture)
+                t.texture = larger
+                t.width = width
+                t.height = height
+            }
+        }
+    }
+    let pixels = rasterize(mut g, t.font, t.px, t.config, text, t.width, t.height, tint)
+    g.write_rgba(t.texture, pixels)?
+    if !is_same { t.shown = .Some(text.clone()) }
+    t.tint = tint
+    has_pixels
+}
+
+priv fn byte_of(x: f32) -> u8 { std.f32.round(x * 255.0).to_u8() }
+
+// ---- drawing the glyphs --------------------------------------------------------------------------
+
+priv fn chars_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len())
+    for c in text.chars() {
+        let scalar: u32 = c
+        out.push(scalar)
+    }
+    out
+}
+
+priv fn is_space(c: u32) -> bool { if std.text.Char.check(c) is .Some(k) { std.text.is_whitespace(k) } else { false } }
+
+/// Gives each character its glyph in `font`, or in the fallback font if only that one has it.
+priv fn letters_of(mut g: Gpu, font: Font, px: f32, chars: [u32]) -> Vec<Letter> needs { Metal } {
+    let own = glyphs_of(g, font, px, chars)
+    let lacks = false
+    for i in 0..chars.len() { if own[i].glyph == 0 && is_printable(chars[i]) { lacks = true } }
+    let other: Vec<GraficaGlyph> = []
+    if lacks { if fallback_font(mut g) is .Some(f) { other = glyphs_of(g, f, px, chars) } }
+    let out: Vec<Letter> = Vec.with_capacity(chars.len())
+    for i in 0..chars.len() {
+        let swaps = other.len() > 0 && own[i].glyph == 0 && other[i].glyph != 0 && !is_space(chars[i])
+        out.push(Letter { char: chars[i], font: if swaps { 1 } else { 0 }, glyph: if swaps { other[i] } else { own[i] } })
+    }
+    out
+}
+
+priv fn is_printable(c: u32) -> bool { !is_space(c) && !is_control(c) && !(c >= 0x80 && c < 0xa0) }
+
+priv fn metrics_of(mut g: Gpu, font: Font, px: f32) -> [LineMetrics; 2] {
+    [line_metrics(g, font, px), line_metrics(g, g.fallback ?? Font.NONE, px)]
+}
+
+/// Size of a text whose lines are not limited.
+priv fn measure(mut g: Gpu, font: Font, px: f32, text: str) -> [f32; 2] needs { Metal } {
+    let letters = letters_of(mut g, font, px, chars_of(text))
+    let placed = place(letters, metrics_of(mut g, font, px), Area {})
+    let w: f32 = 0.0
+    let h = placed.height
+    for s in placed.spots {
+        w = std.f32.max(w, s.x + s.width)
+        h = std.f32.max(h, s.y + s.height)
+    }
+    [w, h]
+}
+
+/// What is left of a text cut after `rows` lines.
+priv fn cut_rows(placed: Placed, rows: u32, ellipsis: bool) -> Vec<u32> {
+    let kept: Vec<u32> = []
+    for i in 0..placed.lines[rows.to_u64() - 1].end { kept.push(placed.spots[i].letter.char) }
+    trim_end(mut kept)
+    if ellipsis {
+        if kept.len() > 3 {
+            kept.truncate(kept.len() - 3)
+            trim_end(mut kept)
+        }
+        for _ in 0..3 { kept.push(0x2e) }
+    }
+    kept
+}
+
+priv fn trim_end(mut chars: Vec<u32>) {
+    while chars.len() > 0 && is_space(chars[chars.len() - 1]) { chars.truncate(chars.len() - 1) }
+}
+
+/// Coverage as the reference shows it: thin strokes keep their weight.
+priv fn boosted(coverage: u8) -> u8 { byte_of(std.f32.pow(coverage.to_f32() / 255.0, 0.72)) }
+
+priv fn rasterize(mut g: Gpu, font: Font, px: f32, c: TextConfig, text: str, width: u32, height: u32, tint: [u8; 3]) -> Vec<u8> needs { Metal } {
+    let texels = width.to_u64() * height.to_u64()
+    let back = c.background ?? [0.0, 0.0, 0.0]
+    let is_opaque = c.background.is_some()
+    let base = [byte_of(back[0]), byte_of(back[1]), byte_of(back[2])]
+    let blank = base[0].to_u32() | base[1].to_u32() << 8 | base[2].to_u32() << 16 | (if is_opaque { 0xff00_0000 } else { 0 })
+    let out = Vec.zeroed_u8(texels * 4)
+    let to: [u8] = out.view_of_mut()
+    if is_opaque { for i in 0..texels { std.bytes.store_u32_le_slice(mut to, i * 4, blank) } }
+    if text.is_empty() { return out }
+
+    let full = width.to_f32()
+    let line = std.f32.min(c.max_width ?? full, full)
+    let area = Area {
+        x: match c.align_h { .Left => 0.0, .Right => full - line, .Center => (full - line) * 0.5 }
+        max_width: .Some(at_least(line, 8.0)), max_height: .Some(height.to_f32()), align_h: c.align_h, align_v: c.align_v
+    }
+    let letters = letters_of(mut g, font, px, chars_of(text))
+    let metrics = metrics_of(mut g, font, px)
+    let placed = place(letters, metrics, area)
+    if c.max_rows is .Some(rows) {
+        if placed.lines.len() > rows.to_u64() {
+            letters = letters_of(mut g, font, px, cut_rows(placed, rows, c.ellipsis))
+            placed = place(letters, metrics, area)
+        }
+    }
+
+    let fallback = g.fallback ?? Font.NONE
+    let glyphs: Vec<GraficaPlaced> = Vec.with_capacity(placed.spots.len())
+    for s in placed.spots {
+        if s.width <= 0.0 || s.height <= 0.0 { continue }
+        let b = s.letter.glyph
+        // Back from the corner of the bitmap to the origin of the glyph, which is a whole pixel.
+        glyphs.push(GraficaPlaced {
+            font: if s.letter.font == 0 { font.id } else { fallback.id }, glyph: b.glyph
+            x: std.f32.round(s.x) - std.f32.floor(b.x), y: std.f32.round(s.y) - std.f32.floor(-b.height - b.y)
+        })
+    }
+    let coverage = Vec.zeroed_u8(texels)
+    let _ = Metal.draw_glyphs(g.host, px, glyphs, width, height, mut coverage)
+
+    let pixel: [u32; 256] = [0; 256]
+    for i in 0u64..256 {
+        let a = boosted(i.to_u8())
+        let k = a.to_f32() / 255.0
+        pixel[i] = if a == 0 { blank } else if is_opaque {
+            blend_byte(tint[0], base[0], k) | blend_byte(tint[1], base[1], k) << 8 | blend_byte(tint[2], base[2], k) << 16 | 0xff00_0000
+        } else {
+            tint[0].to_u32() | tint[1].to_u32() << 8 | tint[2].to_u32() << 16 | a.to_u32() << 24
+        }
+    }
+    let seen: [u8] = coverage
+    for i in 0..texels { if seen[i] != 0 { std.bytes.store_u32_le_slice(mut to, i * 4, pixel[seen[i].to_u64()]) } }
+    out
+}
+
+priv fn blend_byte(over: u8, under: u8, k: f32) -> u32 { (over.to_f32() * k + under.to_f32() * (1.0 - k)).to_u32() }
+
+// ---- drawing the quad ----------------------------------------------------------------------------
+
+/// The pipeline of text quads for a kind of target. Release it like any other.
+pub fn Gpu.text_pipeline(mut g: Gpu, format: Format, depth: Option<Depth>) -> Pipeline needs { Metal } {
+    g.pipeline(PipelineDesc {
+        msl: TEXT_MSL, vertex: "text_vertex", fragment: "text_fragment"
+        layout: VertexLayout {
+            attributes: [Attribute { location: 0, format: .Float3, offset: 0 }, Attribute { location: 1, format: .Float2, offset: 12 }]
+            stride: TEXT_STRIDE
+        }
+        format, blend: Blend.ALPHA, depth
+    })
+}
+
+/// Records the quad in the current pass. `mvp` goes by columns.
+pub fn Text.draw(t: Text, mut f: Frame, p: Pipeline, mvp: [f32; 16], color: [f32; 3], brightness: f32, alpha: f32) {
+    let q = t.quad_bounds()
+    let corners: [(f32, f32, f32, f32); 6] = [
+        (q[0], q[2], 0.0, 1.0), (q[1], q[2], 1.0, 1.0), (q[1], q[3], 1.0, 0.0)
+        (q[0], q[2], 0.0, 1.0), (q[1], q[3], 1.0, 0.0), (q[0], q[3], 0.0, 0.0)
+    ]
+    let at = align(mut f)
+    for c in corners { put_floats(mut f, [c.0, c.1, 0.0, c.2, c.3]) }
+    put(mut f, [C_BYTES, 0, at, 6 * TEXT_STRIDE])
+    let block = align(mut f)
+    put_floats(mut f, mvp)
+    put_floats(mut f, [color[0] * brightness, color[1] * brightness, color[2] * brightness, std.f32.clamp(alpha, 0.0, 1.0)])
+    put(mut f, [C_UNIFORMS, 2, block, 80])
+    f.set_pipeline(p)
+    f.set_texture(.Fragment, 0, t.texture)
+    f.draw(6, 1)
+}
+
+priv fn put_floats(mut f: Frame, xs: [f32]) { for x in xs { f.data.push_u32_le(std.f32.to_bits(x)) } }
+
+// ---- glyphs for texts laid out elsewhere ---------------------------------------------------------
+
+/// A character's glyph, measured in pixels from its origin, y up.
+@derive(Copy, Show)
+pub struct Glyph {
+    /// The one asked for, or the fallback font when only that one has the character.
+    pub font: Font
+    pub id: u32
+    pub advance: f32
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+}
+
+/// The origin of a glyph, in pixels from the top left corner, y down. It can be between pixels.
+@derive(Copy)
+pub struct GlyphAt { pub font: Font, pub id: u32, pub x: f32, pub y: f32 }
+
+priv const MAX_FONT_PX: f32 = 1024.0
+
+/// Core Text takes a size of 0 for its default one.
+priv fn usable_px(px: f32) -> f32 { if px >= 1.0 { std.f32.min(px, MAX_FONT_PX) } else { 1.0 } }
+
+/// One glyph for each character, without kerning. Sizes go from 1 to 1024 pixels, here and below.
+pub fn Gpu.glyphs(mut g: Gpu, f: Font, px: f32, chars: [u32]) -> Vec<Glyph> needs { Metal } {
+    let out: Vec<Glyph> = Vec.with_capacity(chars.len())
+    for l in letters_of(mut g, f, usable_px(px), chars) {
+        let m = l.glyph
+        out.push(Glyph {
+            font: if l.font == 0 { f } else { g.fallback ?? f }, id: m.glyph
+            advance: m.advance, x: m.x, y: m.y, width: m.width, height: m.height
+        })
+    }
+    out
+}
+
+/// Zeros for a font that is not alive.
+pub fn Gpu.line_metrics(g: Gpu, f: Font, px: f32) -> LineMetrics { line_metrics(g, f, usable_px(px)) }
+
+/// Coverage of the glyphs, a byte per pixel, without the boost that [[Text]] gives to thin strokes.
+/// What falls outside is cut.
+pub fn Gpu.draw_glyphs(mut g: Gpu, px: f32, glyphs: [GlyphAt], width: u32, height: u32) -> Vec<u8> needs { Metal } fails { Error } {
+    if width == 0 || height == 0 { fail Error.Texture { why: "there are no pixels to draw on" } }
+    check_size(width, height)?
+    let placed: Vec<GraficaPlaced> = Vec.with_capacity(glyphs.len())
+    for a in glyphs {
+        if font_at(g, a.font).is_none() { fail Error.BadHandle { what: "font" } }
+        if std.f32.is_finite(a.x) && std.f32.is_finite(a.y) { placed.push(GraficaPlaced { font: a.font.id, glyph: a.id, x: a.x, y: a.y }) }
+    }
+    let out = Vec.zeroed_u8(width.to_u64() * height.to_u64())
+    if Metal.draw_glyphs(g.host, usable_px(px), placed, width, height, mut out) < 0 { fail Error.Font { why: "the glyphs cannot be drawn" } }
+    out
+}

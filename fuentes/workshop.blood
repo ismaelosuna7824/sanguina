@@ -1,0 +1,296 @@
+/// Wallpaper Engine's public Steam Workshop listing, read without an API key: pages of
+/// `steamcommunity.com`, and Valve's keyless `GetPublishedFileDetails` for a single item.
+namespace fuentes.workshop
+
+priv const COMMUNITY: str = "https://steamcommunity.com"
+priv const DETAILS_URL: str = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
+pub const WE_APP_ID: str = "431960"
+priv const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024
+/// Longest embedded listing that is unescaped.
+priv const MAX_LISTING_BYTES: u64 = 1_500_000
+priv const TIMEOUT_S: u64 = 30
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Query {
+    /// `trend`, `toprated`, `mostrecent` or `totaluniquesubscribers`.
+    pub sort: str = "trend"
+    /// Text, or the ID or link of one item.
+    pub search: str = ""
+    /// `Scene`, `Video`, `Web`, `Application`, or empty for all.
+    pub wallpaper_type: str = ""
+    /// `Everyone`, `Questionable`, `Mature` or `All`.
+    pub age_rating: str = "Everyone"
+    /// More tags every item must have.
+    pub required_tags: Vec<str> = []
+    pub hide_anime: bool = false
+    /// Counts from 1.
+    pub page: u32 = 1
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Item {
+    /// Steam's `publishedfileid`.
+    pub id: str
+    pub title: str
+    pub description: str
+    pub preview_url: str
+    /// 0 when unknown.
+    pub file_size_bytes: u64
+    pub subscriptions: u64
+    /// `Scene`, `Video`, `Web` or `Application`.
+    pub wallpaper_type: str
+    pub resolution: Option<str>
+    pub tags: Vec<str>
+    pub installed: bool
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Page {
+    pub page: u64
+    pub total_pages: u64
+    pub total_count: u64
+    pub items: Vec<Item>
+}
+
+/// The Workshop ID in a search box: a plain ID, an item link or a `steam://` link.
+pub fn id_in_search(search: str) -> Option<str> {
+    let text = fuentes.text.trim(search).to_owned()
+    if plausible_id(text) is .Some(id) { return .Some(id) }
+    let lower = std.text.ascii_lower_str(text)
+    for marker in ["id=", "communityfilepage/"] {
+        if fuentes.text.find(lower, marker, 0) is .Some(at) {
+            let digits = fuentes.text.leading_digits(text[at + marker.len()..text.len()]).to_owned()
+            if plausible_id(digits) is .Some(id) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+priv fn plausible_id(s: str) -> Option<str> {
+    if s.len() >= 6 && s.len() <= 15 && fuentes.text.is_digits(s) { .Some(s.clone()) } else { .None }
+}
+
+/// Address of a listing page.
+pub fn search_url(query: Query) -> str {
+    let sort: view str = "trend"
+    for s in ["toprated", "mostrecent", "totaluniquesubscribers"] {
+        if query.sort == s { sort = s }
+    }
+    let page = std.num.clamp(query.page, 1u32, 1000u32)
+    let url = "$COMMUNITY/workshop/browse/?appid=$WE_APP_ID&browsesort=$sort&section=readytouseitems&actualsort=$sort&p=$page&numperpage=30"
+    if sort == "trend" { url.push("&days=7") }
+    let text = fuentes.text.trim(query.search)
+    if !text.is_empty() { url.push("&searchtext=${fuentes.text.url_encode(text)}") }
+    for choice in [query.wallpaper_type.clone(), query.age_rating.clone()] {
+        if !std.text.eq_ignore_ascii_case(fuentes.text.trim(choice), "all") { push_required(mut url, choice) }
+    }
+    for tag in query.required_tags {
+        if !(query.hide_anime && std.text.eq_ignore_ascii_case(fuentes.text.trim(tag), "anime")) { push_required(mut url, tag) }
+    }
+    if query.hide_anime { url.push("&excludedtags%5B%5D=Anime") }
+    url
+}
+
+priv fn push_required(mut url: str, tag: str) {
+    let text = fuentes.text.trim(tag)
+    if !text.is_empty() { url.push("&requiredtags%5B%5D=${fuentes.text.url_encode(text)}") }
+}
+
+/// Lists one page, or the one item whose ID or link is in `query.search`. Items whose ID is in
+/// `installed` are marked.
+pub fn search(query: Query, installed: Set<str>) -> Page needs { std.sys.Process } fails { fuentes.Error } {
+    if id_in_search(query.search) is .Some(id) { return details(id, installed)? }
+    let body = fuentes.curl.get(search_url(query), MAX_BODY_BYTES, TIMEOUT_S, || false)?
+    if !body.final_url.starts_with("$COMMUNITY/") {
+        fail .Refused { why: "refusing redirect outside Steam Community: `${body.final_url}`" }
+    }
+    parse_html(std.text.from_utf8_lossy(body.bytes), query, installed)?
+}
+
+/// Looks up one item. The page is empty when Steam does not know the ID.
+pub fn details(id: str, installed: Set<str>) -> Page needs { std.sys.Process } fails { fuentes.Error } {
+    if !fuentes.text.is_digits(id) { fail .Refused { why: "invalid Steam Workshop ID `$id`" } }
+    let body = fuentes.curl.post_form(DETAILS_URL, "itemcount=1&publishedfileids%5B0%5D=$id", MAX_BODY_BYTES, TIMEOUT_S, || false)?
+    if body.final_url != DETAILS_URL {
+        fail .Refused { why: "refusing redirect outside the Steam API: `${body.final_url}`" }
+    }
+    parse_details(std.text.from_utf8_lossy(body.bytes), installed)?
+}
+
+/// Reads a `GetPublishedFileDetails` answer and checks that the item belongs to Wallpaper Engine.
+pub fn parse_details(json: str, installed: Set<str>) -> Page fails { fuentes.Error } {
+    let doc = std.json.Doc.new()
+    try { doc.parse_into(json)? } catch {
+        e => fail .Malformed { why: "Failed to parse Steam Workshop item response: ${e.format()}" },
+    }
+    let root = doc.root()
+    let .Some(response) = root.get("response") else { fail not_found() }
+    let .Some(list) = response.get("publishedfiledetails") else { fail not_found() }
+    let .Some(detail) = list.at(0) else { fail not_found() }
+    if (fuentes.text.json_u64(detail, "result") ?? 0) != 1 {
+        return Page { page: 1, total_pages: 1, total_count: 0, items: [] }
+    }
+    let app = fuentes.text.json_u64(detail, "consumer_app_id") ?? 0
+    if "$app" != WE_APP_ID {
+        fail .Refused { why: "Workshop ID is not a Wallpaper Engine item (AppID $app)" }
+    }
+    let id = fuentes.text.json_str(detail, "publishedfileid") ?? ""
+    let description = fuentes.text.json_str(detail, "description") ?? ""
+    let short = fuentes.text.take_chars(fuentes.text.trim(description), 240).to_owned()
+    Page { page: 1, total_pages: 1, total_count: 1, items: [parse_item(detail, id, short, "tag", "display_name", installed)] }
+}
+
+priv fn not_found() -> fuentes.Error {
+    .Malformed { why: "Steam Workshop item was not found" }
+}
+
+/// Reads the listing that Steam embeds in its page.
+pub fn parse_html(html: str, query: Query, installed: Set<str>) -> Page fails { fuentes.Error } {
+    let .Some(doc) = embedded_listing(html) else {
+        fail .Malformed { why: "Steam Workshop listing format was not found in response" }
+    }
+    let root = doc.root()
+    let items: Vec<Item> = []
+    if root.get("results") is .Some(results) {
+        let it = results.elems()
+        while it.next(results) is .Some(entry) {
+            let .Some(id) = fuentes.text.json_str(entry, "publishedfileid") else { continue }
+            let description = fuentes.text.json_str(entry, "short_description") ?? ""
+            let item = parse_item(entry, id, fuentes.text.trim(description).to_owned(), "display_name", "tag", installed)
+            let anime = false
+            for tag in item.tags { anime = anime || std.text.eq_ignore_ascii_case(tag, "anime") }
+            if !(anime && query.hide_anime) { items.push(item) }
+        }
+    }
+    Page {
+        page: fuentes.text.json_u64(root, "current_page") ?? std.num.max(query.page, 1u32).to_u64()
+        total_pages: fuentes.text.json_u64(root, "total_pages") ?? 1
+        total_count: fuentes.text.json_u64(root, "total_count") ?? 0
+        items
+    }
+}
+
+/// The two answers name their tags in different fields: `tag_key` first, then `other_key`.
+priv fn parse_item(entry: std.json.DocNode, id: str, description: str, tag_key: str, other_key: str, installed: Set<str>) -> Item {
+    let title = fuentes.text.json_str(entry, "title") ?? "Untitled"
+    let preview_url = fuentes.text.json_str(entry, "preview_url") ?? ""
+    if !preview_url.is_empty() && !preview_url.contains("?") {
+        preview_url.push("?imw=512&imh=288&ima=fit&impolicy=Letterbox&imcolor=%23000000&letterbox=false")
+    }
+    let size = match fuentes.text.json_u64(entry, "file_size") {
+        .Some(n) => n,
+        .None => fuentes.text.parse_u64(fuentes.text.json_str(entry, "file_size") ?? "") ?? 0,
+    }
+    let wallpaper_type = "Scene"
+    let resolution: Option<str> = .None
+    let tags: Vec<str> = []
+    if entry.get("tags") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(t) {
+            let raw = fuentes.text.json_str(t, tag_key) ?? fuentes.text.json_str(t, other_key) ?? ""
+            let name = fuentes.text.trim(raw).to_owned()
+            if name.is_empty() || name == "Wallpaper" { continue }
+            if name == "Scene" || name == "Video" || name == "Web" || name == "Application" {
+                wallpaper_type = name
+            } else if name.contains(" x ") || name.contains("4K") || name.contains("Dual") {
+                resolution = .Some(name)
+            } else {
+                tags.push(name)
+            }
+        }
+    }
+    Item {
+        id: id.clone()
+        title: fuentes.text.trim(title).to_owned()
+        description: description.clone()
+        preview_url
+        file_size_bytes: size
+        subscriptions: fuentes.text.json_u64(entry, "subscriptions") ?? 0
+        wallpaper_type
+        resolution
+        tags
+        installed: installed.contains(id)
+    }
+}
+
+/// The JSON object with `"eresult":1` and `"results"`: inside a JavaScript string of the page, or
+/// plain.
+priv fn embedded_listing(html: str) -> Option<std.json.Doc> {
+    for (marker, escaped) in [(r#"{\"eresult\":1,"#, true), (r#"{"eresult":1,"#, false)] {
+        if fuentes.text.find(html, marker, 0) is .Some(at) {
+            let doc = std.json.Doc.new()
+            if (try doc.parse_bytes_into(balanced_object(html[at..html.len()], escaped))) is .Err(_) { continue }
+            if doc.root().get("results").is_some() { return .Some(doc) }
+        }
+    }
+    .None
+}
+
+/// The object `text` starts with, up to its closing brace. `escaped` undoes one layer of string
+/// escapes (`\"`, `\\` and `\/`) on the way.
+priv fn balanced_object(text: str, escaped: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let in_string = false
+    // Whether the byte before is a backslash that escapes this one.
+    let quoted = false
+    let i: u64 = 0
+    // Every byte that matters is ASCII, and no byte of a longer character looks like one.
+    while i < text.len() && out.len() < MAX_LISTING_BYTES {
+        let b = text.byte(i)
+        if escaped && b == '\\' && i + 1 < text.len() {
+            let next = text.byte(i + 1)
+            if next == '"' || next == '\\' || next == '/' {
+                b = next
+                i += 1
+            }
+        }
+        i += 1
+        out.push_byte(b)
+        if quoted {
+            quoted = false
+        } else if in_string {
+            if b == '\\' { quoted = true }
+            if b == '"' { in_string = false }
+        } else if b == '"' {
+            in_string = true
+        } else if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 { break }
+        }
+    }
+    out
+}
+
+/// Opens an item in the Steam client.
+pub fn open_in_steam(id: str) needs { std.sys.Process } fails { fuentes.Error } {
+    open_link("steam://url/CommunityFilePage/${checked_id(id)?}")?
+}
+
+/// Opens an item's page in the default browser.
+pub fn open_in_browser(id: str) needs { std.sys.Process } fails { fuentes.Error } {
+    open_link("$COMMUNITY/sharedfiles/filedetails/?id=${checked_id(id)?}")?
+}
+
+priv fn checked_id(id: str) -> str fails { fuentes.Error } {
+    if !fuentes.text.is_digits(id) { fail .Refused { why: "invalid Steam Workshop ID `$id`" } }
+    id.clone()
+}
+
+/// Opens a `steam://` or `https://` link with its application.
+pub fn open_link(link: str) needs { std.sys.Process } fails { fuentes.Error } {
+    let uri = fuentes.text.trim(link).to_owned()
+    // Neither prefix can be read as an option of `open`.
+    if !uri.starts_with("steam://") && !uri.starts_with("https://") {
+        fail .Refused { why: "refusing unsupported URI scheme `$uri`" }
+    }
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, uri)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail fuentes.Error.local("cannot open `$uri`", e) }
+    if out.status != .Code(0) { fail .Local { why: "cannot open `$uri`" } }
+}

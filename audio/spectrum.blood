@@ -1,0 +1,280 @@
+/// The 128-band stereo spectrum wallpapers receive: a 2048-point FFT, logarithmic bands, automatic
+/// gain and smoothing. Ported from frame-rust's `fft.rs`; the numbers are the same.
+namespace audio
+
+/// Samples per channel in one analysis: 42.7 ms at 48 kHz.
+pub const FFT_SIZE: u64 = 2048
+/// Bands per channel.
+pub const BANDS: u64 = 64
+
+/// Quietest peak the automatic gain still lifts to full scale. Low enough that music at 20% volume
+/// drives a wallpaper as it does at 100%.
+priv const AGC_FLOOR: f32 = 0.03
+
+/// One reading: 64 bands per channel from low to high, usually 0 to 1 and never above 2.
+@derive(Copy)
+pub struct Spectrum { pub left: [f32; 64], pub right: [f32; 64], pub peak: f32 }
+
+pub fn Spectrum.silent() -> Spectrum { Spectrum { left: [0.0f32; 64], right: [0.0f32; 64], peak: 0.0 } }
+
+/// The array web wallpapers get: left low to high, then right low to high.
+pub fn Spectrum.web(s: Spectrum) -> [f32; 128] {
+    let out: [f32; 128] = [0.0f32; 128]
+    for i in 0..BANDS {
+        out[i] = s.left[i]
+        out[BANDS + i] = s.right[i]
+    }
+    out
+}
+
+/// `g_AudioSpectrum32Left` and `g_AudioSpectrum32Right`.
+pub fn Spectrum.bands_32(s: Spectrum) -> ([f32; 32], [f32; 32]) {
+    let l: [f32; 32] = [0.0f32; 32]
+    let r: [f32; 32] = [0.0f32; 32]
+    for i in 0u64..32 {
+        l[i] = 0.5 * (s.left[i * 2] + s.left[i * 2 + 1])
+        r[i] = 0.5 * (s.right[i * 2] + s.right[i * 2 + 1])
+    }
+    (l, r)
+}
+
+/// `g_AudioSpectrum16Left` and `g_AudioSpectrum16Right`.
+pub fn Spectrum.bands_16(s: Spectrum) -> ([f32; 16], [f32; 16]) {
+    let l: [f32; 16] = [0.0f32; 16]
+    let r: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16 {
+        let b = i * 4
+        l[i] = 0.25 * (s.left[b] + s.left[b + 1] + s.left[b + 2] + s.left[b + 3])
+        r[i] = 0.25 * (s.right[b] + s.right[b + 1] + s.right[b + 2] + s.right[b + 3])
+    }
+    (l, r)
+}
+
+pub fn Spectrum.is_silent(s: Spectrum) -> bool { s.peak < 1e-4 }
+
+@derive(Copy)
+priv struct BinRange { first: u64, last: u64 }
+
+/// Keeps the last `FFT_SIZE` samples of both channels and the smoothed bands.
+pub struct Analyzer {
+    priv ring_l: Vec<f32>
+    priv ring_r: Vec<f32>
+    priv at: u64 = 0
+    priv window: Vec<f32>
+    priv bins: Vec<BinRange>
+    /// Twiddle factors of every stage, one stage after the other.
+    priv tw_re: Vec<f32>
+    priv tw_im: Vec<f32>
+    priv swaps: Vec<(u64, u64)>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv smooth: Spectrum
+    /// Per-band gain after the automatic gain: music energy falls with frequency.
+    priv tilt: Vec<f32>
+    priv agc_peak: f32 = 0.12
+}
+
+pub fn Analyzer.new(sample_rate: u32) -> Analyzer {
+    let sr = std.num.max(sample_rate, 8000).to_f32()
+    let size = FFT_SIZE.to_f32()
+    let max_hz = std.f32.min(std.f32.max(sr * 0.5, 4000.0), 16_000.0)
+    let min_hz: f32 = 25.0
+    let max_bin = FFT_SIZE / 2 - 1
+    let hz_per_bin = sr / size
+    let bands = BANDS.to_f32()
+    let bins: Vec<BinRange> = Vec.with_capacity(BANDS)
+    let tilt: Vec<f32> = Vec.with_capacity(BANDS)
+    for band in 0..BANDS {
+        let f0 = min_hz * std.f32.pow(max_hz / min_hz, band.to_f32() / bands)
+        let f1 = min_hz * std.f32.pow(max_hz / min_hz, (band + 1).to_f32() / bands)
+        let first = std.num.clamp(std.f32.floor(f0 / hz_per_bin).to_u64(), 1, max_bin)
+        let last = std.num.clamp(std.f32.ceil(f1 / hz_per_bin).to_u64(), first, max_bin)
+        bins.push(BinRange { first, last })
+        let s = std.f32.clamp((band.to_f32() / (bands - 1.0) - 0.1) / 0.4, 0.0, 1.0)
+        tilt.push(1.0 + 1.6 * s * s * (3.0 - 2.0 * s))
+    }
+
+    // The reference advances each stage's factor by multiplication; so does this table, once.
+    let tw_re: Vec<f32> = Vec.with_capacity(FFT_SIZE)
+    let tw_im: Vec<f32> = Vec.with_capacity(FFT_SIZE)
+    let len: u64 = 2
+    while len <= FFT_SIZE {
+        let angle = -std.f32.TAU / len.to_f32()
+        let step_re = std.f32.cos(angle)
+        let step_im = std.f32.sin(angle)
+        let w_re: f32 = 1.0
+        let w_im: f32 = 0.0
+        for _k in 0..len / 2 {
+            tw_re.push(w_re)
+            tw_im.push(w_im)
+            let next_re = w_re * step_re - w_im * step_im
+            w_im = w_re * step_im + w_im * step_re
+            w_re = next_re
+        }
+        len *= 2
+    }
+
+    let swaps: Vec<(u64, u64)> = []
+    let j: u64 = 0
+    for i in 1..FFT_SIZE {
+        let bit = FFT_SIZE / 2
+        while (j & bit) != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if i < j { swaps.push((i, j)) }
+    }
+
+    Analyzer {
+        ring_l: Vec.filled(FFT_SIZE, 0.0f32)
+        ring_r: Vec.filled(FFT_SIZE, 0.0f32)
+        window: [0.5 * (1.0 - std.f32.cos(std.f32.TAU * i.to_f32() / (size - 1.0))) for i in 0..FFT_SIZE]
+        bins, tw_re, tw_im, swaps
+        re: Vec.filled(FFT_SIZE, 0.0f32)
+        im: Vec.filled(FFT_SIZE, 0.0f32)
+        smooth: Spectrum.silent()
+        tilt
+    }
+}
+
+/// A broken sample would otherwise stay in the smoothed bands for good.
+priv fn sane(x: f32) -> f32 { if std.f32.is_finite(x) { x } else { 0.0 } }
+
+/// Appends interleaved stereo samples; an odd last sample is ignored.
+pub fn Analyzer.push(mut a: Analyzer, stereo: [f32]) {
+    let pairs = stereo.len() / 2
+    // Only the last window can be heard.
+    let from = if pairs > FFT_SIZE { pairs - FFT_SIZE } else { 0 }
+    for i in from..pairs {
+        a.ring_l[a.at] = sane(stereo[i * 2])
+        a.ring_r[a.at] = sane(stereo[i * 2 + 1])
+        a.at = (a.at + 1) & (FFT_SIZE - 1)
+    }
+}
+
+pub fn Analyzer.push_silence(mut a: Analyzer, frames: u64) {
+    for _i in 0..std.num.min(frames, FFT_SIZE) {
+        a.ring_l[a.at] = 0.0
+        a.ring_r[a.at] = 0.0
+        a.at = (a.at + 1) & (FFT_SIZE - 1)
+    }
+}
+
+/// Analyzes the last window, smooths it into the previous reading and returns the result.
+pub fn Analyzer.analyze(mut a: Analyzer) -> Spectrum {
+    let l = a.channel(true)
+    let r = a.channel(false)
+    let loudest: f32 = 0.0
+    for i in 0..BANDS { loudest = std.f32.max(std.f32.max(loudest, l[i]), r[i]) }
+
+    if loudest > 1e-4 {
+        if loudest > a.agc_peak { a.agc_peak += (loudest - a.agc_peak) * 0.35 }
+        else { a.agc_peak = std.f32.max(a.agc_peak * 0.992, AGC_FLOOR) }
+        let gain = std.f32.max(0.85 / std.f32.max(a.agc_peak, AGC_FLOOR), 1.0)
+        for i in 0..BANDS {
+            l[i] = shape(l[i], gain, a.tilt[i])
+            r[i] = shape(r[i], gain, a.tilt[i])
+        }
+    } else {
+        a.agc_peak = std.f32.max(a.agc_peak * 0.99, 0.08)
+        l = [0.0f32; 64]
+        r = [0.0f32; 64]
+    }
+    a.settle(l, r)
+}
+
+/// Lets the last reading fade during silence, without an FFT.
+pub fn Analyzer.decay(mut a: Analyzer) -> Spectrum { a.settle([0.0f32; 64], [0.0f32; 64]) }
+
+priv fn shape(x: f32, gain: f32, tilt: f32) -> f32 {
+    let y = std.f32.min(std.f32.pow(x * gain, 0.75) * tilt, 2.0)
+    if y < 1e-4 { 0.0 } else { y }
+}
+
+priv fn Analyzer.settle(mut a: Analyzer, l: [f32; 64], r: [f32; 64]) -> Spectrum {
+    let peak: f32 = 0.0
+    for i in 0..BANDS {
+        let x = approach(a.smooth.left[i], l[i])
+        let y = approach(a.smooth.right[i], r[i])
+        a.smooth.left[i] = x
+        a.smooth.right[i] = y
+        peak = std.f32.max(std.f32.max(peak, x), y)
+    }
+    a.smooth.peak = peak
+    a.smooth
+}
+
+/// Fast attack, slow decay; tiny remains snap to zero.
+priv fn approach(prev: f32, target: f32) -> f32 {
+    let next = prev + (target - prev) * (if target > prev { 0.72f32 } else { 0.22f32 })
+    if next < 1e-4 { 0.0 } else { next }
+}
+
+priv fn Analyzer.channel(mut a: Analyzer, left: bool) -> [f32; 64] {
+    for i in 0..FFT_SIZE {
+        let k = (a.at + i) & (FFT_SIZE - 1)
+        a.re[i] = (if left { a.ring_l[k] } else { a.ring_r[k] }) * a.window[i]
+        a.im[i] = 0.0
+    }
+    fft(mut a.re, mut a.im, a.swaps, a.tw_re, a.tw_im)
+
+    // Makes up for the window's gain (0.5) and the mirrored half of the spectrum (2).
+    let norm = 4.0 / FFT_SIZE.to_f32()
+    let out: [f32; 64] = [0.0f32; 64]
+    for band in 0..BANDS {
+        let range = a.bins[band]
+        let top: f32 = 0.0
+        let sum: f32 = 0.0
+        for bin in range.first..=range.last {
+            let re = a.re[bin]
+            let im = a.im[bin]
+            let mag = std.f32.sqrt(re * re + im * im) * norm
+            top = std.f32.max(top, mag)
+            sum += mag
+        }
+        let average = sum / (range.last - range.first + 1).to_f32()
+        let treble = 1.0 + 1.5 * (band.to_f32() / (BANDS - 1).to_f32())
+        let v = (0.6 * top + 0.4 * average) * treble
+        out[band] = if v < 1e-4 { 0.0 } else { v }
+    }
+    out
+}
+
+/// In-place radix-2 FFT of `FFT_SIZE` points.
+priv fn fft(mut re: [f32], mut im: [f32], swaps: [(u64, u64)], tw_re: [f32], tw_im: [f32]) {
+    for s in swaps {
+        let (i, j) = s
+        let x = re[i]
+        re[i] = re[j]
+        re[j] = x
+        let y = im[i]
+        im[i] = im[j]
+        im[j] = y
+    }
+    let len: u64 = 2
+    let stage: u64 = 0
+    while len <= FFT_SIZE {
+        let half = len / 2
+        let start: u64 = 0
+        while start < FFT_SIZE {
+            for k in 0..half {
+                let u = start + k
+                let v = u + half
+                let w_re = tw_re[stage + k]
+                let w_im = tw_im[stage + k]
+                let v_re = re[v] * w_re - im[v] * w_im
+                let v_im = re[v] * w_im + im[v] * w_re
+                let u_re = re[u]
+                let u_im = im[u]
+                re[u] = u_re + v_re
+                im[u] = u_im + v_im
+                re[v] = u_re - v_re
+                im[v] = u_im - v_im
+            }
+            start += len
+        }
+        stage += half
+        len *= 2
+    }
+}

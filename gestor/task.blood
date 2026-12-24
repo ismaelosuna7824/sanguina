@@ -1,0 +1,199 @@
+/// Slow work runs in helper processes, the same program started with `--tarea`: searches, downloads,
+/// Steam, folder scans and archives. The window never waits for them, a failure in one cannot take
+/// the application down, and cancelling is ending the process.
+///
+/// A helper reads its [[Task]] as one line of JSON and answers with one [[TaskEvent]] per line.
+namespace gestor
+
+@derive(std.Json)
+@std.Json(tag: "task", rename_all: "snake_case")
+pub enum Task {
+    /// `installed` marks what the library has.
+    SearchExternal { search: ExternalQuery, installed: Vec<str> }
+    SearchWorkshop { search: WorkshopQuery, installed: Vec<str> }
+    /// Saves the item in a folder below `into`.
+    Download { item: fuentes.Item, into: str }
+    /// `job` is `signIn`, `workshop` or `weFiles`.
+    Steam { job: str, id: str, root: str, home: str, user: str }
+    /// Looks for wallpapers; `known` are the paths of the library.
+    Scan { inputs: Vec<str>, known: Vec<str> }
+    Import { archives: Vec<str>, downloads: str }
+    /// Asks for a release after this one; `folder` is for what it reads.
+    CheckUpdate { prereleases: bool, folder: str }
+    /// Leaves `version` ready next to the application at `app`.
+    PrepareUpdate { version: str, program: str }
+    YoutubeTools { own_dir: str }
+    YoutubePreview { url: str, own_dir: str, downloads: str }
+    YoutubeImport { url: str, height: u32, audio: bool, own_dir: str, downloads: str }
+}
+
+@derive(std.Json)
+@std.Json(tag: "event", rename_all: "snake_case")
+pub enum TaskEvent {
+    /// `stage` is `connecting`, `downloading` or `saving`.
+    Progress { stage: str, percent: u64, downloaded: u64, total: u64 }
+    Found { count: u64 }
+    ExternalPage { page: fuentes.Page }
+    WorkshopPage { page: fuentes.workshop.Page }
+    Saved { dir: str }
+    SteamQrStart
+    SteamQrLine { row: str }
+    SteamAccount { name: str }
+    SteamPercent { percent: f64 }
+    /// `outcome` is `done`, `not_owned`, `login` or `failed` with its `line`.
+    SteamEnd { outcome: str, line: str }
+    Scanned { report: ScanReport }
+    /// `failed` is the last error, empty without one.
+    Imported { done: Vec<Imported>, failed: str }
+    Tools { status: ToolStatus }
+    Preview { preview: YoutubePreview }
+    YoutubeStep { progress: YoutubeProgress }
+    YoutubeDone { imported: YoutubeImport }
+    /// `.None` when this is the newest.
+    UpdateChecked { offer: Option<Offer> }
+    UpdateStep { stage: str, done: u64, total: u64 }
+    UpdateReady
+    UpdateFailed { error: UpdateError }
+    Failed { why: str }
+    /// The user stopped it.
+    Cancelled
+}
+
+pub fn TaskEvent.parse(line: str) -> Option<TaskEvent> { try { .Some(std.json.decode<TaskEvent>(line)?) } catch { _ => .None } }
+
+/// Runs the helper: reads the task from stdin and works until it is done. The exit code is always 0:
+/// a failure is an event.
+pub fn run_task() -> u8 needs { Platform, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, fuentes.steam.WriteCounter } {
+    let task = try { std.json.decode<Task>(first_line())? } catch { e => {
+        say(.Failed { why: "bad task: ${e.format()}" })
+        return 2
+    } }
+    // Programs that a task starts run in groups of their own, so they have to be ended by hand.
+    let watcher = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { _ => return 2 }
+    let stop = false
+    say(work(task, || {
+        stop = stop || interrupted(watcher)
+        stop
+    }))
+    let _ = try watcher.close()
+    0
+}
+
+/// One line of stdin, at most as long as a message of the page.
+priv fn first_line() -> str needs { std.sys.Stdio } {
+    let all = std.bytes.Bytes.new()
+    while all.len() <= MAX_REQUEST_BYTES * 2 {
+        let from = all.len()
+        let n = try { std.sys.Stdio.read_in(mut all)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        let end = std.bytes.find_byte(all.view_of(), from, all.len(), '\n')
+        if end < all.len() { return std.text.from_utf8_lossy(all.view_of()[..end]) }
+    }
+    std.text.from_utf8_lossy(all)
+}
+
+priv fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try { std.sys.Signals.try_recv(w)?.is_some() } catch { std.sys.IoError { .. } => false }
+}
+
+/// Writes one event. The program that reads may be gone, and then nobody needs it.
+priv fn say(e: TaskEvent) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${std.json.encode(e)}\n") }
+
+/// Does the task; the result is its last event.
+priv fn work(task: Task, cancelled: || -> bool) -> TaskEvent needs { Platform, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, fuentes.steam.WriteCounter } {
+    match task {
+        .SearchExternal { search, installed } => try { .ExternalPage { page: fuentes.search(search.query, set_of(installed))? } } catch { e => failure(e) },
+        .SearchWorkshop { search, installed } => try { .WorkshopPage { page: fuentes.workshop.search(search.query, set_of(installed))? } } catch { e => failure(e) },
+        .Download { item, into } => try {
+            .Saved { dir: fuentes.download(into, item, cancelled, { p => say(.Progress { stage: stage_name(p.stage), percent: p.percent, downloaded: p.downloaded_bytes, total: p.total_bytes }) })? }
+        } catch { e => failure(e) },
+        .Steam { job, id, root, home, user } => steam_work(job, id, fuentes.steam.Paths.new(root, home), user, cancelled),
+        .Scan { inputs, known } => {
+            let last = std.sys.Clock.now()
+            let report = scan(inputs, ScanLimits {}, { n =>
+                let now = std.sys.Clock.now()
+                if now - last >= 150_000_000 {
+                    last = now
+                    say(.Found { count: n })
+                }
+            })
+            let keys = library_keys(known)
+            for i in 0..report.items.len() { report.items[i].known = in_library(keys, report.items[i].path) }
+            .Scanned { report }
+        }
+        .Import { archives, downloads } => {
+            let done: Vec<Imported> = []
+            let failed = ""
+            for a in archives {
+                if cancelled() { return .Cancelled }
+                try { done.push(import_archive(a, downloads)?) } catch { ArchiveError { why } => failed = why }
+            }
+            .Imported { done, failed }
+        }
+        .CheckUpdate { prereleases, folder } => try { .UpdateChecked { offer: check_release(prereleases, VERSION, folder, cancelled)? } } catch { e => update_failure(e) },
+        .PrepareUpdate { version, program } => try {
+            let .Some(place) = Place.of(program) else { fail UpdateError { code: "not_app" } }
+            let last = 0u64
+            prepare_update(place, version, VERSION, cancelled, { stage, done, total =>
+                let now = std.sys.Clock.now()
+                if stage != "downloading" || now - last >= 150_000_000 {
+                    last = now
+                    say(.UpdateStep { stage: stage.clone(), done, total })
+                }
+            })?
+            .UpdateReady
+        } catch { e => update_failure(e) },
+        .YoutubeTools { own_dir } => .Tools { status: youtube_tools(Tools.find(.Some(own_dir.clone())), "/tmp") },
+        .YoutubePreview { url, own_dir, downloads } => try {
+            .Preview { preview: youtube_preview(url, Tools.find(.Some(own_dir.clone())), downloads, "/tmp", cancelled)? }
+        } catch { YoutubeError { why } => ended(why) },
+        .YoutubeImport { url, height, audio, own_dir, downloads } => try {
+            .YoutubeDone { imported: youtube_import(url, height, audio, Tools.find(.Some(own_dir.clone())), downloads, "/tmp", cancelled, { p => say(.YoutubeStep { progress: p.clone() }) })? }
+        } catch { YoutubeError { why } => ended(why) },
+    }
+}
+
+priv fn update_failure(e: UpdateError) -> TaskEvent { if e.code == "cancelled" { .Cancelled } else { .UpdateFailed { error: e.clone() } } }
+
+priv fn failure(e: fuentes.Error) -> TaskEvent { ended(e.message()) }
+
+priv fn ended(why: str) -> TaskEvent { if why == "cancelled" { .Cancelled } else { .Failed { why: why.clone() } } }
+
+priv fn stage_name(s: fuentes.Stage) -> str {
+    match s {
+        .Connecting => "connecting",
+        .Downloading => "downloading",
+        .Saving => "saving",
+    }
+}
+
+priv fn set_of(items: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in items { let _ = out.insert(i.clone()) }
+    out
+}
+
+priv fn steam_work(job: str, id: str, paths: fuentes.steam.Paths, user: str, cancelled: || -> bool) -> TaskEvent needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, fuentes.steam.WriteCounter } {
+    let what: fuentes.steam.Job = match job {
+        "signIn" => .SignIn,
+        "workshop" => .Workshop { id: id.clone() },
+        _ => .WeFiles,
+    }
+    try {
+        let outcome = fuentes.steam.run_job(what, paths, user, cancelled, { e =>
+            match e {
+                .QrStart => say(.SteamQrStart),
+                .QrLine { row } => say(.SteamQrLine { row: row.clone() }),
+                .Account { name } => say(.SteamAccount { name: name.clone() }),
+                .Progress { percent } => say(.SteamPercent { percent }),
+                _ => {}
+            }
+        })?
+        match outcome {
+            .Done => .SteamEnd { outcome: "done", line: "" },
+            .NotOwned => .SteamEnd { outcome: "not_owned", line: "" },
+            .LoginRequired => .SteamEnd { outcome: "login", line: "" },
+            .Failed { line } => .SteamEnd { outcome: "failed", line: line.clone() },
+        }
+    } catch { e => failure(e) }
+}

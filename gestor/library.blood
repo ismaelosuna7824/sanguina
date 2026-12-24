@@ -1,0 +1,325 @@
+/// The wallpapers of the library as the page shows them.
+namespace gestor
+
+@derive(std.Json)
+pub struct ComboChoice { pub label: str, pub value: std.json.Value }
+
+/// One option of a wallpaper, for the inspector.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PropertyItem {
+    pub key: str
+    /// Plain text.
+    pub label: str
+    /// `bool`, `slider`, `color`, `combo`, `textinput`, `text`, ...
+    pub prop_type: str
+    pub order: i32
+    pub default_value: std.json.Value
+    pub min: Option<f64>
+    pub max: Option<f64>
+    pub step: Option<f64>
+    pub options: Vec<ComboChoice>
+}
+
+pub struct LibraryItem {
+    /// Names its picture in `preview/<key>`.
+    pub key: str,
+    /// Workshop id, folder or file name.
+    pub id: str,
+    pub title: str,
+    /// `Scene`, `Video`, `Web`, `Live2D`, `Music`, `Image`, `GIF`, ...
+    pub kind: str,
+    pub source: str,
+    pub path: str,
+    /// [[biblioteca.normalize_wallpaper_key]] of `path`.
+    pub norm_key: str,
+    pub preview: Option<str> = .None,
+    pub audio_reactive: bool = false,
+    pub media_integration: bool = false,
+    pub is_imported: bool = false,
+    /// Ours to delete from the disk.
+    pub is_deletable: bool = false,
+    pub tags: Vec<str> = [],
+    pub content_rating: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub properties: Vec<PropertyItem> = [],
+}
+
+/// A name for `preview/`, from the path and not from the place in the list, so that adding a
+/// wallpaper never gives the page a kept picture of another one.
+pub fn stable_key(norm_key: str) -> str { "wp_${hex16(fnv1a(norm_key))}" }
+
+/// The library: what the scan found, then the files and folders the user added one by one.
+pub fn build_library(scan: biblioteca.LibraryScanResult, settings: biblioteca.AppSettings, data: biblioteca.DataPaths) -> Vec<LibraryItem> needs { std.sys.Fs, std.sys.Env } {
+    let rules = DeletionRules.new(settings, data)
+    let items: Vec<LibraryItem> = []
+    let seen: Set<str> = Set.new()
+    for entry in scan.entries {
+        if settings.is_hidden(entry.dir) { continue }
+        let item = entry_item(entry)
+        item.is_deletable = rules.allows(entry.dir)
+        let _ = seen.insert(item.norm_key.clone())
+        items.push(item)
+    }
+    for path in settings.imported_wallpapers {
+        if !exists(path) || settings.is_hidden(path) || !seen.insert(biblioteca.normalize_wallpaper_key(path)) { continue }
+        if imported_item(path) is .Some(item) {
+            item.is_deletable = rules.allows(path)
+            items.push(item)
+        }
+    }
+    items
+}
+
+/// The pictures of `items`, by key.
+pub fn preview_map(items: Vec<LibraryItem>) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for i in items { if i.preview is .Some(p) { out.insert(i.key.clone(), p.clone()) } }
+    out
+}
+
+priv fn entry_item(entry: biblioteca.WallpaperLibraryEntry) -> LibraryItem needs { std.sys.Fs } {
+    let norm = biblioteca.normalize_wallpaper_key(entry.dir)
+    let preview = entry.preview_path.clone()
+    if preview is .None && entry.wallpaper_type is .Video && entry.entry_file is .Some(f) && is_file(f) && is_video(f) { preview = .Some(f.clone()) }
+    LibraryItem {
+        key: stable_key(norm),
+        id: entry.id.clone(),
+        title: entry.title.clone(),
+        kind: entry.wallpaper_type.label(),
+        source: entry.source.label(),
+        path: entry.dir.clone(),
+        norm_key: norm,
+        preview,
+        audio_reactive: entry.project.general.supportsaudioprocessing,
+        media_integration: entry.project.general.supportsmultimedia,
+        tags: entry.project.tags.clone(),
+        content_rating: entry.project.contentrating.clone(),
+        description: plain_description(entry.project.description),
+        properties: property_items(entry.project),
+    }
+}
+
+priv fn plain_description(raw: Option<str>) -> Option<str> {
+    let text = strip_html(raw ?? "")
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// A file or folder that the user added; `.None` when it is no wallpaper.
+priv fn imported_item(path: str) -> Option<LibraryItem> needs { std.sys.Fs } {
+    if !is_dir(path) { return imported_file(path) }
+    let norm = biblioteca.normalize_wallpaper_key(path)
+    try {
+        let item = entry_item(biblioteca.WallpaperLibraryEntry.from_dir(path, .CustomFolder)?)
+        item.source = "Imported"
+        item.is_imported = true
+        item.kind = type_label(biblioteca.WallpaperType.parse(item.kind))
+        if trim(item.title).is_empty() { item.title = file_name(path) }
+        return .Some(item)
+    } catch { _ => {} }
+    let kind = if first_file(path, ["index.html", "index.htm"]).is_some() { "Web" } else if has_live2d_model(path) { "Live2D" } else { "Scene" }
+    .Some(LibraryItem {
+        key: stable_key(norm),
+        id: "local:${std.text.ascii_lower_str(file_name(path)).replace(" ", "_")}",
+        title: file_name(path),
+        kind,
+        source: "Imported",
+        path: path.clone(),
+        norm_key: norm,
+        preview: first_file(path, ["preview.gif", "preview.jpg", "preview.png"]),
+        is_imported: true,
+    })
+}
+
+priv fn imported_file(path: str) -> Option<LibraryItem> {
+    let ext = extension(path)
+    let title = file_stem(path)
+    let kind = "Video"
+    let preview: Option<str> = .None
+    if std.text.ascii_lower_str(path).ends_with(".model3.json") {
+        kind = "Live2D"
+        title = file_stem(title)
+    } else if is_video(path) || is_image(path) {
+        preview = .Some(path.clone())
+    } else if ext == "html" || ext == "htm" {
+        kind = "Web"
+    } else if ext == "pkg" || ext == "json" {
+        kind = "Scene"
+    } else {
+        return .None
+    }
+    let norm = biblioteca.normalize_wallpaper_key(path)
+    .Some(LibraryItem {
+        key: stable_key(norm),
+        id: "file.$ext",
+        title: if title.is_empty() { file_name(path) } else { title },
+        kind,
+        source: "Imported",
+        path: path.clone(),
+        norm_key: norm,
+        preview,
+        is_imported: true,
+        content_rating: .Some("Everyone"),
+    })
+}
+
+/// Whether the user may play music of their own with it.
+priv fn can_add_music(kind: str) -> bool {
+    match kind {
+        "Scene" | "Video" | "Web" | "Image" | "GIF" => true,
+        _ => false,
+    }
+}
+
+// ---- options ------------------------------------------------------------------------------------
+
+priv fn property_items(p: biblioteca.WallpaperProject) -> Vec<PropertyItem> {
+    let out: Vec<PropertyItem> = []
+    p.all_properties().for_each { key, prop => if property_item(key, prop) is .Some(i) { out.push(i) } }
+    out.sort_by { a, b => a.order.cmp(b.order).then(a.key.cmp(b.key)) }
+    out
+}
+
+/// `.None` for the kinds that no control of the page can edit.
+priv fn property_item(key: str, p: biblioteca.ProjectProperty) -> Option<PropertyItem> {
+    let kind = std.text.ascii_lower_str(trim(p.property_type).to_owned())
+    if kind.is_empty() { kind = "text" }
+    if kind == "file" || kind == "directory" || kind == "scenetexture" { return .None }
+    let label = readable_label(strip_html(p.text))
+    if label.is_empty() { label = key.clone() }
+    let step: Option<f64> = .None
+    if kind == "slider" {
+        let range = (p.max ?? 100.0) - (p.min ?? 0.0)
+        step = .Some(if range <= 2.0 { 0.01 } else if range <= 20.0 { 0.1 } else { 1.0 })
+    }
+    .Some(PropertyItem {
+        key: key.clone(),
+        label,
+        default_value: default_value(kind, p.value),
+        prop_type: kind,
+        order: p.order,
+        min: p.min,
+        max: p.max,
+        step,
+        options: [ComboChoice { label: strip_html(o.label), value: o.value.clone() } for o in p.options],
+    })
+}
+
+/// The default as the type its control expects.
+priv fn default_value(kind: str, v: std.json.Value) -> std.json.Value {
+    if kind == "bool" {
+        if v.as_str() is .Some(s) {
+            let word = std.text.ascii_lower_str(trim(s).to_owned())
+            return .Bool(word == "true" || word == "1" || word == "yes" || word == "on")
+        }
+        if v.as_f64() is .Some(n) { return .Bool(n != 0.0) }
+    }
+    if kind == "slider" && v.as_str() is .Some(s) {
+        let n = try { std.num.parse_f64(trim(s).to_owned())? } catch { _ => return v.clone() }
+        if std.f64.is_finite(n) { return std.json.Value.from_f64(n) }
+    }
+    v.clone()
+}
+
+/// Wallpaper Engine names its built-in options by the key of their translation, such as
+/// `ui_browse_properties_scheme_color`; shows that as `Scheme color`.
+pub fn readable_label(label: str) -> str {
+    let prefix = "ui_browse_properties_"
+    if !label.starts_with(prefix) { return label.clone() }
+    let raw: str = label[prefix.len()..].clone()
+    let words = raw.replace("_", " ")
+    if words.is_empty() { return words }
+    let first = words.byte(0)
+    if first < 'a' || first > 'z' { return words }
+    "${std.text.ascii_upper_str(words[0..1].clone())}${words[1..]}"
+}
+
+/// The text of a label that may hold HTML.
+pub fn strip_html(input: str) -> str {
+    let out: Vec<u8> = []
+    let in_tag = false
+    for b in std.bytes.of_str(input) {
+        if b == '<' {
+            in_tag = true
+            out.push(' ')
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            out.push(b)
+        }
+    }
+    std.text.join(std.text.split_whitespace(std.text.from_utf8_lossy(out)), " ")
+}
+
+// ---- deleting -----------------------------------------------------------------------------------
+
+/// Decides which folders the application may delete: its own downloads, and Workshop items in a
+/// copy that the user keeps outside Steam and this application uses. Never anything in a folder or
+/// file that the user added.
+pub struct DeletionRules {
+    /// Resolved `downloads` and `catalog`.
+    priv managed: Vec<str>,
+    /// Resolved Workshop collections in use.
+    priv workshops: Vec<str>,
+    /// What the user added, as written and resolved.
+    priv added: Vec<str>,
+    /// Our own Steam library, resolved.
+    priv own_steam: Option<str>,
+}
+
+pub fn DeletionRules.new(settings: biblioteca.AppSettings, data: biblioteca.DataPaths) -> DeletionRules needs { std.sys.Fs, std.sys.Env } {
+    let r = DeletionRules { managed: [], workshops: [], added: [], own_steam: real_path(data.steam()) }
+    for d in [data.downloads(), data.catalog()] { if real_path(d) is .Some(p) { r.managed.push(p) } }
+    let collections: Vec<str> = [biblioteca.WallpaperEnginePaths.from_library_root(data.steam()).workshop_dir]
+    // <root>/steamapps/common/wallpaper_engine/assets
+    if settings.we_assets_override is .Some(assets) && ancestor(assets, 4) is .Some(root) { collections.push(biblioteca.WallpaperEnginePaths.from_library_root(root).workshop_dir.clone()) }
+    if biblioteca.find_wallpaper_engine(biblioteca.steam_roots_in(.Some(data.steam()))) is .Some(found) { collections.push(found.workshop_dir) }
+    for c in collections { if real_path(c) is .Some(p) { r.workshops.push(p) } }
+    for list in [settings.extra_library_dirs.clone(), settings.imported_wallpapers.clone()] {
+        for a in list {
+            r.added.push(std.text.ascii_lower_str(a))
+            if real_path(a) is .Some(p) { r.added.push(std.text.ascii_lower_str(p)) }
+        }
+    }
+    r
+}
+
+pub fn DeletionRules.allows(r: DeletionRules, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(real) = real_path(path) else { return false }
+    for root in r.managed { if real != root && is_within(real, root) { return true } }
+    // A link would only lose the link, and links are the user's own.
+    let kind = try { std.sys.Fs.stat(path)?.kind } catch { std.sys.IoError { .. } => return false }
+    if !(kind is .Dir) { return false }
+    let .Some(content) = parent_dir(real) else { return false }
+    if !r.workshops.contains(content) || !is_digits(file_name(real)) { return false }
+    // Letter case is ignored, which can only refuse more.
+    let folded = std.text.ascii_lower_str(real)
+    let written = std.text.ascii_lower_str(path)
+    for a in r.added { if is_within(folded, a) || is_within(a, folded) || is_within(written, a) { return false } }
+    // <root>/steamapps/workshop/content/431960
+    let .Some(steamapps) = ancestor(content, 3) else { return false }
+    if file_name(steamapps) != "steamapps" { return false }
+    if r.own_steam is .Some(own) && is_within(steamapps, own) { return true }
+    !belongs_to_steam(steamapps)
+}
+
+priv fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// Whether Steam itself keeps the library that holds `steamapps`: it would download a deleted item
+/// again. What cannot be read counts as Steam's.
+priv fn belongs_to_steam(steamapps: str) -> bool needs { std.sys.Fs } {
+    for marker in ["workshop/appworkshop_431960.acf", "libraryfolders.vdf", "../libraryfolder.vdf"] {
+        let there = try { std.sys.Fs.exists(std.path.join(steamapps, marker))? } catch { std.sys.IoError { .. } => return true }
+        if there { return true }
+    }
+    let entries = try { std.sys.Fs.list(steamapps)? } catch { std.sys.IoError { .. } => return true }
+    for e in entries {
+        let name = std.text.ascii_lower_str(e.name)
+        if name.starts_with("appmanifest_") && name.ends_with(".acf") { return true }
+    }
+    false
+}

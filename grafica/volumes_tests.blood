@@ -1,0 +1,246 @@
+/// 3D textures, with made up pixels.
+namespace grafica
+
+struct Slab { width: u32, height: u32, depth: u32, bytes: Vec<u8> }
+
+/// A file with the 3D flag, whose picture is `codec`, or -1 for pixels.
+fn volume_bytes(format: u32, codec: i32, mips: [Slab]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let m = mips[0]
+    out.push_bytes(b"TEXV0005\0TEXI0001\0")
+    // The 3D flag alone: the axes must be clamped all the same.
+    out.push_bytes(le32([format, formatos.TEX_FLAG_IS_3D, m.width, m.height, m.width * m.depth, m.height, m.depth, 0]))
+    out.push_bytes(b"TEXB0003\0")
+    out.push_bytes(le32([1, codec.to_u32(), mips.len().to_u32()]))
+    for m in mips {
+        out.push_bytes(le32([m.width, m.height, m.depth, 0, 0, m.bytes.len().to_u32()]))
+        out.push_bytes(m.bytes)
+    }
+    out
+}
+
+fn volume(width: u32, height: u32, depth: u32, bytes: [u8]) -> formatos.TexFile fails { formatos.Error } {
+    formatos.TexFile.from_bytes(volume_bytes(0, -1, [Slab { width, height, depth, bytes: bytes.to_vec() }]))?
+}
+
+/// Pixel `i` of a row of eight reads texture 0 at the coordinates `at[i]`, in the level of its w.
+fn lookup() -> PipelineDesc {
+    PipelineDesc {
+        msl: r#"
+#include <metal_stdlib>
+using namespace metal;
+struct U { float4 at[8]; };
+vertex float4 vs(uint i [[vertex_id]]) { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }
+fragment float4 fs(float4 p [[position]], constant U &u [[buffer(0)]], texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 at = u.at[int(p.x)];
+    return t.sample(s, at.xyz, level(at.w));
+}
+"#
+        vertex: "vs", fragment: "fs"
+    }
+}
+
+/// What eight lookups of a texture answer, or of an empty slot.
+fn looked_up(mut g: Gpu, t: Option<Texture>, at: [[f32; 4]; 8]) -> Vec<u8> needs { Metal, std.test.Asserts } fails { Error } {
+    let target = g.target(TargetDesc { width: 8, height: 1 })?
+    let p = ready(mut g, lookup())
+    let block: Vec<f32> = []
+    for a in at { for x in a { block.push(x) } }
+    let f = Frame.new()
+    f.begin_pass(cleared(target, [0.0, 0.0, 0.0, 0.0]))
+    f.set_pipeline(p)
+    if t is .Some(texture) { f.set_texture(.Fragment, 0, texture) }
+    f.set_uniforms(.Fragment, floats(block))
+    f.draw(3, 1)
+    f.end_pass()
+    assert g.submit(mut f)?.draws == 1
+    g.read_rgba(target)?
+}
+
+test "the corners of a volume, and what is beyond them" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let bytes = noise(2 * 3 * 4 * 4)
+        let tex = volume(2, 3, 4, bytes)?
+        // Neither the size limit nor the missing clamp flag count.
+        let t = g.load_tex(tex, 0, .Some(1))?
+        let .Some(i) = g.info(t) else { std.test.fail_msg("no info"); return }
+        assert i.texture_size == (2, 3) && i.image_size == (2, 3) && i.depth == 4 && i.levels == 1 && i.uv_scale[0] == 1.0
+        assert i.sampler == g.sampler(SamplerDesc.CLAMP)
+        assert gap(g.read_rgba(t)?, bytes) == 0
+        let at: [[f32; 4]; 8] = [[0.0; 4]; 8]
+        for k in 0u64..8 {
+            at[k] = [if k % 2 == 0 { -3.0 } else { 4.0 }, if k / 2 % 2 == 0 { 0.0 } else { 1.0 }, if k / 4 == 0 { -0.5 } else { 1.5 }, 0.0]
+        }
+        let out = looked_up(mut g, .Some(t), at)?
+        for k in 0u64..8 {
+            let texel = k % 2 + (k / 2 % 2) * 2 * 2 + (k / 4) * 3 * 6
+            for c in 0u64..4 { std.test.assert_eq("corner $k channel $c", out[k * 4 + c], bytes[texel * 4 + c]) }
+        }
+    }
+}
+
+test "colors mix between slices" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let bytes = repeated([0, 40, 200, 255], 4)
+        bytes.push_bytes(repeated([200, 80, 0, 255], 4))
+        let t = g.load_tex(volume(2, 2, 2, bytes)?, 0, .None)?
+        let at: [[f32; 4]; 8] = [[0.5, 0.5, 0.0, 0.0]; 8]
+        // The centers of the slices are at a quarter and three quarters.
+        at[1][2] = 0.25
+        at[2][2] = 0.375
+        at[3][2] = 0.5
+        at[4][2] = 0.625
+        at[5][2] = 0.75
+        let out = looked_up(mut g, .Some(t), at)?
+        for c in [(0u64, 0u8, 40u8), (1, 0, 40), (2, 50, 50), (3, 100, 60), (4, 150, 70), (5, 200, 80)] {
+            assert difference(out[c.0 * 4], c.1) <= 1 && difference(out[c.0 * 4 + 1], c.2) <= 1
+            assert difference(out[c.0 * 4 + 2], 200 - c.1) <= 1
+        }
+    }
+}
+
+test "volumes use the mipmaps of the file, and no others" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let half = Slab { width: 2, height: 2, depth: 2, bytes: repeated([10, 20, 30, 255], 8) }
+        let last = Slab { width: 1, height: 1, depth: 2, bytes: repeated([1, 1, 1, 255], 2) }
+        // The third has a slice too many.
+        let mips: Vec<Slab> = [Slab { width: 4, height: 4, depth: 4, bytes: repeated([90, 80, 70, 255], 64) }, move half, move last]
+        let t = g.load_tex(formatos.TexFile.from_bytes(volume_bytes(0, -1, mips))?, 0, .None)?
+        assert g.info(t) is .Some(i) && i.levels == 2
+        let out = looked_up(mut g, .Some(t), [[0.5, 0.5, 0.5, 0.0], [0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 9.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]])?
+        assert pixel(out, 8, 0, 0) == [90, 80, 70, 255]
+        assert pixel(out, 8, 1, 0) == [10, 20, 30, 255] && pixel(out, 8, 2, 0) == [10, 20, 30, 255]
+        // Deeper than it is wide, with a chain as long as its depth.
+        let deep: Vec<Slab> = [Slab { width: 1, height: 1, depth: 4, bytes: [1, 2, 3, 4] }, Slab { width: 1, height: 1, depth: 2, bytes: [5, 6] }, Slab { width: 1, height: 1, depth: 1, bytes: [7] }]
+        let d = g.load_tex(formatos.TexFile.from_bytes(volume_bytes(9, -1, deep))?, 0, .None)?
+        assert g.info(d) is .Some(j) && j.levels == 3 && j.format == .R8
+    }
+}
+
+test "volumes in blocks and in pictures" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        for c in [(7u32, 8u64), (6, 16), (4, 16)] {
+            let file = volume_bytes(c.0, -1, [Slab { width: 6, height: 4, depth: 3, bytes: noise(2 * 3 * c.1) }])
+            let tex = formatos.TexFile.from_bytes(file)?
+            let t = g.load_tex(tex, 0, .None)?
+            assert g.info(t) is .Some(i) && i.format == .Rgba8 && !i.is_bc && i.depth == 3 && i.we_format_id == c.0
+            assert gap(g.read_rgba(t)?, tex.decode_rgba(0)?.pixels) == 0
+        }
+        let pixels = noise(4 * 2 * 3 * 4)
+        for i in 0u64..24 { pixels[i * 4 + 3] = 255 }
+        let png = formatos.TexFile.from_bytes(tex_bytes(0, 0, (4, 6), -1, one_mip(4, 6, pixels), []))?.encode_png(0)?
+        let lut = formatos.TexFile.from_bytes(volume_bytes(0, 13, [Slab { width: 4, height: 2, depth: 3, bytes: png.clone() }]))?
+        let t = g.load_tex(lut, 0, .Some(1))?
+        assert g.info(t) is .Some(i) && i.texture_size == (4, 2) && i.depth == 3
+        assert gap(g.read_rgba(t)?, pixels) == 0
+        // A picture that lacks a slice.
+        assert load_error(mut g, volume_bytes(0, 13, [Slab { width: 4, height: 2, depth: 4, bytes: move png }]), .None)?.contains("does not have 4 slices")
+        // Its pages are not frames of an animation.
+        lut.spritesheet = .Some(formatos.TexSpritesheet { magic: "TEXS0002", gif_width: .None, gif_height: .None, frames: [sprite(0.0, 0.0, 4.0, 2.0)] })
+        assert SpriteSheet.load(mut g, lut, []).is_none()
+        assert SpriteSheet.load(mut g, lut, [ShownSize { scale: 0.4 }]).is_none()
+    }
+}
+
+test "volumes that are empty, cut or too large are errors" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        for size in [(0u32, 2u32, 2u32), (2, 0, 2), (2, 2, 0)] {
+            let bytes = volume_bytes(0, -1, [Slab { width: size.0, height: size.1, depth: size.2, bytes: noise(32) }])
+            assert load_error(mut g, bytes, .None)? == "the texture has no pixels"
+        }
+        assert load_error(mut g, volume_bytes(0, -1, [Slab { width: 2, height: 2, depth: 2, bytes: noise(31) }]), .None)? != ""
+        // Each side, all of them together, and products that would wrap.
+        for size in [(2049u32, 1u32, 2u32), (1, 2049, 2), (1, 1, 2049), (2048, 2048, 17), (0xffff_ffff, 0xffff_ffff, 0xffff_ffff)] {
+            let tex = volume(2, 2, 2, noise(32))?
+            tex.images[0].mipmaps[0].width = size.0
+            tex.images[0].mipmaps[0].height = size.1
+            tex.images[0].mipmaps[0].depth = size.2
+            assert (try g.load_tex(tex, 0, .None)) is .Err(e) && "$e".contains("limit for 3D")
+        }
+        // The bridge does not trust the sizes either.
+        for d in [(2049u32, 1u32, 2u32, 1u32), (2048, 2048, 17, 1), (4, 4, 4, 4), (1, 1, 0, 1)] {
+            let info = TextureInfo { depth: d.2, levels: d.3, ..plain_info(d.0, d.1, .Rgba8, 0, Sampler.NONE) }
+            assert (try make_texture(mut g, info, false)).is_err()
+        }
+        assert (try make_texture(mut g, TextureInfo { depth: 2, ..plain_info(4, 4, .Rgba8, 0, Sampler.NONE) }, true)).is_err()
+    }
+}
+
+test "3D textures only go in 3D slots" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 2)?
+        let v = g.load_tex(volume(2, 2, 2, noise(32))?, 0, .None)?
+        let flat_one = g.solid([1, 2, 3, 4])?
+        let deep = ready(mut g, lookup())
+        let show = ready(mut g, picture())
+        let cube = ready(mut g, PipelineDesc { msl: lookup().msl.replace("texture3d", "texturecube"), ..lookup() })
+        let f = Frame.new()
+        for c in [(deep, flat_one, "a 2D texture is in a 3D slot"), (show, v, "a 3D texture is in a 2D slot"), (deep, v, ""), (show, flat_one, ""), (cube, v, "")] {
+            f.begin_pass(Pass { color: t })
+            f.set_pipeline(c.0)
+            f.set_uniforms(.Both, Vec.zeroed_u8(128))
+            f.set_texture(.Fragment, 0, c.1)
+            f.draw(3, 1)
+            f.end_pass()
+            std.test.assert_eq("slot", refusal(mut g, mut f), c.2)
+        }
+        f.copy_texture(v, flat_one)
+        assert refusal(mut g, mut f) == "these textures cannot be copied"
+        f.begin_pass(Pass { color: v })
+        assert refusal(mut g, mut f) == "the texture is not a colour target"
+        assert g.stats().faults == 0
+    }
+}
+
+test "an empty 3D slot answers the color it is asked with" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let at: [[f32; 4]; 8] = [[0.0; 4], [1.0, 1.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.5, 0.25, 0.75, 0.0], [0.1, 0.9, 0.4, 0.0], [0.33, 0.66, 0.05, 0.0]]
+        let out = looked_up(mut g, .None, at)?
+        for k in 0u64..8 {
+            for c in 0u64..3 { assert difference(out[k * 4 + c], byte_of(at[k][c])) <= (if k < 5 { 0 } else { 1 }) }
+            assert out[k * 4 + 3] == 255
+        }
+    }
+}
+
+test "a volume changes after the frames that read it" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = g.load_tex(volume(2, 2, 2, repeated([255, 0, 0, 255], 8))?, 0, .None)?
+        let p = ready(mut g, lookup())
+        let targets: Vec<Texture> = []
+        let f = Frame.new()
+        for color in [[0u8, 255, 0, 255], [0, 0, 255, 255], [9, 9, 9, 9]] {
+            let target = canvas(mut g, 1)?
+            f.begin_pass(cleared(target, [0.0, 0.0, 0.0, 0.0]))
+            f.set_pipeline(p)
+            f.set_texture(.Fragment, 0, t)
+            f.set_uniforms(.Fragment, floats([0.5f32; 32]))
+            f.draw(3, 1)
+            f.end_pass()
+            let _ = g.submit(mut f)?
+            g.write_rgba(t, repeated(color, 8))?
+            targets.push(target)
+        }
+        assert pixel(g.read_rgba(targets[0])?, 1, 0, 0) == [255, 0, 0, 255]
+        assert pixel(g.read_rgba(targets[1])?, 1, 0, 0) == [0, 255, 0, 255]
+        assert pixel(g.read_rgba(targets[2])?, 1, 0, 0) == [0, 0, 255, 255]
+        assert gap(g.read_rgba(t)?, repeated([9, 9, 9, 9], 8)) == 0
+        assert (try g.write_rgba(t, repeated([9, 9, 9, 9], 4))).is_err()
+    }
+}

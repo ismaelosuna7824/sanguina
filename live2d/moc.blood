@@ -1,0 +1,50 @@
+/// Everything that a `.moc3` says, checked: what moves the model can use it without failing.
+namespace live2d
+
+priv struct Moc {
+    canvas: Canvas,
+    part_ids: Vec<str>,
+    mesh_ids: Vec<str>,
+    parameter_ids: Vec<str>,
+    parameters: Vec<Parameter>,
+    bands: Bands,
+    shapes: Shapes,
+    /// Coordinates of the forms of the meshes and warps.
+    positions: Vec<f32>,
+    deformers: Deformers,
+    meshes: Meshes,
+    keyforms: MeshKeyforms,
+    parts: Parts,
+    offscreens: Offscreens,
+    glues: Glues,
+    groups: Option<DrawGroups>,
+}
+
+priv fn read_moc(bytes: [u8]) -> Moc fails { Error } {
+    let s = open_sections(bytes)?
+    let meshes = read_meshes(s)?
+    let positions = floats(s, 71, count_of(s, N_POSITIONS))?
+    let keyforms = read_mesh_keyforms(s, positions.len())?
+    let parameters = read_parameters(s)?
+    let bands = read_bands(s)?
+    let shapes = read_shapes(s, bands.keys)?
+    let deformers = read_deformers(s, positions, shapes)?
+    for i in 0..meshes.items.len() {
+        if keyforms.spans[i].count == 0 { fail damaged("art mesh $i has no keyforms") }
+        check_shape_points(shapes.meshes, shapes, i, { k => keyforms.items[k].positions }, meshes.items[i].vertices, positions.len())?
+    }
+    let part_ids = ids(s, 3, count_of(s, N_PARTS))?
+    let mesh_ids = ids(s, 33, count_of(s, N_MESHES))?
+    let parameter_ids = ids(s, 50, count_of(s, N_PARAMETERS))?
+    let parts = read_parts(s)?
+    let offscreens = read_offscreens(s, parts)?
+    let glues = read_glues(s, meshes.items)?
+    let canvas = read_canvas(s)?
+    let groups = read_groups(s)?
+    if groups is .Some(g) { check_groups(g, meshes.items.len(), meshes.items.len() + offscreens.nodes.len())? }
+    Moc {
+        canvas, part_ids: move part_ids, mesh_ids: move mesh_ids, parameter_ids: move parameter_ids, parameters: move parameters
+        bands: move bands, shapes: move shapes, positions: move positions, deformers: move deformers, meshes: move meshes
+        keyforms: move keyforms, parts: move parts, offscreens: move offscreens, glues: move glues, groups: move groups
+    }
+}

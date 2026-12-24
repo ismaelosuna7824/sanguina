@@ -1,0 +1,545 @@
+/// Frames: what each state draws, and every mistake that must not reach Metal.
+namespace grafica
+
+fn factor(f: Factor, src: [f32; 4], dst: [f32; 4], c: u64) -> f32 {
+    match f {
+        .Zero => 0.0, .One => 1.0, .Src => src[c], .OneMinusSrc => 1.0 - src[c], .SrcAlpha => src[3], .OneMinusSrcAlpha => 1.0 - src[3]
+        .Dst => dst[c], .OneMinusDst => 1.0 - dst[c], .DstAlpha => dst[3], .OneMinusDstAlpha => 1.0 - dst[3]
+    }
+}
+
+fn blended(p: BlendPart, src: [f32; 4], dst: [f32; 4], c: u64) -> f32 {
+    let s = src[c] * factor(p.src, src, dst, c)
+    let d = dst[c] * factor(p.dst, src, dst, c)
+    std.f32.clamp(match p.op { .Add => s + d, .Subtract => s - d, .ReverseSubtract => d - s, .Min => std.f32.min(src[c], dst[c]), .Max => std.f32.max(src[c], dst[c]) }, 0.0, 1.0)
+}
+
+test "every blend mode mixes what it says" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 4)?
+        let src: [f32; 4] = [0.8, 0.4, 0.1, 0.6]
+        let dst: [f32; 4] = [0.2, 0.6, 0.9, 0.5]
+        let modes: Vec<Blend> = [Blend.REPLACE, Blend.ALPHA, Blend.PREMULTIPLIED, Blend.OPAQUE_KEEP_ALPHA, Blend.ADD_KEEP_ALPHA, Blend.MULTIPLY_KEEP_ALPHA]
+        for name in ["translucent", "Additive", "multiply", "screen", "lighten", "darken", "normal"] { modes.push(Blend.from_we(name)) }
+        for name in ["translucent", "additive", "screen"] { modes.push(Blend.from_particle(name)) }
+        modes.push(Blend { color: BlendPart { src: .OneMinusDst, dst: .DstAlpha, op: .Subtract }, alpha: BlendPart { src: .OneMinusDstAlpha, dst: .One, op: .ReverseSubtract } })
+        let f = Frame.new()
+        for m in modes {
+            let p = ready(mut g, flat(m, .None))
+            f.begin_pass(cleared(t, dst))
+            fill(mut f, p, FULL, src, 0.0)
+            f.end_pass()
+            let _ = g.submit(mut f)?
+            let got = pixel(g.read_rgba(t)?, 4, 1, 2)
+            for c in 0u64..4 {
+                let want = std.f32.round(blended(if c < 3 { m.color } else { m.alpha }, src, dst, c) * 255.0).to_u8()
+                std.test.assert_eq("$m channel $c", difference(got[c], want) <= 1, true)
+            }
+        }
+    }
+}
+
+test "wallpaper engine names give the reference's factors" {
+    assert Blend.from_we("anything") == Blend.ALPHA
+    assert Blend.from_we("ADDITIVE").alpha == BlendPart { src: .One, dst: .One, op: .Add }
+    assert Blend.from_particle("additive").alpha == BlendPart { src: .Zero, dst: .One, op: .Add }
+    assert Blend.from_we("darken").color.op == .Min && Blend.from_we("lighten").color.op == .Max
+    assert Blend.from_particle("multiply") == Blend.ALPHA
+}
+
+test "depth hides, keeps and is discarded" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 8)?
+        let d = g.target(TargetDesc { width: 8, height: 8, format: .Depth32f })?
+        let writes = ready(mut g, flat(Blend.REPLACE, .Some(Depth { write: true })))
+        let tests = ready(mut g, flat(Blend.REPLACE, .Some(Depth {})))
+        let always = ready(mut g, flat(Blend.REPLACE, .Some(Depth { compare: .Always })))
+        let red: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+        let green: [f32; 4] = [0.0, 1.0, 0.0, 1.0]
+        let blue: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+        let f = Frame.new()
+        f.begin_pass(Pass { depth: d, depth_load: .Clear { depth: 1.0 }, ..cleared(t, [0.0, 0.0, 0.0, 0.0]) })
+        // Left half near, then green everywhere behind it, and blue on top of the lowest quarter.
+        fill(mut f, writes, [-1.0, -1.0, 0.0, 1.0], red, 0.2)
+        fill(mut f, tests, FULL, green, 0.6)
+        fill(mut f, always, [-1.0, -1.0, 1.0, -0.5], blue, 0.9)
+        f.end_pass()
+        // The depth is still there in a second pass.
+        f.begin_pass(Pass { color: t, depth: d, keep_depth: false })
+        fill(mut f, tests, [-1.0, 0.5, 1.0, 1.0], blue, 0.5)
+        f.end_pass()
+        let _ = g.submit(mut f)?
+        let out = g.read_rgba(t)?
+        assert pixel(out, 8, 1, 4) == [255, 0, 0, 255]
+        assert pixel(out, 8, 6, 4) == [0, 255, 0, 255]
+        assert pixel(out, 8, 1, 7) == [0, 0, 255, 255]
+        assert pixel(out, 8, 1, 0) == [255, 0, 0, 255]
+        assert pixel(out, 8, 6, 0) == [0, 0, 255, 255]
+    }
+}
+
+test "a new target holds zeros, and passes load what was there" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 4)?
+        assert gap(g.read_rgba(t)?, Vec.zeroed_u8(64)) == 0
+        let p = ready(mut g, flat(Blend.REPLACE, .None))
+        let f = Frame.new()
+        f.begin_pass(cleared(t, [0.0, 0.0, 1.0, 1.0]))
+        f.end_pass()
+        f.begin_pass(Pass { color: t })
+        fill(mut f, p, [-1.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0], 0.0)
+        f.end_pass()
+        let _ = g.submit(mut f)?
+        let out = g.read_rgba(t)?
+        // Clip space goes up, and the first row is the top one.
+        assert pixel(out, 4, 0, 0) == [255, 255, 0, 255]
+        assert pixel(out, 4, 0, 3) == [0, 0, 255, 255]
+    }
+}
+
+test "the scissor and the viewport limit a pass and end with it" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 8)?
+        let p = ready(mut g, flat(Blend.REPLACE, .None))
+        let white: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+        let f = Frame.new()
+        f.begin_pass(cleared(t, [0.0, 0.0, 0.0, 0.0]))
+        f.set_scissor(2, 1, 3, 2)
+        fill(mut f, p, FULL, white, 0.0)
+        f.set_scissor(0, 0, 0, 8)
+        fill(mut f, p, FULL, white, 0.0)
+        f.end_pass()
+        f.begin_pass(Pass { color: t })
+        f.set_viewport(4, 4, 4, 4)
+        fill(mut f, p, FULL, [1.0, 0.0, 0.0, 1.0], 0.0)
+        f.end_pass()
+        let _ = g.submit(mut f)?
+        let out = g.read_rgba(t)?
+        for y in 0u64..8 { for x in 0u64..8 {
+            let want: [u8; 4] = if x >= 4 && y >= 4 { [255, 0, 0, 255] } else if x >= 2 && x < 5 && y >= 1 && y < 3 { [255, 255, 255, 255] } else { [0, 0, 0, 0] }
+            assert pixel(out, 8, x, y) == want
+        } }
+    }
+}
+
+test "the write mask and back faces" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 2)?
+        let masked = ready(mut g, PipelineDesc { write_mask: 5, ..flat(Blend.REPLACE, .None) })
+        let culled = ready(mut g, PipelineDesc { cull_back: true, ..flat(Blend.REPLACE, .None) })
+        let f = Frame.new()
+        f.begin_pass(cleared(t, [0.0, 0.0, 0.0, 0.0]))
+        fill(mut f, masked, FULL, [1.0, 1.0, 1.0, 1.0], 0.0)
+        // Swapping left and right turns the triangles around.
+        fill(mut f, culled, [1.0, -1.0, -1.0, 1.0], [0.0, 1.0, 0.0, 1.0], 0.0)
+        f.end_pass()
+        let _ = g.submit(mut f)?
+        assert pixel(g.read_rgba(t)?, 2, 0, 0) == [255, 0, 255, 0]
+        f.begin_pass(Pass { color: t })
+        fill(mut f, culled, FULL, [0.0, 1.0, 0.0, 1.0], 0.0)
+        f.end_pass()
+        let _ = g.submit(mut f)?
+        assert pixel(g.read_rgba(t)?, 2, 0, 0) == [0, 255, 0, 255]
+    }
+}
+
+/// Corners per vertex, and place and color per instance.
+fn instanced() -> PipelineDesc {
+    PipelineDesc {
+        msl: r#"
+#include <metal_stdlib>
+using namespace metal;
+struct In { float2 corner [[attribute(0)]]; float2 at [[attribute(3)]]; float4 color [[attribute(7)]]; };
+struct V { float4 at [[position]]; float4 color; };
+vertex V vs(In in [[stage_in]]) { return {float4(in.corner * 0.25 + in.at, 0, 1), in.color}; }
+fragment float4 fs(V v [[stage_in]]) { return v.color; }
+"#
+        vertex: "vs", fragment: "fs"
+        layout: VertexLayout {
+            attributes: [
+                Attribute { location: 0, format: .Float2, offset: 0 }
+                Attribute { location: 3, format: .Float2, offset: 0, stream: .Instance }
+                Attribute { location: 7, format: .Float4, offset: 8, stream: .Instance }
+            ]
+            stride: 8, instance_stride: 24
+        }
+    }
+}
+
+const CORNERS: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+const CORNER_ORDER: [u16; 6] = [0, 1, 2, 0, 2, 3]
+
+test "instances, indices, and the same from buffers" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let p = ready(mut g, instanced())
+        let instances = floats([
+            -0.75, 0.75, 1.0, 0.0, 0.0, 1.0
+            0.75, 0.75, 0.0, 1.0, 0.0, 1.0
+            0.75, -0.75, 0.0, 0.0, 1.0, 1.0
+        ])
+        // A vertex and an instance before the ones used, to see that offsets count.
+        let shifted = floats([9.0, 9.0])
+        shifted.push_bytes(floats(CORNERS))
+        let vertices = g.vertex_buffer(shifted)?
+        let indices = g.index_buffer(CORNER_ORDER)?
+        let places = g.vertex_buffer(instances)?
+        for from_buffers in [false, true] {
+            let t = canvas(mut g, 8)?
+            let f = Frame.new()
+            f.begin_pass(cleared(t, [0.0, 0.0, 0.0, 0.0]))
+            f.set_pipeline(p)
+            if from_buffers {
+                f.set_vertex_buffer(vertices, 0)
+                f.set_instance_buffer(places, 0)
+                f.set_index_buffer(indices)
+                f.draw_indexed(0, 6, 1, 3)
+            } else {
+                f.set_vertices(floats(CORNERS))
+                f.set_instances(instances)
+                f.set_indices(CORNER_ORDER)
+                f.draw_indexed(0, 6, 0, 3)
+            }
+            f.end_pass()
+            assert g.submit(mut f)?.draws == 1
+            let out = g.read_rgba(t)?
+            assert pixel(out, 8, 0, 0) == [255, 0, 0, 255]
+            assert pixel(out, 8, 7, 1) == [0, 255, 0, 255]
+            assert pixel(out, 8, 6, 6) == [0, 0, 255, 255]
+            assert pixel(out, 8, 0, 7) == [0, 0, 0, 0]
+            assert pixel(out, 8, 4, 4) == [0, 0, 0, 0]
+        }
+    }
+}
+
+test "writes to buffers and textures wait their turn" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let p = ready(mut g, instanced())
+        let quad: Vec<f32> = []
+        for i in CORNER_ORDER { quad.push(CORNERS[i.to_u64() * 2] * 4.0); quad.push(CORNERS[i.to_u64() * 2 + 1] * 4.0) }
+        let corners = g.vertex_buffer(floats(quad))?
+        let color = g.vertex_buffer(floats([0.0, 0.0, 1.0, 0.0, 0.0, 1.0]))?
+        let picture_of = g.load_rgba(1, 1, [255, 0, 0, 255], 0)?
+        let show = ready(mut g, picture())
+        let targets: Vec<Texture> = []
+        let f = Frame.new()
+        // Each frame is submitted before the write that follows it.
+        for level in [[1.0f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]] {
+            g.write_buffer(color, 8, floats(level))?
+            g.write_rgba(picture_of, [byte_of(level[0]), byte_of(level[1]), byte_of(level[2]), 255])?
+            let a = canvas(mut g, 4)?
+            let b = canvas(mut g, 4)?
+            f.begin_pass(cleared(a, [0.0, 0.0, 0.0, 0.0]))
+            f.set_pipeline(p)
+            f.set_vertex_buffer(corners, 0)
+            f.set_instance_buffer(color, 0)
+            f.draw(6, 1)
+            f.end_pass()
+            f.begin_pass(cleared(b, [0.0, 0.0, 0.0, 0.0]))
+            f.set_pipeline(show)
+            f.set_texture(.Fragment, 0, picture_of)
+            f.set_uniforms(.Fragment, floats([0.0, 1.0]))
+            f.draw(3, 1)
+            f.end_pass()
+            let _ = g.submit(mut f)?
+            targets.push(a)
+            targets.push(b)
+        }
+        let want: [[u8; 4]; 3] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]
+        for i in 0..targets.len() { assert pixel(g.read_rgba(targets[i])?, 4, 2, 2) == want[i / 2] }
+    }
+}
+
+test "copies and mipmaps between passes" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let small = canvas(mut g, 4)?
+        let large = g.target(TargetDesc { width: 8, height: 8, mipmaps: true })?
+        assert g.info(large) is .Some(i) && i.levels == 4
+        let p = ready(mut g, flat(Blend.REPLACE, .None))
+        let f = Frame.new()
+        f.begin_pass(cleared(small, [1.0, 1.0, 1.0, 1.0]))
+        f.end_pass()
+        f.begin_pass(cleared(large, [0.0, 0.0, 0.0, 1.0]))
+        f.end_pass()
+        f.copy_texture(small, large)
+        f.generate_mipmaps(large)
+        let _ = g.submit(mut f)?
+        let out = g.read_rgba(large)?
+        assert pixel(out, 8, 3, 3) == [255, 255, 255, 255] && pixel(out, 8, 4, 3) == [0, 0, 0, 255]
+        let half = shown(mut g, large, 1, 4, 4, 1.0)?
+        assert pixel(half, 4, 1, 1) == [255, 255, 255, 255] && pixel(half, 4, 2, 1) == [0, 0, 0, 255]
+        let last = shown(mut g, large, 3, 1, 1, 1.0)?
+        assert difference(last[0], 64) <= 1
+        let _ = p
+    }
+}
+
+test "a slot that nobody set reads white, in cubes too" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 2)?
+        let p = ready(mut g, PipelineDesc {
+            msl: r#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 vs(uint i [[vertex_id]]) { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }
+fragment float4 fs(texture2d<float> a [[texture(2)]], sampler s [[sampler(2)]], texturecube<float> b [[texture(3)]], sampler r [[sampler(3)]]) {
+    return float4(a.sample(s, float2(0.5)).rg, b.sample(r, float3(0, 1, 0)).ba);
+}
+"#
+            vertex: "vs", fragment: "fs"
+        })
+        let f = Frame.new()
+        f.begin_pass(cleared(t, [0.0, 0.0, 0.0, 0.0]))
+        f.set_pipeline(p)
+        // A flat texture in the slot of a cube.
+        let black = g.solid([0, 0, 0, 0])?
+        f.set_texture(.Fragment, 3, black)
+        f.draw(3, 1)
+        f.end_pass()
+        let _ = g.submit(mut f)?
+        assert pixel(g.read_rgba(t)?, 2, 1, 1) == [255, 255, 255, 255]
+    }
+}
+
+test "frames with mistakes are refused whole" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 4)?
+        let other = canvas(mut g, 4)?
+        let d = g.target(TargetDesc { width: 4, height: 4, format: .Depth32f })?
+        let small_depth = g.target(TargetDesc { width: 2, height: 2, format: .Depth32f })?
+        let half = g.target(TargetDesc { width: 4, height: 4, format: .Rgba16f })?
+        let still = g.solid([1, 2, 3, 4])?
+        let dead = canvas(mut g, 4)?
+        g.free_texture(dead)
+        // Its slot is taken again, and the old handle must not name the new texture.
+        let _ = canvas(mut g, 4)?
+        let p = ready(mut g, flat(Blend.REPLACE, .None))
+        let deep = ready(mut g, flat(Blend.REPLACE, .Some(Depth {})))
+        let show = ready(mut g, picture())
+        let many = ready(mut g, instanced())
+        let vertices = g.vertex_buffer(floats(CORNERS))?
+        let indices = g.index_buffer(CORNER_ORDER)?
+        let f = Frame.new()
+
+        f.begin_pass(Pass { color: dead })
+        assert refusal(mut g, mut f) == "the target is not alive"
+        f.begin_pass(Pass { color: Texture { id: 0xffff_ffff } })
+        assert refusal(mut g, mut f) == "the target is not alive"
+        // A handle of another kind.
+        f.begin_pass(Pass { color: Texture { id: vertices.id } })
+        assert refusal(mut g, mut f) == "the target is not alive"
+        f.begin_pass(Pass { color: still })
+        assert refusal(mut g, mut f) == "the texture is not a colour target"
+        f.begin_pass(Pass { color: d })
+        assert refusal(mut g, mut f) == "the texture is not a colour target"
+        f.begin_pass(Pass { color: t, depth: small_depth })
+        assert refusal(mut g, mut f) == "the depth target has another size"
+        f.begin_pass(Pass { color: t, depth: other })
+        assert refusal(mut g, mut f) == "the depth target has no depth"
+        f.begin_pass(Pass { color: t })
+        assert refusal(mut g, mut f) == "the last pass has not ended"
+        f.begin_pass(Pass { color: t })
+        f.begin_pass(Pass { color: t })
+        assert refusal(mut g, mut f) == "the pass before has not ended"
+        f.draw(3, 1)
+        assert refusal(mut g, mut f) == "there is no pass"
+        f.copy_texture(t, half)
+        assert refusal(mut g, mut f) == "these textures cannot be copied"
+        f.copy_texture(t, dead)
+        assert refusal(mut g, mut f) == "a texture of the copy is not alive"
+        f.generate_mipmaps(d)
+        assert refusal(mut g, mut f) == "the texture cannot have mipmaps"
+
+        // Inside of a pass. Each case ends at its mistake.
+        let cases: [(str, u64); 22] = [
+            ("no pipeline is set", 0), ("the pipeline is not alive", 1), ("the uniforms are shorter than the shader's block", 2)
+            ("the uniforms are shorter than the shader's block", 3), ("the pipeline and the pass do not agree about depth", 4)
+            ("a target is read by its own pass", 5), ("the texture is not alive", 6), ("the scissor is outside of the target", 7)
+            ("the vertices end before the draw", 8), ("the vertices end before the draw", 9), ("the instances end before the draw", 10)
+            ("the indices end before the draw", 11), ("an index is past the last vertex", 12), ("an index is past the last vertex", 13)
+            ("not a live vertex buffer", 14), ("not a live index buffer", 15), ("the offset is outside of the buffer", 16)
+            ("no such texture slot", 17), ("the sampler is not alive", 18), ("the indices end before the draw", 19)
+            ("the viewport is too large", 20), ("the scissor is outside of the target", 21)
+        ]
+        for c in cases {
+            f.begin_pass(Pass { color: t })
+            if c.1 >= 8 && c.1 <= 13 || c.1 == 19 {
+                f.set_pipeline(many)
+                f.set_vertices(floats(CORNERS))
+                f.set_instances(floats([0.0, 0.0, 1.0, 1.0, 1.0, 1.0]))
+                f.set_indices([0, 1, 2, 0, 2, 4])
+            }
+            match c.1 {
+                0 => f.draw(3, 1)
+                1 => f.set_pipeline(Pipeline.NONE)
+                2 => { f.set_pipeline(p); f.draw(3, 1) }
+                3 => { f.set_pipeline(p); f.set_uniforms(.Both, [1, 2, 3]); f.draw(3, 1) }
+                4 => fill(mut f, deep, FULL, FULL, 0.0)
+                5 => { f.set_pipeline(show); f.set_uniforms(.Both, []); f.set_texture(.Fragment, 0, t); f.draw(3, 1) }
+                6 => f.set_texture(.Both, 0, dead)
+                7 => f.set_scissor(1, 0, 4, 4)
+                8 => f.draw(5, 1)
+                9 => f.draw_range(0xffff_ffff, 0xffff_ffff, 0, 1)
+                10 => f.draw_range(0, 3, 1, 1)
+                11 => f.draw_indexed(1, 6, 0, 1)
+                12 => f.draw_indexed(0, 6, 0, 1)
+                13 => { f.set_index_buffer(indices); f.draw_indexed(0, 6, 1, 1) }
+                14 => f.set_vertex_buffer(indices, 0)
+                15 => f.set_index_buffer(vertices)
+                16 => f.set_vertex_buffer(vertices, 0xffff_ffff_ffff)
+                17 => f.set_texture(.Fragment, 16, still)
+                18 => f.set_sampler(.Fragment, 0, Sampler { id: still.id })
+                19 => f.draw_indexed(0xffff_ffff, 0xffff_ffff, 0, 1)
+                20 => f.set_viewport(0, 0, 20_000, 1)
+                _ => f.set_scissor(0xffff_ffff, 0, 2, 1)
+            }
+            f.end_pass()
+            std.test.assert_eq("case ${c.1}", refusal(mut g, mut f), c.0)
+        }
+        // Indices that stay below the bad one are fine.
+        f.begin_pass(Pass { color: t })
+        f.set_pipeline(many)
+        f.set_vertices(floats(CORNERS))
+        f.set_instances(floats([0.0, 0.0, 1.0, 1.0, 1.0, 1.0]))
+        f.set_indices([0, 1, 2, 0, 2, 4])
+        f.draw_indexed(0, 3, 0, 1)
+        f.end_pass()
+        assert refusal(mut g, mut f) == ""
+        let s = g.stats()
+        assert s.faults == 0
+    }
+}
+
+test "damaged command bytes are refused" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 4)?
+        let f = Frame.new()
+        f.commands.push_byte(1)
+        assert refusal(mut g, mut f) == "the commands are cut"
+        put(mut f, [C_BEGIN, t.id])
+        assert refusal(mut g, mut f) == "the commands are cut"
+        put(mut f, [99])
+        assert refusal(mut g, mut f) == "unknown command"
+        f.begin_pass(Pass { color: t })
+        put(mut f, [C_UNIFORMS, 0, 0, 64])
+        assert refusal(mut g, mut f) == "the bytes are outside of the frame's data"
+        f.begin_pass(Pass { color: t })
+        put(mut f, [C_INDICES, 32, 0xffff_ffff])
+        assert refusal(mut g, mut f) == "the indices are outside of the frame's data"
+        // Random words never get through as anything but a refusal or a harmless frame.
+        let bytes = noise(40_000)
+        for i in 0u64..100 {
+            f.begin_pass(Pass { color: t })
+            for k in 0u64..50 {
+                let at = (i * 50 + k) * 8
+                f.commands.push_u32_le(bytes[at].to_u32() % 17)
+                for j in 1u64..4 { f.commands.push_u32_le(bytes[at + j].to_u32()) }
+            }
+            let _ = refusal(mut g, mut f)
+        }
+        assert g.stats().faults == 0
+    }
+}
+
+test "pipelines are shared, tell their errors and skip draws" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 2)?
+        let a = ready(mut g, flat(Blend.ALPHA, .None))
+        assert g.pipeline(flat(Blend.ALPHA, .None)) == a
+        assert g.pipeline(flat(Blend.REPLACE, .None)) != a
+        g.release_pipeline(a)
+        assert g.pipeline_state(a) is .Ready
+        g.release_pipeline(a)
+        assert g.pipeline_state(a) is .Failed { .. }
+
+        let wrong = g.pipeline(PipelineDesc { msl: "fragment float4 fs() { return nonsense; }", vertex: "vs", fragment: "fs" })
+        let absent = g.pipeline(PipelineDesc { vertex: "elsewhere", ..flat(Blend.REPLACE, .None) })
+        let buffers = g.pipeline(PipelineDesc { msl: flat_msl().replace("buffer(0)", "buffer(5)"), ..flat(Blend.REPLACE, .None) })
+        let layout = g.pipeline(PipelineDesc { layout: VertexLayout { attributes: [Attribute { location: 0, format: .Float4, offset: 4 }], stride: 16 }, ..flat(Blend.REPLACE, .None) })
+        g.wait_pipelines()
+        assert g.pipeline_state(wrong) is .Failed { log } && log.contains("nonsense")
+        assert g.pipeline_state(absent) is .Failed { log } && log.contains("elsewhere")
+        assert g.pipeline_state(buffers) is .Failed { log } && log.contains("buffer 5")
+        assert g.pipeline_state(layout) is .Failed { log } && log.contains("stride")
+        let f = Frame.new()
+        f.begin_pass(cleared(t, [0.0, 0.0, 1.0, 1.0]))
+        f.set_pipeline(wrong)
+        f.draw(3, 1)
+        f.end_pass()
+        assert g.submit(mut f)? == Submitted { draws: 0, skipped_draws: 1, presented: true }
+        assert pixel(g.read_rgba(t)?, 2, 0, 0) == [0, 0, 255, 255]
+    }
+}
+
+test "something that is not a layer is refused" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        assert (try g.attach_layer(0, 4, 4)).is_err()
+    }
+}
+
+test "statistics count frames, time and memory" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let before = g.stats()
+        let t = g.target(TargetDesc { width: 1024, height: 1024 })?
+        let p = ready(mut g, flat(Blend.ALPHA, .None))
+        assert g.stats().texture_bytes >= before.texture_bytes + 1024 * 1024 * 4
+        let f = Frame.new()
+        f.begin_pass(cleared(t, [0.0, 0.0, 0.0, 0.0]))
+        for _ in 0..20 { fill(mut f, p, FULL, [0.1, 0.1, 0.1, 0.1], 0.0) }
+        f.end_pass()
+        let _ = g.submit(mut f)?
+        g.wait_idle()
+        let s = g.stats()
+        assert s.frames == before.frames + 1 && s.gpu_ms > 0.0 && s.gpu_seconds > 0.0
+        g.free_texture(t)
+        assert g.stats().texture_bytes < before.texture_bytes + 1024 * 1024
+        assert g.take_fault() is .None
+    }
+}
+
+test "recording again allocates nothing" {
+    let f = Frame.new()
+    let block = floats([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    let before: u64 = 0
+    for round in 0..3 {
+        if round == 2 { before = std.perf.heap_allocs() }
+        f.clear()
+        f.begin_pass(Pass { color: Texture.NONE })
+        for _ in 0..200 {
+            f.set_pipeline(Pipeline.NONE)
+            f.set_uniforms(.Vertex, block)
+            f.set_uniforms(.Fragment, block)
+            f.set_texture(.Fragment, 0, Texture.NONE)
+            f.draw(6, 1)
+        }
+        f.end_pass()
+    }
+    assert std.perf.heap_allocs() == before
+}

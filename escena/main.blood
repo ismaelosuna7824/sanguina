@@ -1,0 +1,145 @@
+/// The command `escena`: draws a scene at a moment and writes it as a PNG.
+namespace escena
+
+priv const USAGE: str = """
+    usage: escena <folder-or-pkg> --salida <file.png> [--tamano 1920x1080] [--tiempo <seconds>]
+                  [--assets <folder>] [--puntero <x,y>] [--audio-demo] [--sin-texto] [--informe]
+    """
+
+/// Longest side that the command draws.
+priv const MAX_OUTPUT_SIDE: u32 = 8192
+
+/// A command line that was understood.
+priv struct Request {
+    path: str
+    output: str
+    size: (u32, u32)
+    time: f32 = 0.0
+    assets: Option<str> = .None
+    pointer: Option<[f32; 2]> = .None
+    /// Pretends that something is playing.
+    audio: bool = false
+    skip_text: bool = false
+    /// Writes what the scene has to the error output.
+    shows_report: bool = false
+}
+
+/// Reads the arguments; `.None` is a usage error.
+priv fn parse_request(args: Vec<str>) -> Option<Request> {
+    let paths: Vec<str> = []
+    let out = Request { path: "", output: "", size: (1920, 1080) }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        match arg {
+            "--audio-demo" => { out.audio = true }
+            "--sin-texto" => { out.skip_text = true }
+            "--informe" => { out.shows_report = true }
+            "--tamano" | "--tiempo" | "--salida" | "--assets" | "--puntero" => {
+                if i == args.len() { return .None }
+                let value = args[i].clone()
+                i += 1
+                match arg {
+                    "--tamano" => { out.size = parse_size(value)? }
+                    "--tiempo" => {
+                        let t = parse_number(value)?
+                        if !std.f32.is_finite(t) || t < 0.0 { return .None }
+                        out.time = t
+                    }
+                    "--salida" => { out.output = value }
+                    "--assets" => { out.assets = .Some(value) }
+                    _ => {
+                        let xy = numbers_in(value)
+                        if xy.len() != 2 { return .None }
+                        out.pointer = .Some([xy[0], xy[1]])
+                    }
+                }
+            }
+            _ => {
+                if arg.starts_with("--") { return .None }
+                paths.push(arg)
+            }
+        }
+    }
+    if paths.len() != 1 || out.output.is_empty() { return .None }
+    out.path = paths[0].clone()
+    .Some(out)
+}
+
+/// `1920x1080`.
+priv fn parse_size(text: str) -> Option<(u32, u32)> {
+    let parts = text.split("x")
+    if parts.len() != 2 { return .None }
+    let w = std.num.parse_u32(parts[0]) ?? return .None
+    let h = std.num.parse_u32(parts[1]) ?? return .None
+    if w == 0 || h == 0 || w > MAX_OUTPUT_SIDE || h > MAX_OUTPUT_SIDE { .None } else { .Some((w, h)) }
+}
+
+/// Louder in the low bands, as music is.
+priv fn demo_spectrum() -> guion.Spectrum {
+    let out = guion.Spectrum {}
+    for i in 0u64..64 {
+        let x = i.to_f32() / 63.0
+        let level = std.f32.clamp(0.85 * std.f32.exp(-1.4 * x) + 0.25 * std.f32.abs(std.f32.sin(14.0 * x)), 0.05, 1.0)
+        out.left[i] = level
+        out.right[i] = std.f32.clamp(level * 0.92, 0.05, 1.0)
+        out.peak = std.f32.max(out.peak, level)
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(request) = parse_request(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { grafica.Metal } {
+        provide { guion.Js } {
+            try {
+                draw_png(request)?
+                0
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("escena: ${reason(e)}")
+                    1
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_png(r: Request) needs { std.sys.Fs, std.sys.Stdio, grafica.Metal, guion.Js } fails { Error } {
+    let g = grafica.Gpu.open() catch { e => fail gpu_error(e) }
+    let drawn = try draw_scene(mut g, r)
+    g.close()
+    let .Ok(pixels) = drawn else {
+        let .Err(e) = drawn else { return }
+        fail e.clone()
+    }
+    let png = image.png_encode(image.Image { w: r.size.0, h: r.size.1, pixels: pixels.clone() }) catch { _ => fail Error.Io { message: "cannot encode the image" } }
+    std.sys.Fs.write(r.output, png) catch { std.sys.IoError { kind, .. } => fail Error.Io { message: "write ${r.output}: $kind" } }
+}
+
+priv fn draw_scene(mut g: grafica.Gpu, r: Request) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, grafica.Metal, guion.Js } fails { Error } {
+    let s = Scene.open(mut g, OpenOptions {
+        path: r.path.clone(), assets: r.assets.clone(), viewport: .Some(r.size), quality: Quality { skip_text: r.skip_text }, format: .Rgba8
+    })?
+    if r.shows_report { print_report(s.report()) }
+    let input = Input { time: r.time, pointer: r.pointer, audio: if r.audio { demo_spectrum() } else { guion.Spectrum {} } }
+    let drawn = try s.render_rgba(mut g, r.size.0, r.size.1, input)
+    if r.shows_report { for line in s.take_script_reports() { std.sys.Stdio.eprintln("script: $line") } }
+    s.close(mut g)
+    match move drawn {
+        .Ok(pixels) => pixels
+        .Err(e) => fail e
+    }
+}
+
+priv fn print_report(r: LoadReport) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("canvas ${r.canvas.0}x${r.canvas.1}, ${r.layers} layers, ${r.effects} effects in ${r.effect_passes} passes, ${r.shaders} shaders (${r.fallback_shaders} replaced)")
+    std.sys.Stdio.eprintln("${r.particles} particles, ${r.puppets} puppets, ${r.models} models, ${r.texts} texts, ${r.scripts} scripts, ${r.sounds} sounds, ${r.lights} lights, ${r.bc_textures}+${r.uncompressed_textures} textures")
+    for line in r.skipped_layers { std.sys.Stdio.eprintln("skipped layer $line") }
+    for line in r.skipped_effects { std.sys.Stdio.eprintln("skipped effect $line") }
+    for line in r.problems { std.sys.Stdio.eprintln("problem: $line") }
+}

@@ -1,0 +1,440 @@
+/// The text that commands and their answers travel as: JSON.
+namespace guion
+
+/// What is not a finite number becomes `null`, as there is no other way to write it.
+priv fn put_f64(mut out: std.bytes.Bytes, x: f64) { out.push_str(if std.f64.is_finite(x) { "$x" } else { "null" }) }
+
+priv fn put_list(mut out: std.bytes.Bytes, xs: [f32]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        put_f64(mut out, xs[i].to_f64())
+    }
+    out.push_byte(']')
+}
+
+/// The next member of an object. The first one opens it, and the object is left open.
+priv fn put_key(mut out: std.bytes.Bytes, key: str) {
+    let first = out.is_empty() || out.byte(out.len() - 1) == ',' || out.byte(out.len() - 1) == '['
+    out.push_byte(if first { '{' } else { ',' })
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, key: str, s: str) {
+    put_key(mut out, key)
+    std.json.push_str(mut out, s)
+}
+
+priv fn put_number(mut out: std.bytes.Bytes, key: str, x: f64) {
+    put_key(mut out, key)
+    put_f64(mut out, x)
+}
+
+priv fn put_flag(mut out: std.bytes.Bytes, key: str, on: bool) {
+    put_key(mut out, key)
+    out.push_str(if on { "true" } else { "false" })
+}
+
+priv fn put_point(mut out: std.bytes.Bytes, key: str, p: [f32]) {
+    put_key(mut out, key)
+    put_list(mut out, p)
+}
+
+priv fn put_layer(mut out: std.bytes.Bytes, l: Layer, parent: Option<str>) {
+    put_text(mut out, "name", l.name)
+    put_point(mut out, "origin", l.origin)
+    put_point(mut out, "scale", l.scale)
+    put_point(mut out, "angles", l.angles)
+    put_number(mut out, "alpha", l.alpha.to_f64())
+    put_flag(mut out, "visible", l.visible)
+    put_point(mut out, "color", l.color)
+    put_text(mut out, "text", l.text)
+    if l.alignment is .Some(a) { put_text(mut out, "alignment", a) }
+    put_flag(mut out, "solid", l.solid)
+    if l.effects is .Some(effects) {
+        put_key(mut out, "effects")
+        out.push_byte('[')
+        for i in 0..effects.len() {
+            if i > 0 { out.push_byte(',') }
+            put_text(mut out, "name", effects[i].name)
+            put_flag(mut out, "visible", effects[i].visible)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    if parent is .Some(p) { put_text(mut out, "parent", p) }
+    out.push_byte('}')
+}
+
+/// Only the values that a timeline can animate.
+priv fn put_values(mut out: std.bytes.Bytes, c: LayerChanges) {
+    let start = out.len()
+    if c.origin is .Some(v) { put_point(mut out, "origin", v) }
+    if c.scale is .Some(v) { put_point(mut out, "scale", v) }
+    if c.angles is .Some(v) { put_point(mut out, "angles", v) }
+    if c.color is .Some(v) { put_point(mut out, "color", v) }
+    if c.alpha is .Some(v) { put_number(mut out, "alpha", v.to_f64()) }
+    if c.visible is .Some(v) { put_flag(mut out, "visible", v) }
+    out.push_str(if out.len() == start { "{}" } else { "}" })
+}
+
+priv fn put_puppet(mut out: std.bytes.Bytes, p: Puppet) {
+    put_text(mut out, "name", p.layer)
+    put_key(mut out, "bones")
+    out.push_byte('[')
+    for i in 0..p.bones.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        std.json.push_str(mut out, p.bones[i].name)
+        out.push_byte(',')
+        out.push_i64(p.bones[i].parent.to_i64())
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+    put_key(mut out, "clips")
+    out.push_byte('[')
+    for i in 0..p.clips.len() {
+        let c = p.clips[i]
+        if i > 0 { out.push_byte(',') }
+        put_number(mut out, "id", c.id.to_f64())
+        put_text(mut out, "name", c.name)
+        put_number(mut out, "fps", c.fps.to_f64())
+        put_number(mut out, "length", c.length.to_f64())
+        put_text(mut out, "mode", c.mode.name())
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    put_key(mut out, "layers")
+    out.push_byte('[')
+    for i in 0..p.animations.len() {
+        let a = p.animations[i]
+        if i > 0 { out.push_byte(',') }
+        put_number(mut out, "source", a.source.to_f64())
+        put_number(mut out, "clip", a.clip.to_f64())
+        put_text(mut out, "name", a.name)
+        put_number(mut out, "rate", a.rate.to_f64())
+        put_number(mut out, "blend", a.blend.to_f64())
+        put_flag(mut out, "visible", a.visible)
+        put_flag(mut out, "additive", a.additive)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn Playback.name(p: Playback) -> str {
+    match p {
+        .Loop => "loop"
+        .Mirror => "mirror"
+        .Single => "single"
+    }
+}
+
+priv fn put_timeline(mut out: std.bytes.Bytes, t: Timeline) {
+    put_text(mut out, "owner", t.owner)
+    put_text(mut out, "layer", t.layer)
+    put_text(mut out, "property", t.property)
+    put_text(mut out, "name", t.name)
+    put_number(mut out, "fps", t.fps.to_f64())
+    put_number(mut out, "length", t.length.to_f64())
+    put_text(mut out, "mode", t.mode.name())
+    put_flag(mut out, "startPaused", t.starts_paused)
+    put_number(mut out, "leader", t.leader.to_f64())
+    put_key(mut out, "events")
+    out.push_byte('[')
+    for i in 0..t.events.len() {
+        if i > 0 { out.push_byte(',') }
+        put_number(mut out, "frame", t.events[i].frame.to_f64())
+        put_text(mut out, "name", t.events[i].name)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+/// What changed in the media since `last`, or all of it.
+priv fn put_media(mut out: std.bytes.Bytes, m: Media, last: Option<Media>) {
+    put_key(mut out, "timeline")
+    out.push_byte('{')
+    std.json.push_str(mut out, "position")
+    out.push_byte(':')
+    put_f64(mut out, m.position)
+    put_number(mut out, "duration", m.duration)
+    out.push_byte('}')
+    let is_new = last.is_none()
+    let has_new_track = is_new
+    let has_new_cover = is_new
+    let has_new_state = is_new
+    if last is .Some(l) {
+        has_new_track = l.title != m.title || l.artist != m.artist || l.subtitle != m.subtitle
+            || l.album_title != m.album_title || l.album_artist != m.album_artist
+        has_new_cover = cover_id(l) != cover_id(m)
+        has_new_state = l.state != m.state
+    }
+    if is_new { out.push_str(",\"status\":{\"enabled\":true}") }
+    if has_new_track {
+        out.push_str(",\"properties\":{\"genres\":\"\",\"contentType\":\"music\"")
+        put_text(mut out, "title", m.title)
+        put_text(mut out, "artist", m.artist)
+        put_text(mut out, "subTitle", m.subtitle)
+        put_text(mut out, "albumTitle", m.album_title)
+        put_text(mut out, "albumArtist", m.album_artist)
+        out.push_byte('}')
+    }
+    if has_new_cover {
+        let c = m.cover ?? Cover { id: 0 }
+        out.push_str(",\"thumbnail\":{\"hasThumbnail\":")
+        out.push_str(if m.cover.is_some() { "true" } else { "false" })
+        put_point(mut out, "primaryColor", c.primary)
+        put_point(mut out, "secondaryColor", c.secondary)
+        put_point(mut out, "tertiaryColor", c.tertiary)
+        put_point(mut out, "textColor", c.text)
+        put_point(mut out, "highContrastColor", c.high_contrast)
+        out.push_byte('}')
+    }
+    if has_new_state {
+        out.push_str(",\"playback\":{\"state\":")
+        out.push_str(match m.state { .Stopped => "0", .Playing => "1", .Paused => "2" })
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+}
+
+priv fn cover_id(m: Media) -> Option<u64> { if m.cover is .Some(c) { .Some(c.id) } else { .None } }
+
+// ---- values ------------------------------------------------------------------------------------
+
+/// Numbers that are not finite travel as text.
+priv fn put_any(mut out: std.bytes.Bytes, x: f32) {
+    if std.f64.is_nan(x.to_f64()) { out.push_str("\"NaN\"") }
+    else if x == std.f32.INFINITY { out.push_str("\"Infinity\"") }
+    else if x == std.f32.NEG_INFINITY { out.push_str("\"-Infinity\"") }
+    else { put_f64(mut out, x.to_f64()) }
+}
+
+priv fn put_axes(mut out: std.bytes.Bytes, p: [f32]) {
+    out.push_byte('[')
+    for i in 0..p.len() {
+        if i > 0 { out.push_byte(',') }
+        put_any(mut out, p[i])
+    }
+    out.push_byte(']')
+}
+
+/// Reads what a script returned, which has the kind of `old`.
+priv fn read_value(j: std.json.Value, old: Value) -> Value {
+    match old {
+        .Float(x) => .Float(read_any(j) ?? x)
+        .Bool(b) => .Bool(j.as_bool() ?? b)
+        .Str(s) => .Str(j.as_str() ?? s.clone())
+        .Vec2(p) => .Vec2([read_axis(j, 0) ?? p[0], read_axis(j, 1) ?? p[1]])
+        .Vec3(p) => .Vec3([read_axis(j, 0) ?? p[0], read_axis(j, 1) ?? p[1], read_axis(j, 2) ?? p[2]])
+    }
+}
+
+priv fn read_axis(j: std.json.Value, i: u64) -> Option<f32> {
+    if j.at_view(i) is .Some(v) { read_any(v) } else { .None }
+}
+
+priv fn read_any(j: std.json.Value) -> Option<f32> {
+    if j.as_str_view() is .Some(s) {
+        if s == "NaN" { return .Some(std.f64.NAN.to_f32()) }
+        if s == "Infinity" { return .Some(std.f32.INFINITY) }
+        if s == "-Infinity" { return .Some(std.f32.NEG_INFINITY) }
+        return .None
+    }
+    as_f32(j)
+}
+
+priv fn as_f32(j: std.json.Value) -> Option<f32> {
+    if j.as_f64() is .Some(x) { .Some(x.to_f32()) } else { .None }
+}
+
+priv fn member_f32(j: std.json.Value, key: str) -> Option<f32> {
+    if j.get_view(key) is .Some(v) { as_f32(v) } else { .None }
+}
+
+priv fn member_bool(j: std.json.Value, key: str) -> Option<bool> {
+    if j.get_view(key) is .Some(v) { v.as_bool() } else { .None }
+}
+
+priv fn member_str(j: std.json.Value, key: str) -> Option<str> {
+    if j.get_view(key) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn member_u64(j: std.json.Value, key: str) -> Option<u64> {
+    if j.get_view(key) is .Some(v) { v.as_u64() } else { .None }
+}
+
+priv fn member_point(j: std.json.Value, key: str) -> Option<[f32; 3]> {
+    let .Some(v) = j.get_view(key) else { return .None }
+    let .Some(x) = read_number_at(v, 0) else { return .None }
+    let .Some(y) = read_number_at(v, 1) else { return .None }
+    let .Some(z) = read_number_at(v, 2) else { return .None }
+    .Some([x, y, z])
+}
+
+priv fn read_number_at(j: std.json.Value, i: u64) -> Option<f32> {
+    if j.at_view(i) is .Some(v) { as_f32(v) } else { .None }
+}
+
+priv fn read_changes(j: std.json.Value) -> Vec<ChangedLayer> {
+    let out: Vec<ChangedLayer> = []
+    for i in 0..j.len() {
+        let .Some(item) = j.at_view(i) else { continue }
+        let .Some(layer) = member_str(item, "name") else { continue }
+        let effects: Option<Vec<bool>> = .None
+        if item.get_view("effects") is .Some(list) && list.is_array() {
+            let shown: Vec<bool> = []
+            for k in 0..list.len() {
+                if list.at_view(k) is .Some(v) && v.as_bool() is .Some(on) { shown.push(on) }
+            }
+            effects = .Some(move shown)
+        }
+        let animations: Option<Vec<Animation>> = .None
+        if item.get_view("animations") is .Some(list) && list.is_array() {
+            let read: Vec<Animation> = []
+            for k in 0..list.len() {
+                if list.at_view(k) is .Some(v) && read_animation(v) is .Some(a) { read.push(a) }
+            }
+            animations = .Some(move read)
+        }
+        let changes = LayerChanges {
+            origin: member_point(item, "origin")
+            scale: member_point(item, "scale")
+            angles: member_point(item, "angles")
+            alpha: member_f32(item, "alpha")
+            visible: member_bool(item, "visible")
+            color: member_point(item, "color")
+            text: member_str(item, "text")
+            tex_frame: if member_f32(item, "texFrame") is .Some(n) { .Some(n.to_u64()) } else { .None }
+            alignment: member_str(item, "alignment")
+            solid: member_bool(item, "solid")
+            effects
+            animations
+        }
+        out.push(ChangedLayer { layer, changes: move changes })
+    }
+    out
+}
+
+priv fn read_animation(j: std.json.Value) -> Option<Animation> {
+    let .Some(clip) = member_u64(j, "clip") else { return .None }
+    let .Some(additive) = member_bool(j, "additive") else { return .None }
+    let .Some(controlled) = member_bool(j, "controlled") else { return .None }
+    let .Some(visible) = member_bool(j, "visible") else { return .None }
+    let .Some(frame) = member_f32(j, "frame") else { return .None }
+    let .Some(speed) = member_f32(j, "speed") else { return .None }
+    let .Some(since) = member_f32(j, "since") else { return .None }
+    let .Some(once) = member_bool(j, "once") else { return .None }
+    let .Some(fade_in) = member_f32(j, "fadeIn") else { return .None }
+    let .Some(fade_out) = member_f32(j, "fadeOut") else { return .None }
+    .Some(Animation {
+        source: member_u64(j, "source")
+        clip: clip.to_u32()
+        additive, controlled, visible
+        blend: member_f32(j, "blend")
+        frame, speed, since, once
+        fades: [fade_in, fade_out]
+    })
+}
+
+priv fn read_ops(j: std.json.Value) -> SceneOps {
+    let ops = SceneOps {}
+    if j.get_view("layerOps") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            let name = member_str(item, "name") ?? ""
+            if name.is_empty() { continue }
+            let op = member_str(item, "op") ?? ""
+            if op == "create" { ops.layers.push(.Create { name, asset: member_str(item, "asset") ?? "" }) }
+            else if op == "destroy" { ops.layers.push(.Destroy { name }) }
+            else if op == "sort" { ops.layers.push(.Sort { name, index: member_u64(item, "index") ?? 0 }) }
+        }
+    }
+    if j.get_view("soundOps") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            let layer = member_str(item, "name") ?? ""
+            if layer.is_empty() { continue }
+            let op = member_str(item, "op") ?? ""
+            if op == "play" { ops.sounds.push(.Play { layer }) }
+            else if op == "stop" { ops.sounds.push(.Stop { layer }) }
+            else if op == "pause" { ops.sounds.push(.Pause { layer }) }
+            else if op == "volume" && member_f32(item, "value") is .Some(volume) { ops.sounds.push(.Volume { layer, volume }) }
+        }
+    }
+    if j.get_view("camera") is .Some(c) { ops.camera = read_camera(c) }
+    if j.get_view("settings") is .Some(s) { ops.parallax = read_parallax(s) }
+    if j.get_view("readPuppets") is .Some(list) && list.is_array() {
+        let names: Vec<str> = []
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(v) && v.as_str() is .Some(name) { names.push(name) }
+        }
+        ops.read_puppets = .Some(move names)
+    }
+    ops
+}
+
+priv fn read_camera(j: std.json.Value) -> Option<Camera> {
+    let .Some(eye) = member_point(j, "eye") else { return .None }
+    let .Some(center) = member_point(j, "center") else { return .None }
+    let .Some(up) = member_point(j, "up") else { return .None }
+    let .Some(zoom) = member_f32(j, "zoom") else { return .None }
+    .Some(Camera { eye, center, up, zoom })
+}
+
+priv fn read_parallax(j: std.json.Value) -> Option<Parallax> {
+    let .Some(enabled) = member_bool(j, "cameraparallax") else { return .None }
+    let .Some(amount) = member_f32(j, "cameraparallaxamount") else { return .None }
+    let .Some(delay) = member_f32(j, "cameraparallaxdelay") else { return .None }
+    let .Some(mouse_influence) = member_f32(j, "cameraparallaxmouseinfluence") else { return .None }
+    .Some(Parallax { enabled, amount, delay, mouse_influence })
+}
+
+// ---- properties of a script --------------------------------------------------------------------
+
+/// `scriptproperties` of the scene as an object of JavaScript, with the choices of the user in the
+/// place of `{ "user": …, "value": … }`.
+priv fn resolve_properties(props: Option<std.json.Value>, user_props: std.BTreeMap<str, std.json.Value>) -> str {
+    let .Some(all) = props else { return "{}" }
+    let .Object { keys, values } = all else { return "{}" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..keys.len() {
+        put_key(mut out, keys[i])
+        out.push_str(chosen_property(values[i], user_props))
+    }
+    out.push_str(if out.is_empty() { "{}" } else { "}" })
+    out.to_str() ?? "{}"
+}
+
+/// The value of a property as JSON.
+priv fn chosen_property(v: std.json.Value, user_props: std.BTreeMap<str, std.json.Value>) -> str {
+    if !v.is_object() { return v.encode() }
+    let own: Option<str> = if v.get_view("value") is .Some(x) { .Some(x.encode()) } else { .None }
+    let .Some(user) = v.get_view("user") else { return own ?? v.encode() }
+    if user.as_str_view() is .Some(key) {
+        if user_props.get_view(key.to_owned()) is .Some(chosen) { return chosen.encode() }
+        return own ?? "null"
+    }
+    if !user.is_object() { return own ?? v.encode() }
+    let name = member_str(user, "name") ?? ""
+    let .Some(actual) = user_props.get_view(name) else { return own ?? "null" }
+    let .Some(wanted) = user.get_view("condition") else { return actual.encode() }
+    if is_loosely_equal(actual, wanted) { "true" } else { "false" }
+}
+
+priv fn is_loosely_equal(a: std.json.Value, b: std.json.Value) -> bool { a == b || loose_text(a) == loose_text(b) }
+
+/// The text to compare a value by: numbers have one spelling, and case does not matter.
+priv fn loose_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => std.text.ascii_lower_str(trim(value).to_owned())
+        .Number { value } => {
+            let is_integer = !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E")
+            if is_integer { return value.text.clone() }
+            let x = v.as_f64() ?? 0.0
+            "$x"
+        }
+        _ => std.text.ascii_lower_str(v.encode())
+    }
+}

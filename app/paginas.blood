@@ -1,0 +1,152 @@
+/// Web wallpapers, and videos that only WebKit plays. Every display has a page of its own; across
+/// several displays each page is as large as all of them and its window shows a part.
+namespace fondo
+
+priv const MAX_MESSAGE: u64 = 65536
+
+/// The page of one display.
+priv struct Page { id: u32, state: WebState = WebState {}, is_paused: bool = false, volume: f64 = -1.0 }
+
+priv fn run_js(id: u32, js: str) needs { Host } { if !js.is_empty() { Host.web_run(id, std.bytes.of_str(js)) } }
+
+/// The page that may sound: the first one that runs, or several would play the same at once.
+priv fn sounding(w: Watch) -> u64 {
+    for i in 0..w.count { if !w.reasons[i].paused() { return i } }
+    0
+}
+
+/// Keeps one entry per display.
+priv fn sync_pages(mut pages: Vec<Page>, w: Watch) {
+    let next: Vec<Page> = []
+    for d in w.raw[0..w.count] {
+        let known = Page { id: d.id }
+        for p in pages { if p.id == d.id { known = Page { id: p.id, state: p.state, is_paused: p.is_paused, volume: p.volume } } }
+        next.push(known)
+    }
+    pages = move next
+}
+
+/// Answers the messages of the pages.
+priv fn read_messages(mut pages: Vec<Page>) needs { Host } {
+    let raw: Vec<u8> = Vec.filled(MAX_MESSAGE, 0u8)
+    let id: u32 = 0
+    while true {
+        let n = Host.web_message(mut id, mut raw)
+        if n == 0 { break }
+        for i in 0..pages.len() {
+            if pages[i].id != id { continue }
+            let state = pages[i].state
+            let js = state.message(raw[0..n], pages[i].is_paused, std.f64.max(pages[i].volume, 0.0))
+            pages[i].state = state
+            run_js(id, js)
+            if state.painted { Host.painted(id) }
+        }
+    }
+}
+
+/// Forwards the cursor while it is on the empty desktop.
+priv fn point_pages(events: [PointerEvent], x: Session) needs { Host } {
+    let panels = x.w.panels()
+    let spans = x.now.layout == .Span && panels.len() > 1
+    for e in events {
+        if !e.over && !e.left { continue }
+        for i in 0..panels.len() {
+            // Across several displays every page is the same picture, so all of them follow.
+            if !spans && i != e.display { continue }
+            let area = Screen { bounds: if spans { union_of(panels) } else { panels[i].bounds }, work: panels[i].bounds }
+            let (px, py) = page_point(area, panels[i].scale, e.x, e.y, x.now.flip_x, x.now.flip_y)
+            if e.kind == 0 { run_js(x.w.raw[i].id, "${BRIDGE}dispatchMouseMove($px, $py, ${int(x.hover.held)});") }
+            else { run_js(x.w.raw[i].id, "${BRIDGE}dispatchMouseButton($px, $py, ${e.kind == 1});") }
+        }
+    }
+}
+
+pub fn run_page(mut x: Session, src: Source) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    let is_video = src.kind == .PageVideo
+    let project = src.project.clone() ?? biblioteca.WallpaperProject {}
+    let sent = page_properties(project, src.choices(x.now.properties))
+    let scale = if is_video { 1.0 } else { x.now.scale ?? 1.0 }
+    let volume = if x.now.music.is_empty() { audible_volume(x.now, true, false, false) } else { 0.0 }
+    let preload = web_preload(WebOptions {
+        fps: x.now.fps, volume, scale, flip_x: x.now.flip_x, flip_y: x.now.flip_y, colors: x.now.colors
+        paints_itself: is_video, user: properties_object(sent, [])
+    })
+    let page = if is_video { video_page(src.entry, x.now.fit, volume <= 0.0, x.now.rate) } else { "" }
+    let entry: str = if is_video { "__fondo__.html" } else { src.entry.clone() }
+    let _ = Host.web_redirects(int(x.now.redirects))
+    let status = Host.web(std.bytes.of_str(src.root), std.bytes.of_str(entry), std.bytes.of_str(page), std.bytes.of_str(preload))
+    check(status, src.entry)?
+    let pages: Vec<Page> = []
+    let feeds = Feeds { listen: x.now.listen }
+    let has_hinted = false
+    let first = true
+    let c = x.first()
+    while !x.is_over() {
+        if c.displays { sync_pages(mut pages, x.w) }
+        if c.displays || c.layout {
+            let panels = x.w.panels()
+            for i in 0..panels.len() {
+                let at = stage_of(panels[i], panels, x.now.layout)
+                Host.place(x.w.raw[i].id, at.x, at.y, at.w, at.h, 0, 0)
+            }
+        }
+        read_messages(mut pages)
+        // The script that ran before the page has the first settings.
+        if !first {
+            let js = ""
+            if c.flip || c.colors { js.push(look_js(x.now.flip_x, x.now.flip_y, x.now.colors)) }
+            if c.fps { js.push("${BRIDGE}applyGeneralProperties({\"fps\":${x.now.fps}});") }
+            if c.properties {
+                let next = page_properties(project, src.choices(x.now.properties))
+                let changed = properties_object(next, sent)
+                if changed != "{}" { js.push("${BRIDGE}applyUserProperties($changed);") }
+                sent = move next
+            }
+            if is_video && (c.fit || c.rate) { js.push(video_look_js(x.now.fit, x.now.rate)) }
+            for p in pages { run_js(p.id, js) }
+            // The resolution of a page is set before it starts, many pages look at their size only once, and
+            // one that went to another site does not come back.
+            if !is_video && (c.scale || (c.layout && x.w.count > 1)) { x.refuse() }
+            if c.web && Host.web_redirects(int(x.now.redirects)) != 0 { x.refuse() }
+        }
+        x.follows_cursor = x.now.pointer && !is_video
+        first = false
+        let owner = sounding(x.w)
+        for i in 0..pages.len() {
+            let p = pages[i]
+            let next = Page { id: p.id, state: p.state, is_paused: x.w.reasons[i].paused() && !x.w.is_due(i), volume: if i == owner { x.sound.level } else { 0.0 } }
+            if next.is_paused != p.is_paused { run_js(p.id, paused_js(next.is_paused)) }
+            if next.volume != p.volume { run_js(p.id, volume_js(next.volume)) }
+            if next.is_paused && !p.is_paused { next.state.resync = true }
+            pages[i] = next
+            if is_video && p.state.media_failed { fail failure(if src.entry.ends_with(".webm") { .BrokenVideo } else { .UnsupportedVideo }, src.entry) }
+            // A page keeps what changed while it was paused, so it never needs another frame.
+            x.w.drew(i)
+        }
+        point_pages(read_pointer(mut x.hover, x.w, x.s.now), x)
+        // One monitor listens for all of the pages.
+        let wants = WebState {}
+        for p in pages {
+            wants.wants_audio = wants.wants_audio || p.state.wants_audio
+            wants.wants_media = wants.wants_media || p.state.wants_media
+            wants.resync = wants.resync || p.state.resync
+        }
+        if (wants.wants_audio || wants.wants_media) && !x.now.listen && !has_hinted {
+            has_hinted = true
+            x.note(.NeedsListening, [])
+        }
+        feeds.allow(x.now.listen)
+        let running = x.w.running()
+        let news = feeds.step(mut wants, x.s.now, running)
+        for i in 0..pages.len() {
+            if running && !wants.resync { pages[i].state.resync = false }
+            if !pages[i].is_paused { run_js(pages[i].id, news) }
+        }
+        let wait = std.f64.INFINITY
+        if running && x.now.listen { wait = feed_interval(wants, x.now.fps) ?? wait }
+        c = x.turn(wait)
+    }
+    feeds.close()
+}

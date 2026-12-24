@@ -1,0 +1,179 @@
+namespace audio
+
+/// `FFT_SIZE` stereo samples of one tone per channel at 48 kHz.
+priv fn tones(left_hz: f32, right_hz: f32, amplitude: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(FFT_SIZE * 2)
+    for n in 0..FFT_SIZE {
+        let t = n.to_f32() / 48000.0
+        out.push(std.f32.sin(std.f32.TAU * left_hz * t) * amplitude)
+        out.push(std.f32.sin(std.f32.TAU * right_hz * t) * amplitude)
+    }
+    out
+}
+
+priv fn loudest(bands: [f32]) -> u64 {
+    let at: u64 = 0
+    for i in 0..bands.len() { if bands[i] >= bands[at] { at = i } }
+    at
+}
+
+priv fn assert_close(got: [f32], want: [f32], tolerance: f32) {
+    assert got.len() == want.len()
+    for i in 0..got.len() { assert std.f32.max(got[i] - want[i], want[i] - got[i]) <= tolerance }
+}
+
+/// Noise and two square waves made from integers, so that the reference gets the same samples.
+@derive(Copy)
+priv struct Noise { x: u32 = 12345, n: u32 = 0 }
+
+@overflow(wrap)
+priv fn next_sample(mut s: Noise) -> (f32, f32) {
+    s.x = s.x * 1664525 + 1013904223
+    let noise: f32 = ((s.x >> 16).to_f32() / 65536.0 - 0.5) * 0.1
+    let low: f32 = if (s.n / 50) % 2 == 0 { 0.3 } else { -0.3 }
+    let high: f32 = if (s.n / 7) % 2 == 0 { 0.05 } else { -0.05 }
+    s.n += 1
+    (low + noise, high + noise * 0.5)
+}
+
+test "the bands equal the reference's for the same samples" {
+    // Printed by frame-rust's `SpectrumAnalyzer` after twelve pushes of 735 samples at 44.1 kHz,
+    // then after three steps of silence.
+    let left: [f32; 64] = [
+        0.018570038, 0.01890067, 0.019229382, 0.019556236, 0.019881275, 0.0213443, 0.02120276, 0.02161147,
+        0.022318034, 0.02788261, 0.029945323, 0.031844795, 0.03433846, 0.03612328, 0.03852123, 0.038094938,
+        0.042313945, 0.042768102, 0.045891833, 0.051485993, 0.05589997, 0.060567543, 0.062763855, 0.074293815,
+        0.08218324, 0.11954301, 0.21703826, 1.9708958, 1.9999995, 1.984661, 0.12548603, 0.082956105,
+        0.073832326, 0.06265642, 0.05562687, 0.063031435, 0.063228704, 0.07850512, 0.36442876, 1.0922596,
+        0.08668153, 0.07266791, 0.072601296, 0.08526031, 0.7522169, 0.082154125, 0.07241388, 0.59840286,
+        0.08632004, 0.09677778, 0.5086726, 0.089170985, 0.448776, 0.40476772, 0.086084686, 0.37714586,
+        0.3446599, 0.3327401, 0.31446788, 0.29421663, 0.27334282, 0.28986695, 0.26750198, 0.25863224
+    ]
+    let right: [f32; 64] = [
+        0.007862196, 0.008002179, 0.008141351, 0.0082797315, 0.008417347, 0.008625643, 0.008218465, 0.008376888,
+        0.008650761, 0.01251929, 0.013607173, 0.014470292, 0.015639704, 0.017796427, 0.01803675, 0.015650293,
+        0.016813485, 0.016592594, 0.018144008, 0.02177537, 0.023949908, 0.025204122, 0.022535294, 0.02482498,
+        0.025230628, 0.027218081, 0.033396594, 0.042925943, 0.045449026, 0.0466023, 0.03593987, 0.037594322,
+        0.037968647, 0.033573832, 0.03246606, 0.03745043, 0.037216492, 0.04354208, 0.043651834, 0.038494073,
+        0.041214846, 0.042778462, 0.043081257, 0.044758108, 0.0433074, 0.048767064, 0.045370936, 0.6895909,
+        0.54758555, 0.056827307, 0.053780094, 0.051253717, 0.049297888, 0.051637545, 0.050079174, 0.05553404,
+        0.05767168, 0.054970786, 0.3459889, 0.055628322, 0.054411557, 0.05763267, 0.056715384, 0.2526515
+    ]
+    let left_faded: [f32; 64] = [
+        0.008812448, 0.008969351, 0.009125343, 0.009280452, 0.009434699, 0.0101289805, 0.010061812, 0.010255766,
+        0.010591067, 0.013231749, 0.014210613, 0.015112011, 0.016295385, 0.017142376, 0.018280327, 0.01807803,
+        0.020080166, 0.020295687, 0.02177806, 0.024432784, 0.02652744, 0.028742447, 0.029784713, 0.03525628,
+        0.039000224, 0.056729376, 0.10299594, 0.93529254, 0.94910383, 0.9418249, 0.059549645, 0.039366983,
+        0.03503728, 0.029733729, 0.026397843, 0.029911693, 0.030005306, 0.037254762, 0.1729404, 0.518334,
+        0.041134894, 0.034484703, 0.034453087, 0.040460452, 0.35696602, 0.038986403, 0.03436415, 0.28397328,
+        0.040963348, 0.045926087, 0.24139163, 0.04231627, 0.21296757, 0.19208333, 0.04085166, 0.17897533,
+        0.16355905, 0.15790248, 0.14923136, 0.13962108, 0.12971538, 0.13755696, 0.1269436, 0.12273444
+    ]
+    let right_faded: [f32; 64] = [
+        0.0037310212, 0.0037974503, 0.0038634944, 0.0039291633, 0.0039944686, 0.0040933164, 0.0039000893, 0.0039752694,
+        0.0041052364, 0.005941054, 0.0064573116, 0.006866906, 0.007421853, 0.00844533, 0.008559376, 0.0074268784,
+        0.007978873, 0.007874048, 0.008610275, 0.0103335455, 0.011365477, 0.011960667, 0.0106941685, 0.011780744,
+        0.011973245, 0.012916395, 0.01584842, 0.020370591, 0.021567928, 0.022115216, 0.017055336, 0.01784046,
+        0.018018097, 0.01593253, 0.015406836, 0.017772175, 0.01766116, 0.020662982, 0.020715065, 0.01826744,
+        0.019558586, 0.020300604, 0.020444298, 0.02124005, 0.020551614, 0.023142507, 0.02153087, 0.32724676,
+        0.2598578, 0.026967512, 0.025521452, 0.024322554, 0.023394411, 0.0245047, 0.023765173, 0.026353788,
+        0.027368212, 0.026086496, 0.16418973, 0.02639853, 0.025821112, 0.027349697, 0.026914401, 0.11989628
+    ]
+    let a = Analyzer.new(44100)
+    let source = Noise {}
+    let got = Spectrum.silent()
+    for _pass in 0u64..12 {
+        let samples: Vec<f32> = []
+        for _i in 0u64..735 {
+            let (l, r) = next_sample(mut source)
+            samples.push(l)
+            samples.push(r)
+        }
+        a.push(samples)
+        got = a.analyze()
+    }
+    assert_close(got.left, left, 1e-4)
+    assert_close(got.right, right, 1e-4)
+    for _pass in 0u64..3 { got = a.decay() }
+    assert_close(got.left, left_faded, 1e-4)
+    assert_close(got.right, right_faded, 1e-4)
+}
+
+test "stereo tones stay in their channel and fade to silence" {
+    let a = Analyzer.new(48000)
+    a.push(tones(300.0, 4000.0, 0.8))
+    let s = a.analyze()
+    assert !s.is_silent()
+    let l = loudest(s.left)
+    let r = loudest(s.right)
+    assert s.left[l] > 0.3
+    assert s.right[r] > 0.3
+    assert l < 32
+    assert r > 40
+
+    let web = s.web()
+    assert web[l] == s.left[l]
+    assert web[64 + r] == s.right[r]
+    let (l16, r16) = s.bands_16()
+    assert l16[l / 4] > 0.05
+    assert r16[r / 4] > 0.05
+    let (l32, r32) = s.bands_32()
+    assert l32[l / 2] == 0.5 * (s.left[l / 2 * 2] + s.left[l / 2 * 2 + 1])
+    assert r32[r / 2] == 0.5 * (s.right[r / 2 * 2] + s.right[r / 2 * 2 + 1])
+
+    a.push_silence(FFT_SIZE)
+    for _i in 0u64..45 { s = a.decay() }
+    assert s.is_silent()
+}
+
+test "the automatic gain lifts quiet audio" {
+    let a = Analyzer.new(48000)
+    a.push(tones(523.25, 523.25, 0.03))
+    assert a.analyze().peak > 0.25
+}
+
+/// One tone per octave falling 3 dB each, roughly how music spreads its energy.
+priv fn music_like(amplitude: f32) -> Spectrum {
+    let samples: Vec<f32> = Vec.with_capacity(FFT_SIZE * 2)
+    for n in 0..FFT_SIZE {
+        let t = n.to_f32() / 48000.0
+        let sum: f32 = 0.0
+        let hz: f32 = 60.0
+        let gain: f32 = 1.0
+        for _octave in 0u64..9 {
+            sum += std.f32.sin(std.f32.TAU * hz * t) * gain
+            hz *= 2.0
+            gain *= 0.707
+        }
+        samples.push(sum * amplitude)
+        samples.push(sum * amplitude)
+    }
+    let a = Analyzer.new(48000)
+    let s = Spectrum.silent()
+    for _i in 0u64..240 {
+        a.push(samples)
+        s = a.analyze()
+    }
+    s
+}
+
+test "treble is lifted without changing bass" {
+    let a = Analyzer.new(48000)
+    for i in 0u64..7 { assert std.f32.max(a.tilt[i] - 1.0, 1.0 - a.tilt[i]) < 1e-3 }
+    for i in 1..BANDS { assert a.tilt[i] >= a.tilt[i - 1] }
+    assert std.f32.max(a.tilt[63] - 2.6, 2.6 - a.tilt[63]) < 1e-3
+}
+
+test "low volume drives effects like full volume" {
+    assert_close(music_like(0.3).left, music_like(0.06).left, 0.02)
+}
+
+test "broken samples do not stay in the bands" {
+    let a = Analyzer.new(0)
+    a.push([std.f32.NAN, std.f32.INFINITY, 0.5, 0.5, 1.0])
+    let s = a.analyze()
+    assert std.f32.is_finite(s.peak)
+    a.push_silence(FFT_SIZE)
+    for _i in 0u64..45 { s = a.analyze() }
+    assert s.is_silent()
+}

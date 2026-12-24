@@ -1,0 +1,473 @@
+/// The helper processes of the application and what it does with their answers.
+namespace gestor
+
+/// More searches than this at once means that the first ones no longer matter.
+priv const MAX_TASKS: u64 = 12
+
+/// Starts a helper; tells the user when that fails.
+fn App.start_task(mut a: App, task: Task, job: Job) -> bool needs { System } {
+    if a.tasks.len() >= MAX_TASKS {
+        a.show(.Some(Toast.error("Too many tasks at once")))
+        return false
+    }
+    let child = try { Children.start([a.launch.program.clone(), "--tarea"], std.path.join(a.launch.root, "logs/tareas.log"))? } catch { CannotStart { program } => {
+        a.show(.Some(Toast.error("cannot start `$program`")))
+        return false
+    } }
+    Children.send(child, std.json.encode(task))
+    a.tasks.push(Running { child, job: job.clone() })
+    true
+}
+
+/// Ends the helpers whose job `which` names.
+fn App.stop_tasks(mut a: App, which: |Job| -> bool) needs { Children } {
+    for i in 0..a.tasks.len() { if which(a.tasks[i].job) { Children.stop(a.tasks[i].child) } }
+    a.tasks.retain { t => !which(t.job) }
+}
+
+fn App.has_task(a: App, which: |Job| -> bool) -> bool {
+    for t in a.tasks { if which(t.job) { return true } }
+    false
+}
+
+/// Reads what the helpers say.
+fn App.poll_tasks(mut a: App) needs { System } {
+    // A finished helper can start another one, so the list is walked by number.
+    for child in [t.child for t in a.tasks] {
+        while Children.line(child) is .Some(l) {
+            let .Some(job) = a.job_of(child) else { break }
+            if TaskEvent.parse(l) is .Some(e) { a.task_said(child, job, e) }
+        }
+        if Children.ended(child) is .Some(end) && a.job_of(child) is .Some(job) {
+            // It ended without its last event.
+            a.forget_task(child)
+            a.task_failed(job, if end.why.is_empty() { "the task ended unexpectedly" } else { end.why })
+        }
+    }
+}
+
+fn App.job_of(a: App, child: u64) -> Option<Job> {
+    for t in a.tasks { if t.child == child { return .Some(t.job.clone()) } }
+    .None
+}
+
+fn App.forget_task(mut a: App, child: u64) needs { Children } {
+    Children.stop(child)
+    a.tasks.retain { t => t.child != child }
+}
+
+/// One event of a helper. Every event but progress is its last.
+fn App.task_said(mut a: App, child: u64, job: Job, e: TaskEvent) needs { System } {
+    match e {
+        .Progress { stage, percent, downloaded, total } => {
+            let id = match job {
+                .Download { id, .. } => id.clone(),
+                .TrialDownload { item, .. } => item.clone(),
+                _ => return,
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("id", id.clone())
+            w.field_str("stage", stage.clone())
+            w.field_u64("percent", percent.clone())
+            w.field_u64("downloadedBytes", downloaded.clone())
+            w.field_u64("totalBytes", total.clone())
+            w.field_str("message", "")
+            w.end_object()
+            a.push("__frameExternalDownloadProgress", w.finish())
+            return
+        }
+        .Found { count } => {
+            a.push("__framePicker", "{\"state\":\"scanning\",\"found\":$count}")
+            return
+        }
+        .YoutubeStep { progress } => {
+            a.push("__frameYouTubeProgress", std.json.encode(progress))
+            return
+        }
+        .UpdateStep { stage, done, total } => {
+            a.update_step(stage, done, total)
+            return
+        }
+        .SteamQrStart => { a.steam_event(.QrStart); return }
+        .SteamQrLine { row } => { a.steam_event(.QrLine { row: row.clone() }); return }
+        .SteamAccount { name } => { a.steam_event(.Account { name: name.clone() }); return }
+        .SteamPercent { percent } => { a.steam_event(.Progress { percent }); return }
+        _ => {}
+    }
+    a.forget_task(child)
+    match e {
+        .ExternalPage { page } => if job is .External { request, .. } { a.push_external(page.source, .Some(page.clone()), "", request) },
+        .WorkshopPage { page } => if job is .Workshop { query, request } { a.push_workshop(query, .Some(page.clone()), "", request) },
+        .Saved { dir } => a.download_saved(job, dir),
+        .SteamEnd { outcome, line } => {
+            let result: fuentes.steam.Outcome = match outcome {
+                "done" => .Done,
+                "not_owned" => .NotOwned,
+                "login" => .LoginRequired,
+                _ => .Failed { line: line.clone() },
+            }
+            a.steam_done(.Ok(result))
+        }
+        .Scanned { report } => if job is .Scan { folder } { a.scan_done(report.clone(), folder) },
+        .Imported { done, failed } => a.archives_done(job, done, failed),
+        .UpdateChecked { .. } | .UpdateReady | .UpdateFailed { .. } => a.update_said(e),
+        .Tools { status } => a.push("__frameYouTubeStatus", std.json.encode(status)),
+        .Preview { preview } => a.push("__frameYouTubePreview", "{\"ok\":true,\"preview\":${std.json.encode(preview)}}"),
+        .YoutubeDone { imported } => if job is .Youtube { apply } { a.youtube_done(imported, apply) },
+        .Failed { why } => a.task_failed(job, why),
+        .Cancelled => a.task_failed(job, "cancelled"),
+        _ => {}
+    }
+}
+
+/// A helper that failed, or was cancelled.
+fn App.task_failed(mut a: App, job: Job, why: str) needs { System } {
+    let cancelled = why == "cancelled"
+    if !cancelled { a.log("task: $why") }
+    match job {
+        .External { source, request } => a.push_external(source, .None, why, request),
+        .Workshop { query, request } => a.push_workshop(query, .None, why, request),
+        .Download { id, .. } => {
+            a.push_download_done(id, false)
+            a.show(.Some(if cancelled { Toast.info(a.texts.get("common.cancelled")) } else { Toast.error(why) }))
+        }
+        .TrialDownload { id, item } => {
+            a.push_download_done(item, false)
+            a.doomed.push(std.path.join(a.trial_root(), "$id"))
+            if a.trial is .Some(t) && t.id == id && !t.is_playing() {
+                let title = t.title.clone()
+                a.trial = .None
+                a.push_trial()
+                if !cancelled { a.try_failed(title, why) }
+            }
+        }
+        .Steam => a.steam_done(.Err(if cancelled { .Cancelled } else { fuentes.Error.Local { why: why.clone() } })),
+        .Scan { .. } => {
+            a.close_picker()
+            a.push("__framePicker", "{\"state\":\"closed\"}")
+        }
+        .Import { .. } => a.archives_done(job, [], why),
+        .Update => a.update_said(if cancelled { .Cancelled } else { .UpdateFailed { error: UpdateError { code: "broken_helper" } } }),
+        .Tools => a.push("__frameYouTubeStatus", std.json.encode(ToolStatus {})),
+        .Preview => if !cancelled { a.push("__frameYouTubePreview", "{\"ok\":false,\"error\":${std.json.encode(a.texts.explain(why))}}") },
+        .Youtube { .. } => {
+            a.push("__frameYouTubeDone", "{\"ok\":false,\"videoId\":\"\",\"title\":\"\",\"audioFallbackUsed\":false,\"error\":${std.json.encode(a.texts.explain(why))}}")
+            a.show(.Some(if cancelled { Toast.info(a.texts.get("steam.toast.cancelled")) } else { Toast.error(why) }))
+        }
+    }
+}
+
+// ---- searches and downloads --------------------------------------------------------------------------
+
+fn App.installed_ids(a: App) -> Vec<str> { [i.id.clone() for i in a.library] }
+
+fn App.push_external(a: App, source: str, page: Option<fuentes.Page>, error: str, request: u64) needs { Desktop } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("source", source.clone())
+    w.field_u64("page", if page is .Some(p) { p.page } else { 1 })
+    w.field_u64("totalPages", if page is .Some(p) { p.total_pages } else { 1 })
+    w.field_u64("totalCount", if page is .Some(p) { p.total_count } else { 0 })
+    let items = if page is .Some(p) { p.items.clone() } else { [] }
+    // The sources write these in English.
+    for i in 0..items.len() {
+        items[i].description = a.texts.explain(items[i].description)
+        items[i].license = a.texts.explain(items[i].license)
+    }
+    w.field("items", items)
+    w.field_opt("error", if error.is_empty() { .None } else { .Some(a.texts.explain(error)) })
+    w.field_u64("request", request.clone())
+    w.end_object()
+    a.push("__frameReceiveExternal", w.finish())
+}
+
+fn App.push_workshop(a: App, query: fuentes.workshop.Query, page: Option<fuentes.workshop.Page>, error: str, request: u64) needs { Desktop } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("query", WorkshopQuery { request, query: query.clone() })
+    w.field_u64("page", if page is .Some(p) { p.page } else { 1 })
+    w.field_u64("totalPages", if page is .Some(p) { p.total_pages } else { 1 })
+    w.field_u64("totalCount", if page is .Some(p) { p.total_count } else { 0 })
+    w.field("items", if page is .Some(p) { p.items.clone() } else { [] })
+    w.field_opt("error", if error.is_empty() { .None } else { .Some(a.texts.explain(error)) })
+    w.end_object()
+    a.push("__frameReceiveWorkshop", w.finish())
+}
+
+fn App.push_download_done(a: App, id: str, ok: bool) needs { Desktop } {
+    if a.page_ready { Desktop.run_script("window.__frameExternalDownloadDone && window.__frameExternalDownloadDone(${std.json.encode(id)},$ok);") }
+}
+
+/// Downloads an item once at a time; a second request can only add that it shall be applied.
+fn App.download(mut a: App, item: fuentes.Item, apply: bool) needs { System } {
+    for i in 0..a.tasks.len() {
+        if a.tasks[i].job is .Download { id, title, apply: before } && id == item.id {
+            a.tasks[i].job = .Download { id: id.clone(), title: title.clone(), apply: before || apply }
+            return
+        }
+    }
+    let _ = a.start_task(.Download { item: item.clone(), into: a.data.downloads() }, .Download { id: item.id.clone(), title: item.title.clone(), apply })
+}
+
+fn App.download_saved(mut a: App, job: Job, dir: str) needs { System } {
+    match job {
+        .Download { id, title, apply } => {
+            a.rescan()
+            a.push_download_done(id, true)
+            if !apply {
+                a.say_ok("toast.downloadedInstalled", [("title", title.clone())])
+                return
+            }
+            if a.choose(a.settings.resolved_default_monitor(), dir, title) is .Some(why) {
+                a.say_error("toast.downloadedLaunchFailed", [("title", title.clone()), ("error", why.clone())])
+            } else {
+                a.say_ok("toast.downloadedApplied", [("title", title.clone())])
+            }
+        }
+        .TrialDownload { id, item } => {
+            a.push_download_done(item, false)
+            let folder = std.path.join(a.trial_root(), "$id")
+            let .Some(t) = a.trial else {
+                a.doomed.push(folder)
+                return
+            }
+            if t.id != id || t.is_playing() {
+                a.doomed.push(folder)
+                return
+            }
+            let (title, target) = (t.title.clone(), t.target.clone())
+            a.trial = .None
+            a.start_trial(id, item, title, target, dir, .Some((folder, a.data.downloads())))
+            a.push_trial()
+        }
+        _ => {}
+    }
+}
+
+fn App.youtube_done(mut a: App, got: YoutubeImport, apply: bool) needs { System } {
+    a.rescan()
+    a.push("__frameYouTubeDone", "{\"ok\":true,\"videoId\":${std.json.encode(got.video_id)},\"title\":${std.json.encode(got.title)},\"audioFallbackUsed\":${got.audio_fallback},\"error\":null}")
+    let note = if got.audio_fallback { a.texts.get("yt.toast.audioFallbackNote") } else { "" }
+    if !apply {
+        a.say_ok("yt.toast.importedInstalled", [("title", got.title.clone()), ("note", note.clone())])
+    } else if a.choose(a.settings.resolved_default_monitor(), got.dir, got.title) is .Some(why) {
+        a.say_error("yt.toast.importedLaunchFailed", [("title", got.title.clone()), ("error", why.clone())])
+    } else {
+        a.say_ok("yt.toast.importedApplied", [("title", got.title.clone()), ("note", note.clone())])
+    }
+}
+
+// ---- the folder picker and imports --------------------------------------------------------------------
+
+/// Stops a scan and forgets its results.
+fn App.close_picker(mut a: App) needs { Children } {
+    a.stop_tasks({ j => j is .Scan { .. } })
+    a.server.picker.close()
+}
+
+fn App.start_scan(mut a: App, inputs: Vec<str>, folder: str) needs { System } {
+    a.close_picker()
+    // Files that came back since the last scan of the library are not new either.
+    let known: Vec<str> = [i.path.clone() for i in a.library]
+    for p in a.settings.imported_wallpapers { known.push(p.clone()) }
+    if a.start_task(.Scan { inputs: inputs.clone(), known }, .Scan { folder: folder.clone() }) { a.push("__framePicker", "{\"state\":\"scanning\",\"found\":0}") }
+}
+
+fn App.scan_done(mut a: App, move report: ScanReport, folder: str) needs { System } {
+    let _ = a.server.picker.open(std.mem.take(mut report.items))
+    a.push("__framePicker", a.server.picker.ready_json(report, folder))
+}
+
+fn App.add_picked(mut a: App, session: u64, ids: Vec<u64>) needs { System } {
+    let paths = a.server.picker.paths(session, ids)
+    if paths.is_empty() { return }
+    let old = a.settings.imported_wallpapers.clone()
+    let hidden = a.settings.hidden_wallpapers.clone()
+    let added = add_to_library(mut a.settings, paths)
+    if added > 0 {
+        try { a.settings.save(a.data.settings())? } catch { e => {
+            a.settings.imported_wallpapers = old
+            a.settings.hidden_wallpapers = hidden
+            let message = a.texts.with("toast.addFailed", [("error", "$e")])
+            a.push("__framePicker", "{\"state\":\"error\",\"message\":${std.json.encode(message)}}")
+            return
+        } }
+    }
+    a.close_picker()
+    a.push("__framePicker", "{\"state\":\"closed\",\"added\":true}")
+    a.rescan()
+    if added == 1 { a.say_ok("toast.addedToLibraryOne", []) }
+    else { a.say_ok("toast.addedToLibrary", [("count", "$added")]) }
+}
+
+/// Files dropped on the window: a folder or several files open the picker, one is imported at once.
+fn App.dropped(mut a: App, paths: Vec<str>) needs { System } {
+    if !opens_picker(paths) {
+        a.import_paths(paths)
+        return
+    }
+    let archives: Vec<str> = [p.clone() for p in paths if is_supported_archive(p) && !is_dir(p)]
+    let others: Vec<str> = [p.clone() for p in paths if !is_supported_archive(p) || is_dir(p)]
+    if !archives.is_empty() { a.import_paths(archives) }
+    a.start_scan(others, if others.len() == 1 { others[0].clone() } else { "" })
+}
+
+/// Whether the single file `path` can be a wallpaper of its own.
+pub fn is_importable_file(path: str) -> bool {
+    let name = std.text.ascii_lower_str(file_name(path))
+    if name == "project.json" || name == "scene.json" || name.ends_with(".model3.json") { return true }
+    if is_video(path) || is_image(path) { return true }
+    let ext = extension(path)
+    ext == "html" || ext == "htm" || ext == "pkg"
+}
+
+/// Adds files and folders to the library; archives are unpacked by a helper.
+fn App.import_paths(mut a: App, paths: Vec<str>) needs { System } {
+    let archives: Vec<str> = []
+    let added: u64 = 0
+    let folders: u64 = 0
+    let name = ""
+    for path in paths {
+        if !exists(path) { continue }
+        if is_dir(path) && !biblioteca.is_single_wallpaper_project_dir(path) {
+            // A folder of many wallpapers: each one inside is listed.
+            let _ = a.settings.remove_imported_wallpaper(path)
+            if !a.settings.extra_library_dirs.contains(path) { a.settings.extra_library_dirs.push(path.clone()) }
+            folders += 1
+            name = file_name(path)
+            continue
+        }
+        if is_supported_archive(path) && !is_dir(path) {
+            archives.push(path.clone())
+            continue
+        }
+        if !is_dir(path) && !is_importable_file(path) { continue }
+        let target = if means_its_folder(path) && !is_dir(path) { parent_dir(path) ?? path.clone() } else { path.clone() }
+        name = file_name(target)
+        if a.settings.add_imported_wallpaper(target) { added += 1 }
+    }
+    if added + folders > 0 { a.save() }
+    if !archives.is_empty() {
+        let _ = a.start_task(.Import { archives, downloads: a.data.downloads() }, .Import { added, folders, name })
+        return
+    }
+    a.imported(added, folders, name, "")
+}
+
+fn App.archives_done(mut a: App, job: Job, done: Vec<Imported>, failed: str) needs { System } {
+    let .Import { added, folders, name } = job else { return }
+    if done.len() == 1 && added + folders == 0 && failed.is_empty() {
+        a.rescan()
+        a.say_ok("toast.extractedArchive", [("title", done[0].title.clone()), ("kind", a.texts.get("type.${std.text.ascii_lower_str(done[0].kind)}"))])
+        return
+    }
+    a.imported(added + done.len(), folders, if done.is_empty() { name.clone() } else { done[done.len() - 1].title.clone() }, failed)
+}
+
+/// Says what an import brought. Of several messages the one about a broken archive matters most.
+fn App.imported(mut a: App, added: u64, folders: u64, name: str, failed: str) needs { System } {
+    let before = a.library.len()
+    if added + folders > 0 { a.rescan() }
+    let fresh = if a.library.len() > before { a.library.len() - before } else { 0 }
+    if !failed.is_empty() { a.show(.Some(Toast.error(failed))) }
+    else if added + folders == 0 { a.say_info("toast.dropNoNew", []) }
+    else if added == 0 { a.say_ok("toast.importedFolderCount", [("name", name.clone()), ("count", "$fresh")]) }
+    else if added == 1 && folders == 0 { a.say_ok("toast.imported", [("name", name.clone())]) }
+    else { a.say_ok("toast.importedCount", [("count", "${std.num.max(fresh, added)}")]) }
+}
+
+// ---- Steam ----------------------------------------------------------------------------------------------
+
+fn App.steam_paths(a: App) -> fuentes.steam.Paths { fuentes.steam.Paths.new(a.launch.root, a.launch.home) }
+
+fn App.push_steam(a: App) needs { Desktop, std.sys.Fs } {
+    a.push("__frameReceiveSteam", std.json.encode(a.steam.state(a.steam_paths(), a.settings.steam_user ?? "")))
+}
+
+fn App.steam_event(mut a: App, e: fuentes.steam.Event) needs { System } {
+    a.steam.apply(e)
+    a.push_steam()
+}
+
+/// Starts a Steam job; without a sign-in, that comes first.
+fn App.start_steam(mut a: App, wanted: fuentes.steam.Job) needs { System } {
+    let user = (a.settings.steam_user ?? "").clone()
+    let job: fuentes.steam.Job = if user.is_empty() { .SignIn } else { wanted.clone() }
+    try { a.steam.begin(job)? } catch { e => {
+        a.show(.Some(Toast.error(e.message())))
+        a.push_steam()
+        return
+    } }
+    let id = if job is .Workshop { id } { id.clone() } else { "" }
+    let name = match job {
+        .SignIn => "signIn",
+        .Workshop { .. } => "workshop",
+        .WeFiles => "weFiles",
+    }
+    if !a.start_task(.Steam { job: name, id, root: a.launch.root.clone(), home: a.launch.home.clone(), user }, .Steam) { a.steam_done(.Err(.Cancelled)) }
+    a.push_steam()
+}
+
+fn App.sign_out_steam(mut a: App) needs { System } {
+    a.steam.sign_out(a.steam_paths())
+    a.stop_steam_if_asked()
+    a.settings.steam_user = .None
+    a.save()
+}
+
+fn App.stop_steam_if_asked(mut a: App) needs { System } {
+    if !a.steam.stopping() { return }
+    a.stop_tasks({ j => j is .Steam })
+    a.steam_done(.Err(.Cancelled))
+}
+
+fn App.steam_done(mut a: App, result: Result<fuentes.steam.Outcome, fuentes.Error>) needs { System } {
+    let copy: Result<fuentes.steam.Outcome, fuentes.Error> = match result { .Ok(o) => .Ok(o.clone()), .Err(e) => .Err(e.clone()) }
+    let .Some(end) = a.steam.finish(a.steam_paths(), move copy) else { return }
+    if end.account is .Some(name) && a.settings.steam_user != .Some(name.clone()) {
+        a.settings.steam_user = .Some(name.clone())
+        a.save()
+    }
+    let toast = match end.result {
+        .Ok(.Done) => a.steam_success(end.job),
+        .Ok(.NotOwned) => Toast.error(a.texts.get("steam.toast.notOwned")),
+        .Ok(.LoginRequired) => {
+            a.steam.sign_out(a.steam_paths())
+            a.settings.steam_user = .None
+            a.save()
+            Toast.error(a.texts.get("steam.toast.login"))
+        }
+        .Ok(.Failed { line }) => Toast.error("Steam: $line"),
+        .Err(.Cancelled) => Toast.info(a.texts.get("steam.toast.cancelled")),
+        .Err(e) => Toast.error(e.message()),
+    }
+    a.show(.Some(toast))
+    a.push_steam()
+}
+
+fn App.steam_success(mut a: App, job: fuentes.steam.Job) -> Toast needs { System } {
+    match job {
+        .SignIn => {
+            let .Some(user) = a.settings.steam_user else {
+                return Toast.error(a.texts.get("steam.toast.noAccount"))
+            }
+            Toast.ok(a.texts.with("steam.toast.signedIn", [("user", user.clone())]))
+        }
+        .Workshop { id } => {
+            a.rescan()
+            Toast.ok(a.texts.with("steam.toast.itemDone", [("id", id.clone())]))
+        }
+        .WeFiles => {
+            // A folder that the user chose stays; ours is set only when none works.
+            let own = fuentes.steam.we_assets_dir(a.data.steam())
+            if !is_dir(a.settings.we_assets_override ?? "") && is_dir(own) {
+                a.settings.we_assets_override = .Some(own)
+                a.save()
+            }
+            a.rescan()
+            a.sup.update(a.settings)
+            Toast.ok(a.texts.get("steam.toast.weDone"))
+        }
+    }
+}

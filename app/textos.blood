@@ -1,0 +1,161 @@
+/// Every text of `fondo`, in English and Spanish, and the causes of a failure with the stable codes
+/// that the manager translates by itself.
+namespace fondo
+
+@derive(Copy, Eq, Show)
+pub enum Language { English, Spanish }
+
+pub fn Language.parse(raw: str) -> Option<Language> {
+    match raw { "en" => .Some(.English), "es" => .Some(.Spanish), _ => .None }
+}
+
+/// Why nothing can be shown. `{}` in its text is the file or the name of the failure.
+@derive(Copy, Eq, Show)
+pub enum Cause {
+    BadArgument, MissingFile, UnreadableFile, BadProject, MissingEntry, MissingPresetTarget
+    WindowsApplication, UnsupportedType, UnsupportedVideo, BrokenVideo, UnsupportedImage
+    MissingAssets, SceneFailed, ModelFailed, MusicFailed, ShaderFailed, UnknownParameter
+    NoDisplay, NoMetal, GpuFailed
+}
+
+pub const CAUSES: [Cause; 20] = [
+    .BadArgument, .MissingFile, .UnreadableFile, .BadProject, .MissingEntry, .MissingPresetTarget
+    .WindowsApplication, .UnsupportedType, .UnsupportedVideo, .BrokenVideo, .UnsupportedImage
+    .MissingAssets, .SceneFailed, .ModelFailed, .MusicFailed, .ShaderFailed, .UnknownParameter
+    .NoDisplay, .NoMetal, .GpuFailed
+]
+
+/// Never change a code: the manager knows them.
+pub fn Cause.code(c: Cause) -> str {
+    match c {
+        .BadArgument => "bad_argument"
+        .MissingFile => "missing_file"
+        .UnreadableFile => "unreadable_file"
+        .BadProject => "bad_project"
+        .MissingEntry => "missing_entry"
+        .MissingPresetTarget => "missing_preset_target"
+        .WindowsApplication => "windows_application"
+        .UnsupportedType => "unsupported_type"
+        .UnsupportedVideo => "unsupported_video"
+        .BrokenVideo => "broken_video"
+        .UnsupportedImage => "unsupported_image"
+        .MissingAssets => "missing_assets"
+        .SceneFailed => "scene_failed"
+        .ModelFailed => "model_failed"
+        .MusicFailed => "music_failed"
+        .ShaderFailed => "shader_failed"
+        .UnknownParameter => "unknown_parameter"
+        .NoDisplay => "no_display"
+        .NoMetal => "no_metal"
+        .GpuFailed => "gpu_failed"
+    }
+}
+
+/// The texts of a cause, in English and Spanish.
+pub fn Cause.texts(c: Cause) -> (str, str) {
+    match c {
+        .BadArgument => ("invalid argument: {}", "argumento no válido: {}")
+        .MissingFile => ("the file does not exist: {}", "el archivo no existe: {}")
+        .UnreadableFile => ("cannot read this file: {}", "no se puede leer este archivo: {}")
+        .BadProject => ("the project.json of this wallpaper is not valid: {}", "el project.json de este fondo no es válido: {}")
+        .MissingEntry => ("the main file of this wallpaper is missing: {}", "falta el archivo principal de este fondo: {}")
+        .MissingPresetTarget => ("this preset needs a wallpaper that is not installed: {}", "este preajuste necesita un fondo que no está instalado: {}")
+        .WindowsApplication => ("application wallpapers are Windows programs and do not run on macOS", "los fondos de tipo aplicación son programas de Windows y no funcionan en macOS")
+        .UnsupportedType => ("wallpapers of this type are not supported: {}", "no se admiten fondos de este tipo: {}")
+        .UnsupportedVideo => ("macOS cannot play this video format; convert it to MP4 (H.264 or HEVC): {}", "macOS no puede reproducir este formato de video; conviértelo a MP4 (H.264 o HEVC): {}")
+        .BrokenVideo => ("this video is damaged or uses a codec that macOS does not have: {}", "este video está dañado o usa un códec que macOS no tiene: {}")
+        .UnsupportedImage => ("macOS cannot read this image: {}", "macOS no puede leer esta imagen: {}")
+        .MissingAssets => ("this scene needs the assets folder of Wallpaper Engine: {}", "esta escena necesita la carpeta assets de Wallpaper Engine: {}")
+        .SceneFailed => ("the scene cannot be shown: {}", "no se puede mostrar la escena: {}")
+        .ModelFailed => ("the Live2D model cannot be shown: {}", "no se puede mostrar el modelo Live2D: {}")
+        .MusicFailed => ("the music wallpaper cannot be shown: {}", "no se puede mostrar el fondo de música: {}")
+        .ShaderFailed => ("the shader does not compile: {}", "el shader no compila: {}")
+        .UnknownParameter => ("only shaders have parameters, and this one is not known: {}", "solo los shaders tienen parámetros, y este no se conoce: {}")
+        .NoDisplay => ("no display is connected", "no hay ninguna pantalla conectada")
+        .NoMetal => ("this Mac has no Metal GPU available", "este Mac no tiene una GPU con Metal disponible")
+        .GpuFailed => ("the GPU cannot draw: {}", "la GPU no puede dibujar: {}")
+    }
+}
+
+/// What the terminal shows besides failures.
+@derive(Copy, Eq, Show)
+pub enum Note {
+    Usage, Display, Active, ByUser, Locked, LowPower, Battery, AppRule, Fullscreen, Maximized, Hidden
+    Warning, Script, NeedsListening, NeedsAssets, NoMusicFile, Sound, Muted, NotReopened, GpuTime, TextureMemory
+}
+
+pub const NOTES: [Note; 21] = [
+    .Usage, .Display, .Active, .ByUser, .Locked, .LowPower, .Battery, .AppRule, .Fullscreen, .Maximized, .Hidden
+    .Warning, .Script, .NeedsListening, .NeedsAssets, .NoMusicFile, .Sound, .Muted, .NotReopened, .GpuTime, .TextureMemory
+]
+
+pub fn Note.texts(n: Note) -> (str, str) {
+    match n {
+        .Usage => (USAGE_EN, USAGE_ES)
+        .Display => ("display {}: {}", "pantalla {}: {}")
+        .Active => ("playing", "en marcha")
+        .ByUser => ("paused by the user", "en pausa por el usuario")
+        .Locked => ("paused: the session is locked or the display sleeps", "en pausa: la sesión está bloqueada o la pantalla duerme")
+        .LowPower => ("paused: Low Power Mode", "en pausa: modo de bajo consumo")
+        .Battery => ("paused: on battery", "en pausa: con batería")
+        .AppRule => ("paused by the rule of the app in front", "en pausa por la regla de la app activa")
+        .Fullscreen => ("paused: a full-screen window covers it", "en pausa: la cubre una ventana a pantalla completa")
+        .Maximized => ("paused: a zoomed window covers it", "en pausa: la cubre una ventana maximizada")
+        .Hidden => ("paused: windows hide nearly all of it", "en pausa: las ventanas la tapan casi por completo")
+        .Warning => ("warning: {}", "aviso: {}")
+        .Script => ("script: {}", "script: {}")
+        .NeedsListening => ("this wallpaper reacts to sound or to the current track; allow it with escuchar=si", "este fondo reacciona al sonido o a la canción actual; actívalo con escuchar=si")
+        .NeedsAssets => ("the assets folder of Wallpaper Engine is missing, so some effects are left out; choose it with recursos=folder", "falta la carpeta assets de Wallpaper Engine, así que faltan algunos efectos; elígela con recursos=carpeta")
+        .NoMusicFile => ("cannot play the added music: {}", "no se puede reproducir la música añadida: {}")
+        .Sound => ("volume {}", "volumen {}")
+        .Muted => ("muted", "en silencio")
+        .NotReopened => ("the wallpaper cannot be opened again: {}", "el fondo no se puede volver a abrir: {}")
+        .GpuTime => ("{} frames, {} s of GPU", "{} cuadros, {} s de GPU")
+        .TextureMemory => ("{} MB of textures", "{} MB de texturas")
+    }
+}
+
+priv const USAGE_EN: str = "usage: fondo <video|image|shader.wgsl|page.html|folder> [modo=fill|fit|stretch|center] [fps=30] [escala=1] [recursos=folder] [volumen=0] [velocidad=1] [espejo=x|y|xy] [tapado=95] [pausa=no] [escuchar=si] [idioma=en|es] [parameter=value ...]"
+priv const USAGE_ES: str = "uso: fondo <video|imagen|shader.wgsl|página.html|carpeta> [modo=fill|fit|stretch|center] [fps=30] [escala=1] [recursos=carpeta] [volumen=0] [velocidad=1] [espejo=x|y|xy] [tapado=95] [pausa=no] [escuchar=si] [idioma=en|es] [parámetro=valor ...]"
+
+priv fn chosen(both: (str, str), l: Language) -> str { if l == .Spanish { both.1.clone() } else { both.0.clone() } }
+
+/// Puts each of `parts` in the place of a `{}`.
+pub fn fill_text(text: str, parts: [str]) -> str {
+    let out = ""
+    let from: u64 = 0
+    for p in parts {
+        let at = text.find_from("{}", from) catch { NotFound => break }
+        out.push(text[from..at])
+        out.push(p)
+        from = at + 2
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+pub fn Note.say(n: Note, l: Language, parts: [str]) -> str { fill_text(chosen(n.texts(), l), parts) }
+
+/// Why the wallpaper cannot be shown. `detail` is a file, a name or what a lower layer said, in English.
+@derive(Eq, Show)
+pub struct Failure { pub cause: Cause, pub detail: str = "" }
+
+pub fn failure(cause: Cause, detail: str) -> Failure { Failure { cause, detail: detail.clone() } }
+
+pub fn Failure.say(f: Failure, l: Language) -> str {
+    let text = chosen(f.cause.texts(), l)
+    // Without a detail its colon goes too.
+    if f.detail.is_empty() { text.replace(": {}", "") } else { fill_text(text, [f.detail.clone()]) }
+}
+
+/// The line that tells the manager.
+pub fn Failure.event(f: Failure) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("evento", "error")
+    w.field_str("codigo", f.cause.code())
+    w.field_str("mensaje", f.say(.English))
+    if !f.detail.is_empty() { w.field_str("detalle", f.detail) }
+    w.end_object()
+    w.finish()
+}

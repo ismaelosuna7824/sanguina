@@ -1,0 +1,404 @@
+namespace audio
+
+priv fn song(source: str, state: PlaybackState, position: f64) -> Track {
+    Track { title: "Song", source: source.clone(), state, position, duration: 200.0 }
+}
+
+/// A monitor that shows `t`, sampled at second 0.
+priv fn showing(move t: Track) -> Players {
+    let p = Players.new(PlayersOptions {})
+    p.shown = move t
+    p
+}
+
+/// What a player script prints.
+priv fn answer(state: str, title: str, position: str) -> str { "$state\u{1f}$title\u{1f}Artist\u{1f}Album\u{1f}\u{1f}200\u{1f}$position\n" }
+
+test "player output keeps quotes and newlines in titles" {
+    let .Some(t) = parse_player("playing\u{1f}A \"b\"\nc\u{1f}Artist\u{1f}Album\u{1f}\u{1f}200\u{1f}12,5\n", "Spotify") else { assert false; return }
+    assert t.title == "A \"b\"\nc"
+    assert t.state == .Playing
+    assert t.duration == 200.0
+    assert t.position == 12.5
+}
+
+test "stopped or malformed player output is nothing" {
+    assert parse_player("stopped\n", "Spotify") is .None
+    assert parse_player("playing\u{1f}only title", "Spotify") is .None
+    assert parse_player(answer("dancing", "Song", "1"), "Spotify") is .None
+    assert parse_player("${answer("playing", "Song", "1")}\u{1f}more", "Spotify") is .None
+    assert parse_player("", "Spotify") is .None
+}
+
+test "long titles are cut between characters" {
+    let long = ""
+    for _i in 0u64..600 { long.push("ñ") }
+    let .Some(t) = parse_player(answer("paused", long, "1"), "Spotify") else { assert false; return }
+    assert t.title.len() == 1024
+}
+
+test "tab titles lose the site suffix" {
+    let .Some(t) = parse_tab_title("Song | YouTube Music\n", "chrome") else { assert false; return }
+    assert t.title == "Song"
+    assert t.state == .Playing
+    assert parse_tab_title("YouTube Music\n", "chrome") is .None
+    assert parse_tab_title("\n", "chrome") is .None
+}
+
+test "numbers use any decimal separator and exponents" {
+    assert std.f64.abs(seconds("1,2345E+4\n") - 12345.0) < 1e-9
+    assert std.f64.abs(seconds("83,417") - 83.417) < 1e-9
+    assert seconds("-3") == 0.0
+    assert seconds("missing value") == 0.0
+    assert seconds("inf") == 0.0
+}
+
+test "raw data is decoded from hex" {
+    assert parse_raw_data(std.bytes.of_str("«data tdtaFFD8»\n")) == .Some([0xff, 0xd8])
+    assert parse_raw_data(std.bytes.of_str("«data tdtaF»")) is .None
+    assert parse_raw_data(std.bytes.of_str("«data tdta»")) is .None
+    assert parse_raw_data(std.bytes.of_str("«data tdtaXY»")) is .None
+    assert parse_raw_data(std.bytes.of_str("missing value")) is .None
+    assert parse_raw_data([]) is .None
+}
+
+test "the scripts ask for exact positions and filter tabs in one event per window" {
+    assert source(0).script.contains("tell application \"Music\"\n")
+    for i in 0..PLAYERS {
+        assert !source(i).script.contains("round p")
+        assert source(i).script.trim().ends_with("& d & p\nend tell")
+    }
+    assert source(1).script.contains("(round (du / 1000))")
+    for i in PLAYERS..SOURCES {
+        assert source(i).script.contains("of every tab of w whose URL starts with \"https://music.youtube.com/\"\n")
+        assert !source(i).script.contains("repeat with t")
+    }
+}
+
+test "only Music and Spotify take commands" {
+    assert transport_script(controlled_app("AppleMusic") ?? "", .Next) == "tell application \"Music\" to next track"
+    assert transport_script(controlled_app("Spotify") ?? "", .Toggle) == "tell application \"Spotify\" to playpause"
+    assert !can_control("chrome")
+    assert !can_control("")
+}
+
+test "filters and names" {
+    assert SourceFilter.parse(" Spotify ") == .Spotify
+    assert SourceFilter.parse("apple-music") == .AppleMusic
+    assert SourceFilter.parse("unknown") == .All
+    assert SourceFilter.AppleMusic.matches("AppleMusic")
+    assert !SourceFilter.AppleMusic.matches("Spotify")
+    assert !SourceFilter.Spotify.matches("chrome")
+    assert SourceFilter.All.matches("chrome")
+    assert song("AppleMusic", .Paused, 0.0).source_name() == "Apple Music"
+    assert song("msedge", .Paused, 0.0).source_name() == "Edge"
+    assert Track {}.source_name() == ""
+    assert PlaybackState.Paused.code() == 2
+}
+
+test "changes ignore the position but not the track, its state or its cover" {
+    let a = song("Spotify", .Playing, 10.0)
+    assert !Track { position: 42.0, duration: 121.0, ..a.clone() }.differs(a)
+    assert Track { artwork_rev: 2, ..a.clone() }.differs(a)
+    assert Track { artwork_rev: 2, ..a.clone() }.same_track(a)
+    assert Track { state: .Paused, ..a.clone() }.differs(a)
+    assert !Track { title: "Second", ..a.clone() }.same_track(a)
+}
+
+test "failures double the wait up to a minute and an answer resets it" {
+    let b = Backoff {}
+    assert due(b, 100.0)
+    let waits: Vec<f64> = []
+    for _i in 0u64..4 {
+        record(mut b, false, 0.0, POLL_INTERVAL, 100.0)
+        waits.push(b.next - 100.0)
+    }
+    assert waits == [20.0, 40.0, 60.0, 60.0]
+    assert !due(b, 159.0)
+    for _i in 0u64..100 { record(mut b, false, 0.0, POLL_INTERVAL, 100.0) }
+    assert b.next == 160.0
+    record(mut b, true, BROWSER_INTERVAL, BROWSER_INTERVAL, 100.0)
+    assert b.failures == 0
+    assert !due(b, 114.0)
+    assert due(b, 115.0)
+}
+
+test "play/pause shows its outcome at once and freezes the position" {
+    let p = showing(song("AppleMusic", .Playing, 10.0))
+    p.send(.PlayPause, 1.5)
+    assert p.track().state == .Paused
+    assert p.position(60.0) == 11.5
+    assert p.revision() == 1
+    assert p.timeline_revision() == 1
+    p.send(.PlayPause, 30.0)
+    assert p.track().state == .Playing
+    assert p.position(31.0) == 12.5
+    // Previous and Next do not guess the outcome.
+    p.send(.Next, 32.0)
+    assert p.revision() == 2
+    assert p.commands == [Command.Next]
+}
+
+test "clicks not sent yet collapse to the last target" {
+    let p = showing(song("Spotify", .Playing, 10.0))
+    p.send(.PlayPause, 0.0)
+    assert p.commands == [Command.Pause]
+    p.send(.PlayPause, 0.0)
+    assert p.commands.is_empty()
+    p.send(.Next, 0.0)
+    p.send(.PlayPause, 0.0)
+    p.send(.PlayPause, 0.0)
+    assert p.commands == [Command.Next]
+    let q = showing(song("Spotify", .Paused, 10.0))
+    q.send(.PlayPause, 0.0)
+    assert q.commands == [Command.Play]
+}
+
+test "play/pause without a known state toggles and shows nothing" {
+    let stopped = showing(song("Spotify", .Stopped, 0.0))
+    stopped.send(.PlayPause, 1.0)
+    assert stopped.commands == [Command.Toggle]
+    let nothing = showing(Track {})
+    nothing.send(.PlayPause, 1.0)
+    assert nothing.commands == [Command.Toggle]
+    let tab = showing(song("chrome", .Playing, 0.0))
+    tab.send(.PlayPause, 1.0)
+    assert tab.track().state == .Playing
+    assert tab.revision() == 0
+}
+
+test "only running players are asked, every ten seconds or when they post a change" {
+    provide { FakeTools, FakeProcesses } {
+        let p = Players.new(PlayersOptions {})
+        p.tick(100.0)
+        assert ToolsControl.observing()
+        assert ToolsControl.count() == 0
+        ProcessesControl.set_names(["Finder", "Spotify"])
+        p.tick(105.0)
+        assert ToolsControl.count() == 0
+        p.tick(110.0)
+        assert ToolsControl.count() == 1
+        assert ToolsControl.command(1).starts_with("/usr/bin/osascript -e tell application \"Spotify\"")
+        p.tick(110.1)
+        assert ToolsControl.count() == 1
+
+        // The answer is dated in the middle of the query.
+        ToolsControl.finish(1, answer("playing", "Song", "12,5"), 110.8)
+        p.tick(111.0)
+        assert ToolsControl.closed(1)
+        assert p.track().title == "Song"
+        assert p.revision() == 1
+        assert std.f64.abs(p.position(111.4) - 13.5) < 1e-9
+        assert p.position(1000.0) == 200.0
+
+        p.tick(120.0)
+        assert ToolsControl.count() == 1
+        ToolsControl.post_change()
+        p.tick(120.5)
+        assert ToolsControl.count() == 2
+        ToolsControl.finish(2, answer("playing", "Song", "22"), 120.5)
+        p.tick(120.6)
+        assert p.revision() == 1
+        assert p.timeline_revision() == 2
+        p.tick(130.5)
+        assert ToolsControl.count() == 2
+        p.tick(130.7)
+        assert ToolsControl.count() == 3
+    }
+}
+
+test "a playing source wins over a paused one, and tabs are kept between scans" {
+    provide { FakeTools, FakeProcesses } {
+        ProcessesControl.set_names(["Spotify", "Safari"])
+        let p = Players.new(PlayersOptions {})
+        p.tick(100.0)
+        ToolsControl.finish(1, answer("paused", "Quiet", "1"), 100.0)
+        p.tick(100.1)
+        assert ToolsControl.command(2).contains("\"Safari\"")
+        ToolsControl.finish(2, "Loud - YouTube Music\n", 100.2)
+        p.tick(100.2)
+        assert p.track().title == "Loud"
+        assert p.track().source == "safari"
+        // The next query comes before the browser is due: only Spotify is asked.
+        p.tick(110.3)
+        assert ToolsControl.count() == 3
+        ToolsControl.finish(3, answer("paused", "Quiet", "1"), 110.3)
+        p.tick(110.4)
+        assert ToolsControl.count() == 3
+        assert p.track().title == "Loud"
+        // Without the browser, the paused player shows.
+        ProcessesControl.set_names(["Spotify"])
+        p.tick(120.5)
+        ToolsControl.finish(4, answer("paused", "Quiet", "1"), 120.5)
+        p.tick(120.6)
+        assert p.track().title == "Quiet"
+        assert p.track().state == .Paused
+    }
+}
+
+test "filters and browser exclusion leave sources unasked" {
+    provide { FakeTools, FakeProcesses } {
+        ProcessesControl.set_names(["Music", "Safari"])
+        let p = Players.new(PlayersOptions { filter: .Spotify })
+        p.tick(1.0)
+        let q = Players.new(PlayersOptions { filter: .All, exclude_browsers: true })
+        ProcessesControl.set_names(["Safari"])
+        q.tick(1.0)
+        assert ToolsControl.count() == 0
+    }
+}
+
+test "a failing player is asked less and less until it posts a change" {
+    provide { FakeTools, FakeProcesses } {
+        ProcessesControl.set_names(["Music"])
+        let p = Players.new(PlayersOptions {})
+        let asked: Vec<f64> = []
+        let now: f64 = 0.0
+        while now < 300.0 {
+            let before = ToolsControl.count()
+            p.tick(now)
+            if ToolsControl.count() > before {
+                asked.push(now)
+                ToolsControl.break_tool(before + 1)
+            }
+            now += 1.0
+        }
+        // At 0, then after 20, 40 and 60 seconds, give or take the ten-second query.
+        assert asked.len() == 6
+        ToolsControl.post_change()
+        p.tick(now)
+        assert ToolsControl.count() == 7
+    }
+}
+
+test "a short gap between tracks keeps the last one" {
+    provide { FakeTools, FakeProcesses } {
+        let p = showing(song("Spotify", .Playing, 10.0))
+        p.tick(100.0)
+        p.tick(110.0)
+        assert p.track().title == "Song"
+        p.tick(120.0)
+        assert p.track().title == ""
+        assert p.track().state == .Stopped
+    }
+}
+
+test "a new Music track brings its cover, and the same track keeps it" {
+    provide { FakeTools, FakeProcesses } {
+        ProcessesControl.set_names(["Music"])
+        let hex = std.bytes.Bytes.new()
+        hex.push_str("«data tdta")
+        for b in png(4, 4, [200, 40, 40, 255])? {
+            hex.push_byte(std.enc.hex_digit_upper(b.to_u64() >> 4))
+            hex.push_byte(std.enc.hex_digit_upper(b.to_u64() & 15))
+        }
+        hex.push_str("»\n")
+        let p = Players.new(PlayersOptions {})
+        p.tick(1.0)
+        ToolsControl.finish(1, answer("playing", "Song", "1"), 1.0)
+        p.tick(1.1)
+        assert ToolsControl.command(2).contains("raw data of artwork 1")
+        assert p.track().title == ""
+        ToolsControl.finish(2, hex.to_str()?, 1.2)
+        p.tick(1.2)
+        assert p.track().title == "Song"
+        assert p.track().artwork_rev == 1
+        assert p.track().artwork == png(4, 4, [200, 40, 40, 255])?
+        assert p.track().cover.is_some()
+
+        p.tick(12.0)
+        ToolsControl.finish(3, answer("paused", "Song", "2"), 12.0)
+        p.tick(12.1)
+        assert ToolsControl.count() == 3
+        assert p.track().state == .Paused
+        assert p.track().artwork_rev == 1
+        assert p.track().cover.is_some()
+
+        // The next track has no cover: not an error, and the old one goes away.
+        p.tick(23.0)
+        ToolsControl.finish(4, answer("playing", "Other", "2"), 23.0)
+        p.tick(23.1)
+        ToolsControl.break_tool(5)
+        p.tick(23.2)
+        assert p.track().title == "Other"
+        assert p.track().cover is .None
+        assert p.track().artwork_rev == 2
+    }
+}
+
+test "an answer that overlaps a command is dropped, and the player is asked again" {
+    provide { FakeTools, FakeProcesses } {
+        ProcessesControl.set_names(["Spotify"])
+        let p = showing(song("Spotify", .Playing, 10.0))
+        p.tick(1.0)
+        p.send(.PlayPause, 1.1)
+        assert p.busy()
+        ToolsControl.finish(1, answer("playing", "Song", "11"), 1.2)
+        p.tick(1.2)
+        // The command went out at once and the stale answer did not undo the click.
+        assert ToolsControl.command(2) == "/usr/bin/osascript -e tell application \"Spotify\" to pause"
+        assert p.track().state == .Paused
+        // A query while the command is under way would not count either.
+        ToolsControl.finish(2, "", 1.3)
+        p.tick(1.3)
+        assert !p.busy()
+        assert ToolsControl.count() == 3
+        ToolsControl.finish(3, answer("playing", "Song", "11"), 1.4)
+        p.tick(1.4)
+        assert p.track().state == .Playing
+    }
+}
+
+test "a click after the queue was taken starts a new target" {
+    provide { FakeTools, FakeProcesses } {
+        ProcessesControl.set_names(["Spotify"])
+        let p = showing(song("Spotify", .Playing, 10.0))
+        p.set_paused(true)
+        p.send(.PlayPause, 0.0)
+        p.tick(0.1)
+        assert ToolsControl.command(1).ends_with("to pause")
+        p.send(.PlayPause, 0.2)
+        assert p.commands == [Command.Play]
+        ToolsControl.finish(1, "", 0.3)
+        p.tick(0.3)
+        p.tick(0.4)
+        assert ToolsControl.command(2).ends_with("to play")
+    }
+}
+
+test "clicks that cancel out and commands without a player still finish" {
+    provide { FakeTools, FakeProcesses } {
+        let p = showing(song("Spotify", .Playing, 10.0))
+        p.set_paused(true)
+        p.send(.PlayPause, 0.0)
+        p.send(.PlayPause, 0.0)
+        assert p.busy()
+        p.tick(0.1)
+        assert !p.busy()
+        // Spotify is not running, so nothing is launched.
+        p.send(.Next, 0.2)
+        p.tick(0.3)
+        assert !p.busy()
+        assert ToolsControl.count() == 0
+    }
+}
+
+test "nothing is asked while paused, and a query in progress is killed" {
+    provide { FakeTools, FakeProcesses } {
+        ProcessesControl.set_names(["Spotify"])
+        let p = Players.new(PlayersOptions {})
+        p.tick(1.0)
+        p.set_paused(true)
+        assert ToolsControl.closed(1)
+        p.tick(50.0)
+        ToolsControl.post_change()
+        p.tick(60.0)
+        assert ToolsControl.count() == 1
+        p.set_paused(false)
+        p.tick(60.1)
+        assert ToolsControl.count() == 2
+        p.stop()
+        assert ToolsControl.closed(2)
+        assert !ToolsControl.observing()
+    }
+}

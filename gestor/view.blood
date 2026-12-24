@@ -1,0 +1,223 @@
+/// Everything the page draws, as one JSON object. The names are the ones the page reads.
+namespace gestor
+
+/// A short message at the bottom of the page.
+@derive(Eq, Show, std.Json)
+pub struct Toast {
+    /// `ok`, `info` or `error`.
+    pub kind: str
+    pub message: str
+}
+
+pub fn Toast.ok(message: str) -> Toast { Toast { kind: "ok", message: message.clone() } }
+pub fn Toast.info(message: str) -> Toast { Toast { kind: "info", message: message.clone() } }
+pub fn Toast.error(message: str) -> Toast { Toast { kind: "error", message: message.clone() } }
+
+/// The message to show: a change that could not be saved matters more than "done".
+pub fn with_save_error(toast: Option<Toast>, save_error: Option<str>) -> Option<Toast> {
+    let .Some(why) = save_error else { return toast.clone() }
+    if toast is .Some(t) && t.kind == "error" { return toast.clone() }
+    .Some(Toast.error(why))
+}
+
+/// What the state is made of.
+pub struct ViewParts {
+    pub library: Vec<LibraryItem>,
+    pub scanned_roots: Vec<str>,
+    pub displays: Vec<Display>,
+    pub catalog: Vec<CatalogItem>,
+    pub status: Status,
+    pub settings_path: str,
+    pub we_installed: bool,
+    pub languages: Vec<Language>,
+    pub toast: Option<Toast>,
+}
+
+pub fn state_json(p: ViewParts, s: biblioteca.AppSettings, texts: Texts) -> str needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("library")
+    w.begin_array()
+    for item in p.library { write_item(mut w, item, s) }
+    w.end_array()
+    w.field("scannedRoots", p.scanned_roots)
+    w.key("monitors")
+    w.begin_array()
+    for i in 0..p.displays.len() { write_display(mut w, p.displays[i], i + 1, s, texts) }
+    w.end_array()
+    w.key("settings")
+    write_settings(mut w, s, texts.language, p.languages)
+    w.field("status", p.status)
+    w.field_str("configPath", p.settings_path)
+    w.field_str("appName", APP_NAME)
+    w.field_str("appVersion", VERSION)
+    w.field_bool("weInstalled", p.we_installed)
+    w.field("catalog", p.catalog)
+    w.field("toast", p.toast)
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_item(mut w: std.json.Writer, i: LibraryItem, s: biblioteca.AppSettings) needs { std.sys.Fs } {
+    let audio = s.audio_override_for_path(i.path)
+    let look = s.explicit_display_override_for_path(i.path) ?? biblioteca.WallpaperDisplayOverride { alignment: if i.kind == "Live2D" { "contain" } else { "cover" } }
+    w.begin_object()
+    w.field_str("key", i.key)
+    w.field_str("id", i.id)
+    w.field_str("title", i.title)
+    w.field_str("wallpaperType", i.kind)
+    w.field_str("source", i.source)
+    w.field_str("path", i.path)
+    w.field_str("normKey", i.norm_key)
+    let (full, thumb) = preview_urls(i)
+    w.field_opt("previewUrl", full)
+    w.field_opt("previewThumbUrl", thumb)
+    let ext = extension(i.preview ?? "")
+    w.field_bool("previewIsAnimated", ext == "gif" || ext == "webp")
+    w.field_bool("audioReactive", i.audio_reactive)
+    w.field_bool("mediaIntegration", i.media_integration)
+    w.field_bool("isFavorite", s.is_favorite(i.path))
+    w.field_bool("isImported", i.is_imported)
+    w.field_bool("isDeletable", i.is_deletable)
+    w.field("tags", i.tags)
+    w.field_opt("contentRating", i.content_rating)
+    w.field_opt("description", i.description)
+    w.field("properties", i.properties)
+    w.key("overrides")
+    write_values(mut w, s.property_overrides_for_path(i.path))
+    w.field_bool("audioMuted", audio.muted)
+    w.field_opt("audioVolume", audio.volume)
+    w.field_opt("musicName", if audio.music_path is .Some(m) { .Some(file_name(m)) } else { .None })
+    w.field_bool("canAddMusic", can_add_music(i.kind))
+    w.field_str("alignment", look.alignment)
+    w.field_f32("playbackSpeed", look.playback_speed)
+    w.field_f32("saturation", look.saturation)
+    w.field_f32("hue", look.hue)
+    w.field_f32("brightness", look.brightness)
+    w.field_f32("contrast", look.contrast)
+    w.field_f32("gamma", look.gamma)
+    w.field_bool("flipX", look.flip_x)
+    w.field_bool("flipY", look.flip_y)
+    w.end_object()
+}
+
+/// The addresses of the whole and the small picture. They change with the file, so the page may
+/// keep what it loaded.
+pub fn preview_urls(i: LibraryItem) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    let .Some(path) = i.preview else { return (.None, .None) }
+    let base = "$ORIGIN/preview/${i.key}"
+    if file_stamp(path) is .Some(v) { return (.Some("$base?v=$v"), .Some("$base?mode=thumb&v=$v")) }
+    (.Some(base.clone()), .Some("$base?mode=thumb"))
+}
+
+priv fn write_display(mut w: std.json.Writer, d: Display, number: u64, s: biblioteca.AppSettings, texts: Texts) {
+    w.begin_object()
+    w.field_str("deviceName", d.id)
+    w.field_str("label", texts.with("monitor.displayName", [("number", "$number")]))
+    w.field_bool("isPrimary", d.primary)
+    w.field_i64("x", d.x.to_i64())
+    w.field_i64("y", d.y.to_i64())
+    w.field_u64("mapWidth", d.width.to_u64())
+    w.field_u64("mapHeight", d.height.to_u64())
+    w.field_u64("width", d.pixel_width.to_u64())
+    w.field_u64("height", d.pixel_height.to_u64())
+    w.field_u64("dpiPercent", if d.width == 0 { 100 } else { (d.pixel_width.to_u64() * 100 + d.width.to_u64() / 2) / d.width.to_u64() })
+    w.field_opt("assignedPath", if s.assignment_for_monitor(d.id) is .Some(a) { .Some(a.wallpaper_path.clone()) } else { .None })
+    w.end_object()
+}
+
+/// `language` is the one in use, one of `known`.
+priv fn write_settings(mut w: std.json.Writer, s: biblioteca.AppSettings, language: str, known: [Language]) {
+    w.begin_object()
+    w.field_str("platform", "macos")
+    w.field_str("language", language)
+    w.key("languages")
+    w.begin_array()
+    for l in known { w.value(l) }
+    w.end_array()
+    w.field_str("qualityPreset", s.quality_preset)
+    w.field_u64("targetFps", s.target_fps.to_u64())
+    w.field_u64("renderScalePercent", s.render_scale_percent.to_u64())
+    w.field_u64("particleDensityPercent", s.particle_density_percent.to_u64())
+    w.field_bool("bloomEnabled", s.bloom_enabled)
+    w.field_str("shadowQuality", s.shadow_quality)
+    w.field_bool("reflectionsEnabled", s.reflections_enabled)
+    w.field_bool("ssaoEnabled", s.ssao_enabled)
+    w.field_u64("masterVolume", s.master_volume.to_u64())
+    w.field_bool("muted", s.muted)
+    w.field_bool("pauseOnFullscreen", s.pause_on_fullscreen)
+    w.field_bool("pauseOnMaximized", s.pause_on_maximized)
+    w.field_bool("pauseOnBatterySaver", s.pause_on_battery_saver)
+    w.field_bool("pauseOnBattery", s.pause_on_battery)
+    w.field_bool("pauseFreeMemory", s.pause_free_memory)
+    w.field_bool("muteOnOtherAudio", s.mute_on_other_audio)
+    w.field_bool("listen", may_listen(s))
+    w.field_u64("pauseHiddenPercent", pause_hidden(s))
+    w.field_str("displayMode", s.display_mode)
+    w.field_str("defaultMonitor", s.resolved_default_monitor())
+    w.field_bool("globalHotkeysEnabled", s.global_hotkeys_enabled)
+    w.field("appRules", [RuleForm { exe_name: r.exe_name.clone(), action: rule_action_name(r.action) } for r in s.app_rules])
+    w.field("playlists", [PlaylistForm { id: p.id.clone(), name: p.name.clone(), items: p.items.clone() } for p in s.playlists])
+    w.field_opt("activePlaylistId", s.active_playlist_id)
+    w.key("monitorPlaylists")
+    w.begin_object()
+    s.monitor_playlists.for_each { name, c =>
+        w.key(name)
+        w.begin_object()
+        w.field_opt("playlistId", c.playlist_id)
+        w.field_opt("intervalMinutes", c.interval_minutes)
+        w.end_object()
+    }
+    w.end_object()
+    w.field_u64("hiddenCount", s.hidden_wallpapers.len())
+    w.field_bool("highPerfGpu", s.high_perf_gpu)
+    w.field_bool("singleDecodeClone", s.single_decode_clone)
+    w.field_bool("allowWebRedirects", s.allow_web_redirects)
+    w.field_bool("allowWebPointerInput", s.allow_web_pointer_input)
+    w.field_bool("checkForUpdates", s.check_for_updates)
+    w.field_bool("includePrereleases", s.include_prereleases)
+    w.field_bool("closeToTray", s.close_to_tray)
+    w.field_u64("hideDesktopIconsMinutes", s.hide_desktop_icons_minutes.to_u64())
+    w.field_bool("startWithWindows", s.start_with_windows)
+    w.field_bool("onboardingCompleted", s.onboarding_completed)
+    w.field_bool("workshopNoticeDismissed", s.workshop_notice_dismissed)
+    w.field_u64("playlistIntervalMinutes", s.playlist_interval_minutes.to_u64())
+    w.field_bool("playlistFavoritesOnly", s.playlist_favorites_only)
+    w.field_bool("playlistShuffle", s.playlist_shuffle)
+    w.field_opt("weAssetsOverride", s.we_assets_override)
+    w.field("extraLibraryDirs", s.extra_library_dirs)
+    w.field("music", music_form(s.music))
+    w.end_object()
+}
+
+pub fn music_form(m: biblioteca.MusicWallpaperConfig) -> MusicForm {
+    MusicForm {
+        source_filter: m.source_filter.clone(),
+        visualizer_enabled: m.visualizer_enabled,
+        visualizer_style: m.visualizer_style.clone(),
+        backdrop_style: m.backdrop_style.clone(),
+        show_album_art: m.show_album_art,
+        show_track_info: m.show_track_info,
+        show_progress: m.show_progress,
+        exclude_browsers: m.exclude_browsers,
+        show_controls: m.show_controls,
+    }
+}
+
+/// The settings that the form means, brought into range. `keep` holds what the form does not know.
+pub fn MusicForm.to_config(f: MusicForm, keep: biblioteca.MusicWallpaperConfig) -> biblioteca.MusicWallpaperConfig {
+    let c = biblioteca.MusicWallpaperConfig {
+        source_filter: f.source_filter.clone(),
+        visualizer_enabled: f.visualizer_enabled,
+        visualizer_style: f.visualizer_style.clone(),
+        backdrop_style: f.backdrop_style.clone(),
+        show_album_art: f.show_album_art,
+        show_track_info: f.show_track_info,
+        show_progress: f.show_progress,
+        exclude_browsers: f.exclude_browsers,
+        show_controls: f.show_controls,
+        unknown_fields: keep.unknown_fields.clone(),
+    }
+    c.sanitize()
+    c
+}

@@ -1,0 +1,108 @@
+/// Art meshes: textured triangles, with positions for each of their forms.
+namespace live2d
+
+/// Most triangle corners of a model.
+priv const MAX_INDICES: u64 = 67_108_864
+
+@derive(Copy, Eq, Show)
+priv struct Mesh {
+    texture: i32,
+    flags: u8,
+    /// Position of the first coordinate of the first vertex.
+    uvs: u64,
+    vertices: u64,
+    indices: Span,
+    masks: Span,
+}
+
+priv struct Meshes {
+    items: Vec<Mesh>,
+    bands: Vec<i32>,
+    /// `.None` for a mesh in the space of the model.
+    deformers: Vec<Option<u64>>,
+    uvs: Vec<f32>,
+    /// Vertices of the triangles, counted from the first one of each mesh.
+    indices: Vec<u16>,
+    /// Meshes that clip others.
+    masks: Vec<i32>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct MeshKeyform { opacity: f32, draw_order: f32, positions: u64, multiply: [f32; 3], screen: [f32; 3] }
+
+priv struct MeshKeyforms { spans: Vec<Span>, items: Vec<MeshKeyform> }
+
+priv fn read_meshes(s: Sections) -> Meshes fails { Error } {
+    let count = count_of(s, N_MESHES)
+    let textures = ints(s, 41, count)?
+    let flags = octets(s, 42, count)?
+    let vertices = ints(s, 43, count)?
+    let uv_begins = ints(s, 44, count)?
+    let index_begins = ints(s, 45, count)?
+    let index_counts = ints(s, 46, count)?
+    let mask_begins = ints(s, 47, count)?
+    let mask_counts = ints(s, 48, count)?
+    let bands = ints_or(s, 34, count, 0)?
+    let parents = ints_or(s, 40, count, -1)?
+    let uvs = floats(s, 78, count_of(s, N_UVS))?
+    let indices = shorts(s, 79, count_of(s, N_INDICES))?
+    let masks = ints(s, 80, count_of(s, N_MASKS))?
+
+    let deformer_count = count_of(s, N_DEFORMERS)
+    let items: Vec<Mesh> = Vec.with_capacity(count)
+    let deformers: Vec<Option<u64>> = Vec.with_capacity(count)
+    let vertex_total: u64 = 0
+    let index_total: u64 = 0
+    for i in 0..count {
+        if vertices[i] < 0 { fail damaged("art mesh $i vertex count is negative") }
+        let own = vertices[i].to_u64()
+        if uv_begins[i] < 0 || uv_begins[i].to_u64() + own * 2 > uvs.len() { fail damaged("art mesh $i uv range is outside of its section") }
+        let triangles = span_in(index_begins[i], index_counts[i], indices.len(), "art mesh index")?
+        for k in triangles.from..span_end(triangles) {
+            if indices[k].to_u64() >= own { fail damaged("art mesh $i has an index past its last vertex") }
+        }
+        vertex_total += own
+        index_total += triangles.count
+        if vertex_total > MAX_POINTS || index_total > MAX_INDICES { fail damaged("the art meshes are too large") }
+        if parents[i] >= 0 && parents[i].to_u64() >= deformer_count { fail damaged("art mesh $i has a deformer that does not exist") }
+        deformers.push(if parents[i] < 0 { .None } else { .Some(parents[i].to_u64()) })
+        items.push(Mesh {
+            texture: textures[i], flags: flags[i], uvs: uv_begins[i].to_u64(), vertices: own, indices: triangles
+            masks: span_in(mask_begins[i], mask_counts[i], masks.len(), "art mesh mask")?
+        })
+    }
+    Meshes { items: move items, bands: move bands, deformers: move deformers, uvs: move uvs, indices: move indices, masks: move masks }
+}
+
+/// Reads the forms of the meshes. `positions` is how many coordinates the model has.
+priv fn read_mesh_keyforms(s: Sections, positions: u64) -> MeshKeyforms fails { Error } {
+    let count = count_of(s, N_MESHES)
+    let n = count_of(s, N_MESH_KEYFORMS)
+    let begins = ints(s, 35, count)?
+    let counts = ints(s, 36, count)?
+    let vertices = ints(s, 43, count)?
+    let opacities = floats(s, 68, n)?
+    let draw_orders = floats(s, 69, n)?
+    let position_begins = ints(s, 70, n)?
+    let color_begins = ints_or(s, 107, count, -1)?
+    let multiply = colors(s, 108, count_of(s, N_MULTIPLY), 1.0)?
+    let screen = colors(s, 111, count_of(s, N_SCREEN), 0.0)?
+    let items: Vec<MeshKeyform> = [MeshKeyform {
+        opacity: opacities[i], draw_order: draw_orders[i], positions: position_index(position_begins[i]), multiply: WHITE, screen: BLACK
+    } for i in 0..n]
+    let spans: Vec<Span> = Vec.with_capacity(count)
+    for i in 0..count {
+        let own = span_in(begins[i], counts[i], n, "art mesh keyform")?
+        if vertices[i] < 0 { fail damaged("art mesh $i vertex count is negative") }
+        for k in 0..own.count {
+            let at = own.from + k
+            check_points(items[at].positions, vertices[i].to_u64(), positions, "art mesh")?
+            if color_begins[i] < 0 { continue }
+            let color = color_begins[i].to_u64() + k
+            items[at].multiply = if color < multiply.len() { multiply[color] } else { WHITE }
+            items[at].screen = if color < screen.len() { screen[color] } else { BLACK }
+        }
+        spans.push(own)
+    }
+    MeshKeyforms { spans: move spans, items: move items }
+}

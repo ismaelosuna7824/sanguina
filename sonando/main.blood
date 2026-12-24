@@ -1,0 +1,190 @@
+/// The command line: draws the wallpaper to a PNG, with a track that does not exist.
+namespace sonando
+
+priv const USAGE_EN: str = """
+    usage: sonando --salida <image.png> [--tamano 1920x1080] [--tiempo 2] [--estilo bars|mirror|wave]
+                   [--fondo blur|gradient|minimal] [--idioma en|es] [--cambio <second>] [--pausada] [--sin-pista]
+    """
+priv const USAGE_ES: str = """
+    uso: sonando --salida <imagen.png> [--tamano 1920x1080] [--tiempo 2] [--estilo bars|mirror|wave]
+                 [--fondo blur|gradient|minimal] [--idioma en|es] [--cambio <segundo>] [--pausada] [--sin-pista]
+    """
+
+/// Whether the command speaks Spanish: also when the rest of its arguments are wrong.
+priv fn in_spanish(args: [str]) -> bool {
+    let out = false
+    for i in 1..std.num.max(args.len(), 1) {
+        if args[i - 1] == "--idioma" { out = Texts.of_language(args[i]) == .Some(Texts.spanish()) }
+    }
+    out
+}
+
+priv fn usage(spanish: bool) -> str { if spanish { USAGE_ES } else { USAGE_EN } }
+priv fn cannot_write(spanish: bool, path: str, why: str) -> str { if spanish { "sonando: no puedo escribir $path: $why" } else { "sonando: cannot write $path: $why" } }
+priv fn cannot_encode(spanish: bool) -> str { if spanish { "sonando: no puedo codificar la imagen" } else { "sonando: cannot encode the image" } }
+priv fn cannot_draw(spanish: bool, why: str) -> str { if spanish { "sonando: no puedo dibujar: $why" } else { "sonando: cannot draw: $why" } }
+
+/// Longest side that the command draws, and the longest time that it plays.
+priv const MAX_OUTPUT_SIDE: u32 = 8192
+priv const MAX_SECONDS: f64 = 600.0
+
+/// A command line that was understood.
+@derive(Eq, Show)
+priv struct Command {
+    out: str = ""
+    width: u32 = 1920
+    height: u32 = 1080
+    seconds: f64 = 2.0
+    options: Options = Options {}
+    /// Second in which the track changes.
+    change: Option<f64> = .None
+    is_paused: bool = false
+    is_idle: bool = false
+}
+
+/// Reads the arguments; `.None` is a usage error.
+priv fn parse_command(args: [str]) -> Option<Command> {
+    let c = Command {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        if name == "--pausada" {
+            c.is_paused = true
+            continue
+        }
+        if name == "--sin-pista" {
+            c.is_idle = true
+            continue
+        }
+        if i == args.len() { return .None }
+        let value = args[i]
+        i += 1
+        match name {
+            "--salida" => { c.out = value.clone() }
+            "--tamano" => {
+                let (w, h) = parse_size(value)?
+                c.width = w
+                c.height = h
+            }
+            "--tiempo" => { c.seconds = parse_seconds(value)? }
+            "--cambio" => { c.change = .Some(parse_seconds(value)?) }
+            "--estilo" => { c.options.style = Style.parse(value) }
+            "--idioma" => { c.options.texts = Texts.of_language(value)? }
+            "--fondo" => { c.options.backdrop = Backdrop.parse(value) }
+            _ => return .None
+        }
+    }
+    if c.out.is_empty() { .None } else { .Some(c) }
+}
+
+/// `1920x1080`.
+priv fn parse_size(text: str) -> Option<(u32, u32)> {
+    let sides = text.split("x")
+    if sides.len() != 2 { return .None }
+    let w = std.num.parse_u32(sides[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let h = std.num.parse_u32(sides[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if w == 0 || h == 0 || w > MAX_OUTPUT_SIDE || h > MAX_OUTPUT_SIDE { .None } else { .Some((w, h)) }
+}
+
+priv fn parse_seconds(text: str) -> Option<f64> {
+    let t = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if t >= 0.0 && t <= MAX_SECONDS { .Some(t) } else { .None }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let spanish = in_spanish(args)
+    let .Some(c) = parse_command(args) else {
+        std.sys.Stdio.eprintln(usage(spanish))
+        return 2
+    }
+    provide { grafica.Metal } {
+        try { draw_file(c)?; 0 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln(cannot_write(spanish, path, "$kind")); 1 }
+            image.Error.PixelLimit { .. } | image.Error.Malformed | image.Error.Unsupported => { std.sys.Stdio.eprintln(cannot_encode(spanish)); 1 }
+            e => { std.sys.Stdio.eprintln(cannot_draw(spanish, "$e")); 1 }
+        }
+    }
+}
+
+priv fn draw_file(c: Command) needs { grafica.Metal, std.sys.Fs } fails { grafica.Error, image.Error, std.sys.IoError } {
+    let g = grafica.Gpu.open()?
+    defer grafica.Gpu.close(move g)
+    let pixels = draw_demo(mut g, c)?
+    let png = image.png_encode(image.Image { w: c.width, h: c.height, pixels })?
+    let folder = std.path.parent(c.out) ?? ""
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.Fs.write(c.out, png)?
+}
+
+/// Plays at 60 frames per second until the moment asked for, and draws only that one.
+priv fn draw_demo(mut g: grafica.Gpu, c: Command) -> Vec<u8> needs { grafica.Metal } fails { grafica.Error } {
+    let p = Player.open(mut g, c.width, c.height, c.options, .Rgba8)?
+    let track = if c.is_idle { Track {} } else { demo_track(false, c.is_paused) }
+    let pixels = demo_cover(false)
+    let frames = std.f64.round(c.seconds * 60.0).to_u64()
+    let begun: f64 = 0.0
+    let first = track.position
+    for i in 0..frames + 1 {
+        let time = i.to_f64() / 60.0
+        if c.change is .Some(at) && time >= at && track.cover_rev == 1 {
+            track = demo_track(true, c.is_paused)
+            pixels = demo_cover(true)
+            begun = time
+            first = track.position
+        }
+        if track.state == .Playing { track.position = first + time - begun }
+        let _ = p.update(mut g, Input { time, spectrum: demo_spectrum(time) }, track, .Some(Cover { width: DEMO_SIDE, height: DEMO_SIDE, rgba: pixels }))?
+    }
+    let target = g.target(grafica.TargetDesc { width: c.width, height: c.height })?
+    g.wait_pipelines()
+    let _ = p.draw(mut g, target, c.width, c.height)?
+    let out = g.read_rgba(target)?
+    p.close(mut g)
+    out
+}
+
+// ---- something to show -------------------------------------------------------------------------
+
+priv fn demo_track(is_second: bool, is_paused: bool) -> Track {
+    Track {
+        title: if is_second { "A Much Longer Title That Cannot Possibly Fit in the Space It Is Given Here" } else { "Faded Lights" }
+        artist: "Demo Ensemble", album: "Night Drive", player: "Apple Music", state: if is_paused { .Paused } else { .Playing }
+        position: if is_second { 5.0 } else { 83.0 }, duration: 214.0, cover_rev: if is_second { 2 } else { 1 }
+    }
+}
+
+priv const DEMO_SIDE: u32 = 512
+
+/// A sun over a hill; the second one has other colors.
+priv fn demo_cover(is_second: bool) -> Vec<u8> {
+    let side = DEMO_SIDE.to_i32()
+    let out = Vec.with_capacity_u8(DEMO_SIDE.to_u64() * DEMO_SIDE.to_u64() * 4)
+    for y in 0..side {
+        for x in 0..side {
+            let dx = x - 330
+            let dy = y - 190
+            let c: [i32; 3] = if y > 380 + (x - 180).abs() / 4 { [24, 18, 52] }
+                else if dx * dx + dy * dy < 96 * 96 { [250, 196, 110] }
+                else { [46 + 190 * y / 511, 22 + 70 * (x + y) / 1022, 120 - 80 * y / 511] }
+            let at: [u64; 3] = if is_second { [2, 0, 1] } else { [0, 1, 2] }
+            out.push_bytes([c[at[0]].to_u8(), c[at[1]].to_u8(), c[at[2]].to_u8(), 255])
+        }
+    }
+    out
+}
+
+/// Louder in the low bands, as music is, with two beats per second.
+priv fn demo_spectrum(time: f64) -> Spectrum {
+    let s = Spectrum {}
+    let beat: f32 = if std.f64.rem_euclid(time, 0.5) < 0.1 { 1.0 } else { 0.72 }
+    for i in 0u64..64 {
+        let x = i.to_f32() / 63.0
+        let level = std.f32.clamp(0.85 * std.f32.exp(-1.4 * x) + 0.25 * std.f32.sin(14.0 * x).abs(), 0.05, 1.0) * beat
+        s.left[i] = level
+        s.right[i] = level * 0.92
+        s.peak = std.f32.max(s.peak, level)
+    }
+    s
+}

@@ -1,0 +1,55 @@
+namespace biblioteca
+
+test "strips bom, comments and trailing commas and keeps strings" {
+    let raw = "\u{feff}{\n  // line comment\n  \"url\": \"https://example.com/*not_comment*/\",\n  /* block\n     comment */\n  \"arr\": [1, 2, 3, ],\n  \"nested\": { \"a\": \"x, }\", },\n}"
+    let v = parse_jsonc(raw)?
+    assert v.get("url")?.as_str() == .Some("https://example.com/*not_comment*/")
+    assert v.get("arr")?.encode() == "[1,2,3]"
+    assert v.get("nested")?.get("a")?.as_str() == .Some("x, }")
+}
+
+test "malformed text is an error and never a trap" {
+    let deep = std.text.repeat("[", 100_000)
+    for raw in ["", "{", "\"", "\"\\", "/", "/*", "/* *", "//", ",", "[1,,]", "{\"a\":}", "\u{feff}", "{\"a\\\"", deep] {
+        assert (try parse_jsonc(raw)).is_err()
+        assert (try SceneDocument.parse(raw)).is_err()
+        assert (try WallpaperProject.parse(raw)).is_err()
+        assert (try AppSettings.parse(raw)).is_err()
+    }
+    assert (try parse_jsonc(b"{\"a\": \"\xff\"}")).is_err()
+}
+
+test "damaged documents are read or refused, never a trap" (seed: u64) {
+    let whole = std.bytes.of_str(r#"{ "camera": { "eye": "1 2 é" }, "general": { "properties": { "a": { "min": "0.1", "options": [{ "label": 1e9 }] } }, "bloom": { "user": { "name": "x", "condition": 2 }, "value": -1.5e3 } }, "objects": [{ "id": 1, "padding": "1 2", "colorBlendMode": 7, "effects": [{ "passes": [{ "textures": [null, "b"] }] }] }], "preset": { "k": null }, "workshopid": 77, "monitors": { "D": { "wallpaper_path": "/a\\b/" } }, "master_volume": 80 }"#)
+    let state = seed * 7919 + 1
+    let read: u64 = 0
+    let read_back: u64 = 0
+    for _ in 0..2000 {
+        let doc = whole.clone()
+        for _ in 0..3 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let at = (state >> 8) % doc.len()
+            // Bytes that JSON gives a meaning, and some that are no text.
+            let bytes = b"\"\\{}[],:/*-0919.eE\n \x00\xff\xc3"
+            doc[at] = bytes[(state >> 3) % bytes.len()]
+        }
+        if (try SceneDocument.parse(doc)) is .Ok(scene) {
+            let _ = scene.collect_all_unknown_fields()
+            for o in scene.objects { let _ = o.padding_px() }
+        }
+        if (try WallpaperProject.parse(doc)) is .Ok(p) {
+            let _ = p.wallpaper_type()
+            let _ = p.preset_overrides()
+        }
+        if (try AppSettings.parse(doc)) is .Ok(s) {
+            read += 1
+            if AppSettings.parse(s.to_pretty_json())? == s { read_back += 1 }
+        }
+        let _ = try ParticleDefinition.parse(doc)
+        let _ = try EffectDefinition.parse(doc)
+        let _ = try CameraPathsFile.parse(doc)
+    }
+    // Damage inside a string leaves the document whole, so some are read, and read back the same.
+    assert read > 0
+    assert read_back == read
+}

@@ -1,0 +1,97 @@
+/// Clipping: meshes that are seen only where others are, or only where they are not. The masks of a
+/// frame share a texture: each one has a tile in one of its four channels.
+namespace live2d
+
+priv const FLAG_ADDITIVE: u8 = 1
+priv const FLAG_MULTIPLICATIVE: u8 = 2
+priv const FLAG_INVERTED: u8 = 8
+/// Side of the texture of the masks, and masks from which it has to be larger.
+priv const ATLAS_SIDE: u32 = 1024
+priv const LARGE_ATLAS_SIDE: u32 = 2048
+priv const ATLAS_MASKS: u64 = 36
+
+/// Meshes that clip together.
+@derive(Eq, Show)
+priv struct MaskSet { meshes: Vec<u64>, inverted: bool }
+
+/// The mask of a frame that a set of meshes makes.
+@derive(Eq, Show)
+priv struct Mask {
+    set: u64,
+    /// What it has to cover: left, bottom, right and top.
+    bounds: [f32; 4],
+    channel: u64 = 0,
+    /// Left, bottom, width and height in the texture, from 0 to 1 and with Y up.
+    tile: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    /// Scale and offset from the model to the texture as a target, and as something to read.
+    to_target: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    to_texture: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+}
+
+/// The sets that the meshes use, and the one of each mesh.
+priv fn mask_sets(m: Meshes) -> (Vec<MaskSet>, Vec<Option<u64>>) {
+    let sets: Vec<MaskSet> = []
+    let known: std.BTreeMap<Vec<i32>, u64> = std.BTreeMap.new()
+    let of_meshes: Vec<Option<u64>> = Vec.with_capacity(m.items.len())
+    for mesh in m.items {
+        if mesh.masks.count == 0 {
+            of_meshes.push(.None)
+            continue
+        }
+        let key: Vec<i32> = m.masks.slice(mesh.masks.from, span_end(mesh.masks))
+        key.sort()
+        key.dedup()
+        let inverted = mesh.flags & FLAG_INVERTED != 0
+        let meshes: Vec<u64> = [i.to_u64() for i in key if i >= 0 && i.to_u64() < m.items.len()]
+        key.push(if inverted { -1 } else { -2 })
+        if known.get_cloned(key) is .Some(set) {
+            of_meshes.push(.Some(set))
+            continue
+        }
+        of_meshes.push(.Some(sets.len()))
+        known.insert(move key, sets.len())
+        sets.push(MaskSet { meshes: move meshes, inverted })
+    }
+    (move sets, move of_meshes)
+}
+
+/// The channel and the tile of mask `i` of `count`, which spread evenly.
+priv fn mask_tile(i: u64, count: u64) -> (u64, [f32; 4]) {
+    let channel: u64 = 0
+    let cell = i
+    let own: u64 = 0
+    while true {
+        own = count / 4 + (if channel < count % 4 { 1 } else { 0 })
+        if cell < own { break }
+        cell -= own
+        channel += 1
+    }
+    let (cols, rows): (u64, u64) = if own == 1 { (1, 1) } else if own == 2 { (2, 1) } else if own <= 4 { (2, 2) } else if own <= 9 { (3, 3) } else {
+        let c = std.f32.max(std.f32.ceil(own.to_f32().sqrt()), 1.0).to_u64()
+        (c, (own + c - 1) / c)
+    }
+    let w = 1.0 / cols.to_f32()
+    let h = 1.0 / rows.to_f32()
+    (channel, [(cell % cols).to_f32() * w, (cell / cols).to_f32() * h, w, h])
+}
+
+/// Gives each mask its tile, and fits in it what the mask covers with a margin.
+priv fn place_masks(mut masks: Vec<Mask>) {
+    let count = masks.len()
+    for i in 0..count {
+        let (channel, tile) = mask_tile(i, count)
+        let b = masks[i].bounds
+        let w = std.f32.max(b[2] - b[0], 1e-4)
+        let h = std.f32.max(b[3] - b[1], 1e-4)
+        let left = b[0] - w * 0.05
+        let bottom = b[1] - h * 0.05
+        let sx = tile[2] / (w + w * 0.05 * 2.0)
+        let sy = tile[3] / (h + h * 0.05 * 2.0)
+        let x = -left * sx + tile[0]
+        let y = -bottom * sy + tile[1]
+        masks[i].channel = channel
+        masks[i].tile = tile
+        masks[i].to_target = [sx * 2.0, sy * 2.0, x * 2.0 - 1.0, y * 2.0 - 1.0]
+        masks[i].to_texture = [sx, -sy, x, 1.0 - tile[1] + bottom * sy]
+    }
+}

@@ -1,0 +1,119 @@
+/// Reads the files of a wallpaper, which come from strangers: only regular files, up to a given
+/// size, and only inside the wallpaper's folder.
+namespace biblioteca
+
+/// Largest manifest: `stream.json`, `libraryfolders.vdf`, our own settings.
+pub const MAX_MANIFEST_BYTES: u64 = 16_777_216
+/// Largest loose asset: a texture, a model, `scene.json`, a shader.
+pub const MAX_ASSET_BYTES: u64 = 1_073_741_824
+/// Largest `.pkg` archive; its 32-bit offsets cannot address more.
+pub const MAX_PACKAGE_BYTES: u64 = 4_294_967_296
+
+/// Reads a regular file of at most `max` bytes; a pipe, device or folder fails.
+pub fn read_file(path: str, max: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded(path, max)?
+}
+
+/// [[read_file]] for UTF-8 text.
+pub fn read_text_file(path: str, max: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.bytes.Bytes.into_str(read_file(path, max)?)?
+}
+
+/// What `path` leads to, following symlinks; `.None` when nothing can be reached there.
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_at(path) == .Some(std.sys.FileKind.File) }
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_at(path) == .Some(std.sys.FileKind.Dir) }
+
+/// `path` with every symlink resolved. Unlike `Fs.resolve`, fails when nothing is there.
+priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path)?
+    let _ = std.sys.Fs.lstat(real)?
+    real
+}
+
+priv fn is_within(path: str, root: str) -> bool {
+    path == root || std.path.is_under_in(.Posix, path, root)
+}
+
+/// Whether the existing `path`, with every symlink resolved, is inside `root`. False when `path`
+/// cannot be resolved. When `root` itself cannot be resolved (some RAM, network or FUSE drives),
+/// only a symlink at `path` is refused, so such drives keep working.
+pub fn is_inside_dir(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let real_root = try { canonical(root)? } catch {
+        std.sys.IoError { .. } => {
+            let is_link = try { std.sys.Fs.lstat(path)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+            return !is_link
+        }
+    }
+    try { is_within(canonical(path)?, real_root) } catch { std.sys.IoError { .. } => false }
+}
+
+/// Opens `path` for reading only if the file that was opened is the one [[is_inside_dir]] would
+/// accept. The check comes after opening, so a file swapped for a symlink that leads out of `root`
+/// in between is refused with `Denied`.
+///
+/// Not covered: a parent folder swapped during the check itself, and a hard link inside `root` to a
+/// file outside it.
+pub fn open_inside_dir(root: str, path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Non-blocking, so that a pipe without a writer cannot hold the thread.
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    check_opened(root, path, std.sys.Fs.stat_fd(fd)?)?
+    fd
+}
+
+/// Reads the regular file at `path`, of at most `max` bytes, through [[open_inside_dir]].
+pub fn read_inside_dir(root: str, path: str, max: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_inside_dir(root, path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.read_regular_bounded_fd(fd, max)? } catch { e => fail e.with_path(path) }
+}
+
+/// Fails `Denied` unless `opened` is the file at `path` with every symlink resolved, and that file
+/// is inside `root`.
+priv fn check_opened(root: str, path: str, opened: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real_root: Option<str> = try { .Some(canonical(root)?) } catch { std.sys.IoError { .. } => .None }
+    // A symlink's own metadata never matches the file it leads to.
+    let expected = if real_root is .Some(inside) {
+        let real = std.sys.Fs.resolve(path)?
+        if !is_within(real, inside) { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.lstat(real)?
+    } else {
+        std.sys.Fs.lstat(path)?
+    }
+    let id = expected.file_id()
+    if id is .None || id != opened.file_id() { fail std.sys.io(.Denied, path) }
+}
+
+/// Whether `path` names something inside the folder it is joined to, judged from the text alone, so
+/// that no file is touched for an absolute path. Windows drives and leading backslashes are refused
+/// too: the text may come from there.
+pub fn is_inside_relative(path: str) -> bool {
+    let b: [u8] = path
+    if b.len() == 0 || b[0] == '/' || b[0] == '\\' { return false }
+    if b.len() >= 2 && b[1] == ':' && std.text.is_ascii_alpha(b[0]) { return false }
+    !has_parent_part(path)
+}
+
+priv fn has_parent_part(path: str) -> bool {
+    for part in std.text.split_views(path, "/") {
+        if part == ".." { return true }
+    }
+    false
+}
+
+/// The extension of the last part of `path` in lower case, or `""`.
+priv fn extension(path: str) -> str {
+    if std.path.extension_view(path) is .Some(ext) { std.text.ascii_lower_str(ext.to_owned()) } else { "" }
+}
+
+/// The last part of `path` without its extension.
+priv fn file_stem(path: str) -> view str {
+    let .Some(name) = std.path.file_name_view(path) else { return "" }
+    let .Some(ext) = std.path.extension_view(name) else { return name }
+    name[..name.len() - ext.len() - 1]
+}

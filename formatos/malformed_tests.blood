@@ -1,0 +1,63 @@
+namespace formatos
+
+/// Changes or cuts a few bytes, with small numbers more often than chance would give.
+fn damage(bytes: [u8], mut rng: std.rand.Rng) -> Vec<u8> {
+    let out = bytes.to_vec()
+    for _ in 0..1 + rng.below(3) {
+        let at = rng.below(out.len())
+        match rng.below(8) {
+            0 => out.truncate(std.num.max(at, 1)),
+            1 | 2 | 3 => out[at] = rng.below(4).to_u8(),
+            4 => out[at] = 0xff,
+            _ => out[at] = rng.below(256).to_u8(),
+        }
+    }
+    out
+}
+
+/// Uses everything that a reader of the texture may call.
+fn use_tex(bytes: [u8]) fails { Error } {
+    let tex = TexFile.from_bytes(bytes)?
+    let _ = tex.decoded_rgba_bytes(0)
+    let mip = tex.gpu_mip(0, 0)?
+    assert mip.data.len() == mip.row_bytes * mip.rows
+    let picture = tex.decode_rgba(0)?
+    assert picture.pixels.len() == picture.width.to_u64() * picture.height.to_u64() * 4
+}
+
+fn use_pkg(move bytes: Vec<u8>) fails { Error } {
+    let archive = PkgArchive.from_bytes(move bytes)?
+    for i in 0..archive.entries().len() {
+        assert archive.entry_bytes(i) is .Some(_)
+        assert archive.get_view(archive.entries()[i].raw_path) is .Some(_)
+        let path = archive.entries()[i].safe_relative_path()?
+        assert !path.starts_with("/") && !path.contains("..")
+    }
+}
+
+test "damaged files fail without a trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let files: Vec<(str, Vec<u8>)> = [("scene.json", [1, 2, 3]), ("materials\\a.tex", [4]), ("./b//c", [])]
+    let pkg = build_pkg("PKGV0020", files)
+    let mdl = small_puppet([resting_bone(-1), resting_bone(0)])
+    let end = mdl.len() + 9
+    mdl.push_bytes(morph_clips())
+    close_section(mut mdl, end)
+
+    let failed: u64 = 0
+    for _ in 0..200 {
+        let damaged = damage(pkg, mut rng)
+        failed += try { use_pkg(move damaged)?; 0 } catch { _ => 1 }
+        failed += try { let _ = MdlFile.from_bytes(damage(mdl, mut rng))?; 0 } catch { _ => 1 }
+        for format in [0u32, 4, 6, 7, 8, 9] {
+            let pixels = std.rand.stream_bytes(rng.next(), 8 * 8 * 4)
+            let spec = TexSpec { format, flags: TEX_FLAG_IS_GIF, tex: (8, 8), img: (6, 5), lz4: rng.below(2) == 0 }
+            let tex = build_tex(spec, pixels)?
+            tex.push_bytes(b"TEXS0003\0")
+            for field in [1u32, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0] { tex.push_u32_le(field) }
+            failed += try { use_tex(damage(tex, mut rng))?; 0 } catch { _ => 1 }
+        }
+    }
+    // Most damage hits pixels, but enough of it must reach the error paths.
+    assert failed > 50
+}

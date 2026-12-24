@@ -1,0 +1,304 @@
+/// Imports a wallpaper from a `.zip` or `.7z`. The system's own `bsdtar` reads the archive and
+/// writes it as one plain stream, so nothing is written to disk but what is checked here: no path
+/// leaves the folder, links are skipped, and size and number of files are bounded.
+namespace gestor
+
+priv const MAX_EXTRACT_BYTES: u64 = 1_073_741_824
+priv const MAX_EXTRACT_FILES: u64 = 5000
+/// Folder levels searched for the main file.
+priv const ENTRY_DEPTH: u64 = 5
+
+@derive(Eq, Show)
+pub struct ArchiveError { pub why: str }
+
+/// An archive that became a wallpaper folder.
+@derive(Eq, Show, std.Json)
+pub struct Imported {
+    pub dir: str
+    pub title: str
+    /// `Live2D`, `Scene`, `Web` or `Video`.
+    pub kind: str
+}
+
+pub fn is_supported_archive(path: str) -> bool {
+    let ext = extension(path)
+    ext == "zip" || ext == "7z"
+}
+
+/// Unpacks `archive` into a folder of `downloads`. The folder of an earlier import of the same file
+/// is replaced only once the new one is complete.
+pub fn import_archive(archive: str, downloads: str) -> Imported needs { std.sys.Fs, std.sys.Process } fails { ArchiveError } {
+    if !is_supported_archive(archive) { fail ArchiveError { why: "Unsupported archive format" } }
+    if !is_file(archive) { fail ArchiveError { why: "Archive not found: `$archive`" } }
+    let stem = file_stem(archive)
+    let name = "import-${slug(stem)}-${hex16(fnv1a(std.text.ascii_lower_str(archive)))[8..].clone()}"
+    let final_dir = std.path.join(downloads, name)
+    let work = std.path.join(downloads, ".$name.partial")
+    // Left by a crash.
+    remove_quietly(work)
+    try {
+        std.sys.Fs.make_dir_all(work)?
+        unpack(archive, work)?
+        hoist_project_folder(work)?
+        // The library skips a folder whose `project.json` cannot be read; one is written below.
+        let manifest = std.path.join(work, "project.json")
+        if is_file(manifest) && load_project(work) is .None { std.sys.Fs.remove(manifest)? }
+        let title = derive_title(stem, "")
+        let kind = ""
+        if load_project(work) is .Some(p) {
+            if !trim(p.title).is_empty() { title = trim(p.title).to_owned() }
+            kind = type_label(p.wallpaper_type())
+        } else {
+            let .Some(entry) = detect_entry(work) else {
+                fail ArchiveError { why: "No supported wallpaper (project.json, .pkg, .model3.json, index.html, video or image) found inside `${file_name(archive)}`" }
+            }
+            title = derive_title(stem, entry.file)
+            std.sys.write_text(manifest, wrapper_project(title, entry, find_preview_image(work)))?
+            kind = entry.kind
+        }
+        if exists(final_dir) { std.sys.Fs.remove_tree(final_dir)? }
+        std.sys.Fs.rename(work, final_dir)?
+        Imported { dir: final_dir, title, kind }
+    } catch {
+        ArchiveError { why } => {
+            remove_quietly(work)
+            fail ArchiveError { why }
+        }
+        e => {
+            remove_quietly(work)
+            fail ArchiveError { why: "cannot unpack: $e" }
+        }
+    }
+}
+
+priv fn remove_quietly(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+priv fn load_project(dir: str) -> Option<biblioteca.WallpaperProject> needs { std.sys.Fs } {
+    try { .Some(biblioteca.WallpaperProject.load_from_dir(dir)?) } catch { _ => .None }
+}
+
+/// Runs `bsdtar` and writes its stream below `dest`.
+priv fn unpack(archive: str, dest: str) needs { std.sys.Fs, std.sys.Process } fails { ArchiveError, std.sys.IoError } {
+    unpack_with(archive, Unpacker { dest: dest.clone(), reader: tar.Reader.with_options(tar.Options.raw()) })?
+}
+
+/// Unpacks the application in `archive` below `dest`. Unlike [[unpack]] it skips nothing: a link, a path
+/// that leads elsewhere or anything beside the application refuses the whole archive. Every file is on
+/// the disk when it returns.
+pub fn unpack_application(archive: str, dest: str) needs { std.sys.Fs, std.sys.Process } fails { ArchiveError, std.sys.IoError } {
+    unpack_with(archive, Unpacker { dest: dest.clone(), reader: tar.Reader.with_options(tar.Options.raw()), only: "$APP_NAME.app" })?
+}
+
+priv fn unpack_with(archive: str, move u: Unpacker) needs { std.sys.Fs, std.sys.Process } fails { ArchiveError, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/bsdtar")
+    // `@` reads the members of another archive.
+    cmd.args = ["-cf", "-", "--format=pax", "@$archive"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    try { u.drain(mut child)? } catch {
+        e => {
+            child.abort()
+            fail e
+        }
+    }
+    if !(child.wait()? is .Code { code } && code == 0) { fail ArchiveError { why: "The archive is damaged" } }
+}
+
+priv struct Unpacker {
+    dest: str,
+    reader: tar.Reader,
+    /// The one folder that an application's archive may hold; empty for a wallpaper.
+    only: str = "",
+    files: u64 = 0,
+    bytes: u64 = 0,
+}
+
+priv fn Unpacker.drain(mut u: Unpacker, mut child: std.sys.IoChild) needs { std.sys.Fs } fails { ArchiveError, std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    // `.None` while a member is being skipped.
+    let out: Option<std.os.Fd> = .None
+    defer close_file(move out)
+    loop {
+        chunk.clear()
+        if child.read_stdout_some(mut chunk)? == 0 { break }
+        u.reader.push(chunk)
+        loop {
+            let step = try { u.reader.next()? } catch { _ => fail ArchiveError { why: "The archive is damaged" } }
+            match step {
+                .Entry(h) => {
+                    let fresh = u.begin(h)?
+                    close_file(std.mem.replace(mut out, move fresh))
+                }
+                .Data { at, len } => {
+                    u.bytes += len
+                    if u.bytes > MAX_EXTRACT_BYTES { fail ArchiveError { why: "Archive exceeds maximum extracted size (1 GiB)" } }
+                    if out is .Some(fd) { std.sys.Fs.write_all(fd, u.reader.buffer()[at..at + len])? }
+                }
+                .EntryEnd => {
+                    if !u.only.is_empty() && out is .Some(fd) { std.sys.Fs.sync(fd, .Ordered)? }
+                    close_file(std.mem.replace(mut out, .None))
+                }
+                .NeedMore | .End => break
+            }
+        }
+    }
+    try { u.reader.expect_end()? } catch { _ => fail ArchiveError { why: "The archive is damaged" } }
+}
+
+priv fn close_file(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move fd is .Some(f) { let _ = try std.sys.Fs.close(move f) }
+}
+
+/// Creates what `h` names; `.None` when nothing is to be written.
+priv fn Unpacker.begin(mut u: Unpacker, h: tar.Header) -> Option<std.os.Fd> needs { std.sys.Fs } fails { ArchiveError, std.sys.IoError } {
+    let strict = !u.only.is_empty()
+    let .Some(rel) = safe_relative_path(h.path) else {
+        if strict { fail ArchiveError { why: "unexpected entry `${one_line(h.path, 80)}`" } }
+        return .None
+    }
+    if strict && (!(h.kind is .Directory || h.kind is .Regular) || !is_within(rel, u.only)) { fail ArchiveError { why: "unexpected entry `${one_line(rel, 80)}`" } }
+    let path = std.path.join(u.dest, rel)
+    if h.kind is .Directory {
+        std.sys.Fs.make_dir_all(path)?
+        return .None
+    }
+    // A link could lead out of the folder.
+    if !(h.kind is .Regular) { return .None }
+    u.files += 1
+    if u.files > MAX_EXTRACT_FILES { fail ArchiveError { why: "Archive exceeds maximum supported file count (5000)" } }
+    if parent_dir(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    if !strict { return .Some(std.sys.Fs.open(path, .Truncate)?) }
+    // The same file twice would hide one of them from whoever looks at the archive.
+    .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, if rel.starts_with("${u.only}/Contents/MacOS/") { 0o755 } else { 0o644 })?)
+}
+
+/// The path of a member below the folder it unpacks to; `.None` for one that would leave it, and for
+/// the files macOS adds to archives.
+pub fn safe_relative_path(raw: str) -> Option<str> {
+    if raw.contains("\0") { return .None }
+    let path = raw.replace("\\", "/")
+    if path.starts_with("/") || (path.len() >= 2 && path.byte(1) == ':') { return .None }
+    let parts: Vec<str> = []
+    for part in std.text.split_views(path, "/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." || part.starts_with("._") || std.text.eq_ignore_ascii_case(part, "__MACOSX") { return .None }
+        parts.push(part.to_owned())
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "/")) }
+}
+
+/// An archive often holds one folder that holds the wallpaper, while the library reads
+/// `project.json` only at the top. When nothing but folders sit above it, its folder becomes `dest`.
+priv fn hoist_project_folder(dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = dest.clone()
+    while !is_file(std.path.join(dir, "project.json")) {
+        let only: Option<str> = .None
+        for e in std.sys.Fs.list(dir)? {
+            if e.name.starts_with(".") || e.name == "Thumbs.db" || e.name == "desktop.ini" { continue }
+            if only.is_some() || !(e.kind is .Dir) { return }
+            only = .Some(std.path.join(dir, e.name))
+        }
+        let .Some(next) = only else { return }
+        dir = next
+    }
+    if dir == dest { return }
+    let staging = "$dest.hoist"
+    remove_quietly(staging)
+    std.sys.Fs.rename(dir, staging)?
+    std.sys.Fs.remove_tree(dest)?
+    std.sys.Fs.rename(staging, dest)?
+}
+
+/// The main file of an unpacked folder without a `project.json`.
+@derive(Eq, Show)
+priv struct FoundEntry { file: str, project_type: str, kind: str }
+
+priv fn detect_entry(root: str) -> Option<FoundEntry> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    collect_files(root, "", 0, mut files)
+    files.sort()
+    if find_named(files, ".model3.json", false) is .Some(file) { return .Some(FoundEntry { file, project_type: "live2d", kind: "Live2D" }) }
+    if find_named(files, ".pkg", false) is .Some(file) { return .Some(FoundEntry { file, project_type: "scene", kind: "Scene" }) }
+    if find_named(files, "scene.json", true) is .Some(file) { return .Some(FoundEntry { file, project_type: "scene", kind: "Scene" }) }
+    if find_named(files, "index.html", true) is .Some(file) { return .Some(FoundEntry { file, project_type: "web", kind: "Web" }) }
+    for f in files {
+        if extension(f) == "html" || extension(f) == "htm" { return .Some(FoundEntry { file: f.clone(), project_type: "web", kind: "Web" }) }
+    }
+    for f in files { if is_video(f) || is_image(f) { return .Some(FoundEntry { file: f.clone(), project_type: "video", kind: "Video" }) } }
+    .None
+}
+
+/// The first file that ends in `name`, or whose whole name it is.
+priv fn find_named(files: Vec<str>, name: str, whole: bool) -> Option<str> {
+    for f in files {
+        let low = std.text.ascii_lower_str(f)
+        if if whole { file_name(low) == name } else { low.ends_with(name) } { return .Some(f.clone()) }
+    }
+    .None
+}
+
+priv fn find_preview_image(root: str) -> Option<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    collect_files(root, "", 0, mut files)
+    files.sort()
+    for name in ["preview.gif", "preview.jpg", "preview.png", "icon.png", "thumbnail.png"] {
+        if find_named(files, name, true) is .Some(f) { return .Some(f) }
+    }
+    .None
+}
+
+/// Files below `root`, as paths relative to it. The folder holds no links.
+priv fn collect_files(root: str, below: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > ENTRY_DEPTH { return }
+    let entries = try { std.sys.Fs.list(if below.is_empty() { root.clone() } else { std.path.join(root, below) })? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let path = if below.is_empty() { e.name.clone() } else { "$below/${e.name}" }
+        if e.kind is .Dir { collect_files(root, path, depth + 1, mut out) } else if e.kind is .File { out.push(path) }
+    }
+}
+
+priv fn wrapper_project(title: str, entry: FoundEntry, preview: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("title", title)
+    w.field_str("type", entry.project_type)
+    w.field_str("file", entry.file)
+    if preview is .Some(p) { w.field_str("preview", p) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn derive_title(stem: str, entry: str) -> str {
+    let name = file_name(entry)
+    if std.text.ascii_lower_str(name).ends_with(".model3.json") {
+        let model = trim(name[..name.len() - ".model3.json".len()]).to_owned()
+        if !model.is_empty() { return model }
+    }
+    let clean = trim(stem.replace("_", " ").replace("-", " ")).to_owned()
+    if clean.is_empty() { "Imported Wallpaper" } else { clean }
+}
+
+/// At most 32 letters, digits and single dashes.
+priv fn slug(raw: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(raw) {
+        if out.len() >= 32 { break }
+        let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if (low >= 'a' && low <= 'z') || (low >= '0' && low <= '9') { out.push_byte(low) }
+        else if (b == '-' || b == '_' || b == ' ') && !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    if out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out.is_empty() { "archive" } else { out }
+}
+
+/// What the page calls each type.
+priv fn type_label(t: biblioteca.WallpaperType) -> str {
+    match t {
+        .Scene => "Scene",
+        .Video => "Video",
+        .Web => "Web",
+        .Application => "Application",
+        .Live2D => "Live2D",
+        .Music => "Music",
+        _ => "Scene",
+    }
+}

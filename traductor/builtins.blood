@@ -1,0 +1,275 @@
+/// GLSL and HLSL library functions, with the argument promotion HLSL applies.
+namespace traductor
+
+/// HLSL and old GLSL names of functions.
+priv fn canonical(name: str) -> str {
+    match name {
+        "frac" => "fract"
+        "lerp" => "mix"
+        "atan2" => "atan"
+        "ddx" => "dFdx"
+        "ddy" => "dFdy"
+        // The engine's GLSL backend defines it so, which rounds down instead of towards zero.
+        "fmod" => "mod"
+        "rsqrt" => "inversesqrt"
+        _ => name.clone()
+    }
+}
+
+/// MSL name of a function that works component by component on floats, by argument count.
+priv fn float_function(name: str, n: u64) -> Option<str> {
+    if n == 1 {
+        let same = match name {
+            "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh"
+                | "atanh" | "exp" | "exp2" | "log" | "log2" | "sqrt" | "floor" | "ceil" | "trunc" | "fract"
+                | "saturate" => true
+            _ => false
+        }
+        if same { return .Some("metal::$name") }
+        return match name {
+            "inversesqrt" => .Some("metal::rsqrt")
+            // Halves go to the even neighbour.
+            "round" | "roundEven" => .Some("metal::rint")
+            "degrees" => .Some("we::degrees")
+            "radians" => .Some("we::radians")
+            "dFdx" => .Some("metal::dfdx")
+            "dFdy" => .Some("metal::dfdy")
+            "fwidth" => .Some("metal::fwidth")
+            _ => .None
+        }
+    }
+    if n == 2 {
+        return match name {
+            "pow" => .Some("metal::pow")
+            "step" => .Some("metal::step")
+            "atan" => .Some("metal::atan2")
+            "mod" => .Some("we::mod")
+            _ => .None
+        }
+    }
+    if n != 3 { return .None }
+    match name {
+        "mix" => .Some("metal::mix")
+        "fma" => .Some("metal::fma")
+        "smoothstep" => .Some("we::smoothstep")
+        _ => .None
+    }
+}
+
+priv fn cast_all(mut u: Unit, args: Vec<u32>, ty: Ty) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
+    for a in args { out.push(cast(mut u, a, ty)?) }
+    out
+}
+
+priv fn call_builtin(mut u: Unit, word: str, args: Vec<u32>, line: u32) -> Option<u32> fails { Error } {
+    if args.is_empty() { return .None }
+    if word.starts_with("CAST") && args.len() == 1 {
+        let to: Option<Ty> = match word {
+            "CAST2" => .Some(floats(2))
+            "CAST3" => .Some(floats(3))
+            "CAST4" => .Some(floats(4))
+            "CAST3X3" => .Some(.Mat { c: 3, r: 3 })
+            "CASTF" => .Some(FLOAT)
+            "CASTI" => .Some(INT)
+            "CASTU" => .Some(UINT)
+            _ => .None
+        }
+        if to is .Some(ty) { return .Some(construct(mut u, ty, args, line)?) }
+    }
+    if type_of(u, args[0]) is .Sampler(d) { return texture_call(mut u, word, d, args, line)? }
+    let name = canonical(word)
+    if name == "mul" && args.len() == 2 { return multiply(mut u, args[0], args[1], line)? }
+    let tys: Vec<Ty> = [type_of(u, a) for a in args]
+    let common = unify(tys)
+
+    if float_function(name, args.len()) is .Some(f) {
+        let .Some((_, n)) = common else { return .None }
+        if name is "dFdx" | "dFdy" | "fwidth" && u.stage == .Vertex {
+            fail unit_error(u, line, .Type, "`$name` only works in a fragment shader")
+        }
+        return .Some(native(mut u, f, cast_all(mut u, args, floats(n))?, floats(n), line)?)
+    }
+    let whole = match name {
+        "abs" => args.len() == 1
+        "sign" => args.len() == 1
+        "min" | "max" => args.len() == 2
+        "clamp" => args.len() == 3
+        _ => false
+    }
+    if whole {
+        let .Some((k, n)) = common else { return .None }
+        let ty: Ty = .Num { k: at_least_int(k), n }
+        if k == .Uint && (name == "abs" || name == "sign") {
+            if name == "abs" { return .Some(args[0]) }
+            return .None
+        }
+        let f = if name == "sign" { "we::sign" } else { "metal::$name" }
+        return .Some(native(mut u, f, cast_all(mut u, args, ty)?, ty, line)?)
+    }
+    match name {
+        "length" | "normalize" | "distance" | "dot" | "reflect" => {
+            let want: u64 = if name == "length" || name == "normalize" { 1 } else { 2 }
+            let .Some((_, n)) = common else { return .None }
+            if args.len() != want { return .None }
+            let a = cast_all(mut u, args, floats(n))?
+            let vector = name == "normalize" || name == "reflect"
+            // Metal has no scalar version of these.
+            let f = if n == 1 { "we::$name" } else { "metal::$name" }
+            return .Some(native(mut u, f, a, if vector { floats(n) } else { FLOAT }, line)?)
+        }
+        "refract" | "faceforward" if args.len() == 3 => {
+            let .Some((_, n)) = (if name == "refract" { unify([tys[0], tys[1]]) } else { common }) else { return .None }
+            if n == 1 { return .None }
+            let last: Ty = if name == "refract" { FLOAT } else { floats(n) }
+            let a: Vec<u32> = [cast(mut u, args[0], floats(n))?, cast(mut u, args[1], floats(n))?, cast(mut u, args[2], last)?]
+            return .Some(native(mut u, "metal::$name", a, floats(n), line)?)
+        }
+        "cross" if args.len() == 2 && common.is_some() => {
+            return .Some(native(mut u, "metal::cross", cast_all(mut u, args, floats(3))?, floats(3), line)?)
+        }
+        "lessThan" | "lessThanEqual" | "greaterThan" | "greaterThanEqual" | "equal" | "notEqual" if args.len() == 2 => {
+            let .Some((k, n)) = common else { return .None }
+            let op: P = match name {
+                "lessThan" => .Lt
+                "lessThanEqual" => .Le
+                "greaterThan" => .Gt
+                "greaterThanEqual" => .Ge
+                "equal" => .Eq
+                _ => .Ne
+            }
+            let a = cast_all(mut u, args, .Num { k, n })?
+            return .Some(plain(mut u, op, a[0], a[1], .Num { k: .Bool, n }, line)?)
+        }
+        "any" | "all" if args.len() == 1 => {
+            let .Some((_, n)) = common else { return .None }
+            let v = cast(mut u, args[0], .Num { k: .Bool, n })?
+            if n == 1 { return .Some(v) }
+            return .Some(native(mut u, "metal::$name", [v], BOOL, line)?)
+        }
+        "not" if args.len() == 1 => {
+            let .Some((_, n)) = common else { return .None }
+            let v = cast(mut u, args[0], .Num { k: .Bool, n })?
+            return .Some(add(mut u, .Unary { op: .Not, x: v }, .Num { k: .Bool, n }, line)?)
+        }
+        "isnan" | "isinf" if args.len() == 1 => {
+            let .Some((_, n)) = common else { return .None }
+            return .Some(native(mut u, "metal::$name", cast_all(mut u, args, floats(n))?, .Num { k: .Bool, n }, line)?)
+        }
+        "transpose" if args.len() == 1 => {
+            let .Mat { c, r } = tys[0] else { return .None }
+            return .Some(native(mut u, "metal::transpose", args, .Mat { c: r, r: c }, line)?)
+        }
+        "inverse" | "determinant" if args.len() == 1 => {
+            let .Mat { c, r } = tys[0] else { return .None }
+            if c != r { return .None }
+            let inverse = name == "inverse"
+            return .Some(native(mut u, if inverse { "we::inverse" } else { "metal::determinant" }, args, if inverse { tys[0] } else { FLOAT }, line)?)
+        }
+        "floatBitsToInt" | "floatBitsToUint" | "intBitsToFloat" | "uintBitsToFloat" if args.len() == 1 => {
+            let .Some((_, n)) = common else { return .None }
+            let from: Kind = match name { "intBitsToFloat" => .Int, "uintBitsToFloat" => .Uint, _ => .Float }
+            let to: Kind = match name { "floatBitsToInt" => .Int, "floatBitsToUint" => .Uint, _ => .Float }
+            let ty: Ty = .Num { k: to, n }
+            let v = cast(mut u, args[0], .Num { k: from, n })?
+            return .Some(native(mut u, "as_type<${msl_type(u, ty)}>", [v], ty, line)?)
+        }
+        _ => .None
+    }
+}
+
+/// What the engine's `mul` does with each pair of types. `flip` multiplies as `b * a`: HLSL
+/// matrices are the transposes of GLSL's.
+@derive(Copy)
+priv struct Mul { a: Ty, b: Ty, flip: bool }
+
+priv const MULS: [Mul; 11] = [
+    Mul { a: .Num { k: .Float, n: 4 }, b: .Mat { c: 4, r: 4 }, flip: true },
+    Mul { a: .Mat { c: 4, r: 4 }, b: .Num { k: .Float, n: 4 }, flip: false },
+    Mul { a: .Num { k: .Float, n: 3 }, b: .Mat { c: 3, r: 3 }, flip: true },
+    Mul { a: .Mat { c: 3, r: 3 }, b: .Num { k: .Float, n: 3 }, flip: true },
+    Mul { a: .Num { k: .Float, n: 2 }, b: .Mat { c: 2, r: 2 }, flip: true },
+    Mul { a: .Mat { c: 2, r: 2 }, b: .Num { k: .Float, n: 2 }, flip: true },
+    Mul { a: .Num { k: .Float, n: 4 }, b: .Mat { c: 4, r: 3 }, flip: true },
+    Mul { a: .Num { k: .Float, n: 3 }, b: .Mat { c: 3, r: 4 }, flip: true },
+    Mul { a: .Mat { c: 4, r: 4 }, b: .Mat { c: 4, r: 4 }, flip: true },
+    Mul { a: .Mat { c: 3, r: 3 }, b: .Mat { c: 3, r: 3 }, flip: true },
+    Mul { a: .Mat { c: 2, r: 2 }, b: .Mat { c: 2, r: 2 }, flip: true },
+]
+
+priv fn multiply(mut u: Unit, a: u32, b: u32, line: u32) -> Option<u32> fails { Error } {
+    let ta = type_of(u, a)
+    let tb = type_of(u, b)
+    if ta is .Num { n, .. } && tb is .Num { n: m, .. } {
+        if n == 1 || m == 1 { return .Some(binary(mut u, .Mul, a, b, line)?) }
+        return call_builtin(mut u, "dot", [a, b], line)?
+    }
+    if ta is .Num { n: 1, .. } || tb is .Num { n: 1, .. } { return .Some(binary(mut u, .Mul, a, b, line)?) }
+    let best: Option<(u64, u32)> = .None
+    for i in 0..MULS.len() {
+        let .Some(x) = cost(u, ta, MULS[i].a) else { continue }
+        let .Some(y) = cost(u, tb, MULS[i].b) else { continue }
+        if best is .Some((_, c)) && c <= x + y { continue }
+        best = .Some((i, x + y))
+    }
+    let .Some((i, _)) = best else { return .None }
+    let x = cast(mut u, a, MULS[i].a)?
+    let y = cast(mut u, b, MULS[i].b)?
+    .Some(if MULS[i].flip { binary(mut u, .Mul, y, x, line)? } else { binary(mut u, .Mul, x, y, line)? })
+}
+
+@derive(Copy, Eq)
+priv enum Sampling { Auto, Bias, Level, Grad, Fetch, Size }
+
+priv fn texture_call(mut u: Unit, word: str, d: Dimension, args: Vec<u32>, line: u32) -> Option<u32> fails { Error } {
+    let how: Sampling = match word {
+        "texSample2D" | "texSampleCube" | "texSample3D" | "texture3D" | "texture2D" | "textureCube" | "texture" | "texSample2DBias" | "texSample2DCompare" =>
+            if args.len() == 3 { .Bias } else { .Auto }
+        // The third argument is the screen size, which normalised coordinates do not need.
+        "texSample2DBackBuffer" | "texLoad2D" => .Auto
+        "texSample2DLod" | "texSampleCubeLod" | "texSample3DLod" | "texture3DLod" | "textureLod" | "texture2DLod" | "textureCubeLod" => .Level
+        "texSample2DGrad" | "textureGrad" => .Grad
+        "texelFetch" => .Fetch
+        "textureSize" => .Size
+        _ => return .None
+    }
+    let want: u64 = match how { .Auto => args.len(), .Bias | .Level | .Fetch => 3, .Grad => 4, .Size => 2 }
+    if args.len() != want || args.len() < 2 || args.len() > 4 { return .None }
+    let width: u8 = if d == .Flat { 2 } else { 3 }
+    let at = floats(width)
+    let out: Vec<u32> = [args[0]]
+    if how == .Size {
+        out.push(cast(mut u, args[1], INT)?)
+        return .Some(native(mut u, "we::tex_size", out, .Num { k: .Int, n: if d == .Volume { 3 } else { 2 } }, line)?)
+    }
+    if how == .Fetch {
+        if d == .Cube { return .None }
+        out.push(cast(mut u, args[1], .Num { k: .Int, n: width })?)
+        out.push(cast(mut u, args[2], INT)?)
+        return .Some(native(mut u, "we::tex_fetch", out, floats(4), line)?)
+    }
+    out.push(cast(mut u, args[1], at)?)
+    let f = "we::tex"
+    match how {
+        .Grad => {
+            out.push(cast(mut u, args[2], at)?)
+            out.push(cast(mut u, args[3], at)?)
+            f = "we::tex_grad"
+        }
+        .Level => {
+            out.push(cast(mut u, args[2], FLOAT)?)
+            f = "we::tex_level"
+        }
+        // There are no derivatives to choose a mip level with outside fragment shaders.
+        _ if u.stage == .Vertex => {
+            out.push(cast(mut u, int_node(mut u, 0, line)?, FLOAT)?)
+            f = "we::tex_level"
+        }
+        .Bias => {
+            out.push(cast(mut u, args[2], FLOAT)?)
+            f = "we::tex_bias"
+        }
+        _ => {}
+    }
+    .Some(native(mut u, f, out, floats(4), line)?)
+}

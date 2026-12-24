@@ -1,0 +1,361 @@
+/// Now playing, from Music, Spotify and YouTube Music tabs. Ported from the monitor in frame-rust's
+/// `macos/media.rs`, whose threads are a state machine here: `Players.tick` never waits, and the
+/// scripts run in `osascript` processes that are looked at on every tick.
+///
+/// An app is only asked while its process runs, so nothing gets launched, and macOS asks for the
+/// Automation permission once per app. A denied permission is a source that keeps failing: it is
+/// asked less and less, down to once a minute.
+namespace audio
+
+/// How often the players are asked while nothing wakes the query. They post a notification on every
+/// change, and the position is moved forward in between.
+priv const POLL_INTERVAL: f64 = 10.0
+/// How often a browser is asked for a YouTube Music tab; its last answer is kept in between.
+priv const BROWSER_INTERVAL: f64 = 15.0
+/// Empty answers in a row that keep the last track: players say nothing while changing tracks.
+priv const MAX_HELD: u32 = 2
+/// Long enough for the user to answer the permission prompt.
+priv const SCRIPT_TIMEOUT: f64 = 30.0
+priv const MAX_TEXT_BYTES: u64 = 16 * 1024
+/// Artwork arrives as hex, two characters per byte.
+priv const MAX_ARTWORK_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Copy)
+pub struct PlayersOptions {
+    pub filter: SourceFilter = .All
+    pub artwork: bool = true
+    pub exclude_browsers: bool = false
+}
+
+priv struct Answer { track: Track, at: f64 }
+
+@derive(Copy)
+priv enum Query {
+    Idle
+    /// Waiting for the answer of `source(step)`.
+    Asking { tool: u64, step: u64, started: f64 }
+    /// Waiting for the cover of `pending`.
+    Artwork { tool: u64 }
+}
+
+/// Commands on their way: `sent` is the count they belong to.
+priv struct Delivery { tool: Option<u64>, commands: Vec<Command>, next: u64 = 0, app: Option<str>, names: ProcessNames, sent: u64 }
+
+/// A browser's last YouTube Music tab, kept between scans.
+priv struct Tab { backoff: Backoff = Backoff {}, last: Option<Track> = .None }
+
+pub struct Players {
+    priv o: PlayersOptions
+    priv shown: Track = Track {}
+    priv sampled_at: f64 = 0.0
+    priv revision: u64 = 0
+    priv timeline_revision: u64 = 0
+
+    priv observing: bool = false
+    priv paused: bool = false
+    priv query: Query = .Idle
+    priv next_query: f64 = 0.0
+    /// Ask now instead of at `next_query`.
+    priv wake: bool = true
+    /// A player posted a change or took a command: ask it again even if it failed before.
+    priv notified: bool = false
+    priv held: u32 = 0
+    priv backoffs: Vec<Backoff>
+    priv tabs: Vec<Tab>
+    priv names: ProcessNames = ProcessNames { zero_ended: [] }
+    /// The first paused player of the current query.
+    priv fallback: Option<Answer> = .None
+    priv pending: Option<Answer> = .None
+
+    priv commands: Vec<Command> = []
+    /// The state before the queued Play or Pause: a click back to it cancels the command.
+    priv base: Option<PlaybackState> = .None
+    /// Commands sent and delivered so far. A query that overlaps one may have seen the player before
+    /// the command, so its answer is dropped.
+    priv sent: u64 = 0
+    priv done: u64 = 0
+    priv delivery: Option<Delivery> = .None
+    /// `sent` when the query began, if everything had been delivered by then.
+    priv query_at: Option<u64> = .None
+}
+
+pub fn Players.new(o: PlayersOptions) -> Players {
+    Players {
+        o
+        backoffs: Vec.filled(PLAYERS, Backoff {})
+        tabs: [Tab {} for _i in PLAYERS..SOURCES]
+    }
+}
+
+/// The current track; empty when nothing plays. Its `position` is the one the player gave.
+pub fn Players.track(p: Players) -> view Track { p.shown }
+
+/// The position in seconds, moved forward while playing.
+pub fn Players.position(p: Players, now: f64) -> f64 {
+    let t = p.shown.position
+    if p.shown.state is .Playing && p.shown.duration > 0.0 {
+        std.f64.min(t + std.f64.max(now - p.sampled_at, 0.0), p.shown.duration)
+    } else { t }
+}
+
+/// Grows when the track, its state or its cover changes.
+pub fn Players.revision(p: Players) -> u64 { p.revision }
+
+/// Grows when the position or the duration was sampled again.
+pub fn Players.timeline_revision(p: Players) -> u64 { p.timeline_revision }
+
+/// Whether a click has not reached its player yet.
+pub fn Players.busy(p: Players) -> bool { p.sent != p.done }
+
+/// Controls the current track of Music or Spotify, from the next `tick` on. Play/pause shows its
+/// outcome at once, because a round trip takes up to a second.
+pub fn Players.send(mut p: Players, command: TransportCommand, now: f64) {
+    let before = p.shown.state
+    p.sent += 1
+    match command {
+        .Previous => p.commands.push(.Previous)
+        .Next => p.commands.push(.Next)
+        .PlayPause => {
+            if !p.toggle(now) {
+                p.commands.push(.Toggle)
+                return
+            }
+            p.revision += 1
+            p.timeline_revision += 1
+            // Clicks not sent yet collapse to the last target.
+            p.commands.retain { c => !(c is .Play | .Pause) }
+            let base = p.base ?? before
+            let target = p.shown.state
+            p.base = if target == base { .None } else { .Some(base) }
+            if target != base { p.commands.push(if target is .Playing { .Play } else { .Pause }) }
+        }
+    }
+}
+
+/// Flips the shown state; false if the source cannot be controlled or its state is not known.
+priv fn Players.toggle(mut p: Players, now: f64) -> bool {
+    if !can_control(p.shown.source) || p.shown.state is .Stopped { return false }
+    p.shown.position = p.position(now)
+    p.shown.state = if p.shown.state is .Playing { .Paused } else { .Playing }
+    p.sampled_at = now
+    true
+}
+
+/// Stops asking while the wallpaper is paused; a script in progress is killed. Commands still go out.
+pub fn Players.set_paused(mut p: Players, paused: bool) needs { Tools } {
+    if p.paused == paused { return }
+    p.paused = paused
+    if paused { p.abandon_query() } else { p.wake = true }
+}
+
+/// Stops everything; a later `tick` starts again.
+pub fn Players.stop(mut p: Players) needs { Tools } {
+    p.abandon_query()
+    p.wake = true
+    if p.delivery is .Some(d) { if d.tool is .Some(tool) { Tools.close(tool) } }
+    p.delivery = .None
+    p.commands.clear()
+    p.base = .None
+    p.done = p.sent
+    if p.observing { Tools.observe_players(false) }
+    p.observing = false
+}
+
+priv fn Players.abandon_query(mut p: Players) needs { Tools } {
+    if p.query is .Asking { tool, .. } { Tools.close(tool) }
+    if p.query is .Artwork(tool) { Tools.close(tool) }
+    p.query = .Idle
+    p.fallback = .None
+    p.pending = .None
+}
+
+/// Moves the work along; call it on every pass of the main loop. The main run loop must be running
+/// for the players' notifications to arrive.
+pub fn Players.tick(mut p: Players, now: f64) needs { Tools, Processes } {
+    if !p.observing {
+        Tools.observe_players(true)
+        p.observing = true
+    }
+    if Tools.players_changed() {
+        p.notified = true
+        p.wake = true
+    }
+    p.deliver()
+    if p.paused { return }
+    match p.query {
+        .Idle => if p.wake || now >= p.next_query {
+            p.wake = false
+            if p.notified {
+                p.notified = false
+                p.backoffs = Vec.filled(PLAYERS, Backoff {})
+            }
+            p.query_at = if p.sent == p.done { .Some(p.sent) } else { .None }
+            p.names = Processes.names()
+            p.ask(0, now)
+        }
+        .Asking { tool, step, started } => {
+            let output: Vec<u8> = []
+            match Tools.poll(tool, mut output) {
+                .Running => {}
+                .Failed => {
+                    Tools.close(tool)
+                    p.answered(step, .None, now, now)
+                }
+                .Done(at) => {
+                    Tools.close(tool)
+                    // The player answers somewhere inside the query.
+                    let middle = started + std.f64.max(at - started, 0.0) / 2.0
+                    p.answered(step, .Some(std.text.from_utf8_lossy(output)), middle, now)
+                }
+            }
+        }
+        .Artwork(tool) => {
+            let output: Vec<u8> = []
+            let state = Tools.poll(tool, mut output)
+            if state is .Running { return }
+            Tools.close(tool)
+            let art: Option<Vec<u8>> = if state is .Done { parse_raw_data(output) } else { .None }
+            let answer = std.mem.replace(mut p.pending, .None)
+            if move answer is .Some(a) { p.publish(move a, art ?? [], now) }
+        }
+    }
+}
+
+/// Asks the next running source that is due, from `first` on, or ends the query.
+priv fn Players.ask(mut p: Players, first: u64, now: f64) needs { Tools } {
+    for step in first..SOURCES {
+        if step >= PLAYERS && p.o.exclude_browsers { break }
+        let s = source(step)
+        let listed = p.o.filter.matches(s.id) && p.names.has(s.process)
+        let ready = if step < PLAYERS { due(p.backoffs[step], now) } else { due(p.tabs[step - PLAYERS].backoff, now) }
+        if listed && ready {
+            let tool = Tools.start(["/usr/bin/osascript", "-e", s.script], SCRIPT_TIMEOUT, MAX_TEXT_BYTES, false)
+            p.query = .Asking { tool, step, started: now }
+            return
+        }
+        if step >= PLAYERS {
+            if !listed { p.tabs[step - PLAYERS].last = .None }
+            if p.tabs[step - PLAYERS].last is .Some(t) {
+                let track = t.clone()
+                p.settle(Answer { track: move track, at: now }, now)
+                return
+            }
+        }
+    }
+    let fallback = std.mem.replace(mut p.fallback, .None)
+    p.settle(fallback ?? Answer { track: Track {}, at: now }, now)
+}
+
+/// Takes the text of `source(step)`: the first playing source wins, then the first paused one.
+priv fn Players.answered(mut p: Players, step: u64, output: Option<str>, at: f64, now: f64) needs { Tools } {
+    let id = source(step).id
+    if step < PLAYERS {
+        let track: Option<Track> = if output is .Some(text) { parse_player(text, id) } else { .None }
+        // A stopped player waits like a failing one: it posts a notification when it starts.
+        record(mut p.backoffs[step], track.is_some(), 0.0, POLL_INTERVAL, now)
+        if move track is .Some(t) {
+            if t.state is .Playing {
+                p.settle(Answer { track: move t, at }, now)
+                return
+            }
+            if p.fallback is .None { p.fallback = .Some(Answer { track: move t, at }) }
+        }
+    } else {
+        let i = step - PLAYERS
+        record(mut p.tabs[i].backoff, output.is_some(), BROWSER_INTERVAL, BROWSER_INTERVAL, now)
+        p.tabs[i].last = if output is .Some(text) { parse_tab_title(text, id) } else { .None }
+        if p.tabs[i].last is .Some(t) {
+            let track = t.clone()
+            p.settle(Answer { track: move track, at: now }, now)
+            return
+        }
+    }
+    p.ask(step + 1, now)
+}
+
+/// Ends the asking: fetches the cover of a new track, or shows the answer.
+priv fn Players.settle(mut p: Players, move a: Answer, now: f64) needs { Tools } {
+    if p.holds(a.track) {
+        p.rest(now)
+        return
+    }
+    // Spotify only gives a URL, and nothing is fetched from the network.
+    if p.o.artwork && a.track.source == "AppleMusic" && a.track.has_info() && !p.shown.same_track(a.track) && p.current() {
+        let tool = Tools.start(["/usr/bin/osascript", "-e", ARTWORK_SCRIPT], SCRIPT_TIMEOUT, MAX_ARTWORK_BYTES * 2 + 64, false)
+        p.query = .Artwork(tool)
+        p.pending = .Some(move a)
+        return
+    }
+    p.publish(move a, [], now)
+}
+
+/// Whether an empty answer is ignored for now.
+priv fn Players.holds(mut p: Players, next: Track) -> bool {
+    let hold = p.shown.has_info() && !next.has_info() && p.held < MAX_HELD
+    p.held = if hold { p.held + 1 } else { 0 }
+    hold
+}
+
+/// Whether no command overlapped the query.
+priv fn Players.current(p: Players) -> bool { p.query_at == .Some(p.sent) }
+
+priv fn Players.rest(mut p: Players, now: f64) {
+    p.query = .Idle
+    p.next_query = now + POLL_INTERVAL
+}
+
+/// Shows `a`, with `art` if it is another track than the shown one.
+priv fn Players.publish(mut p: Players, move a: Answer, move art: Vec<u8>, now: f64) {
+    p.rest(now)
+    if !p.current() { return }
+    let Answer { track, at } = move a
+    let old = std.mem.replace(mut p.shown, Track {})
+    if old.same_track(track) {
+        track.artwork_rev = old.artwork_rev
+        track.artwork = std.mem.take(mut old.artwork)
+        track.cover = std.mem.replace(mut old.cover, .None)
+    } else {
+        track.artwork_rev = if old.artwork.is_empty() && art.is_empty() { old.artwork_rev } else { old.artwork_rev + 1 }
+        track.cover = if art.is_empty() { .None } else { (try Cover.decode(art)).ok() }
+        track.artwork = move art
+    }
+    if track.differs(old) { p.revision += 1 }
+    if track.position != old.position || track.duration != old.duration { p.timeline_revision += 1 }
+    p.shown = move track
+    p.sampled_at = at
+}
+
+/// Sends the queued commands one after the other.
+priv fn Players.deliver(mut p: Players) needs { Tools, Processes } {
+    if p.delivery is .None {
+        if p.sent == p.done { return }
+        p.base = .None
+        let commands = std.mem.take(mut p.commands)
+        p.delivery = .Some(Delivery { tool: .None, commands: move commands, app: controlled_app(p.shown.source), names: Processes.names(), sent: p.sent })
+    }
+    let taken = std.mem.replace(mut p.delivery, .None)
+    let .Some(d) = move taken else { return }
+    while true {
+        if d.tool is .Some(tool) {
+            let output: Vec<u8> = []
+            if Tools.poll(tool, mut output) is .Running {
+                p.delivery = .Some(move d)
+                return
+            }
+            Tools.close(tool)
+            d.tool = .None
+        }
+        if d.next >= d.commands.len() { break }
+        let c = d.commands[d.next]
+        d.next += 1
+        if d.app is .Some(app) {
+            if d.names.has(app) {
+                d.tool = .Some(Tools.start(["/usr/bin/osascript", "-e", transport_script(app, c)], SCRIPT_TIMEOUT, MAX_TEXT_BYTES, true))
+            }
+        }
+    }
+    p.done = d.sent
+    // The player has the commands now: ask it for the outcome.
+    p.notified = true
+    p.wake = true
+}

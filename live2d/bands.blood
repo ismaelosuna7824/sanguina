@@ -1,0 +1,206 @@
+/// Keyforms: an object has a form for each combination of some values ("keys") of its parameters. A
+/// band names those parameters, and tells which forms count now and how much.
+namespace live2d
+
+/// Most parameters that a band may have: it needs up to 2^n forms at once. Real models use a few.
+priv const MAX_BAND_AXES: i32 = 16
+/// Looking for the owner of each binding takes the square of this.
+priv const MAX_PARAMETERS: u64 = 16_384
+/// How near a value has to be to a key to count as the key.
+priv const KEY_TOLERANCE: f32 = 0.001
+priv const MIN_KEY_SPACING: f32 = 0.0015
+
+@derive(Copy, Eq, Show)
+priv struct Parameter { min: f32, max: f32, default: f32, repeats: bool = false }
+
+/// A form, by its position among those of the object, and how much it counts.
+@derive(Copy, Eq, Show)
+priv struct Slot { index: u64, weight: f32 }
+
+/// A place among keys: `t` of the way from key `left` to the next one.
+@derive(Copy, Eq, Show)
+priv struct Interval { left: u64, t: f32 }
+
+@derive(Copy)
+priv struct Axis { parameter: u64, keys: Span }
+
+@derive(Copy)
+priv enum Band {
+    Good { axes: Span },
+    /// Its items are not in the table: good enough for an object with a single form.
+    Missing,
+    Broken,
+}
+
+priv struct Bands { bands: Vec<Band>, axes: Vec<Axis>, keys: Vec<f32> }
+
+priv fn read_parameters(s: Sections) -> Vec<Parameter> fails { Error } {
+    let count = count_of(s, N_PARAMETERS)
+    let max = floats(s, 51, count)?
+    let min = floats(s, 52, count)?
+    let default = floats(s, 53, count)?
+    let repeats = ints_or(s, 54, count, 0)?
+    [Parameter { min: min[i], max: max[i], default: default[i], repeats: repeats[i] != 0 } for i in 0..count]
+}
+
+priv fn read_bands(s: Sections) -> Bands fails { Error } {
+    let parameters = count_of(s, N_PARAMETERS)
+    if parameters > MAX_PARAMETERS { fail damaged("more than $MAX_PARAMETERS parameters") }
+    let bindings = count_of(s, N_BINDINGS)
+    // Every binding has a word in this section, which bounds their number.
+    let key_begins = ints(s, 75, bindings)?
+    let key_counts = ints(s, 76, bindings)?
+    let .Some(owners) = binding_owners(ints(s, 56, parameters)?, bindings) else {
+        fail damaged("parameter bindings do not belong to a parameter")
+    }
+    let keys = floats(s, 77, count_of(s, N_KEYS))?
+    let items = ints(s, 72, count_of(s, N_BAND_ITEMS))?
+    let count = count_of(s, N_BANDS)
+    let begins = ints(s, 73, count)?
+    let counts = ints(s, 74, count)?
+
+    let bands: Vec<Band> = Vec.with_capacity(count)
+    let axes: Vec<Axis> = []
+    for i in 0..count {
+        if counts[i] < 0 || counts[i] > MAX_BAND_AXES { fail damaged("too many keyform parameters") }
+        let len = counts[i].to_u64()
+        if begins[i] < 0 || begins[i].to_u64() + len > items.len() {
+            bands.push(.Missing)
+            continue
+        }
+        let from = axes.len()
+        let good = true
+        for k in 0..len {
+            let item = items[begins[i].to_u64() + k]
+            if item < 0 || item.to_u64() >= bindings {
+                good = false
+                break
+            }
+            let b = item.to_u64()
+            if key_begins[b] < 0 || key_counts[b] <= 0 || key_begins[b].to_u64() + key_counts[b].to_u64() > keys.len() {
+                good = false
+                break
+            }
+            axes.push(Axis { parameter: owners[b], keys: Span { from: key_begins[b].to_u64(), count: key_counts[b].to_u64() } })
+        }
+        bands.push(if good { .Good { axes: Span { from, count: len } } } else { .Broken })
+    }
+    Bands { bands: move bands, axes: move axes, keys: move keys }
+}
+
+/// The parameter that drives each binding. `begins` has the first binding of each parameter; one
+/// without bindings repeats an earlier number, and whoever claims a binding first keeps it.
+priv fn binding_owners(begins: [i32], bindings: u64) -> Option<Vec<u64>> {
+    let owners: Vec<Option<u64>> = Vec.filled(bindings, .None)
+    for p in 0..begins.len() {
+        if begins[p] < 0 { continue }
+        let from = begins[p].to_u64()
+        let to = bindings
+        for next in begins[p + 1..begins.len()] {
+            if next > begins[p] {
+                to = next.to_u64()
+                break
+            }
+        }
+        if from > to || to > bindings { return .None }
+        for b in from..to { if owners[b].is_none() { owners[b] = .Some(p) } }
+    }
+    let out: Vec<u64> = Vec.with_capacity(bindings)
+    for o in owners {
+        let .Some(p) = o else { return .None }
+        out.push(p)
+    }
+    .Some(out)
+}
+
+/// Where `value` is among `keys`; the first or the last key for a value outside of them.
+priv fn key_interval(keys: [f32], value: f32) -> Option<Interval> {
+    let count = keys.len()
+    if count == 0 { return .None }
+    if value <= keys[0] { return .Some(Interval { left: 0, t: 0.0 }) }
+    if !(value >= keys[count - 1]) {
+        for i in 0..count - 1 {
+            if keys[i] <= value && value <= keys[i + 1] {
+                return .Some(Interval { left: i, t: (value - keys[i]) / (keys[i + 1] - keys[i]) })
+            }
+        }
+    }
+    .Some(Interval { left: count - 1, t: 0.0 })
+}
+
+/// [[key_interval]] that ignores tiny distances. `.None` outside of the keys, where the object is
+/// not shown.
+priv fn active_interval(keys: [f32], value: f32) -> Option<Interval> {
+    let count = keys.len()
+    if count == 0 { return .None }
+    let first = keys[0]
+    if value < first - KEY_TOLERANCE || (count == 1 && value == first - KEY_TOLERANCE) || value >= keys[count - 1] + KEY_TOLERANCE {
+        return .None
+    }
+    if value < first + KEY_TOLERANCE { return .Some(Interval { left: 0, t: 0.0 }) }
+    for i in 0..count - 1 {
+        let left = keys[i]
+        let right = keys[i + 1]
+        if value < right + KEY_TOLERANCE {
+            return .Some(if value > right - KEY_TOLERANCE || right - left < MIN_KEY_SPACING {
+                Interval { left: i + 1, t: 0.0 }
+            } else {
+                Interval { left: i, t: (value - left) / (right - left) }
+            })
+        }
+    }
+    .None
+}
+
+/// Puts in `out` the forms of an object that has `forms` of them. None when a parameter is outside
+/// of its keys. False if the band is damaged.
+priv fn band_slots(b: Bands, band: i32, forms: u64, values: [f32], mut out: Vec<Slot>) -> bool {
+    out.clear()
+    if forms == 0 { return false }
+    out.push(Slot { index: 0, weight: 1.0 })
+    if band < 0 { return true }
+    let axes = Span {}
+    if band.to_u64() < b.bands.len() {
+        match b.bands[band.to_u64()] {
+            .Good { axes: found } => { axes = found }
+            .Missing => { if forms != 1 { return false } }
+            .Broken => return false
+        }
+    } else if forms != 1 { return false }
+    let stride: u64 = 1
+    for i in axes.from..span_end(axes) {
+        let axis = b.axes[i]
+        let .Some(at) = active_interval(b.keys.view_of()[axis.keys.from..span_end(axis.keys)], values[axis.parameter]) else {
+            out.clear()
+            return true
+        }
+        if stride > std.u64.MAX / axis.keys.count { return false }
+        expand_slots(mut out, at, stride)
+        stride = stride * axis.keys.count
+    }
+    for s in out { if s.index >= forms { return false } }
+    true
+}
+
+/// Combines the forms so far with a place on another axis, whose keys are `stride` forms apart.
+priv fn expand_slots(mut out: Vec<Slot>, at: Interval, stride: u64) {
+    let low = at.left * stride
+    let count = out.len()
+    for i in 0..count {
+        let s = out[i]
+        if at.t == 0.0 {
+            out[i] = Slot { index: s.index + low, weight: s.weight }
+        } else {
+            out[i] = Slot { index: s.index + low, weight: s.weight * (1.0 - at.t) }
+            out.push(Slot { index: s.index + low + stride, weight: s.weight * at.t })
+        }
+    }
+}
+
+/// Adds the parameters of a band.
+priv fn push_band_parameters(b: Bands, band: i32, mut out: Vec<u64>) {
+    if band < 0 || band.to_u64() >= b.bands.len() { return }
+    if b.bands[band.to_u64()] is .Good { axes } {
+        for i in axes.from..span_end(axes) { out.push(b.axes[i].parameter) }
+    }
+}

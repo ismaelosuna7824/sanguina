@@ -1,0 +1,294 @@
+/// Lists the wallpapers on disk: Workshop items, Wallpaper Engine's own projects, our downloads and
+/// the user's folders. Only reads; nothing is copied.
+namespace biblioteca
+
+/// Manifest that marks a folder as a streamed wallpaper.
+priv const STREAM_MANIFEST_FILE: str = "stream.json"
+
+/// Where a wallpaper was found, in the order of the list.
+@derive(Copy, Eq, Ord)
+pub enum WallpaperSource {
+    /// `steamapps/workshop/content/431960/<id>`
+    SteamWorkshop,
+    /// Shipped with the user's own Wallpaper Engine.
+    WeDefaultProject,
+    /// Made by the user in Wallpaper Engine.
+    WeMyProject,
+    CustomFolder,
+}
+
+pub fn WallpaperSource.label(s: WallpaperSource) -> str {
+    match s {
+        .SteamWorkshop => "Workshop",
+        .WeDefaultProject => "WE Preset",
+        .WeMyProject => "My Project",
+        .CustomFolder => "Custom",
+    }
+}
+
+/// One wallpaper: a folder with a `project.json`, or a lone video or image.
+pub struct WallpaperLibraryEntry {
+    /// Workshop id, folder name or file name.
+    pub id: str,
+    /// The wallpaper's folder, or the video or image itself.
+    pub dir: str,
+    /// Never blank; falls back to `id`.
+    pub title: str,
+    pub wallpaper_type: WallpaperType,
+    /// The main file. `.None` when the project names none (a preset) or one outside its folder.
+    pub entry_file: Option<str>,
+    /// Thumbnail that exists on disk.
+    pub preview_path: Option<str>,
+    pub source: WallpaperSource,
+    /// Everything `project.json` says, `tags` and user properties included.
+    pub project: WallpaperProject,
+}
+
+/// Reads the wallpaper folder `dir`.
+pub fn WallpaperLibraryEntry.from_dir(dir: str, source: WallpaperSource) -> WallpaperLibraryEntry needs { std.sys.Fs } fails { ProjectError } {
+    let project = WallpaperProject.load_from_dir(dir)?
+    let id = match workshop_id(project) {
+        .Some(id) => id,
+        .None => if std.path.file_name_view(dir) is .Some(name) { name.to_owned() } else { "wallpaper" },
+    }
+    let title = trim(project.title).to_owned()
+    if title.is_empty() { title = id.clone() }
+    let entry_file: Option<str> = try { .Some(project.resolve_entry_path(dir)?) } catch {
+        ProjectError.InvalidEntryPath { .. } => .None
+        e => fail e
+    }
+    WallpaperLibraryEntry {
+        dir: dir.clone(),
+        title,
+        id,
+        wallpaper_type: project.wallpaper_type(),
+        entry_file,
+        preview_path: resolve_preview_path(dir, project.preview),
+        source,
+        project,
+    }
+}
+
+priv fn workshop_id(p: WallpaperProject) -> Option<str> {
+    let .Some(raw) = p.workshopid else { return .None }
+    let id = if raw.as_u64() is .Some(n) { "$n" } else { raw.as_str() ?? "" }
+    if trim(id).is_empty() { .None } else { .Some(id) }
+}
+
+/// Reads a lone video or image, as in a folder of `.mp4` files; `.None` for any other extension.
+pub fn WallpaperLibraryEntry.from_media_file(path: str, source: WallpaperSource) -> Option<WallpaperLibraryEntry> {
+    let ext = extension(path)
+    let is_image = is_image_extension(ext)
+    if !is_image && !is_video_extension(ext) { return .None }
+    let .Some(name) = std.path.file_name_view(path) else { return .None }
+    let stem = file_stem(path)
+    let title = if trim(stem).is_empty() { name.to_owned() } else { stem.to_owned() }
+    let kind: WallpaperType = if !is_image {
+        .Video
+    } else {
+        .Other { raw: if ext == "gif" { "GIF" } else { "Image" } }
+    }
+    .Some(WallpaperLibraryEntry {
+        id: name.to_owned(),
+        dir: path.clone(),
+        title: title.clone(),
+        wallpaper_type: kind,
+        entry_file: .Some(path.clone()),
+        preview_path: if is_image { .Some(path.clone()) } else { .None },
+        source,
+        project: WallpaperProject { title, file: name.to_owned() },
+    })
+}
+
+/// Whether `path` is a video or image that is a wallpaper on its own.
+pub fn is_supported_media_wallpaper_file(path: str) -> bool needs { std.sys.Fs } {
+    has_media_extension(path) && is_file(path)
+}
+
+priv fn has_media_extension(path: str) -> bool {
+    let ext = extension(path)
+    is_video_extension(ext) || is_image_extension(ext)
+}
+
+/// Whether `dir` is one wallpaper, and not a folder that holds many.
+pub fn is_single_wallpaper_project_dir(dir: str) -> bool needs { std.sys.Fs } {
+    for name in ["project.json", "scene.pkg", "scene.json", STREAM_MANIFEST_FILE, "index.html", "index.htm"] {
+        if is_file(std.path.join(dir, name)) { return true }
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries { if std.text.ascii_lower_str(e.name).ends_with(".model3.json") { return true } }
+    false
+}
+
+pub struct LibraryScanResult {
+    /// Sorted by source, title (ignoring case) and id.
+    pub entries: Vec<WallpaperLibraryEntry> = [],
+    pub scanned_roots: Vec<str> = [],
+    /// What was left out, and why.
+    pub warnings: Vec<str> = [],
+}
+
+/// The wallpaper with this id or title, or else the first whose title contains `query`. Ignores case.
+pub fn LibraryScanResult.find_by_id_or_title(r: LibraryScanResult, query: str) -> Option<view WallpaperLibraryEntry> {
+    let q = folded(query)
+    if q.is_empty() { return .None }
+    for i in 0..r.entries.len() {
+        if std.text.eq_ignore_ascii_case(r.entries[i].id, q) || std.text.eq_ignore_ascii_case(r.entries[i].title, q) {
+            return .Some(r.entries[i])
+        }
+    }
+    for i in 0..r.entries.len() {
+        if std.text.ascii_lower_str(r.entries[i].title).contains(q) { return .Some(r.entries[i]) }
+    }
+    .None
+}
+
+/// Lists every wallpaper of the user: Steam, our own data root and `extra_dirs`.
+pub fn scan_wallpaper_library(extra_dirs: [str], we_assets_override: Option<str>) -> LibraryScanResult needs { std.sys.Env, std.sys.Fs } {
+    scan_wallpaper_library_in(DataPaths.for_user(), steam_roots(), extra_dirs, we_assets_override)
+}
+
+/// [[scan_wallpaper_library]] with the data root and the Steam folders to look in; `.None`, `[]` and
+/// a list of folders scans just those folders.
+///
+/// Each root is one wallpaper (it has a `project.json`), or holds one per subfolder. The user's
+/// folders and our downloads may also hold lone videos and images, and one more level of folders.
+pub fn scan_wallpaper_library_in(
+    data: Option<DataPaths>,
+    steam_roots: [str],
+    extra_dirs: [str],
+    we_assets_override: Option<str>,
+) -> LibraryScanResult needs { std.sys.Fs } {
+    let scan = Scan { out: LibraryScanResult {}, seen: std.BTreeSet.new() }
+
+    let install: Option<str> = .None
+    if we_assets_override is .Some(assets) && std.path.parent_view(assets) is .Some(dir) { install = .Some(dir.to_owned()) }
+    // <library>/steamapps/common/wallpaper_engine
+    let engine: Option<WallpaperEnginePaths> = .None
+    if install is .Some(dir) && ancestor(dir, 3) is .Some(library) {
+        let paths = WallpaperEnginePaths.from_library_root(library)
+        if is_dir(paths.install_dir) || is_dir(paths.workshop_dir) { engine = .Some(paths) }
+    }
+    if engine is .None { engine = find_wallpaper_engine(steam_roots) }
+    if engine is .Some(paths) {
+        scan_root_dir(mut scan, paths.workshop_dir, .SteamWorkshop)
+        scan_we_install_projects(mut scan, paths.install_dir)
+    }
+    if data is .Some(d) {
+        // Our Workshop downloads work without Wallpaper Engine's own files, which `engine` needs.
+        let workshop = WallpaperEnginePaths.from_library_root(d.steam()).workshop_dir
+        if !scan.out.scanned_roots.contains(workshop) { scan_root_dir(mut scan, workshop, .SteamWorkshop) }
+    }
+    // An installation outside a Steam library.
+    if install is .Some(dir) { scan_we_install_projects(mut scan, dir) }
+    if data is .Some(d) {
+        scan_root_dir(mut scan, d.catalog(), .CustomFolder)
+        scan_root_dir(mut scan, d.downloads(), .CustomFolder)
+    }
+    for dir in extra_dirs { scan_root_dir(mut scan, dir, .CustomFolder) }
+
+    let out = move scan.out
+    out.entries.sort_by { a, b =>
+        a.source.cmp(b.source)
+            .then(std.text.ascii_lower_str(a.title).cmp(std.text.ascii_lower_str(b.title)))
+            .then(a.id.cmp(b.id))
+    }
+    out
+}
+
+/// The folder `levels` above `path`.
+priv fn ancestor(path: str, levels: u64) -> Option<str> {
+    let at = path.clone()
+    for _ in 0..levels {
+        let .Some(up) = std.path.parent_view(at) else { return .None }
+        at = up.to_owned()
+    }
+    .Some(at)
+}
+
+priv struct Scan {
+    out: LibraryScanResult,
+    /// Resolved paths in lower case, so that a wallpaper reached twice is listed once.
+    seen: std.BTreeSet<str>,
+}
+
+priv fn scan_we_install_projects(mut scan: Scan, install_dir: str) needs { std.sys.Fs } {
+    scan_root_dir(mut scan, std.path.join(install_dir, "projects/defaultprojects"), .WeDefaultProject)
+    scan_root_dir(mut scan, std.path.join(install_dir, "projects/myprojects"), .WeMyProject)
+}
+
+/// Scans `root` if it is a folder.
+priv fn scan_root_dir(mut scan: Scan, root: str, source: WallpaperSource) needs { std.sys.Fs } {
+    if !is_dir(root) { return }
+    scan.out.scanned_roots.push(root.clone())
+    scan_dir(mut scan, root, source, 0)
+}
+
+priv fn scan_dir(mut scan: Scan, dir: str, source: WallpaperSource, depth: u64) needs { std.sys.Fs } {
+    if is_file(std.path.join(dir, "project.json")) {
+        add_wallpaper_dir(mut scan, dir, source)
+        return
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            scan.out.warnings.push("cannot read folder `$dir`: $kind")
+            return
+        }
+    }
+    let media: Vec<str> = []
+    let has_non_preview = false
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        let kind: Option<std.sys.FileKind> = if e.kind is .Symlink { kind_at(path) } else { .Some(e.kind) }
+        if kind is .Some(k) && k is .Dir {
+            if is_file(std.path.join(path, "project.json")) {
+                add_wallpaper_dir(mut scan, path, source)
+            } else if source is .CustomFolder && depth < 1 {
+                scan_dir(mut scan, path, source, depth + 1)
+            }
+        } else if source is .CustomFolder && kind is .Some(k) && k is .File && has_media_extension(e.name) {
+            if !is_preview(path) { has_non_preview = true }
+            media.push(path)
+        }
+    }
+    for path in media {
+        // Next to other media, `preview.jpg` is a thumbnail of the folder.
+        if !(has_non_preview && is_preview(path)) { add_media_file(mut scan, path, source) }
+    }
+}
+
+priv fn is_preview(path: str) -> bool { std.text.eq_ignore_ascii_case(file_stem(path), "preview") }
+
+/// Whether `path` is new to this scan.
+priv fn first_visit(mut scan: Scan, path: str) -> bool needs { std.sys.Fs } {
+    let real = try { canonical(path)? } catch { std.sys.IoError { .. } => path.clone() }
+    scan.seen.insert(std.text.ascii_lower_str(real))
+}
+
+priv fn add_media_file(mut scan: Scan, path: str, source: WallpaperSource) needs { std.sys.Fs } {
+    if !first_visit(mut scan, path) { return }
+    if WallpaperLibraryEntry.from_media_file(path, source) is .Some(entry) { scan.out.entries.push(entry) }
+}
+
+priv fn add_wallpaper_dir(mut scan: Scan, dir: str, source: WallpaperSource) needs { std.sys.Fs } {
+    if !first_visit(mut scan, dir) { return }
+    try { scan.out.entries.push(WallpaperLibraryEntry.from_dir(dir, source)?) } catch {
+        e => scan.out.warnings.push("skipped `$dir`: $e")
+    }
+}
+
+/// The thumbnail that `project.json` names, or one with a usual name. Never one outside `dir`.
+priv fn resolve_preview_path(dir: str, named: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if named is .Some(rel) {
+        let rel = trim(rel).to_owned()
+        if is_inside_relative(rel) {
+            let path = std.path.join(dir, rel)
+            if is_file(path) && is_inside_dir(dir, path) { return .Some(path) }
+        }
+    }
+    for name in ["preview.jpg", "preview.png", "preview.gif", "preview.jpeg"] {
+        let path = std.path.join(dir, name)
+        if is_file(path) && is_inside_dir(dir, path) { return .Some(path) }
+    }
+    .None
+}

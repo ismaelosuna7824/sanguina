@@ -1,0 +1,4 @@
+namespace formatos
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "formatos"

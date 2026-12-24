@@ -1,0 +1,426 @@
+/// What a `particles/*.json` says, read once so that no frame looks up a parameter by name.
+namespace simulacion
+
+/// Most particles of one system.
+pub const MAX_PARTICLES: u64 = 4096
+
+/// Where new particles appear.
+priv struct Emitter {
+    /// Inside a box, instead of a sphere or a disc.
+    is_box: bool,
+    origin: [f32; 3],
+    directions: [f32; 3],
+    near: [f32; 3],
+    far: [f32; 3],
+    /// Particles per second.
+    rate: f32,
+    /// Particles at the start.
+    burst: u32,
+    /// Control point it is attached to; 0 is the origin of the system.
+    point: u32,
+    /// Speed away from the centre, only if the highest is above 0.
+    speed: [f32; 2],
+}
+
+/// A random number between `lo` and `hi`; an exponent above 1 favours `lo`.
+@derive(Copy)
+priv struct Spread {
+    lo: f32,
+    hi: f32,
+    exponent: f32,
+}
+
+/// What a new particle gets.
+@derive(Copy)
+priv enum Initializer {
+    Lifetime(Spread),
+    Size(Spread),
+    Alpha(Spread),
+    Color { lo: [f32; 3], hi: [f32; 3], exponent: f32 },
+    Hsv { hue: Spread, saturation: Spread, value: Spread },
+    Velocity { x: Spread, y: Spread, z: Spread },
+    Turbulent { speed: Spread, angle: f32, scale: f32, timescale: f32, offset: f32, phase: [f32; 2] },
+    Rotation(Spread),
+    Spin(Spread),
+}
+
+/// How a value goes from one number to another while the particle ages from `start` to `end`.
+@derive(Copy)
+priv struct Ramp {
+    start: f32,
+    end: f32,
+    from: f32,
+    to: f32,
+}
+
+/// Lowest and highest frequency and scale of an oscillation.
+@derive(Copy)
+priv struct Wave {
+    frequency: [f32; 2],
+    scale: [f32; 2],
+}
+
+@derive(Copy)
+priv struct Vortex {
+    point: u32,
+    offset: [f32; 3],
+    axis: [f32; 3],
+    /// Distances are measured from the axis instead of the centre.
+    from_axis: bool,
+    /// Keeps the distance to the centre, as an orbit.
+    orbits: bool,
+    inner: f32,
+    /// Speed at `far`, and the distances between which it changes.
+    outer: Option<f32>,
+    near: f32,
+    far: Option<f32>,
+}
+
+/// What happens to every particle in every step.
+@derive(Copy)
+priv enum Operator {
+    Movement { gravity: [f32; 3], drag: f32 },
+    AngularMovement { force: f32, drag: f32 },
+    AlphaFade { fade_in: f32, fade_out: f32 },
+    SizeChange(Ramp),
+    AlphaChange(Ramp),
+    ColorChange { start: f32, end: f32, from: Option<[f32; 3]>, to: Option<[f32; 3]> },
+    OscillateAlpha(Wave),
+    OscillateSize(Wave),
+    OscillatePosition { wave: Wave, mask: [f32; 3] },
+    Turbulence { speed: f32, scale: f32, timescale: f32 },
+    Swirl(Vortex),
+    /// `maintaindistancetocontrolpoint`; a strength of 0 is exact.
+    Tether { point: u32, distance: f32, strength: f32 },
+    Attract { point: u32, origin: [f32; 3], scale: f32, threshold: f32 },
+    CapVelocity { speed: f32 },
+    Floor { y: f32, bounce: f32, deletes: bool },
+    Bounds { lo: [f32; 3], hi: [f32; 3], bounce: f32 },
+    /// `maintaindistance`
+    Leash { point: u32, near: f32, far: f32 },
+}
+
+@derive(Copy)
+priv struct ControlPoint {
+    id: u32,
+    /// Follows the cursor.
+    locked: bool,
+    offset: [f32; 3],
+}
+
+/// `instanceoverride.controlpointangle<N>`
+priv struct PointAngles {
+    id: u32,
+    base: [f32; 3],
+    track: Option<Track>,
+}
+
+/// How particles are drawn. The lengths are how long a trail is by speed, its shortest and longest.
+@derive(Copy)
+priv enum Renderer {
+    Sprite,
+    SpriteTrail { length: f32, min: f32, max: f32 },
+    /// A ribbon through all the particles.
+    Rope,
+    /// `length` in seconds.
+    RopeTrail { length: f32, min: f32, max: f32 },
+}
+
+/// Everything about a system that does not change while it runs.
+priv struct Recipe {
+    emitters: Vec<Emitter>,
+    initializers: Vec<Initializer>,
+    operators: Vec<Operator>,
+    points: Vec<ControlPoint>,
+    angles: Vec<PointAngles>,
+    renderer: Renderer,
+    max_count: u64,
+    /// `count` of the instance and of the quality.
+    count: f32,
+    rate: f32,
+    lifetime: f32,
+    size: f32,
+    /// Of the movement only: particles appear and age at the same pace.
+    speed: f32,
+    alpha: f32,
+    average_lifetime: f32,
+    color: Option<[f32; 3]>,
+    /// The two colours of `USERCOLORBLEND`.
+    palette: Option<[[f32; 3]; 2]>,
+    /// Distance of the camera, if the system has perspective.
+    camera_z: Option<f32>,
+    sequence: f32,
+    random_frame: bool,
+    /// `u0 v0 u1 v1` of each frame of the sheet.
+    frames: Vec<[f32; 4]>,
+    whole: [f32; 4],
+    /// Height by width.
+    aspect: f32,
+    /// Channel mode, normal mode, refraction amount and overbright.
+    params: [f32; 4],
+}
+
+priv fn entry_f32(e: biblioteca.ParticleEntry, key: str, otherwise: f32) -> f32 { e.get_f32(key) ?? otherwise }
+
+priv fn entry_vec3(e: biblioteca.ParticleEntry, key: str, otherwise: [f32; 3]) -> [f32; 3] { e.get_vec3(key) ?? otherwise }
+
+/// Id of the control point that an entry names.
+priv fn entry_point(e: biblioteca.ParticleEntry) -> u32 { std.f32.max(entry_f32(e, "controlpoint", 0.0), 0.0).to_u32() }
+
+priv fn is_named(e: biblioteca.ParticleEntry, name: str) -> bool { std.text.eq_ignore_ascii_case(e.name, name) }
+
+/// Anything unknown is a sphere.
+priv fn read_emitter(e: biblioteca.ParticleEntry) -> Emitter {
+    Emitter {
+        is_box: is_named(e, "boxrandom"),
+        origin: entry_vec3(e, "origin", [0.0, 0.0, 0.0]),
+        directions: entry_vec3(e, "directions", [1.0, 1.0, 0.0]),
+        near: entry_vec3(e, "distancemin", [0.0, 0.0, 0.0]),
+        far: entry_vec3(e, "distancemax", [256.0, 256.0, 0.0]),
+        rate: std.f32.max(entry_f32(e, "rate", 10.0), 0.0),
+        burst: std.f32.max(entry_f32(e, "instantaneous", 0.0), 0.0).to_u32(),
+        point: entry_point(e),
+        speed: [entry_f32(e, "speedmin", 0.0), entry_f32(e, "speedmax", 0.0)],
+    }
+}
+
+/// `min` and `max`, which is `min` if it is missing and `hi` is `.None`.
+priv fn read_spread(e: biblioteca.ParticleEntry, exponent: f32, lo: f32, hi: Option<f32>) -> Spread {
+    let from = entry_f32(e, "min", lo)
+    Spread { lo: from, hi: entry_f32(e, "max", hi ?? from), exponent }
+}
+
+/// `.None` for a kind that does not exist.
+priv fn read_initializer(e: biblioteca.ParticleEntry) -> Option<Initializer> {
+    let exponent = std.f32.max(entry_f32(e, "exponent", 1.0), 0.01)
+    match e.name {
+        "lifetimerandom" => .Some(.Lifetime(read_spread(e, exponent, 1.0, .None))),
+        "sizerandom" => .Some(.Size(read_spread(e, exponent, 20.0, .None))),
+        "alpharandom" => .Some(.Alpha(read_spread(e, exponent, 0.0, .Some(1.0)))),
+        "colorrandom" => .Some(.Color {
+            lo: e.get_color_rgb("min") ?? [0.0, 0.0, 0.0],
+            hi: e.get_color_rgb("max") ?? [1.0, 1.0, 1.0],
+            exponent,
+        }),
+        "hsvcolorrandom" => .Some(.Hsv {
+            hue: read_component(e, "huemin", "huemax", exponent),
+            saturation: read_component(e, "saturationmin", "saturationmax", exponent),
+            value: read_component(e, "valuemin", "valuemax", exponent),
+        }),
+        "velocityrandom" => {
+            let lo = entry_vec3(e, "min", [0.0, 0.0, 0.0])
+            let hi = entry_vec3(e, "max", lo)
+            .Some(.Velocity {
+                x: Spread { lo: lo[0], hi: hi[0], exponent },
+                y: Spread { lo: lo[1], hi: hi[1], exponent },
+                z: Spread { lo: lo[2], hi: hi[2], exponent },
+            })
+        }
+        "turbulentvelocityrandom" => {
+            let slowest = entry_f32(e, "speedmin", 20.0)
+            let forward = entry_vec3(e, "forward", [0.0, 1.0, 0.0])
+            let flat = (forward[0] * forward[0] + forward[1] * forward[1]).sqrt()
+            let phase = entry_f32(e, "phasemin", 0.0)
+            .Some(.Turbulent {
+                speed: Spread { lo: slowest, hi: entry_f32(e, "speedmax", slowest), exponent },
+                angle: if flat > 1e-4 { std.f32.atan2(forward[1], forward[0]) } else { std.f32.HALF_PI },
+                scale: entry_f32(e, "scale", 1.0),
+                timescale: entry_f32(e, "timescale", 1.0),
+                offset: entry_f32(e, "offset", 0.0),
+                phase: [phase, entry_f32(e, "phasemax", phase)],
+            })
+        }
+        "rotationrandom" => {
+            let lo = entry_vec3(e, "min", [0.0, 0.0, 0.0])
+            let hi = entry_vec3(e, "max", [0.0, 0.0, std.f32.TAU])
+            .Some(.Rotation(Spread { lo: lo[2], hi: hi[2], exponent }))
+        }
+        "angularvelocityrandom" => {
+            let lo = entry_vec3(e, "min", [0.0, 0.0, 0.0])
+            let hi = entry_vec3(e, "max", lo)
+            .Some(.Spin(Spread { lo: lo[2], hi: hi[2], exponent }))
+        }
+        _ => .None,
+    }
+}
+
+/// A component of a colour, from 0 to 1.
+priv fn read_component(e: biblioteca.ParticleEntry, min: str, max: str, exponent: f32) -> Spread {
+    let lo = entry_f32(e, min, 0.0)
+    Spread { lo, hi: std.f32.max(entry_f32(e, max, 1.0), lo), exponent }
+}
+
+priv fn read_ramp(e: biblioteca.ParticleEntry) -> Ramp {
+    let start = entry_f32(e, "starttime", 0.0)
+    let end = std.f32.max(entry_f32(e, "endtime", 1.0), start + 1e-4)
+    Ramp { start, end, from: entry_f32(e, "startvalue", 1.0), to: entry_f32(e, "endvalue", 0.0) }
+}
+
+priv fn read_wave(e: biblioteca.ParticleEntry, frequency: f32, smallest: f32, largest: f32) -> Wave {
+    let slowest = entry_f32(e, "frequencymin", frequency)
+    Wave {
+        frequency: [slowest, std.f32.max(entry_f32(e, "frequencymax", slowest), slowest)],
+        scale: [entry_f32(e, "scalemin", smallest), entry_f32(e, "scalemax", largest)],
+    }
+}
+
+/// `.None` for a kind that does not exist.
+priv fn read_operator(e: biblioteca.ParticleEntry) -> Option<Operator> {
+    match e.name {
+        "movement" => .Some(.Movement {
+            gravity: entry_vec3(e, "gravity", [0.0, 0.0, 0.0]),
+            drag: std.f32.max(entry_f32(e, "drag", 0.0), 0.0),
+        }),
+        "angularmovement" => {
+            let force = entry_vec3(e, "force", [0.0, 0.0, 0.0])
+            .Some(.AngularMovement { force: force[2], drag: std.f32.max(entry_f32(e, "drag", 0.0), 0.0) })
+        }
+        "alphafade" => .Some(.AlphaFade { fade_in: entry_f32(e, "fadeintime", 0.5), fade_out: entry_f32(e, "fadeouttime", 0.5) }),
+        "sizechange" => .Some(.SizeChange(read_ramp(e))),
+        "alphachange" => .Some(.AlphaChange(read_ramp(e))),
+        "colorchange" => {
+            let time = read_ramp(e)
+            .Some(.ColorChange { start: time.start, end: time.end, from: e.get_color_rgb("startvalue"), to: e.get_color_rgb("endvalue") })
+        }
+        "oscillatealpha" => .Some(.OscillateAlpha(read_wave(e, 1.0, 0.0, 1.0))),
+        "oscillatesize" => .Some(.OscillateSize(read_wave(e, 1.0, 0.8, 1.0))),
+        "oscillateposition" => {
+            let smallest = entry_f32(e, "scalemin", 10.0)
+            let wave = read_wave(e, 0.5, smallest, smallest)
+            wave.scale[1] = std.f32.max(wave.scale[1], smallest)
+            .Some(.OscillatePosition { wave, mask: entry_vec3(e, "mask", [1.0, 1.0, 0.0]) })
+        }
+        "turbulence" => .Some(.Turbulence {
+            speed: entry_f32(e, "speedmin", 50.0),
+            scale: entry_f32(e, "scale", 0.01),
+            timescale: entry_f32(e, "timescale", 1.0),
+        }),
+        "vortex" | "vortex_v2" => {
+            let flags = entry_f32(e, "flags", 0.0).to_u32()
+            .Some(.Swirl(Vortex {
+                point: entry_point(e),
+                offset: entry_vec3(e, "offset", [0.0, 0.0, 0.0]),
+                axis: entry_vec3(e, "axis", [0.0, 0.0, 1.0]),
+                from_axis: flags & 1 != 0,
+                orbits: flags & 2 != 0,
+                inner: entry_f32(e, "speedinner", 50.0),
+                outer: e.get_f32("speedouter"),
+                near: entry_f32(e, "distanceinner", 0.0),
+                far: e.get_f32("distanceouter"),
+            }))
+        }
+        "maintaindistancetocontrolpoint" => .Some(.Tether {
+            point: entry_point(e),
+            distance: std.f32.max(entry_f32(e, "distance", 256.0), 0.0),
+            strength: std.f32.max(entry_f32(e, "variablestrength", 0.0), 0.0),
+        }),
+        "controlpointattract" => .Some(.Attract {
+            point: entry_point(e),
+            origin: entry_vec3(e, "origin", [0.0, 0.0, 0.0]),
+            scale: entry_f32(e, "scale", 100.0),
+            threshold: std.f32.max(entry_f32(e, "threshold", 512.0), 1.0),
+        }),
+        "capvelocity" => .Some(.CapVelocity { speed: std.f32.max(entry_f32(e, "maxspeed", 500.0), 0.0) }),
+        "collisionplane" => {
+            let origin = entry_vec3(e, "origin", [0.0, 0.0, 0.0])
+            let behavior: Option<str> = if e.params.get_view("behavior") is .Some(v) { v.as_str() } else { .None }
+            .Some(.Floor {
+                y: origin[1],
+                bounce: limit(entry_f32(e, "bouncefactor", 0.5), 0.0, 2.0),
+                deletes: std.text.eq_ignore_ascii_case(behavior ?? "bounce", "delete"),
+            })
+        }
+        "collisionbounds" => .Some(.Bounds {
+            lo: entry_vec3(e, "min", [-1000.0, -1000.0, -1000.0]),
+            hi: entry_vec3(e, "max", [1000.0, 1000.0, 1000.0]),
+            bounce: limit(entry_f32(e, "bouncefactor", 0.8), 0.0, 2.0),
+        }),
+        "maintaindistance" => {
+            let near = std.f32.max(entry_f32(e, "distancemin", 0.0), 0.0)
+            .Some(.Leash { point: entry_point(e), near, far: std.f32.max(entry_f32(e, "distancemax", 512.0), near) })
+        }
+        _ => .None,
+    }
+}
+
+/// The first renderer that is not a plain sprite decides.
+priv fn read_renderer(entries: [biblioteca.ParticleEntry]) -> Renderer {
+    for e in entries {
+        if is_named(e, "rope") { return .Rope }
+        if is_named(e, "spritetrail") {
+            return .SpriteTrail {
+                length: std.f32.max(entry_f32(e, "length", 0.01), 0.0001),
+                min: std.f32.max(entry_f32(e, "minlength", 0.0), 0.0),
+                max: std.f32.max(entry_f32(e, "maxlength", 100.0), 1.0),
+            }
+        }
+        if is_named(e, "ropetrail") {
+            return .RopeTrail {
+                length: std.f32.max(entry_f32(e, "length", 0.5), 0.01),
+                min: std.f32.max(entry_f32(e, "minlength", 0.0), 0.0),
+                max: std.f32.max(entry_f32(e, "maxlength", 256.0), 1.0),
+            }
+        }
+    }
+    .Sprite
+}
+
+/// Reads `controlpointangle0` to `controlpointangle7` of an `instanceoverride`.
+priv fn read_point_angles(instance_override: Option<std.json.Value>) -> Vec<PointAngles> {
+    let out: Vec<PointAngles> = []
+    let .Some(settings) = instance_override else { return out }
+    for id in 0u32..8 {
+        let .Some(raw) = settings.get_view("controlpointangle$id") else { continue }
+        let text = if raw.get_view("value") is .Some(v) { v.as_str() } else { raw.as_str() }
+        let .Some(base) = biblioteca.parse_vec3_str(text ?? "") else { continue }
+        let track: Option<Track> = if raw.get_view("animation") is .Some(a) { Track.from_json(a) } else { .None }
+        out.push(PointAngles { id, base, track: move track })
+    }
+    out
+}
+
+/// How many particles fit, for a `maxcount` scaled by the instance alone and with the quality. An
+/// instance can turn a system off, as Wallpaper Engine rounds down; the quality cannot.
+priv fn effective_max_count(base: f32, instance_count: f32, scaled_count: f32) -> u64 {
+    if base * instance_count < 1.0 { return 0 }
+    std.num.clamp(std.f32.floor(base * scaled_count).to_u64(), 1, MAX_PARTICLES)
+}
+
+/// A number, or a string that is one.
+priv fn loose_f32(v: std.json.Value) -> Option<f32> {
+    if v.as_f64() is .Some(x) { return .Some(x.to_f32()) }
+    let .Some(text) = v.as_str() else { return .None }
+    try { .Some(std.num.parse_f32(text.trim())?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Whether the shader switch `name`, in any case, is on. With `only_numbers`, `true` and `"1"` are not.
+priv fn has_combo(pass: biblioteca.MaterialPass, name: str, only_numbers: bool) -> bool {
+    let on = false
+    pass.combos.for_each { key, v =>
+        if std.text.eq_ignore_ascii_case(key, name) {
+            let set = v.as_i64() ?? 0
+            if !only_numbers && set == 0 {
+                if v.as_bool() == .Some(true) { set = 1 }
+                if v.as_str() is .Some(text) { set = std.num.parse_i64(text.trim()) ?? 0 }
+            }
+            if set != 0 { on = true }
+        }
+    }
+    on
+}
+
+/// The first constant of the material whose name contains `name`.
+priv fn constant_like(pass: biblioteca.MaterialPass, name: str, otherwise: f32) -> f32 {
+    let found: Option<f32> = .None
+    let seen = false
+    pass.constantshadervalues.for_each { key, v =>
+        if !seen && std.text.ascii_lower_str(key).contains(name) {
+            seen = true
+            found = loose_f32(v)
+        }
+    }
+    found ?? otherwise
+}
+
+/// Whether the material bends what is behind the particles (`REFRACT`).
+pub fn refracts(pass: biblioteca.MaterialPass) -> bool { has_combo(pass, "REFRACT", false) }

@@ -1,0 +1,151 @@
+/// The texts that the user reads, from the same files as the page's: `assets/i18n/<language>.json`.
+/// A language is one file more there; `language.name` is its own name.
+namespace gestor
+
+pub const DEFAULT_LANGUAGE: str = "en"
+
+/// A language to choose from.
+@derive(Eq, Show, std.Json)
+pub struct Language { pub code: str, pub name: str }
+
+/// Helpers, `fuentes` and `biblioteca` explain their failures in English sentences. One that has the
+/// form of `english` is shown as `local`.
+priv struct Phrase { english: str, local: str }
+
+/// The texts of one language.
+pub struct Texts {
+    pub language: str = DEFAULT_LANGUAGE,
+    priv map: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// Empty for English; the most specific ones first.
+    priv phrases: Vec<Phrase> = [],
+}
+
+/// The languages in `assets`, the default one first.
+pub fn languages(assets: str) -> Vec<Language> needs { std.sys.Fs } {
+    let dir = std.path.join(assets, "i18n")
+    let names = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    let out: Vec<Language> = []
+    for e in names {
+        let file: str = e.name.clone()
+        if !file.ends_with(".json") { continue }
+        let code = file_stem(file)
+        out.push(Language { name: read_texts(assets, code).get_cloned("language.name") ?? code.clone(), code })
+    }
+    out.sort_by { a, b => (a.code != DEFAULT_LANGUAGE).cmp(b.code != DEFAULT_LANGUAGE).then(a.code.cmp(b.code)) }
+    out
+}
+
+/// `setting` when there is such a language, else English.
+pub fn pick_language(setting: str, known: [Language]) -> str {
+    for l in known { if l.code == setting { return setting.clone() } }
+    DEFAULT_LANGUAGE.clone()
+}
+
+/// The texts of a file; none when it is missing or damaged.
+priv fn read_texts(assets: str, language: str) -> std.BTreeMap<str, str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(std.path.join(assets, "i18n/$language.json"))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return std.BTreeMap.new()
+    }
+    // The name is in one place only.
+    parse_texts(raw.replace("{app}", APP_NAME))
+}
+
+pub fn parse_texts(json: str) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let v = try { std.json.Value.parse(json)? } catch { std.json.Bad { .. } => return out }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i].as_str() is .Some(s) { let _ = out.insert(keys[i].clone(), s.clone()) } }
+    }
+    out
+}
+
+pub fn Texts.load(assets: str, language: str) -> Texts needs { std.sys.Fs } {
+    let english = read_texts(assets, DEFAULT_LANGUAGE)
+    if language == DEFAULT_LANGUAGE { return Texts { map: english } }
+    Texts.of(language, read_texts(assets, language), english)
+}
+
+/// `language` with the texts of `map`; `english` tells what the sentences of other parts mean.
+pub fn Texts.of(language: str, move map: std.BTreeMap<str, str>, english: std.BTreeMap<str, str>) -> Texts {
+    let phrases: Vec<Phrase> = []
+    english.for_each { key, text =>
+        if (key.starts_with("error.") || key.starts_with("phrase.")) && map.get_cloned(key) is .Some(local) { phrases.push(Phrase { english: text.clone(), local }) }
+    }
+    phrases.sort_by { a, b => literal_len(b.english).cmp(literal_len(a.english)) }
+    Texts { language: language.clone(), map, phrases }
+}
+
+/// The text of `key`; the key itself when there is none.
+pub fn Texts.get(t: Texts, key: str) -> str { t.map.get_cloned(key) ?? key.clone() }
+
+pub fn Texts.has(t: Texts, key: str) -> bool { t.map.get_view(key).is_some() }
+
+/// [[Texts.get]] with each `{name}` replaced; an `error` is explained in this language.
+pub fn Texts.with(t: Texts, key: str, args: [(str, str)]) -> str {
+    let all: Vec<(str, str)> = [(a.0.clone(), if a.0 == "error" { t.explain(a.1) } else { a.1.clone() }) for a in args]
+    // `key.one` is the text for a count of one, where it differs.
+    let one = "$key.one"
+    for a in args { if a.0 == "count" && a.1 == "1" && t.has(one) { return fill(t.get(one), all) } }
+    fill(t.get(key), all)
+}
+
+/// `message`, an English sentence of another part, in this language; unchanged when it is unknown.
+pub fn Texts.explain(t: Texts, message: str) -> str { t.explain_to(message, 4) }
+
+priv fn Texts.explain_to(t: Texts, message: str, depth: u64) -> str {
+    if depth == 0 { return message.clone() }
+    for p in t.phrases {
+        let .Some(found) = match_phrase(p.english, message) else { continue }
+        // What a sentence quotes may be a sentence as well.
+        let parts: Vec<(str, str)> = [(f.0.clone(), t.explain_to(f.1, depth - 1)) for f in found]
+        return fill(p.local, parts)
+    }
+    message.clone()
+}
+
+/// How much of a phrase is not a `{name}`.
+priv fn literal_len(phrase: str) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    for b in std.bytes.of_str(phrase) {
+        if b == '{' { inside = true } else if b == '}' { inside = false } else if !inside { n += 1 }
+    }
+    n
+}
+
+priv fn index_of(text: str, what: str, from: u64) -> Option<u64> {
+    let at = text[from..].find(what) catch { NotFound => return .None }
+    .Some(from + at)
+}
+
+/// What `text` has in the place of each `{name}` of `phrase`; `.None` when it has another form.
+pub fn match_phrase(phrase: str, text: str) -> Option<Vec<(str, str)>> {
+    let found: Vec<(str, str)> = []
+    let at: u64 = 0
+    let from: u64 = 0
+    let name = ""
+    loop {
+        let open = index_of(phrase, "{", from) ?? phrase.len()
+        let words: str = phrase[from..open].clone()
+        let last = open == phrase.len()
+        if name.is_empty() {
+            if !text[at..].starts_with(words) { return .None }
+        } else {
+            // The last words have to end the text.
+            let hit = if last {
+                if text.len() < at + words.len() || !text.ends_with(words) { return .None }
+                text.len() - words.len()
+            } else {
+                let .Some(h) = index_of(text, words, at) else { return .None }
+                h
+            }
+            found.push((name.clone(), text[at..hit].clone()))
+            at = hit
+        }
+        at += words.len()
+        if last { return if at == text.len() { .Some(found) } else { .None } }
+        let .Some(close) = index_of(phrase, "}", open) else { return .None }
+        name = phrase[open + 1..close].clone()
+        from = close + 1
+    }
+}

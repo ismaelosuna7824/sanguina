@@ -1,0 +1,87 @@
+/// Live2D models.
+namespace fondo
+
+/// The whole character is shown unless the user chose another way: a model has no size of its own.
+pub fn model_alignment(fit: Fit) -> live2d.Alignment {
+    match fit { .Fill | .Fit => .Contain, .Stretch => .Stretch, .Center => .Center }
+}
+
+priv fn open_model(mut g: grafica.Gpu, x: Session, src: Source) -> live2d.Player needs { grafica.Metal, std.sys.Fs } fails { live2d.Error } {
+    let (w, h) = picture_size(x.w.panels(), x.now.layout, false)
+    let options = live2d.Options { properties: src.choices(x.now.properties), alignment: model_alignment(x.now.fit), format: grafica.Gpu.LAYER_FORMAT }
+    let p = live2d.Player.open(mut g, src.path, w, h, options)?
+    g.wait_pipelines()
+    p
+}
+
+/// Plays a model until the end, or until its memory may go.
+pub fn run_model(mut x: Session, mut g: grafica.Gpu, src: Source, c: Changes) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, grafica.Metal, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    let player = open_model(mut g, x, src) catch { e => fail failure(.ModelFailed, "$e") }
+    let result = try model_loop(mut player, mut g, mut x, src, c)
+    player.close(mut g)
+    if result is .Err(e) { fail failure(e.cause, e.detail) }
+}
+
+priv fn model_loop(mut player: live2d.Player, mut g: grafica.Gpu, mut x: Session, src: Source, first: Changes) needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, grafica.Metal, std.sys.Fs, std.sys.Stdio
+} fails { Failure } {
+    let c = first
+    let stage = Stage {}
+    let cursor: Option<[f32; 2]> = .None
+    let tap: Option<[f32; 2]> = .None
+    let is_opened = true
+    x.follows_cursor = true
+    while !x.is_over() {
+        if c.displays || c.layout { stage.sync(mut g, x, false)? }
+        if c.properties && !is_opened {
+            match try open_model(mut g, x, src) {
+                .Ok(new) => {
+                    let old = std.mem.replace(mut player, move new)
+                    old.close(mut g)
+                }
+                .Err(e) => {
+                    x.note(.NotReopened, ["$e"])
+                    x.refuse()
+                }
+            }
+        }
+        is_opened = false
+        if c.fit { player.set_alignment(model_alignment(x.now.fit)) }
+        if c.displays || c.layout {
+            let (w, h) = picture_size(x.w.panels(), x.now.layout, false)
+            player.resize(w, h)
+        }
+        if c.colors { Host.colors(x.now.colors.matrix()) }
+        if c.displays || c.flip {
+            stage.flip_x = x.now.flip_x
+            stage.flip_y = x.now.flip_y
+            for d in x.w.raw[0..x.w.count] { Host.place(d.id, 0, 0, d.px_width, d.px_height, int(x.now.flip_x), int(x.now.flip_y)) }
+        }
+        if c.fit || c.flip || c.properties || c.displays || c.layout { x.w.redraw() }
+        if c.paused { player.pause(!x.w.running()) }
+        for p in read_pointer(mut x.hover, x.w, x.s.now) {
+            // The model looks at the cursor wherever it is; only the desktop itself can be tapped.
+            cursor = .Some(stage.map(p.display, p.at))
+            if p.kind == 1 && p.over { tap = cursor }
+        }
+        if x.ticked() {
+            let shots = stage.shots(x)
+            for shot in shots {
+                let (w, h) = shot.size
+                let drawn = if shot.is_repeat { try player.draw(mut g, shot.to, w, h) } else {
+                    player.resize(w, h)
+                    try player.frame(mut g, shot.to, x.clock.t, live2d.Input { cursor, tap })
+                }
+                if drawn is .Err(e) { fail failure(.ModelFailed, "$e") }
+            }
+            if !shots.is_empty() {
+                stage.finish(mut g, mut x)?
+                tap = .None
+            }
+        }
+        c = x.turn(std.f64.INFINITY)
+        if x.may_free() { break }
+    }
+}

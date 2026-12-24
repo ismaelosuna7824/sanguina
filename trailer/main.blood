@@ -1,0 +1,134 @@
+/// The command line: the film, one of its frames, or a sheet with many of them.
+namespace trailer
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "trailer"
+
+priv const USAGE: str = """
+    usage: trailer --salida <film.mp4> [--escala 0.5]
+           trailer --cuadro <second> --salida <still.png> [--escala 0.5]
+           trailer --hoja <seconds between frames> --salida <sheet.png>
+           trailer --sonido --salida <sound.wav>
+    also:  --raiz <repository> (.), --material <folder with the captures and the videos> (out/trailer/material)
+    """
+
+@derive(Eq, Show)
+priv enum Job { Film, Still { at: f64 }, Sheet { every: f64 }, Sound }
+
+@derive(Eq, Show)
+priv struct Command { job: Job = .Film, out: str = "", scale: f32 = 1.0, root: str = ".", material: str = "out/trailer/material" }
+
+/// Reads the arguments; `.None` is a usage error.
+priv fn parse_command(args: [str]) -> Option<Command> {
+    let c = Command {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        if name == "--sonido" {
+            c.job = .Sound
+            continue
+        }
+        if i == args.len() { return .None }
+        let value = args[i]
+        i += 1
+        match name {
+            "--salida" => { c.out = value.clone() }
+            "--raiz" => { c.root = value.clone() }
+            "--material" => { c.material = value.clone() }
+            "--cuadro" => { c.job = .Still { at: number_in(value, 0.0, DURATION)? } }
+            "--hoja" => { c.job = .Sheet { every: number_in(value, 0.05, DURATION)? } }
+            "--escala" => { c.scale = number_in(value, 0.1, 2.0)?.to_f32() }
+            _ => return .None
+        }
+    }
+    if c.out.is_empty() { .None } else { .Some(c) }
+}
+
+priv fn number_in(text: str, min: f64, max: f64) -> Option<f64> {
+    let x = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if x >= min && x <= max { .Some(x) } else { .None }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(c) = parse_command(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { grafica.Metal, Mac } {
+        try { run(c)?; 0 } catch {
+            grafica.Error.NoDevice => { std.sys.Stdio.eprintln("trailer: this Mac has no Metal"); 1 }
+            MacError { why } => { std.sys.Stdio.eprintln("trailer: $why"); 1 }
+            shader.Error { msg, line } => { std.sys.Stdio.eprintln("trailer: the shader does not compile: $line: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("trailer: $path: $kind"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("trailer: a file is not text"); 1 }
+            image.Error.PixelLimit { .. } | image.Error.Malformed | image.Error.Unsupported => { std.sys.Stdio.eprintln("trailer: cannot encode the picture"); 1 }
+            e => { std.sys.Stdio.eprintln("trailer: $e"); 1 }
+        }
+    }
+}
+
+priv fn run(c: Command) needs { grafica.Metal, Mac, std.sys.Fs, std.sys.Stdio } fails { grafica.Error, shader.Error, image.Error, std.sys.IoError, MacError, std.Malformed } {
+    if c.job == .Sound {
+        std.sys.Fs.write(c.out, wave_file(make_sound()))?
+        return
+    }
+    let g = grafica.Gpu.open()?
+    defer grafica.Gpu.close(move g)
+    let s = Studio.open(mut g, c.root, .Some(c.material.clone()), c.scale)?
+    match c.job {
+        .Still { at } => write_png(c.out, s.size.0, s.size.1, s.shoot(mut g, time_of(frame_at(at)))?)?
+        .Sheet { every } => write_sheet(mut s, mut g, c.out, every)?
+        _ => write_film(mut s, mut g, c.out)?
+    }
+    s.close()
+}
+
+priv fn write_png(path: str, w: u32, h: u32, move pixels: Vec<u8>) needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    std.sys.Fs.write(path, image.png_encode(image.Image { w, h, pixels: move pixels })?)?
+}
+
+priv const SHEET_COLUMNS: u64 = 6
+/// Pixels of the film in a side of one of the sheet.
+priv const SHEET_STEP: u64 = 4
+
+/// Small frames in rows, from left to right, with a gap between them.
+priv fn write_sheet(mut s: Studio, mut g: grafica.Gpu, path: str, every: f64) needs { grafica.Metal, Mac, std.sys.Fs } fails { grafica.Error, image.Error, std.sys.IoError, MacError } {
+    let full = s.size.0.to_u64()
+    let w = full / SHEET_STEP
+    let h = s.size.1.to_u64() / SHEET_STEP
+    let gap: u64 = 8
+    let count = std.f64.ceil(DURATION / every).to_u64()
+    let rows = (count + SHEET_COLUMNS - 1) / SHEET_COLUMNS
+    let wide = SHEET_COLUMNS * (w + gap) + gap
+    let tall = rows * (h + gap) + gap
+    let sheet: Vec<u8> = Vec.filled(wide * tall * 4, 255u8)
+    for i in 0..count {
+        let shot = s.shoot(mut g, time_of(frame_at(i.to_f64() * every)))?
+        let x = gap + i % SHEET_COLUMNS * (w + gap)
+        let y = gap + i / SHEET_COLUMNS * (h + gap)
+        for row in 0..h {
+            let to = ((y + row) * wide + x) * 4
+            for b in 0..w * 4 {
+                let sum: u64 = 0
+                for dy in 0..SHEET_STEP { for dx in 0..SHEET_STEP { sum += shot[((row * SHEET_STEP + dy) * full + b / 4 * SHEET_STEP + dx) * 4 + b % 4].to_u64() } }
+                sheet[to + b] = (sum / (SHEET_STEP * SHEET_STEP)).to_u8()
+            }
+        }
+    }
+    write_png(path, wide.to_u32(), tall.to_u32(), move sheet)?
+}
+
+/// Bits per second of the picture: with the sound, less than 30 MB for the whole film.
+priv const BITS: u32 = 6_400_000
+
+priv fn write_film(mut s: Studio, mut g: grafica.Gpu, path: str) needs { grafica.Metal, Mac, std.sys.Stdio } fails { grafica.Error, MacError } {
+    let sound = make_sound()
+    let bits = (BITS.to_f32() * s.size.0.to_f32() / WIDTH).to_u32()
+    let film = check_handle(Mac.film_open(path, s.size.0, s.size.1, FPS, bits, SOUND_RATE, sound))?
+    for i in 0..total_frames() {
+        check(Mac.film_frame(film, i, s.shoot(mut g, time_of(i))?))?
+        if i % 120 == 0 { std.sys.Stdio.eprintln("${i / FPS.to_u64()} s of ${DURATION.to_u64()}") }
+    }
+    check(Mac.film_close(film, total_frames()))?
+}

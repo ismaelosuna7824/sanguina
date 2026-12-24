@@ -1,0 +1,214 @@
+/// Blend shapes: forms that add to the others as a parameter goes away from its base key, up to
+/// limits that other parameters set.
+namespace live2d
+
+@derive(Copy)
+priv struct ShapeBinding { parameter: u64, keys: Span, base: u64 }
+
+/// The forms of a shape: one per key of its binding, from `first` in the table of its target.
+@derive(Copy)
+priv struct ShapeForms { binding: u64, first: u64, limits: Span }
+
+@derive(Copy)
+priv struct ShapeLimit { parameter: Option<u64>, values: Span }
+
+/// The [[ShapeForms]] of each object of a kind.
+priv struct ShapeTargets { spans: Vec<Span> = [], items: Vec<u64> = [] }
+
+priv struct Shapes {
+    bindings: Vec<ShapeBinding> = [],
+    forms: Vec<ShapeForms> = [],
+    limits: Vec<ShapeLimit> = [],
+    limit_items: Vec<u64> = [],
+    limit_keys: Vec<f32> = [],
+    limit_weights: Vec<f32> = [],
+    warps: ShapeTargets = ShapeTargets {},
+    meshes: ShapeTargets = ShapeTargets {},
+    rotations: ShapeTargets = ShapeTargets {},
+    offscreens: ShapeTargets = ShapeTargets {},
+}
+
+/// What the shapes are now. Kept, so that a frame allocates nothing.
+priv struct ShapeWeights {
+    bindings: Vec<[Slot; 2]> = [],
+    limits: Vec<f32> = [],
+    forms: Vec<[Slot; 2]> = [],
+}
+
+priv fn read_shapes(s: Sections, keys: [f32]) -> Shapes fails { Error } {
+    let parameters = count_of(s, N_PARAMETERS)
+    let binding_count = count_of(s, N_SHAPE_BINDINGS)
+    let form_count = count_of(s, N_SHAPE_KEYFORMS)
+    if binding_count == 0 && form_count == 0 { return Shapes {} }
+
+    let types = ints(s, 114, parameters)?
+    let begins = ints(s, 115, parameters)?
+    let counts = ints(s, 116, parameters)?
+    let bases = ints(s, 119, binding_count)?
+    let owners: Vec<Option<u64>> = Vec.filled(binding_count, .None)
+    for p in 0..parameters {
+        if counts[p] == 0 { continue }
+        if types[p] != 1 { fail damaged("blend binding belongs to a non-blend parameter") }
+        let own = span_in(begins[p], counts[p], binding_count, "blend parameter binding")?
+        for b in own.from..span_end(own) {
+            if owners[b].is_some() { fail damaged("overlapping blend parameter binding ranges") }
+            owners[b] = .Some(p)
+        }
+    }
+    let begins = ints(s, 117, binding_count)?
+    let counts = ints(s, 118, binding_count)?
+    let bindings: Vec<ShapeBinding> = Vec.with_capacity(binding_count)
+    for i in 0..binding_count {
+        let .Some(parameter) = owners[i] else { fail damaged("unbound blend parameter binding") }
+        let own = span_in(begins[i], counts[i], keys.len(), "blend key")?
+        check_keys(keys[own.from..span_end(own)])?
+        bindings.push(ShapeBinding { parameter, keys: own, base: index_in(bases[i], own.count)? })
+    }
+
+    let value_count = count_of(s, N_CONSTRAINT_VALUES)
+    let limit_keys = floats(s, 135, value_count)?
+    let limit_weights = floats(s, 136, value_count)?
+    for w in limit_weights { if !w.is_finite() { fail damaged("non-finite blend constraint weight") } }
+    let limit_count = count_of(s, N_CONSTRAINTS)
+    let sources = ints(s, 132, limit_count)?
+    let begins = ints(s, 133, limit_count)?
+    let counts = ints(s, 134, limit_count)?
+    let limits: Vec<ShapeLimit> = Vec.with_capacity(limit_count)
+    for i in 0..limit_count {
+        let parameter: Option<u64> = if sources[i] == -1 { .None } else { .Some(index_in(sources[i], parameters)?) }
+        let values = Span {}
+        if counts[i] != 0 {
+            values = span_in(begins[i], counts[i], value_count, "blend constraint value")?
+            check_keys(limit_keys.view_of()[values.from..span_end(values)])?
+        }
+        limits.push(ShapeLimit { parameter, values })
+    }
+    let limit_items: Vec<u64> = []
+    for i in ints(s, 131, count_of(s, N_CONSTRAINT_ITEMS))? { limit_items.push(index_in(i, limit_count)?) }
+
+    let sources = ints(s, 120, form_count)?
+    let begins = ints(s, 121, form_count)?
+    let counts = ints(s, 122, form_count)?
+    let limit_begins = ints(s, 123, form_count)?
+    let limit_counts = ints(s, 124, form_count)?
+    let forms: Vec<ShapeForms> = Vec.with_capacity(form_count)
+    for i in 0..form_count {
+        let binding = index_in(sources[i], binding_count)?
+        if begins[i] < 0 || counts[i] < 0 || counts[i].to_u64() != bindings[binding].keys.count {
+            fail damaged("blend keyform and parameter key counts differ")
+        }
+        let own = Span {}
+        if limit_counts[i] != 0 { own = span_in(limit_begins[i], limit_counts[i], limit_items.len(), "blend constraint")? }
+        forms.push(ShapeForms { binding, first: begins[i].to_u64(), limits: own })
+    }
+
+    let warps = read_targets(s, 125, N_SHAPE_WARPS, N_WARPS, N_WARP_KEYFORMS, forms, bindings)?
+    let meshes = read_targets(s, 128, N_SHAPE_MESHES, N_MESHES, N_MESH_KEYFORMS, forms, bindings)?
+    let rotations = read_targets(s, 146, N_SHAPE_ROTATIONS, N_ROTATIONS, N_ROTATION_KEYFORMS, forms, bindings)?
+    let offscreens = read_targets(s, 164, N_SHAPE_OFFSCREENS, N_OFFSCREENS, N_OFFSCREEN_KEYFORMS, forms, bindings)?
+    Shapes {
+        bindings: move bindings, forms: move forms, limits: move limits, limit_items: move limit_items
+        limit_keys: move limit_keys, limit_weights: move limit_weights
+        warps: move warps, meshes: move meshes, rotations: move rotations, offscreens: move offscreens
+    }
+}
+
+/// Reads which objects the shapes of a kind change: target, first forms and their count, in three
+/// sections from `slot`.
+priv fn read_targets(
+    s: Sections, slot: u64, shapes: u64, targets: u64, keyforms: u64, forms: [ShapeForms], bindings: [ShapeBinding],
+) -> ShapeTargets fails { Error } {
+    let count = count_of(s, shapes)
+    if count == 0 { return ShapeTargets {} }
+    let target_count = count_of(s, targets)
+    if target_count > s.bytes.len() / 4 { fail damaged("blend target count exceeds file size") }
+    let indices = ints(s, slot, count)?
+    let begins = ints(s, slot + 1, count)?
+    let counts = ints(s, slot + 2, count)?
+    let sizes: Vec<u64> = Vec.filled(target_count, 0)
+    let total: u64 = 0
+    for i in 0..count {
+        let target = index_in(indices[i], target_count)?
+        if counts[i] == 0 { continue }
+        let own = span_in(begins[i], counts[i], forms.len(), "blend shape")?
+        for f in own.from..span_end(own) {
+            if forms[f].first + bindings[forms[f].binding].keys.count > count_of(s, keyforms) {
+                fail damaged("blend keyforms are outside their target table")
+            }
+        }
+        sizes[target] = sizes[target] + own.count
+        total += own.count
+        if total > s.bytes.len() { fail damaged("too many blend shapes") }
+    }
+    let spans: Vec<Span> = Vec.with_capacity(target_count)
+    let from: u64 = 0
+    for n in sizes {
+        spans.push(Span { from, count: 0 })
+        from += n
+    }
+    let items: Vec<u64> = Vec.filled(total, 0)
+    for i in 0..count {
+        if counts[i] == 0 { continue }
+        let target = indices[i].to_u64()
+        for k in 0..counts[i].to_u64() {
+            items[span_end(spans[target])] = begins[i].to_u64() + k
+            spans[target].count = spans[target].count + 1
+        }
+    }
+    ShapeTargets { spans: move spans, items: move items }
+}
+
+priv fn index_in(i: i32, count: u64) -> u64 fails { Error } {
+    if i < 0 || i.to_u64() >= count { fail damaged("blend index is outside its table") }
+    i.to_u64()
+}
+
+priv fn check_keys(keys: [f32]) fails { Error } {
+    if keys.len() == 0 { fail damaged("blend keys must not be empty") }
+    for i in 0..keys.len() {
+        if !keys[i].is_finite() || (i > 0 && keys[i - 1] > keys[i]) { fail damaged("blend keys must be finite and ordered") }
+    }
+}
+
+/// Weighs every shape for the values of the parameters.
+priv fn weigh_shapes(s: Shapes, keys: [f32], values: [f32], mut w: ShapeWeights) {
+    w.bindings.clear()
+    for b in s.bindings {
+        let at = key_interval(keys[b.keys.from..span_end(b.keys)], values[b.parameter]) ?? Interval { left: 0, t: 0.0 }
+        w.bindings.push([
+            Slot { index: at.left, weight: if at.left == b.base { 0.0 } else { 1.0 - at.t } }
+            Slot { index: next_key(at), weight: if at.left + 1 == b.base { 0.0 } else { at.t } }
+        ])
+    }
+    w.limits.clear()
+    for l in s.limits {
+        let weight: f32 = 1.0
+        if l.parameter is .Some(p) && l.values.count > 0 {
+            let at = key_interval(s.limit_keys.view_of()[l.values.from..span_end(l.values)], values[p]) ?? Interval { left: 0, t: 0.0 }
+            weight = s.limit_weights[l.values.from + at.left] * (1.0 - at.t) + s.limit_weights[l.values.from + next_key(at)] * at.t
+        }
+        w.limits.push(weight)
+    }
+    w.forms.clear()
+    for f in s.forms {
+        let most: f32 = 1.0
+        for i in f.limits.from..span_end(f.limits) { most = std.f32.min(most, w.limits[s.limit_items[i]]) }
+        let pair = w.bindings[f.binding]
+        w.forms.push([
+            Slot { index: f.first + pair[0].index, weight: pair[0].weight * most }
+            Slot { index: f.first + pair[1].index, weight: pair[1].weight * most }
+        ])
+    }
+}
+
+@inline
+priv fn next_key(at: Interval) -> u64 { if at.t != 0.0 { at.left + 1 } else { at.left } }
+
+/// The forms that shapes add to `target`, by their position in the table of its kind.
+priv fn shape_slots(t: ShapeTargets, target: u64, w: ShapeWeights, mut out: Vec<Slot>) {
+    out.clear()
+    if target >= t.spans.len() { return }
+    for i in t.spans[target].from..span_end(t.spans[target]) {
+        for slot in w.forms[t.items[i]] { if slot.weight != 0.0 { out.push(slot) } }
+    }
+}

@@ -1,0 +1,301 @@
+/// The scripts of a scene: starting them, and what they change.
+namespace escena
+
+/// Scripts of a layer.
+struct LayerScripts {
+    visible: Option<guion.ScriptHandle> = .None
+    alpha: Option<guion.ScriptHandle> = .None
+    color: Option<guion.ScriptHandle> = .None
+    origin: Option<guion.ScriptHandle> = .None
+    scale: Option<guion.ScriptHandle> = .None
+    angles: Option<guion.ScriptHandle> = .None
+    text: Option<guion.ScriptHandle> = .None
+    /// Last text of `text`.
+    text_value: str = ""
+    /// How much some animations of the puppet count, by layer of its rig.
+    blends: Vec<ScriptedNumber> = []
+    /// How fast some animations go.
+    rates: Vec<ScriptedRate> = []
+    /// Constants of effects that are never drawn. Their scripts can still feed others.
+    hidden: Vec<ScriptedConstant> = []
+}
+
+priv struct ScriptedNumber { layer: u64, script: guion.ScriptHandle, value: f32 }
+
+priv struct ScriptedRate {
+    layer: u64
+    script: guion.ScriptHandle
+    value: f32
+    /// Time of the last step, and where the animation was.
+    last: Option<(f32, f32)> = .None
+}
+
+/// What a step of the scripts of a frame computes.
+@derive(Copy)
+priv enum StepTarget {
+    Zoom
+    Volume { at: u64 }
+    Layer { node: u64, property: Property }
+    Text { node: u64 }
+    Effect { image: u64, effect: u64 }
+    Blend { node: u64, at: u64 }
+    Rate { node: u64, at: u64 }
+    Hidden { node: u64, at: u64 }
+    ImageConstant { image: u64, pass: u64, at: u64 }
+    ModelConstant { model: u64, part: u64, at: u64 }
+}
+
+fn LayerScripts.of(s: LayerScripts, p: Property) -> Option<guion.ScriptHandle> {
+    match p {
+        .Visible => s.visible
+        .Alpha => s.alpha
+        .Color => s.color
+        .Origin => s.origin
+        .Scale => s.scale
+        .Angles => s.angles
+    }
+}
+
+/// The value of a property, as scripts get it.
+fn LayerState.script_value(s: LayerState, p: Property) -> guion.Value {
+    match p {
+        .Visible => .Bool(s.visible)
+        .Alpha => .Float(s.alpha)
+        .Color => .Vec3(s.color)
+        .Origin => .Vec3(s.origin)
+        .Scale => .Vec3(s.scale)
+        .Angles => .Vec3(to_degrees3(s.angles))
+    }
+}
+
+/// Takes the value that a script gave to a property. One that is not a number is left out.
+fn LayerState.set(mut s: LayerState, p: Property, v: guion.Value) {
+    match v {
+        .Bool(on) => { if p == .Visible { s.visible = on } }
+        .Float(x) => { if p == .Alpha && std.f32.is_finite(x) { s.alpha = x } }
+        .Vec3(x) => {
+            if !is_finite3(x) { return }
+            match p {
+                .Color => { s.color = x }
+                .Origin => { s.origin = x }
+                .Scale => { s.scale = x }
+                .Angles => { s.angles = to_radians3(x) }
+                .Visible | .Alpha => {}
+            }
+        }
+        .Str(_) | .Vec2(_) => {}
+    }
+}
+
+priv fn is_finite3(x: [f32; 3]) -> bool { std.f32.is_finite(x[0]) && std.f32.is_finite(x[1]) && std.f32.is_finite(x[2]) }
+
+/// What scripts see of a layer.
+priv fn layer_snapshot(name: str, s: LayerState, text: str, alignment: Option<str>) -> guion.Layer {
+    guion.Layer {
+        name: name.clone(), origin: s.origin, scale: s.scale, angles: to_degrees3(s.angles), alpha: s.alpha
+        visible: s.visible, color: s.color, text: text.clone(), alignment: alignment.clone()
+    }
+}
+
+/// The state of an object when the scene loads.
+fn Doc.state_of(d: Doc, i: u64, visible: bool, origin: [f32; 3]) -> LayerState {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    LayerState {
+        visible, origin: vec3_of(o.origin, d.props) ?? origin
+        alpha: f32_of(o.alpha, d.props) ?? 1.0
+        color: vec3_of(o.color, d.props) ?? [1.0; 3]
+        brightness: f32_of(o.brightness, d.props) ?? 1.0
+        scale: vec3_of(o.scale, d.props) ?? [1.0; 3]
+        angles: vec3_of(o.angles, d.props) ?? [0.0; 3]
+        parent: d.parent_matrix(i)
+    }
+}
+
+/// Volume of a sound layer before its script has run.
+priv fn sound_volume(o: biblioteca.SceneObject, props: std.BTreeMap<str, std.json.Value>) -> f32 { f32_of(o.volume, props) ?? 1.0 }
+
+/// Starts the scripts, if nothing did yet. False if they cannot start.
+fn Scene.ensure_scripts(mut s: Scene, d: Doc) -> bool needs { guion.Js } {
+    if !s.scripts.is_empty() { return true }
+    if s.scripts_failed { return false }
+    let opened = try guion.Engine.open(d.canvas.0, d.canvas.1, d.props.clone())
+    match move opened {
+        .Ok(e) => s.scripts.push_linear(move e)
+        .Err(e) => {
+            s.scripts_failed = true
+            s.report.problem("scripts: ${script_error(e)}")
+            return false
+        }
+    }
+    s.scripts[0].hold_scripts()
+    // Every layer is known before any script runs, whatever their order.
+    for i in 0..d.scene.objects.len() {
+        let o: view biblioteca.SceneObject = d.scene.objects[i]
+        if o.name.is_empty() { continue }
+        let layer = layer_snapshot(o.name, d.state_of(i, d.visible(i), d.default_origin(i)), text_value(o.text, d.props), o.alignment)
+        layer.solid = o.solid ?? true
+        layer.effects = .Some([guion.Effect { name: or_empty(e.name), visible: effect_is_shown(e, d.props) } for e in o.effects])
+        let parent: Option<str> = if o.parent is .Some(id) && d.by_id.get_cloned(id) is .Some(p) { .Some(d.scene.objects[p].name.clone()) } else { .None }
+        s.scripts[0].register_layer(layer, parent)
+    }
+    for o in d.scene.objects {
+        if o.kind() == .Sound && !o.name.is_empty() {
+            s.scripts[0].set_sound_state(o.name, !(o.startsilent ?? false), sound_volume(o, d.props))
+        }
+    }
+    s.scripts[0].set_layer_order([o.name.clone() for o in d.scene.objects])
+    s.scripts[0].add_timelines(script_timelines(d.scene.objects))
+    true
+}
+
+priv fn script_error(e: guion.Error) -> str {
+    match e {
+        .Start { message } => message.clone()
+        .Script { label, message } => "`$label`: $message"
+    }
+}
+
+/// Compiles a script. One that cannot be compiled is left out.
+fn Scene.compile(mut s: Scene, d: Doc, move script: guion.Script) -> Option<guion.Compiled> needs { guion.Js } {
+    if !s.ensure_scripts(d) { return .None }
+    let compiled = try s.scripts[0].compile(script)
+    match move compiled {
+        .Ok(c) => {
+            s.report.scripts += 1
+            .Some(c)
+        }
+        .Err(e) => {
+            s.report.problem("script ${script_error(e)}")
+            .None
+        }
+    }
+}
+
+/// Compiles the scripts of object `i`, whose layer starts as `state`. `rig_layers` are the entries of
+/// `animationlayers` that its puppet plays.
+fn Scene.compile_layer(mut s: Scene, d: Doc, i: u64, mut state: LayerState, text: str, rig_layers: [u64]) -> LayerScripts needs { guion.Js } {
+    let out = LayerScripts { text_value: text.clone() }
+    let o = d.scene.objects[i].clone()
+    let layer = layer_snapshot(o.name, state, text, o.alignment)
+    let start = state
+    for p in PROPERTIES {
+        let .Some(v) = held(property_of(o, p)) else { continue }
+        let .Some(source) = v.script_source() else { continue }
+        let name = property_name(p)
+        let script = guion.Script {
+            label: "${o.name}.$name", source: source.to_owned(), properties: owned_value(v.script_properties()), initial: start.script_value(p)
+            layer: layer.clone(), target: guion.Target { owner: o.name.clone(), property: name }
+        }
+        let .Some(c) = s.compile(d, move script) else { continue }
+        match p {
+            .Visible => {
+                out.visible = .Some(c.script)
+                state.set(p, c.value)
+            }
+            .Alpha => { out.alpha = .Some(c.script) }
+            .Color => { out.color = .Some(c.script) }
+            .Origin => { out.origin = .Some(c.script) }
+            .Scale => { out.scale = .Some(c.script) }
+            .Angles => { out.angles = .Some(c.script) }
+        }
+    }
+    if held(o.text) is .Some(v) && v.script_source() is .Some(source) {
+        let script = guion.Script {
+            label: "${o.name}.text", source: source.to_owned(), properties: owned_value(v.script_properties()), initial: .Str(text.clone())
+            layer: layer.clone(), target: guion.Target { owner: o.name.clone(), property: "text" }
+        }
+        if s.compile(d, move script) is .Some(c) {
+            out.text = .Some(c.script)
+            if c.value is .Str(first) { out.text_value = first.clone() }
+        }
+    }
+    for k in 0..rig_layers.len() {
+        if rig_layers[k] >= o.animationlayers.len() { continue }
+        let animation: view std.json.Value = o.animationlayers[rig_layers[k]]
+        let name = if animation.get_view("name") is .Some(n) { n.as_str() ?? "anim" } else { "anim" }
+        for key in ["blend", "rate"] {
+            let .Some(bound) = animation.get_view(key) else { continue }
+            let .Some(source) = constant_script(bound) else { continue }
+            let base: f32 = if bound.get_view("value") is .Some(v) { (v.as_f64() ?? 1.0).to_f32() } else { 1.0 }
+            let script = guion.Script {
+                label: "${o.name}.$name.$key", source: source.to_owned(), properties: owned_value(bound.get_view("scriptproperties"))
+                initial: .Float(base), layer: layer.clone()
+            }
+            let .Some(c) = s.compile(d, move script) else { continue }
+            let value = if c.value is .Float(x) { x } else { base }
+            if key == "blend" { out.blends.push(ScriptedNumber { layer: k, script: c.script, value }) }
+            else { out.rates.push(ScriptedRate { layer: k, script: c.script, value }) }
+        }
+    }
+    for e in o.effects {
+        if effect_is_used(e, d.props) { continue }
+        for pass in e.passes {
+            for key in pass.constantshadervalues.keys_cloned() {
+                let .Some(raw) = pass.constantshadervalues.get_cloned(key) else { continue }
+                if s.compile_constant(d, o.name, o.name, key, raw, .Some(resolved(raw, d.props)), layer) is .Some(c) { out.hidden.push(c) }
+            }
+        }
+    }
+    out
+}
+
+/// Compiles the script of a shader constant of `owner`, if it has one. `value` is what the constant is
+/// without it.
+fn Scene.compile_constant(mut s: Scene, d: Doc, owner: str, label: str, key: str, raw: std.json.Value, value: Option<std.json.Value>, layer: guion.Layer) -> Option<ScriptedConstant> needs { guion.Js } {
+    let .Some(source) = constant_script(raw) else { return .None }
+    let script = guion.Script {
+        label: "$label.$key", source: source.to_owned(), properties: owned_value(raw.get_view("scriptproperties"))
+        initial: constant_as_script_value(value), layer: layer.clone(), target: guion.Target { owner: owner.clone(), property: key.clone() }
+    }
+    let .Some(c) = s.compile(d, move script) else { return .None }
+    let guion.Compiled { script: handle, value: first } = move c
+    let shown = components_of(first)
+    .Some(ScriptedConstant { key: key.clone(), script: handle, value: move first, shown })
+}
+
+/// Its kind decides what the script gets and returns.
+priv fn constant_as_script_value(v: Option<std.json.Value>) -> guion.Value {
+    let .Some(value) = v else { return .Float(1.0) }
+    match value {
+        .Number { .. } => .Float((value.as_f64() ?? 1.0).to_f32())
+        .Bool { value: on } => .Float(if on { 1.0 } else { 0.0 })
+        .Str { value: text } => {
+            let xs = numbers_in(text)
+            if xs.len() == 0 { return .Float(1.0) }
+            if xs.len() == 1 { return .Float(xs[0]) }
+            if xs.len() == 2 { .Vec2([xs[0], xs[1]]) } else { .Vec3([xs[0], xs[1], xs[2]]) }
+        }
+        _ => .Float(1.0)
+    }
+}
+
+/// What a shader gets for the value of a script.
+priv fn components_of(v: guion.Value) -> [f32; 4] {
+    match v {
+        .Float(x) => splat(x)
+        .Vec2(x) => [x[0], x[1], 0.0, 0.0]
+        .Vec3(x) => [x[0], x[1], x[2], 1.0]
+        .Bool(_) | .Str(_) => [0.0; 4]
+    }
+}
+
+/// Takes the result of the script of a constant.
+fn ScriptedConstant.set(mut c: ScriptedConstant, v: guion.Value) {
+    c.shown = components_of(v)
+    for x in c.shown { if !std.f32.is_finite(x) { return } }
+    match v {
+        .Float(_) | .Vec2(_) | .Vec3(_) => { c.value = v.clone() }
+        _ => {}
+    }
+}
+
+/// What the script of a constant gets: its last value, or the one of its timeline.
+fn ScriptedConstant.input(c: ScriptedConstant, animated: Option<[f32; 4]>) -> guion.Value {
+    let .Some(x) = animated else { return c.value.clone() }
+    match c.value {
+        .Float(_) => .Float(x[0])
+        .Vec2(_) => .Vec2([x[0], x[1]])
+        .Vec3(_) => .Vec3([x[0], x[1], x[2]])
+        _ => c.value.clone()
+    }
+}

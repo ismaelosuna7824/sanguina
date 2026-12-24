@@ -1,0 +1,312 @@
+/// The sounds of a scene wallpaper: ambient loops, random one-shots and effects that scripts
+/// trigger. Ported from frame-rust's `sound.rs`; AudioToolbox, the decoder under AVFoundation, plays.
+namespace audio
+
+/// Wallpaper Engine's `playbackmode`.
+@derive(Copy, Eq, Show)
+pub enum SoundMode {
+    Loop
+    /// Play a random track, wait for a random time, repeat.
+    Random
+    /// Play once.
+    Single
+}
+
+/// Reads `loop`, `random` or `single`; anything else loops.
+pub fn SoundMode.parse(raw: str) -> SoundMode {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "random" { .Random } else if s == "single" { .Single } else { .Loop }
+}
+
+/// One sound layer of a scene.
+pub struct SoundSpec {
+    pub name: str
+    /// Encoded files: MP3, WAV, FLAC, Ogg Vorbis or anything else macOS reads.
+    pub tracks: Vec<Vec<u8>>
+    /// 0 to 1.
+    pub volume: f32 = 1.0
+    pub mode: SoundMode = .Loop
+    /// Stay silent until a script plays the layer.
+    pub start_silent: bool = false
+    /// Shortest and longest pause between plays in `.Random`, in seconds.
+    pub min_delay: f32 = 0.0
+    pub max_delay: f32 = 0.0
+}
+
+/// A track left out because macOS cannot decode it. `code` is AudioToolbox's error.
+@derive(Eq, Show)
+pub struct RejectedTrack { pub layer: str, pub track: u64, pub code: i32 }
+
+/// What a script sees of a layer: `isPlaying()` and its volume.
+@derive(Eq, Show)
+pub struct LayerState { pub name: str, pub playing: bool, pub volume: f32 }
+
+/// Most copies of one effect that sound at the same time.
+priv const MAX_VOICES: u64 = 4
+/// Wait before a loop is tried again when there was no output to play it on.
+priv const RETRY: f32 = 5.0
+
+/// Picks what a layer plays next, and when.
+@derive(Copy)
+priv struct TrackCycle {
+    tracks: u64
+    /// Pause between plays in seconds; 0 for looping layers with several tracks.
+    min: f32
+    max: f32
+    /// Seconds left before the next play, once the current track has ended.
+    wait: Option<f32> = .None
+    rng: u64
+}
+
+priv fn new_cycle(tracks: u64, min: f32, max: f32, seed: u64) -> TrackCycle { TrackCycle { tracks, min, max, rng: seed | 1 } }
+
+/// Uniform in [0, 1) (xorshift64*).
+@overflow(wrap)
+priv fn random(mut c: TrackCycle) -> f32 {
+    c.rng ^= c.rng >> 12
+    c.rng ^= c.rng << 25
+    c.rng ^= c.rng >> 27
+    ((c.rng * 0x2545_F491_4F6C_DD1D) >> 40).to_f32() / 16_777_216.0
+}
+
+priv fn pick(mut c: TrackCycle) -> u64 { std.num.min((random(mut c) * c.tracks.to_f32()).to_u64(), c.tracks - 1) }
+
+/// Takes `dt` seconds off the pause after a track ended. Returns the track to play now.
+priv fn advance(mut c: TrackCycle, dt: f32) -> Option<u64> {
+    let left = if c.wait is .Some(w) { w - dt } else { c.min + random(mut c) * (c.max - c.min) }
+    if left > 0.0 {
+        c.wait = .Some(left)
+        return .None
+    }
+    c.wait = .None
+    .Some(pick(mut c))
+}
+
+priv struct SoundLayer {
+    name: str
+    /// Handles of the loaded files.
+    tracks: Vec<u64>
+    volume: f32
+    mode: SoundMode
+    start_silent: bool
+    /// What is sounding, or paused.
+    voices: Vec<u64> = []
+    /// For layers that choose their next track when one ends.
+    cycle: Option<TrackCycle>
+    /// Meant to sound, also while a random layer waits for its next play.
+    running: bool = false
+    /// Paused by a script; the wallpaper's own pause is the player's.
+    paused: bool = false
+    next_track: u64 = 0
+    /// Last state told through `playing_changes`.
+    reported: bool = false
+    /// Seconds since the output failed.
+    failing: f32 = 0.0
+}
+
+/// Plays the sound layers of one scene.
+pub struct SoundPlayer {
+    priv layers: Vec<SoundLayer> = []
+    priv rejected: Vec<RejectedTrack> = []
+    priv master: f32 = 1.0
+    priv paused: bool = false
+    priv ticked: f64 = 0.0
+}
+
+/// 0 to 1; an undefined volume is silence.
+priv fn unit(x: f32) -> f32 { if x > 0.0 { std.f32.min(x, 1.0) } else { 0.0 } }
+
+/// Loads every layer and starts those that are not `start_silent`. A track that cannot be decoded
+/// is left out (see `rejected`), and so is a layer without tracks. `seed` varies the random layers.
+pub fn SoundPlayer.start(specs: [SoundSpec], master_volume: f32, paused: bool, seed: u64, now: f64) -> SoundPlayer needs { Voices } {
+    let p = SoundPlayer { master: unit(master_volume), paused, ticked: now }
+    for i in 0..specs.len() {
+        let tracks: Vec<u64> = []
+        for k in 0..specs[i].tracks.len() {
+            let track = Voices.load(specs[i].tracks[k]) catch { CannotDecode { code } => {
+                p.rejected.push(RejectedTrack { layer: specs[i].name.clone(), track: k, code })
+                continue
+            } }
+            tracks.push(track)
+        }
+        if tracks.is_empty() { continue }
+        // One looping track repeats by itself without a gap; what has to choose goes through a cycle.
+        let n = tracks.len()
+        let cycle: Option<TrackCycle> = match specs[i].mode {
+            .Random => .Some(new_cycle(n, specs[i].min_delay, specs[i].max_delay, layer_seed(seed, i)))
+            .Loop if n > 1 => .Some(new_cycle(n, 0.0, 0.0, layer_seed(seed, i)))
+            _ => .None
+        }
+        p.layers.push(SoundLayer {
+            name: specs[i].name.clone(), tracks: move tracks, volume: unit(specs[i].volume)
+            mode: specs[i].mode, start_silent: specs[i].start_silent, cycle
+        })
+        if !specs[i].start_silent {
+            let last = p.layers.len() - 1
+            p.begin(last)
+            p.layers[last].reported = true
+        }
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn layer_seed(seed: u64, index: u64) -> u64 { seed ^ ((index + 1) * 0x9E37_79B9_7F4A_7C15) }
+
+/// Starts a layer from silence.
+priv fn SoundPlayer.begin(mut p: SoundPlayer, i: u64) needs { Voices } {
+    let track: u64 = 0
+    let repeats = false
+    if p.layers[i].cycle is .Some(c) {
+        let next = TrackCycle { wait: .None, ..c }
+        track = pick(mut next)
+        p.layers[i].cycle = .Some(next)
+    } else {
+        track = p.layers[i].next_track
+        p.layers[i].next_track = (track + 1) % p.layers[i].tracks.len()
+        repeats = p.layers[i].mode is .Loop
+    }
+    let voice = Voices.start(p.layers[i].tracks[track], repeats, p.layers[i].volume * p.master, p.paused)
+    p.layers[i].voices.push(voice)
+    p.layers[i].running = true
+}
+
+priv fn SoundPlayer.find(p: SoundPlayer, name: str) -> Option<u64> {
+    for i in 0..p.layers.len() { if p.layers[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn is_playing(l: SoundLayer) -> bool needs { Voices } {
+    if !l.running || l.paused { return false }
+    if !(l.mode is .Single) { return true }
+    for v in l.voices { if Voices.state(v) is .Sounding { return true } }
+    false
+}
+
+priv fn silence(mut l: SoundLayer) needs { Voices } {
+    for v in l.voices { Voices.stop(v) }
+    l.voices.clear()
+}
+
+/// A script's `layer.play()`: resumes a paused layer and leaves a playing one alone, except that a
+/// silent `.Single` layer is an effect, which may overlap itself.
+pub fn SoundPlayer.play(mut p: SoundPlayer, name: str) needs { Voices } {
+    let .Some(i) = p.find(name) else { return }
+    // Copies are only added while they can be heard, so that they do not pile up behind a mute.
+    let audible = !p.paused && p.master > 1e-4
+    // A layer with a cycle keeps its voice: the next track replaces it.
+    if p.layers[i].cycle is .None {
+        let sounding: Vec<u64> = []
+        for v in p.layers[i].voices { if Voices.state(v) is .Sounding { sounding.push(v) } else { Voices.stop(v) } }
+        p.layers[i].voices = move sounding
+    }
+    if p.layers[i].paused {
+        p.layers[i].paused = false
+        if !p.paused { for v in p.layers[i].voices { Voices.set_paused(v, false) } }
+    }
+    let single = p.layers[i].mode is .Single
+    let idle = if single { p.layers[i].voices.is_empty() } else { !p.layers[i].running }
+    let overlaps = single && p.layers[i].start_silent && audible && p.layers[i].voices.len() < MAX_VOICES
+    if idle || overlaps { p.begin(i) }
+    p.layers[i].reported = true
+}
+
+/// A script's `layer.stop()`.
+pub fn SoundPlayer.stop_layer(mut p: SoundPlayer, name: str) needs { Voices } {
+    let .Some(i) = p.find(name) else { return }
+    silence(mut p.layers[i])
+    p.layers[i].running = false
+    p.layers[i].paused = false
+    p.layers[i].reported = false
+}
+
+/// A script's `layer.pause()`.
+pub fn SoundPlayer.pause_layer(mut p: SoundPlayer, name: str) needs { Voices } {
+    let .Some(i) = p.find(name) else { return }
+    if p.layers[i].running {
+        p.layers[i].paused = true
+        for v in p.layers[i].voices { Voices.set_paused(v, true) }
+    }
+    p.layers[i].reported = false
+}
+
+/// A script's `layer.volume = v`.
+pub fn SoundPlayer.set_layer_volume(mut p: SoundPlayer, name: str, volume: f32) needs { Voices } {
+    let .Some(i) = p.find(name) else { return }
+    p.layers[i].volume = unit(volume)
+    for v in p.layers[i].voices { Voices.set_volume(v, p.layers[i].volume * p.master) }
+}
+
+pub fn SoundPlayer.set_master_volume(mut p: SoundPlayer, volume: f32) needs { Voices } {
+    p.master = unit(volume)
+    for l in p.layers { for v in l.voices { Voices.set_volume(v, l.volume * p.master) } }
+}
+
+/// Pauses or resumes everything; a layer a script paused stays paused.
+pub fn SoundPlayer.set_paused(mut p: SoundPlayer, paused: bool, now: f64) needs { Voices } {
+    if p.paused == paused { return }
+    p.paused = paused
+    // Time spent paused does not count towards the next random track.
+    p.ticked = now
+    for l in p.layers { if paused || !l.paused { for v in l.voices { Voices.set_paused(v, paused) } } }
+}
+
+pub fn SoundPlayer.layer_states(p: SoundPlayer) -> Vec<LayerState> needs { Voices } {
+    let out: Vec<LayerState> = []
+    for l in p.layers { out.push(LayerState { name: l.name.clone(), playing: is_playing(l), volume: l.volume }) }
+    out
+}
+
+/// Layers whose `isPlaying()` changed on its own since the last call, such as a track that ended.
+/// Commands given through this player are not told back.
+pub fn SoundPlayer.playing_changes(mut p: SoundPlayer) -> Vec<LayerState> needs { Voices } {
+    let out: Vec<LayerState> = []
+    for i in 0..p.layers.len() {
+        let playing = is_playing(p.layers[i])
+        if playing == p.layers[i].reported { continue }
+        p.layers[i].reported = playing
+        out.push(LayerState { name: p.layers[i].name.clone(), playing, volume: p.layers[i].volume })
+    }
+    out
+}
+
+/// Starts the next track of layers whose current one has ended. Call it on every pass of the main
+/// loop.
+pub fn SoundPlayer.tick(mut p: SoundPlayer, now: f64) needs { Voices } {
+    let dt = std.f64.max(now - p.ticked, 0.0).to_f32()
+    p.ticked = now
+    if p.paused { return }
+    for i in 0..p.layers.len() {
+        if !p.layers[i].running || p.layers[i].paused || p.layers[i].mode is .Single || p.layers[i].voices.is_empty() { continue }
+        let state = Voices.state(p.layers[i].voices[0])
+        if state is .Failed {
+            p.layers[i].failing += dt
+            if p.layers[i].failing < RETRY { continue }
+            p.layers[i].failing = 0.0
+            silence(mut p.layers[i])
+            p.begin(i)
+        } else if state is .Ended && p.layers[i].cycle is .Some(c) {
+            let next = c
+            let track = advance(mut next, dt)
+            p.layers[i].cycle = .Some(next)
+            if track is .Some(t) {
+                silence(mut p.layers[i])
+                p.layers[i].voices.push(Voices.start(p.layers[i].tracks[t], false, p.layers[i].volume * p.master, false))
+            }
+        }
+    }
+}
+
+/// Layers with at least one track macOS can play.
+pub fn SoundPlayer.layer_count(p: SoundPlayer) -> u64 { p.layers.len() }
+
+pub fn SoundPlayer.rejected(p: SoundPlayer) -> [RejectedTrack] { p.rejected.view_of() }
+
+/// Stops every sound and forgets the files.
+pub fn SoundPlayer.stop(mut p: SoundPlayer) needs { Voices } {
+    for l in mut p.layers {
+        silence(mut l)
+        for t in l.tracks { Voices.unload(t) }
+    }
+    p.layers.clear()
+}

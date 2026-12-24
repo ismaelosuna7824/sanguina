@@ -1,0 +1,64 @@
+namespace gestor
+
+test "long error lines are cut between characters" {
+    assert shorten("short") == "short"
+    assert shorten("a".repeat(200)) == "${"a".repeat(157)}…"
+    // Byte 157 falls inside the two-byte letter.
+    assert shorten("ы".repeat(100)) == "${"ы".repeat(78)}…"
+    assert last_error_line("one\nfondo: two\n\n") == "two"
+}
+
+test "the arguments are the ones fondo knows" {
+    let s = biblioteca.AppSettings { target_fps: 240, master_volume: 50, render_scale_percent: 75 }
+    s.set_full_display_override_for_path("/w", biblioteca.WallpaperDisplayOverride { alignment: "contain", playback_speed: 1.5, flip_x: true, flip_y: true })
+    assert worker_args(s, "/w", WorkerPlace { display: "default" }) == ["/w", "modo=fit", "fps=120", "escala=0.75", "volumen=0.5", "velocidad=1.5", "escuchar=no", "espejo=xy"]
+    assert worker_args(s, "/w", WorkerPlace { display: "default", quiet: true }).contains("volumen=0.0")
+    // Listening is off unless the user turned it on.
+    assert worker_config(s, "/w", WorkerPlace { display: "default" }).full_line().contains("\"escuchar\":false")
+    set_listen(mut s, true)
+    assert worker_config(s, "/w", WorkerPlace { display: "default" }).full_line().contains("\"escuchar\":true")
+    let args = worker_args(s, "/w", WorkerPlace { display: "default", we_assets: .Some("/we/assets") })
+    assert args.contains("escuchar=si") && args.contains("recursos=/we/assets")
+}
+
+test "the first line is one object with everything" {
+    let s = biblioteca.AppSettings { muted: true }
+    let props: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    props.insert("speed", std.json.Value.from_i64(3))
+    s.set_property_overrides_for_path("/w", props)
+    let line = worker_config(s, "/w", WorkerPlace { display: "77", we_assets: .Some("/we") }).full_line()
+    let v = std.json.Value.parse(line)?
+    assert !line.contains("\n")
+    assert at(v, "op").as_str() == .Some("ajustes")
+    assert at(v, "pantalla").as_str() == .Some("77")
+    assert at(v, "silencio").as_bool() == .Some(true)
+    assert at(v, "propiedades.speed").as_i64() == .Some(3)
+    assert at(v, "recursos_we").as_str() == .Some("/we")
+    assert at(v, "musica").is_null()
+}
+
+test "only what a process shows is sent to it" {
+    let s = biblioteca.AppSettings {}
+    let place = WorkerPlace { display: "default" }
+    let old = worker_config(s, "/w", place)
+    // Settings of the application itself.
+    s.close_to_tray = false
+    s.start_with_windows = true
+    s.playlist_interval_minutes = 5
+    s.global_hotkeys_enabled = false
+    s.extra_library_dirs = ["/x"]
+    s.set_audio_override_for_path("/other", true, .None)
+    assert worker_config(s, "/w", place).changes(old).is_empty()
+    s.master_volume = 40
+    assert worker_config(s, "/w", place).changes(old) == ["{\"op\":\"volumen\",\"valor\":0.4}"]
+    s.pause_on_battery = true
+    let lines = worker_config(s, "/w", place).changes(old)
+    assert lines.len() == 1 && lines[0].starts_with("{\"op\":\"ajustes\"")
+}
+
+test "a process says little, and anything else is ignored" {
+    assert WorkerEvent.parse("{\"evento\":\"listo\"}") == .Some(.Listo)
+    assert WorkerEvent.parse("{\"evento\":\"no_aplicado\",\"op\":\"ajustes\"}") == .Some(.NoAplicado)
+    assert WorkerEvent.parse("{\"evento\":\"error\",\"mensaje\":\"x\"}") == .Some(WorkerEvent.Error { mensaje: "x" })
+    for bad in ["", "hello", "{}", "{\"evento\":\"otro\"}", "[1]"] { assert WorkerEvent.parse(bad) is .None }
+}

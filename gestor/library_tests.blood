@@ -1,0 +1,170 @@
+namespace gestor
+
+priv fn write_file(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_dir(path) is .Some(d) { std.sys.Fs.make_dir_all(d)? }
+    std.sys.write_text(path, body)?
+}
+
+priv fn library_of(dir: str, settings: biblioteca.AppSettings, root: str) -> Vec<LibraryItem> needs { std.sys.Fs, std.sys.Env } {
+    build_library(biblioteca.scan_wallpaper_library_in(.None, [], [dir.clone()], .None), settings, biblioteca.DataPaths.new(root))
+}
+
+test "pictures cannot leave the wallpaper's folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-escape")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/outside.jpg", "x")?
+        write_file("$root/outside.mp4", "x")?
+        for (preview, file) in [("../outside.jpg", "../outside.mp4"), ("$root/outside.jpg", "$root/outside.mp4")] {
+            write_file("$root/in/wallpaper/project.json", "{\"type\":\"video\",\"preview\":\"$preview\",\"file\":\"$file\"}")?
+            let items = library_of("$root/in", biblioteca.AppSettings {}, "$root/data")
+            assert items.len() == 1 && items[0].preview is .None
+            let imported = biblioteca.AppSettings { imported_wallpapers: ["$root/in/wallpaper"] }
+            let own = library_of("$root/none", imported, "$root/data")
+            assert own.len() == 1 && own[0].preview is .None && own[0].is_imported
+            assert preview_map(own).is_empty()
+        }
+    }
+}
+
+test "what the user added is listed once, and what they hid is not" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-library")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write_file("$root/in/a.mp4", "x")?
+        write_file("$root/in/b.png", "x")?
+        write_file("$root/page.html", "x")?
+        write_file("$root/notes.txt", "x")?
+        let s = biblioteca.AppSettings { imported_wallpapers: ["$root/in/a.mp4", "$root/page.html", "$root/notes.txt", "$root/gone.mp4"] }
+        let items = library_of("$root/in", s, "$root/data")
+        assert [i.title.clone() for i in items] == ["a", "b", "page"]
+        assert items[2].kind == "Web"
+        assert preview_map(items).len() == 2
+        let _ = s.hide_wallpaper("$root/in/a.mp4")
+        assert [i.title.clone() for i in library_of("$root/in", s, "$root/data")] == ["b", "page"]
+    }
+}
+
+test "labels are plain words" {
+    assert readable_label("ui_browse_properties_scheme_color") == "Scheme color"
+    assert readable_label("Wave Speed") == "Wave Speed"
+    assert readable_label("ui_browse_properties_") == ""
+    assert strip_html("<h4><br>Audio Visualizer</h4>") == "Audio Visualizer"
+    assert strip_html("<b>Rain</b>  Intensity") == "Rain Intensity"
+    assert strip_html("Plain Label") == "Plain Label"
+    assert strip_html("<never closed") == ""
+}
+
+test "options become controls with values of their type" {
+    let p = biblioteca.WallpaperProject.parse(std.bytes.of_str("{\"type\":\"web\",\"file\":\"i.html\",\"general\":{\"properties\":{\"z\":{\"order\":1,\"type\":\"slider\",\"text\":\"<b>Speed</b>\",\"min\":0,\"max\":2,\"value\":\"1.5\"},\"on\":{\"order\":0,\"type\":\"bool\",\"value\":\"true\"},\"f\":{\"order\":2,\"type\":\"file\",\"value\":\"\"},\"c\":{\"order\":3,\"type\":\"combo\",\"value\":\"a\",\"options\":[{\"label\":\"<i>A</i>\",\"value\":\"a\"}]}}}}"))?
+    let items = property_items(p)
+    assert [i.key.clone() for i in items] == ["on", "z", "c"]
+    assert items[0].label == "on" && items[0].default_value.as_bool() == .Some(true)
+    assert items[1].label == "Speed" && items[1].default_value.as_f64() == .Some(1.5) && items[1].step == .Some(0.01)
+    assert items[2].options[0].label == "A"
+}
+
+test "a key belongs to a path" {
+    assert stable_key("/steam/1") == stable_key("/steam/1")
+    assert stable_key("/steam/1") != stable_key("/steam/2")
+    assert stable_key("/steam/1").starts_with("wp_") && stable_key("/steam/1").len() == 19
+}
+
+/// A copy of Wallpaper Engine outside Steam, with the settings pointing at it.
+priv fn workshop_copy(root: str) -> biblioteca.AppSettings needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/steamapps/workshop/content/431960/123456/materials")?
+    std.sys.Fs.make_dir_all("$root/steamapps/common/wallpaper_engine/assets")?
+    biblioteca.AppSettings { we_assets_override: .Some("$root/steamapps/common/wallpaper_engine/assets") }
+}
+
+priv fn deletable(path: str, s: biblioteca.AppSettings, data: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    DeletionRules.new(s, biblioteca.DataPaths.new(data)).allows(path)
+}
+
+test "only downloads and copies outside Steam can be deleted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let data = "$root/data"
+        let s = workshop_copy(root)?
+        let content = "$root/steamapps/workshop/content/431960"
+        std.sys.Fs.make_dir_all("$content/notes")?
+        write_file("$content/777", "a file")?
+        write_file("$data/downloads/wh-1/project.json", "{}")?
+        assert deletable("$data/downloads/wh-1", s, data)
+        assert !deletable("$data/downloads", s, data) && !deletable(data, s, data)
+        assert !deletable("$data/downloads/../../steamapps", s, data)
+        assert deletable("$content/123456", s, data)
+        for no in [root.clone(), content.clone(), "$content/notes", "$content/777", "$content/123456/materials", "$content/123456/..", "/", "/etc", "/usr/bin", "$root/gone"] {
+            assert !deletable(no, s, data)
+        }
+        for marker in ["libraryfolder.vdf", "steamapps/libraryfolders.vdf", "steamapps/workshop/appworkshop_431960.acf", "steamapps/appmanifest_431960.acf"] {
+            write_file("$root/$marker", "")?
+            assert !deletable("$content/123456", s, data)
+            std.sys.Fs.remove("$root/$marker")?
+        }
+        // The same layout in a place that the application does not use.
+        assert !deletable("$content/123456", biblioteca.AppSettings {}, data)
+    }
+}
+
+test "what the user added is never deleted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-added")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let s = workshop_copy(root)?
+        let item = "$root/steamapps/workshop/content/431960/123456"
+        for added in [root.clone(), item.clone(), "$item/materials", "$item/../123456"] {
+            let linked = s.clone()
+            linked.extra_library_dirs = [added.clone()]
+            assert !deletable(item, linked, "$root/data")
+            let imported = s.clone()
+            imported.imported_wallpapers = [added.clone()]
+            assert !deletable(item, imported, "$root/data")
+        }
+        let elsewhere = s.clone()
+        elsewhere.extra_library_dirs = ["$root/steamapps/common"]
+        assert deletable(item, elsewhere, "$root/data")
+    }
+}
+
+test "links are neither deleted nor followed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-dlinks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let s = workshop_copy(root)?
+        let content = "$root/steamapps/workshop/content/431960"
+        write_file("$root/mine/photos/keep.txt", "keep")?
+        std.sys.Fs.symlink("$root/mine/photos", "$content/2")?
+        std.sys.Fs.symlink("$content/123456", "$content/3")?
+        std.sys.Fs.symlink(content, "$root/mine/all")?
+        assert !deletable("$content/2", s, "$root/data") && !deletable("$content/3", s, "$root/data")
+        s.extra_library_dirs = ["$root/mine"]
+        assert !deletable("$root/mine/all/123456", s, "$root/data")
+    }
+}
+
+test "the free catalog can be read and installed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-catalog")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let assets = "gestor/assets"
+        let items = load_catalog(assets, Texts {})
+        assert items.len() == CATALOG_IDS.len()
+        for i in items {
+            let dir = install_catalog_item(assets, tmp.path(), i.id)?
+            let p = biblioteca.WallpaperProject.load_from_dir(dir)?
+            assert p.wallpaper_type() is .Web && p.file == "index.html"
+            assert std.sys.Fs.read_text("$dir/preview.svg")?.contains("<svg")
+        }
+        assert !items[0].installed
+        mark_installed(mut items, tmp.path())
+        assert items[0].installed
+        assert (try install_catalog_item(assets, tmp.path(), "../x")) is .Err(_)
+    }
+}

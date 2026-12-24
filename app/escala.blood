@@ -1,0 +1,35 @@
+namespace fondo
+
+/// How a picture or video fills a display with another aspect ratio.
+@derive(Copy, Eq, Show)
+pub enum Fit { Fill, Fit, Stretch, Center }
+
+pub fn Fit.parse(raw: str) -> Option<Fit> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "fill" || s == "cover" { return .Some(.Fill) }
+    if s == "fit" || s == "contain" { return .Some(.Fit) }
+    if s == "stretch" { return .Some(.Stretch) }
+    if s == "center" || s == "unscaled" { return .Some(.Center) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Placement { x: i32, y: i32, w: u32, h: u32 }
+
+/// Where media of `mw` x `mh` pixels goes on a display of `vw` x `vh` pixels.
+pub fn Fit.place(fit: Fit, mw: u32, mh: u32, vw: u32, vh: u32) -> Placement {
+    if mw == 0 || mh == 0 || vw == 0 || vh == 0 { return Placement { x: 0, y: 0, w: vw, h: vh } }
+    let dw = vw.to_f64()
+    let dh = vh.to_f64()
+    let sx = dw / mw.to_f64()
+    let sy = dh / mh.to_f64()
+    let (kx, ky): (f64, f64) = match fit {
+        .Fill => { let k = if sx > sy { sx } else { sy }; (k, k) }
+        .Fit => { let k = if sx < sy { sx } else { sy }; (k, k) }
+        .Stretch => (sx, sy)
+        .Center => (1.0, 1.0)
+    }
+    let w = std.num.max(std.f64.round(mw.to_f64() * kx).to_u32(), 1)
+    let h = std.num.max(std.f64.round(mh.to_f64() * ky).to_u32(), 1)
+    Placement { x: std.f64.round((dw - w.to_f64()) * 0.5).to_i32(), y: std.f64.round((dh - h.to_f64()) * 0.5).to_i32(), w, h }
+}

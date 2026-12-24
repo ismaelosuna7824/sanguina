@@ -1,0 +1,789 @@
+/// `scene.json`: the layers of a scene wallpaper and how to draw them. Fields that this model does
+/// not know are kept in `unknown_fields`, never dropped.
+namespace biblioteca
+
+/// The user property that sets a value.
+pub enum UserPropertyBinding {
+    /// The value of the property.
+    Name { name: str },
+    /// Whether the property equals `condition`; its value when there is none.
+    Conditional { name: str, condition: Option<std.json.Value> },
+}
+
+pub fn UserPropertyBinding.name(b: UserPropertyBinding) -> view str {
+    match b {
+        .Name { name } => name,
+        .Conditional { name, .. } => name,
+    }
+}
+
+/// A value that is written plainly (`1.0`, `true`, `"0 0 0"`), or bound to a user property, a
+/// script or an animation (`{ "value": ..., "user": "...", "script": "...", "animation": ... }`).
+pub struct DynamicValue {
+    /// The value as written, or the one that the binding falls back to.
+    pub base: Option<std.json.Value>,
+    /// Empty or one item: a list keeps the many plain values small.
+    priv binding: Vec<PropertyBinding> = [],
+}
+
+priv struct PropertyBinding {
+    user: Option<UserPropertyBinding> = .None,
+    /// SceneScript (JavaScript) source.
+    script: Option<str> = .None,
+    scriptproperties: Option<std.json.Value> = .None,
+    /// Keyframes.
+    animation: Option<std.json.Value> = .None,
+    unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+/// Whether `v` has the shape of a binding; an object with another shape is a plain value.
+priv fn is_binding(v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    let script_ok = if v.get_view("script") is .Some(s) { s.is_null() || s.is_str() } else { true }
+    let user_ok = if v.get_view("user") is .Some(u) {
+        u.is_null() || u.is_str() || (u.get_view("name") is .Some(n) && n.is_str())
+    } else {
+        true
+    }
+    script_ok && user_ok
+}
+
+priv fn read_user_binding(move v: std.json.Value) -> Option<UserPropertyBinding> {
+    if v.is_null() { return .None }
+    if v.as_str() is .Some(name) { return .Some(.Name { name }) }
+    let .Some(found) = v.get_view("name") else { return .None }
+    let .Some(name) = found.as_str() else { return .None }
+    let condition: Option<std.json.Value> = if v.get_view("condition") is .Some(c) && !c.is_null() { .Some(c.to_owned()) } else { .None }
+    .Some(.Conditional { name, condition })
+}
+
+impl FromValue for DynamicValue {
+    /// Never fails: any JSON value is at least a plain value.
+    fn from_value(move v: std.json.Value) -> DynamicValue fails { JsonError } {
+        if !is_binding(v) { return DynamicValue { base: .Some(move v) } }
+        let m = members(move v, "value")?
+        let base: Option<std.json.Value> = .None
+        let out = PropertyBinding {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "value" => { base = opt_value(move item) }
+                "user" => { out.user = read_user_binding(move item) }
+                "script" => { out.script = item.as_str() }
+                "scriptproperties" => { out.scriptproperties = opt_value(move item) }
+                "animation" => { out.animation = opt_value(move item) }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        DynamicValue { base, binding: [out] }
+    }
+}
+
+priv fn read_dynamic(move v: std.json.Value) -> Option<DynamicValue> fails { JsonError } {
+    if v.is_null() { .None } else { .Some(DynamicValue.from_value(move v)?) }
+}
+
+priv fn opt_view(v: Option<std.json.Value>) -> Option<view std.json.Value> {
+    match v {
+        .Some(x) => .Some(x),
+        .None => .None,
+    }
+}
+
+/// The value for the user's choices, or the base value when the property is not in `user_props`.
+pub fn DynamicValue.resolve_value(d: DynamicValue, user_props: std.BTreeMap<str, std.json.Value>) -> Option<std.json.Value> {
+    if d.is_bound() && d.binding[0].user is .Some(binding) && user_props.get_view(binding.name().to_owned()) is .Some(chosen) {
+        return .Some(match binding {
+            .Conditional { condition: .Some(wanted), .. } => .Bool { value: json_values_match(chosen, wanted) },
+            _ => chosen.to_owned(),
+        })
+    }
+    d.base.clone()
+}
+
+/// Whether a property, script or animation sets the value.
+pub fn DynamicValue.is_bound(d: DynamicValue) -> bool { !d.binding.is_empty() }
+
+pub fn DynamicValue.has_script(d: DynamicValue) -> bool { d.script_source() is .Some(_) }
+
+pub fn DynamicValue.has_animation(d: DynamicValue) -> bool { d.animation_json() is .Some(_) }
+
+/// The keyframes of the value.
+pub fn DynamicValue.animation_json(d: DynamicValue) -> Option<view std.json.Value> {
+    if d.is_bound() { opt_view(d.binding[0].animation) } else { .None }
+}
+
+/// The SceneScript source of the value.
+pub fn DynamicValue.script_source(d: DynamicValue) -> Option<view str> {
+    if !d.is_bound() { return .None }
+    match d.binding[0].script {
+        .Some(source) => .Some(source),
+        .None => .None,
+    }
+}
+
+/// The settings that go with [[DynamicValue.script_source]].
+pub fn DynamicValue.script_properties(d: DynamicValue) -> Option<view std.json.Value> {
+    if d.is_bound() { opt_view(d.binding[0].scriptproperties) } else { .None }
+}
+
+/// The user property that the value depends on.
+pub fn DynamicValue.user_binding(d: DynamicValue) -> Option<view str> {
+    if !d.is_bound() { return .None }
+    match d.binding[0].user {
+        .Some(.Name { name }) => .Some(name),
+        .Some(.Conditional { name, .. }) => .Some(name),
+        .None => .None,
+    }
+}
+
+/// Compares a property with a condition: `"1"` equals `1`, and case does not count.
+priv fn json_values_match(a: std.json.Value, b: std.json.Value) -> bool {
+    std.text.eq_ignore_ascii_case(comparable(a), comparable(b))
+}
+
+priv fn comparable(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return trim(s).to_owned() }
+    let out = ""
+    push_canonical(mut out, v)
+    out
+}
+
+/// Appends `v` as JSON with sorted keys and one spelling per number, so that equal values read the
+/// same. `std.json` limits how deep a value nests.
+priv fn push_canonical(mut out: str, v: std.json.Value) {
+    match v {
+        .Number { value } => out.push(number_text(value.text)),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_canonical(mut out, items.get(i))
+            }
+            out.push("]")
+        }
+        .Object { keys, .. } => {
+            let names: std.BTreeSet<str> = std.BTreeSet.new()
+            for i in 0..v.len() { let _ = names.insert(keys.get(i).clone()) }
+            out.push("{")
+            let first = true
+            for name in names.to_vec_cloned() {
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(name))
+                out.push(":")
+                if v.get_view(name) is .Some(x) { push_canonical(mut out, x) }
+            }
+            out.push("}")
+        }
+        .Null | .Bool { .. } | .Str { .. } => out.push(v.encode()),
+    }
+}
+
+/// Appends the path of every field in `unknown` under `prefix`.
+priv fn push_unknown(unknown: std.BTreeMap<str, std.json.Value>, prefix: str, mut out: Vec<str>) {
+    unknown.for_each { name, _ => out.push(if prefix.is_empty() { name.clone() } else { "$prefix.$name" }) }
+}
+
+pub struct SceneDocument {
+    pub camera: SceneCamera = SceneCamera {},
+    pub general: SceneGeneral = SceneGeneral {},
+    /// Layers, particles, lights, text and sound, in drawing order. A malformed one is left out.
+    pub objects: Vec<SceneObject> = [],
+    pub version: Option<u32> = .None,
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+/// Reads the bytes of a `scene.json`.
+pub fn SceneDocument.parse(src: [u8]) -> SceneDocument fails { JsonError } {
+    SceneDocument.from_value(parse_jsonc(src)?)?
+}
+
+impl FromValue for SceneDocument {
+    fn from_value(move v: std.json.Value) -> SceneDocument fails { JsonError } {
+        let m = members(move v, "scene.json")?
+        let out = SceneDocument {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "camera" => { out.camera = SceneCamera.from_value(move item)? }
+                "general" => { out.general = SceneGeneral.from_value(move item)? }
+                "objects" => { out.objects = if item.is_null() { [] } else { flex_list(move item) } }
+                "version" => { out.version = flex_u32(item) }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// The path of every field that this model does not know, such as `objects[3].glow`.
+pub fn SceneDocument.collect_all_unknown_fields(d: SceneDocument) -> Vec<str> {
+    let out: Vec<str> = []
+    push_unknown(d.unknown_fields, "", mut out)
+    push_unknown(d.camera.unknown_fields, "camera", mut out)
+    push_unknown(d.general.unknown_fields, "general", mut out)
+    if d.general.orthogonalprojection is .Some(p) {
+        push_unknown(p.unknown_fields, "general.orthogonalprojection", mut out)
+    }
+    for i in 0..d.objects.len() { d.objects[i].collect_unknown_fields("objects[$i]", mut out) }
+    out
+}
+
+/// Vectors are `"x y z"`; read them with [[parse_vec3_str]].
+pub struct SceneCamera {
+    /// The point looked at.
+    pub center: Option<str> = .None,
+    pub eye: Option<str> = .None,
+    pub up: Option<str> = .None,
+    /// Files with camera animations; see [[CameraPathsFile]].
+    pub paths: Vec<str> = [],
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for SceneCamera {
+    fn from_value(move v: std.json.Value) -> SceneCamera fails { JsonError } {
+        let m = members(move v, "camera")?
+        let out = SceneCamera {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "center" => { out.center = flex_opt_str(move item) }
+                "eye" => { out.eye = flex_opt_str(move item) }
+                "up" => { out.up = flex_opt_str(move item) }
+                "paths" => { out.paths = flex_strs(move item) }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// A file of camera animations (`scripts/camera_00.json`).
+pub struct CameraPathsFile {
+    pub paths: Vec<CameraPathTrack> = [],
+}
+
+pub struct CameraPathTrack {
+    /// Seconds.
+    pub duration: f32 = 0.0,
+    pub name: str = "",
+    pub transforms: Vec<CameraPathKeyframe> = [],
+}
+
+pub struct CameraPathKeyframe {
+    pub eye: str = "",
+    pub center: str = "",
+    pub up: str = "",
+    /// Seconds.
+    pub timestamp: f32 = 0.0,
+}
+
+/// Reads the bytes of a camera path file.
+pub fn CameraPathsFile.parse(src: [u8]) -> CameraPathsFile fails { JsonError } {
+    let m = members_or_list(parse_jsonc(src)?, "camera paths", ["paths"])?
+    let out = CameraPathsFile {}
+    let i: u64 = 0
+    for item in move m.values {
+        if m.names[i] == "paths" { out.paths = strict_list(move item, "paths")? }
+        i += 1
+    }
+    out
+}
+
+impl FromValue for CameraPathTrack {
+    fn from_value(move v: std.json.Value) -> CameraPathTrack fails { JsonError } {
+        let m = members_or_list(move v, "paths", ["duration", "name", "transforms"])?
+        let out = CameraPathTrack {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "duration" => { out.duration = strict_f32(item, "duration")? }
+                "name" => { out.name = strict_str(move item, "name")? }
+                "transforms" => { out.transforms = strict_list(move item, "transforms")? }
+                _ => {}
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl FromValue for CameraPathKeyframe {
+    fn from_value(move v: std.json.Value) -> CameraPathKeyframe fails { JsonError } {
+        let m = members_or_list(move v, "transforms", ["eye", "center", "up", "timestamp"])?
+        let out = CameraPathKeyframe {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "eye" => { out.eye = strict_str(move item, "eye")? }
+                "center" => { out.center = strict_str(move item, "center")? }
+                "up" => { out.up = strict_str(move item, "up")? }
+                "timestamp" => { out.timestamp = strict_f32(item, "timestamp")? }
+                _ => {}
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// Size of the canvas of a flat scene.
+pub struct OrthogonalProjection {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for OrthogonalProjection {
+    fn from_value(move v: std.json.Value) -> OrthogonalProjection fails { JsonError } {
+        let m = members(move v, "orthogonalprojection")?
+        let out = OrthogonalProjection {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "width" => { out.width = flex_u32(item) ?? 0 }
+                "height" => { out.height = flex_u32(item) ?? 0 }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// How the whole scene is drawn. Values that scripts or user properties may set are [[DynamicValue]]s.
+pub struct SceneGeneral {
+    /// Colors are `"r g b"`, 0 to 1.
+    pub ambientcolor: Option<DynamicValue> = .None,
+    pub skylightcolor: Option<DynamicValue> = .None,
+    pub clearcolor: Option<DynamicValue> = .None,
+    /// Whether to clear the canvas with `clearcolor`.
+    pub clearenabled: Option<bool> = .None,
+    pub bloom: Option<DynamicValue> = .None,
+    pub bloomstrength: Option<DynamicValue> = .None,
+    pub bloomthreshold: Option<DynamicValue> = .None,
+    pub bloomtint: Option<DynamicValue> = .None,
+    pub bloomhdrfeather: Option<DynamicValue> = .None,
+    pub bloomhdriterations: Option<DynamicValue> = .None,
+    pub bloomhdrscatter: Option<DynamicValue> = .None,
+    pub bloomhdrstrength: Option<DynamicValue> = .None,
+    pub bloomhdrthreshold: Option<DynamicValue> = .None,
+    pub camerafade: Option<bool> = .None,
+    /// Move the layers with the pointer.
+    pub cameraparallax: Option<DynamicValue> = .None,
+    pub cameraparallaxamount: Option<DynamicValue> = .None,
+    pub cameraparallaxdelay: Option<DynamicValue> = .None,
+    pub cameraparallaxmouseinfluence: Option<DynamicValue> = .None,
+    /// Only for the editor.
+    pub camerapreview: Option<bool> = .None,
+    pub camerashake: Option<DynamicValue> = .None,
+    pub camerashakeamplitude: Option<DynamicValue> = .None,
+    pub camerashakeroughness: Option<DynamicValue> = .None,
+    pub camerashakespeed: Option<DynamicValue> = .None,
+    /// Degrees.
+    pub fov: Option<f32> = .None,
+    /// `fov` for perspective layers in a flat scene.
+    pub perspectiveoverridefov: Option<f32> = .None,
+    pub nearz: Option<f32> = .None,
+    pub farz: Option<f32> = .None,
+    /// Present in a flat (2D) scene.
+    pub orthogonalprojection: Option<OrthogonalProjection> = .None,
+    pub zoom: Option<DynamicValue> = .None,
+    pub hdr: Option<bool> = .None,
+    pub fogdistance: Option<bool> = .None,
+    pub fogdistancecolor: Option<DynamicValue> = .None,
+    pub fogdistancestart: Option<f32> = .None,
+    pub fogdistanceend: Option<f32> = .None,
+    /// Density from 0 to 1.
+    pub fogdistancestartdensity: Option<f32> = .None,
+    pub fogdistanceenddensity: Option<f32> = .None,
+    /// Ambient occlusion.
+    pub ssao: Option<DynamicValue> = .None,
+    pub ssaostrength: Option<DynamicValue> = .None,
+    pub ssaoradius: Option<DynamicValue> = .None,
+    /// Depth offset that stops a surface from shading itself.
+    pub ssaobias: Option<DynamicValue> = .None,
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for SceneGeneral {
+    fn from_value(move v: std.json.Value) -> SceneGeneral fails { JsonError } {
+        let m = members(move v, "general")?
+        let out = SceneGeneral {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "ambientcolor" => { out.ambientcolor = read_dynamic(move item)? }
+                "skylightcolor" => { out.skylightcolor = read_dynamic(move item)? }
+                "clearcolor" => { out.clearcolor = read_dynamic(move item)? }
+                "clearenabled" => { out.clearenabled = flex_bool(item) }
+                "bloom" => { out.bloom = read_dynamic(move item)? }
+                "bloomstrength" => { out.bloomstrength = read_dynamic(move item)? }
+                "bloomthreshold" => { out.bloomthreshold = read_dynamic(move item)? }
+                "bloomtint" => { out.bloomtint = read_dynamic(move item)? }
+                "bloomhdrfeather" => { out.bloomhdrfeather = read_dynamic(move item)? }
+                "bloomhdriterations" => { out.bloomhdriterations = read_dynamic(move item)? }
+                "bloomhdrscatter" => { out.bloomhdrscatter = read_dynamic(move item)? }
+                "bloomhdrstrength" => { out.bloomhdrstrength = read_dynamic(move item)? }
+                "bloomhdrthreshold" => { out.bloomhdrthreshold = read_dynamic(move item)? }
+                "camerafade" => { out.camerafade = flex_bool(item) }
+                "cameraparallax" => { out.cameraparallax = read_dynamic(move item)? }
+                "cameraparallaxamount" => { out.cameraparallaxamount = read_dynamic(move item)? }
+                "cameraparallaxdelay" => { out.cameraparallaxdelay = read_dynamic(move item)? }
+                "cameraparallaxmouseinfluence" => { out.cameraparallaxmouseinfluence = read_dynamic(move item)? }
+                "camerapreview" => { out.camerapreview = flex_bool(item) }
+                "camerashake" => { out.camerashake = read_dynamic(move item)? }
+                "camerashakeamplitude" => { out.camerashakeamplitude = read_dynamic(move item)? }
+                "camerashakeroughness" => { out.camerashakeroughness = read_dynamic(move item)? }
+                "camerashakespeed" => { out.camerashakespeed = read_dynamic(move item)? }
+                "fov" => { out.fov = flex_f32(item) }
+                "perspectiveoverridefov" => { out.perspectiveoverridefov = flex_f32(item) }
+                "nearz" => { out.nearz = flex_f32(item) }
+                "farz" => { out.farz = flex_f32(item) }
+                "orthogonalprojection" => { out.orthogonalprojection = if item.is_null() { .None } else { .Some(OrthogonalProjection.from_value(move item)?) } }
+                "zoom" => { out.zoom = read_dynamic(move item)? }
+                "hdr" => { out.hdr = flex_bool(item) }
+                "fogdistance" => { out.fogdistance = flex_bool(item) }
+                "fogdistancecolor" => { out.fogdistancecolor = read_dynamic(move item)? }
+                "fogdistancestart" => { out.fogdistancestart = flex_f32(item) }
+                "fogdistanceend" => { out.fogdistanceend = flex_f32(item) }
+                "fogdistancestartdensity" => { out.fogdistancestartdensity = flex_f32(item) }
+                "fogdistanceenddensity" => { out.fogdistanceenddensity = flex_f32(item) }
+                "ssao" => { out.ssao = read_dynamic(move item)? }
+                "ssaostrength" => { out.ssaostrength = read_dynamic(move item)? }
+                "ssaoradius" => { out.ssaoradius = read_dynamic(move item)? }
+                "ssaobias" => { out.ssaobias = read_dynamic(move item)? }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// What a [[SceneObject]] is.
+@derive(Copy, Eq, Ord)
+pub enum SceneObjectKind {
+    /// Image, puppet, solid or composition layer.
+    ImageOrModel,
+    /// `.mdl` mesh.
+    Model3D,
+    Particle,
+    Sound,
+    Text,
+    Light,
+    Camera,
+    /// Group, or a node of a kind this model does not know.
+    Other,
+}
+
+/// One node of the scene. Which fields count depends on [[SceneObject.kind]].
+pub struct SceneObject {
+    pub id: Option<u64> = .None,
+    pub name: str = "",
+    pub parent: Option<u64> = .None,
+    /// Bone of the parent puppet that the layer follows.
+    pub attachment: Option<str> = .None,
+    /// `models/*.json`
+    pub image: Option<str> = .None,
+    /// `.mdl` mesh.
+    pub model: Option<str> = .None,
+    /// Present on a camera, such as `"default"`.
+    pub camera: Option<str> = .None,
+    pub fov: Option<f32> = .None,
+    pub zoom: Option<DynamicValue> = .None,
+    /// Camera animations; see [[CameraPathsFile]].
+    pub path: Option<str> = .None,
+    /// Order of the camera animations: `random`, `sequential`.
+    pub queuemode: Option<str> = .None,
+    /// Whether the mesh shows in floor reflections.
+    pub reflected: Option<bool> = .None,
+    /// `particles/*.json`
+    pub particle: Option<str> = .None,
+    pub sound: Vec<str> = [],
+    pub text: Option<DynamicValue> = .None,
+    /// `point`, `spot`, `directional`, ...
+    pub light: Option<str> = .None,
+    /// `"x y z"`
+    pub origin: Option<DynamicValue> = .None,
+    pub scale: Option<DynamicValue> = .None,
+    /// Euler angles `"x y z"`.
+    pub angles: Option<DynamicValue> = .None,
+    /// `"w h"`
+    pub size: Option<str> = .None,
+    /// `"x y"`
+    pub parallax_depth: Option<str> = .None,
+    /// The spelling (`parallaxDepth`) that the editor writes.
+    pub parallax_depth_camel: Option<str> = .None,
+    pub alignment: Option<str> = .None,
+    pub visible: Option<DynamicValue> = .None,
+    pub alpha: Option<DynamicValue> = .None,
+    /// `"r g b"`
+    pub color: Option<DynamicValue> = .None,
+    pub brightness: Option<DynamicValue> = .None,
+    pub color_blend_mode: Option<i32> = .None,
+    pub solid: Option<bool> = .None,
+    /// Whether clicks on the layer do not reach the ones below it.
+    pub disablepropagation: Option<bool> = .None,
+    /// `quad` on a layer that only has effects.
+    pub shape: Option<str> = .None,
+    /// Such as `{"passthrough": true}` on a composition layer.
+    pub config: Option<std.json.Value> = .None,
+    /// Whether the effects start from what is drawn below.
+    pub copybackground: Option<bool> = .None,
+    pub fullscreen: Option<bool> = .None,
+    pub perspective: Option<bool> = .None,
+    pub locktransforms: Option<bool> = .None,
+    pub effects: Vec<SceneEffect> = [],
+    /// See [[ParticleInstanceOverride.from_json]].
+    pub instanceoverride: Option<std.json.Value> = .None,
+    /// Changes to the material of this one layer.
+    pub instance: Option<std.json.Value> = .None,
+    /// Animations of a puppet.
+    pub animationlayers: Vec<std.json.Value> = [],
+    /// Sound: `loop`, `random`, `single`.
+    pub playbackmode: Option<str> = .None,
+    /// Shortest and longest pause, in seconds, of a `random` sound.
+    pub mintime: Option<f32> = .None,
+    pub maxtime: Option<f32> = .None,
+    /// Whether the sound waits for a script to play it.
+    pub startsilent: Option<bool> = .None,
+    pub volume: Option<DynamicValue> = .None,
+    pub radius: Option<DynamicValue> = .None,
+    pub intensity: Option<DynamicValue> = .None,
+    pub castshadow: Option<bool> = .None,
+    /// Material of a sprite that faces the camera.
+    pub sprite: Option<str> = .None,
+    /// Whether `origin` starts at the camera.
+    pub camerarelative: Option<bool> = .None,
+    pub font: Option<str> = .None,
+    pub pointsize: Option<DynamicValue> = .None,
+    pub horizontalalign: Option<str> = .None,
+    pub verticalalign: Option<str> = .None,
+    /// A number or `"x y"`; see [[SceneObject.padding_px]].
+    pub padding: Option<std.json.Value> = .None,
+    pub opaquebackground: Option<bool> = .None,
+    pub backgroundcolor: Option<DynamicValue> = .None,
+    pub backgroundbrightness: Option<DynamicValue> = .None,
+    pub anchor: Option<str> = .None,
+    /// Whether text wraps at `maxwidth`.
+    pub limitwidth: Option<bool> = .None,
+    pub maxwidth: Option<f32> = .None,
+    /// Whether text stops after `maxrows`.
+    pub limitrows: Option<bool> = .None,
+    pub maxrows: Option<u32> = .None,
+    pub limituseellipsis: Option<bool> = .None,
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for SceneObject {
+    fn from_value(move v: std.json.Value) -> SceneObject fails { JsonError } {
+        let m = members(move v, "objects")?
+        let out = SceneObject {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "id" => { out.id = strict_opt_u64(item, "id")? }
+                "name" => { out.name = strict_str(move item, "name")? }
+                "parent" => { out.parent = strict_opt_u64(item, "parent")? }
+                "attachment" => { out.attachment = flex_opt_str(move item) }
+                "image" => { out.image = strict_opt_str(move item, "image")? }
+                "model" => { out.model = strict_opt_str(move item, "model")? }
+                "camera" => { out.camera = strict_opt_str(move item, "camera")? }
+                "fov" => { out.fov = flex_f32(item) }
+                "zoom" => { out.zoom = read_dynamic(move item)? }
+                "path" => { out.path = strict_opt_str(move item, "path")? }
+                "queuemode" => { out.queuemode = strict_opt_str(move item, "queuemode")? }
+                "reflected" => { out.reflected = flex_bool(item) }
+                "particle" => { out.particle = strict_opt_str(move item, "particle")? }
+                "sound" => { out.sound = flex_strs(move item) }
+                "text" => { out.text = read_dynamic(move item)? }
+                "light" => { out.light = strict_opt_str(move item, "light")? }
+                "origin" => { out.origin = read_dynamic(move item)? }
+                "scale" => { out.scale = read_dynamic(move item)? }
+                "angles" => { out.angles = read_dynamic(move item)? }
+                "size" => { out.size = strict_opt_str(move item, "size")? }
+                "parallax_depth" => { out.parallax_depth = strict_opt_str(move item, "parallax_depth")? }
+                "parallaxDepth" => { out.parallax_depth_camel = strict_opt_str(move item, "parallaxDepth")? }
+                "alignment" => { out.alignment = strict_opt_str(move item, "alignment")? }
+                "visible" => { out.visible = read_dynamic(move item)? }
+                "alpha" => { out.alpha = read_dynamic(move item)? }
+                "color" => { out.color = read_dynamic(move item)? }
+                "brightness" => { out.brightness = read_dynamic(move item)? }
+                "colorBlendMode" => { out.color_blend_mode = flex_i32(item) }
+                "solid" => { out.solid = flex_bool(item) }
+                "disablepropagation" => { out.disablepropagation = flex_bool(item) }
+                "shape" => { out.shape = flex_opt_str(move item) }
+                "config" => { out.config = opt_value(move item) }
+                "copybackground" => { out.copybackground = flex_bool(item) }
+                "fullscreen" => { out.fullscreen = flex_bool(item) }
+                "perspective" => { out.perspective = flex_bool(item) }
+                "locktransforms" => { out.locktransforms = flex_bool(item) }
+                "effects" => { out.effects = if item.is_null() { [] } else { strict_list(move item, "effects")? } }
+                "instanceoverride" => { out.instanceoverride = opt_value(move item) }
+                "instance" => { out.instance = opt_value(move item) }
+                "animationlayers" => { out.animationlayers = if item.is_null() { [] } else { strict_list(move item, "animationlayers")? } }
+                "playbackmode" => { out.playbackmode = strict_opt_str(move item, "playbackmode")? }
+                "mintime" => { out.mintime = flex_f32(item) }
+                "maxtime" => { out.maxtime = flex_f32(item) }
+                "startsilent" => { out.startsilent = flex_bool(item) }
+                "volume" => { out.volume = read_dynamic(move item)? }
+                "radius" => { out.radius = read_dynamic(move item)? }
+                "intensity" => { out.intensity = read_dynamic(move item)? }
+                "castshadow" => { out.castshadow = flex_bool(item) }
+                "sprite" => { out.sprite = strict_opt_str(move item, "sprite")? }
+                "camerarelative" => { out.camerarelative = flex_bool(item) }
+                "font" => { out.font = strict_opt_str(move item, "font")? }
+                "pointsize" => { out.pointsize = read_dynamic(move item)? }
+                "horizontalalign" => { out.horizontalalign = strict_opt_str(move item, "horizontalalign")? }
+                "verticalalign" => { out.verticalalign = strict_opt_str(move item, "verticalalign")? }
+                "padding" => { out.padding = opt_value(move item) }
+                "opaquebackground" => { out.opaquebackground = flex_bool(item) }
+                "backgroundcolor" => { out.backgroundcolor = read_dynamic(move item)? }
+                "backgroundbrightness" => { out.backgroundbrightness = read_dynamic(move item)? }
+                "anchor" => { out.anchor = strict_opt_str(move item, "anchor")? }
+                "limitwidth" => { out.limitwidth = flex_bool(item) }
+                "maxwidth" => { out.maxwidth = flex_f32(item) }
+                "limitrows" => { out.limitrows = flex_bool(item) }
+                "maxrows" => { out.maxrows = flex_u32(item) }
+                "limituseellipsis" => { out.limituseellipsis = flex_bool(item) }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// What the object is, from the field that says what it shows.
+pub fn SceneObject.kind(o: SceneObject) -> SceneObjectKind {
+    if o.particle is .Some(_) { return .Particle }
+    if !o.sound.is_empty() { return .Sound }
+    if o.text is .Some(_) { return .Text }
+    if o.light is .Some(_) { return .Light }
+    if o.camera is .Some(_) { return .Camera }
+    if o.model is .Some(_) { return .Model3D }
+    let is_quad = o.shape is .Some(shape) && std.text.eq_ignore_ascii_case(shape, "quad")
+    if o.image is .Some(_) || o.sprite is .Some(_) || o.solid == .Some(true) || is_quad { return .ImageOrModel }
+    .Other
+}
+
+/// `padding` in pixels: the larger one of `"x y"`.
+pub fn SceneObject.padding_px(o: SceneObject) -> f32 {
+    let .Some(padding) = o.padding else { return 0.0 }
+    match padding {
+        .Number { .. } => (padding.as_f64() ?? 0.0).to_f32(),
+        .Str { value } => if parse_vec2_str(value) is .Some(v) {
+            if v[0] > v[1] { v[0] } else { v[1] }
+        } else {
+            word_f32(trim(value)) ?? 0.0
+        },
+        _ => 0.0,
+    }
+}
+
+priv fn scripted(d: Option<DynamicValue>) -> u64 {
+    if d is .Some(x) && x.has_script() { 1 } else { 0 }
+}
+
+/// How many values of the object a script sets.
+pub fn SceneObject.script_binding_count(o: SceneObject) -> u64 {
+    let n = scripted(o.origin) + scripted(o.scale) + scripted(o.angles) + scripted(o.visible) + scripted(o.alpha)
+    n += scripted(o.color) + scripted(o.brightness) + scripted(o.text) + scripted(o.volume) + scripted(o.radius)
+    n += scripted(o.intensity) + scripted(o.pointsize)
+    for effect in o.effects { n += scripted(effect.visible) }
+    n
+}
+
+priv fn SceneObject.collect_unknown_fields(o: SceneObject, prefix: str, mut out: Vec<str>) {
+    push_unknown(o.unknown_fields, prefix, mut out)
+    push_unknown_binding(o.origin, "$prefix.origin", mut out)
+    push_unknown_binding(o.scale, "$prefix.scale", mut out)
+    push_unknown_binding(o.angles, "$prefix.angles", mut out)
+    push_unknown_binding(o.visible, "$prefix.visible", mut out)
+    push_unknown_binding(o.alpha, "$prefix.alpha", mut out)
+    push_unknown_binding(o.color, "$prefix.color", mut out)
+    for i in 0..o.effects.len() {
+        push_unknown(o.effects[i].unknown_fields, "$prefix.effects[$i]", mut out)
+        for j in 0..o.effects[i].passes.len() {
+            push_unknown(o.effects[i].passes[j].unknown_fields, "$prefix.effects[$i].passes[$j]", mut out)
+        }
+    }
+}
+
+priv fn push_unknown_binding(d: Option<DynamicValue>, prefix: str, mut out: Vec<str>) {
+    if d is .Some(value) && value.is_bound() { push_unknown(value.binding[0].unknown_fields, prefix, mut out) }
+}
+
+/// A shader effect on a layer.
+pub struct SceneEffect {
+    /// Effect definition (`effects/waterwaves/effect.json`).
+    pub file: str = "",
+    pub id: Option<u64> = .None,
+    pub name: Option<str> = .None,
+    pub visible: Option<DynamicValue> = .None,
+    pub passes: Vec<EffectPassOverride> = [],
+    /// Its place among the effects of the layer. Set by the renderer, not by the file.
+    pub index: u64 = 0,
+    /// Whether scripts may show and hide it. Set by the renderer, not by the file.
+    pub switched: bool = false,
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for SceneEffect {
+    fn from_value(move v: std.json.Value) -> SceneEffect fails { JsonError } {
+        let m = members(move v, "effects")?
+        let out = SceneEffect {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "file" => { out.file = strict_str(move item, "file")? }
+                "id" => { out.id = strict_opt_u64(item, "id")? }
+                "name" => { out.name = strict_opt_str(move item, "name")? }
+                "visible" => { out.visible = read_dynamic(move item)? }
+                "passes" => { out.passes = strict_list(move item, "passes")? }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// What a layer changes in one pass of its effect.
+pub struct EffectPassOverride {
+    pub id: Option<u64> = .None,
+    /// Shader switches (`#define NAME VALUE`).
+    pub combos: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+    pub constantshadervalues: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+    /// Texture of each slot; `.None` keeps the one of the effect.
+    pub textures: Vec<Option<str>> = [],
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for EffectPassOverride {
+    fn from_value(move v: std.json.Value) -> EffectPassOverride fails { JsonError } {
+        let m = members(move v, "passes")?
+        let out = EffectPassOverride {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "id" => { out.id = strict_opt_u64(item, "id")? }
+                "combos" => { out.combos = strict_map(move item, "combos")? }
+                "constantshadervalues" => { out.constantshadervalues = strict_map(move item, "constantshadervalues")? }
+                "textures" => {
+                    let slots: Vec<Option<str>> = []
+                    for slot in move strict_list<std.json.Value>(move item, "textures")? { slots.push(strict_opt_str(move slot, "textures")?) }
+                    out.textures = slots
+                }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}

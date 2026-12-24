@@ -1,0 +1,101 @@
+namespace gestor
+
+priv fn snap(slots: [(str, str)], paused: bool) -> Snapshot { Snapshot { paused, slots: [(k.clone(), p.clone(), p.clone()) for (k, p) in slots] } }
+
+test "one wallpaper is tried at a time" {
+    assert plan_trial(.None, ("a", "default")) == .Fresh
+    let now: Option<(str, str)> = .Some(("a", "1"))
+    assert plan_trial(now, ("a", "1")) == .Ignore
+    assert plan_trial(now, ("b", "1")) == .Replace
+    assert plan_trial(now, ("b", "default")) == .Replace
+    assert plan_trial(now, ("b", "2")) == .GoBackFirst
+    assert plan_trial(now, ("a", "2")) == .GoBackFirst
+}
+
+test "a wallpaper that already plays is recognised" {
+    let two = ["1", "2"]
+    let all = snap([("default", "a")], false)
+    assert already_shows(all, "a", "default", two) && already_shows(all, "a", "2", two)
+    let split = snap([("1", "a"), ("2", "b")], false)
+    assert already_shows(split, "a", "1", two)
+    assert !already_shows(split, "a", "2", two) && !already_shows(split, "a", "default", two)
+    assert !already_shows(snap([("1", "a")], false), "a", "default", two)
+    assert already_shows(snap([("1", "a"), ("2", "a")], false), "a", "default", two)
+    assert !already_shows(snap([("default", "a")], true), "a", "default", two)
+    assert !already_shows(snap([], false), "a", "default", two)
+}
+
+test "the countdown runs out" {
+    assert seconds_left(TRY_NS, 0) == 60
+    assert seconds_left(TRY_NS, 59_100_000_000) == 1
+    assert seconds_left(TRY_NS, TRY_NS) == 0
+    assert seconds_left(TRY_NS, TRY_NS * 2) == 0
+}
+
+priv fn put(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_dir(path) is .Some(d) { std.sys.Fs.make_dir_all(d)? }
+    std.sys.write_text(path, "x")?
+}
+
+test "deleting stays inside the trial folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-trial")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/trial"
+        let outside = "${tmp.path()}/library/keep.mp4"
+        put(outside)?
+        prepare_trial_root(root)?
+        put("$root/1/item/wallpaper.mp4")?
+        for bad in [root.clone(), "${tmp.path()}/library", "$root/../library", "$root/1/../../library"] {
+            assert (try remove_in_root(root, bad)) is .Err(_)
+        }
+        assert is_file(outside)
+        remove_in_root(root, "$root/1")?
+        assert !exists("$root/1")
+        remove_in_root(root, "$root/1")?
+    }
+}
+
+test "deleting never follows a link out" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/trial"
+        let library = "${tmp.path()}/library"
+        put("$library/keep.mp4")?
+        prepare_trial_root(root)?
+        std.sys.Fs.symlink(library, "$root/link")?
+        assert (try remove_in_root(root, "$root/link/keep.mp4")) is .Err(_)
+        put("$root/2/a")?
+        std.sys.Fs.symlink(library, "$root/2/deeper")?
+        clear_trial_root(root)
+        assert is_file("$library/keep.mp4")
+        assert std.sys.Fs.list(root)?.is_empty()
+        // A trial folder that is a link itself is left alone.
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.symlink(library, root)?
+        assert (try prepare_trial_root(root)) is .Err(_)
+        clear_trial_root(root)
+        assert is_file("$library/keep.mp4")
+    }
+}
+
+test "keeping moves the download, and never over a complete one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-keep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let library = "${tmp.path()}/downloads"
+        put("$library/item/wallpaper.mp4.tmp")?
+        let from = "${tmp.path()}/trial/1/item"
+        put("$from/wallpaper.mp4")?
+        put("$from/project.json")?
+        assert move_into_library(from, library)? == "$library/item"
+        assert is_file("$library/item/wallpaper.mp4") && is_file("$library/item/project.json")
+        assert !exists(from)
+        let again = "${tmp.path()}/trial/2/item"
+        put("$again/project.json")?
+        std.sys.write_text("$again/project.json", "newer")?
+        assert move_into_library(again, library)? == "$library/item"
+        assert std.sys.Fs.read_text("$library/item/project.json")? == "x"
+    }
+}

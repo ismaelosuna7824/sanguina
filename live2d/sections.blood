@@ -1,0 +1,250 @@
+/// The `.moc3` container: a header, a table with the offset of each section, and how many elements
+/// each kind of object has. Everything in it is untrusted.
+namespace live2d
+
+priv const HEADER_BYTES: u64 = 64
+priv const SLOTS: u64 = 160
+/// Slots that version 5.3 added after the others.
+priv const EXTRA_SLOTS: u64 = 7
+priv const TABLE_END: u64 = HEADER_BYTES + SLOTS * 4
+priv const CANVAS_BYTES: u64 = 64
+priv const ID_BYTES: u64 = 64
+priv const COUNTS: u64 = 38
+
+// Positions in the table of counts.
+priv const N_PARTS: u64 = 0
+priv const N_DEFORMERS: u64 = 1
+priv const N_WARPS: u64 = 2
+priv const N_ROTATIONS: u64 = 3
+priv const N_MESHES: u64 = 4
+priv const N_PARAMETERS: u64 = 5
+priv const N_PART_KEYFORMS: u64 = 6
+priv const N_WARP_KEYFORMS: u64 = 7
+priv const N_ROTATION_KEYFORMS: u64 = 8
+priv const N_MESH_KEYFORMS: u64 = 9
+priv const N_POSITIONS: u64 = 10
+priv const N_BAND_ITEMS: u64 = 11
+priv const N_BANDS: u64 = 12
+priv const N_BINDINGS: u64 = 13
+priv const N_KEYS: u64 = 14
+priv const N_UVS: u64 = 15
+priv const N_INDICES: u64 = 16
+priv const N_MASKS: u64 = 17
+priv const N_GROUPS: u64 = 18
+priv const N_GROUP_OBJECTS: u64 = 19
+priv const N_GLUES: u64 = 20
+priv const N_GLUE_INFO: u64 = 21
+priv const N_GLUE_KEYFORMS: u64 = 22
+priv const N_MULTIPLY: u64 = 23
+priv const N_SCREEN: u64 = 24
+priv const N_SHAPE_BINDINGS: u64 = 25
+priv const N_SHAPE_KEYFORMS: u64 = 26
+priv const N_SHAPE_WARPS: u64 = 27
+priv const N_SHAPE_MESHES: u64 = 28
+priv const N_CONSTRAINT_ITEMS: u64 = 29
+priv const N_CONSTRAINTS: u64 = 30
+priv const N_CONSTRAINT_VALUES: u64 = 31
+priv const N_SHAPE_ROTATIONS: u64 = 33
+priv const N_OFFSCREENS: u64 = 35
+priv const N_OFFSCREEN_KEYFORMS: u64 = 36
+priv const N_SHAPE_OFFSCREENS: u64 = 37
+
+@derive(Copy, Eq, Show)
+priv enum MocVersion { V3_0, V3_3, V4_0, V4_2, V5_0, V5_3 }
+
+/// Versions before 4.2 count less things.
+priv fn count_words(v: MocVersion) -> u64 {
+    match v { .V3_0 | .V3_3 | .V4_0 => 23, .V4_2 => 32, .V5_0 => 35, .V5_3 => 38 }
+}
+
+/// A `.moc3` whose tables were checked.
+priv struct Sections {
+    bytes: [u8],
+    big: bool,
+    version: MocVersion,
+    offsets: Vec<u32>,
+    /// Zero for what the version does not count.
+    counts: Vec<u32>,
+}
+
+/// Version, and whether the numbers are big-endian.
+priv fn read_header(bytes: [u8]) -> (MocVersion, bool) fails { Error } {
+    if bytes.len() < HEADER_BYTES { fail damaged("header is shorter than 64 bytes") }
+    if !std.bytes.eq(bytes[0..4], b"MOC3") { fail damaged("magic must be MOC3") }
+    let version: MocVersion = match bytes[4] {
+        1 => .V3_0
+        2 => .V3_3
+        3 => .V4_0
+        4 => .V4_2
+        5 => .V5_0
+        6 => .V5_3
+        v => fail Error.Version { format: "moc3", version: v.to_u64() }
+    }
+    if bytes[5] > 1 { fail damaged("endianness flag must be 0 or 1") }
+    (version, bytes[5] == 1)
+}
+
+priv fn open_sections(bytes: [u8]) -> Sections fails { Error } {
+    let (version, big) = read_header(bytes)?
+    let slots = if version == .V5_3 { SLOTS + EXTRA_SLOTS } else { SLOTS }
+    let table_end = HEADER_BYTES + slots * 4
+    if bytes.len() < table_end { fail damaged("section offset table is incomplete") }
+    let offsets: Vec<u32> = [load_u32(bytes, HEADER_BYTES + i * 4, big) for i in 0..slots]
+    for i in 0..slots {
+        let at = offsets[i].to_u64()
+        // Only the counts and the canvas must exist. An unused section may point to the end.
+        if i >= 2 && (at == 0 || at == bytes.len()) { continue }
+        if at >= bytes.len() { fail damaged("section $i is outside of the file") }
+        if at < table_end { fail damaged("section $i points into the header or the offset table") }
+        if at % 4 != 0 { fail damaged("section $i is not 4-byte aligned") }
+    }
+    let at = offsets[0].to_u64()
+    let words = count_words(version)
+    if bytes.len() - at < words * 4 { fail damaged("count table is incomplete") }
+    let counts: Vec<u32> = [if i < words { load_u32(bytes, at + i * 4, big) } else { 0 } for i in 0..COUNTS]
+    Sections { bytes, big, version, offsets: move offsets, counts: move counts }
+}
+
+@inline
+priv fn load_u32(bytes: [u8], at: u64, big: bool) -> u32 {
+    if big { std.bytes.load_u32_be(bytes, at) } else { std.bytes.load_u32_le(bytes, at) }
+}
+
+@inline
+priv fn load_u16(bytes: [u8], at: u64, big: bool) -> u16 {
+    if big { std.bytes.load_u16_be(bytes, at) } else { std.bytes.load_u16_le(bytes, at) }
+}
+
+priv fn count_of(s: Sections, which: u64) -> u64 { s.counts[which].to_u64() }
+
+priv fn has_section(s: Sections, slot: u64) -> bool { slot < s.offsets.len() && s.offsets[slot] != 0 }
+
+/// Where `count` elements of `size` bytes start.
+priv fn locate(s: Sections, slot: u64, count: u64, size: u64) -> u64 fails { Error } {
+    if count == 0 { return 0 }
+    if !has_section(s, slot) { fail damaged("section $slot is missing") }
+    let at = s.offsets[slot].to_u64()
+    // Counts have 32 bits, so the product fits.
+    if s.bytes.len() - at < count * size { fail damaged("section $slot is incomplete") }
+    at
+}
+
+priv fn words(s: Sections, slot: u64, count: u64) -> Vec<u32> fails { Error } {
+    let at = locate(s, slot, count, 4)?
+    [load_u32(s.bytes, at + i * 4, s.big) for i in 0..count]
+}
+
+priv fn ints(s: Sections, slot: u64, count: u64) -> Vec<i32> fails { Error } {
+    let at = locate(s, slot, count, 4)?
+    [load_u32(s.bytes, at + i * 4, s.big).to_i32() for i in 0..count]
+}
+
+priv fn floats(s: Sections, slot: u64, count: u64) -> Vec<f32> fails { Error } {
+    let at = locate(s, slot, count, 4)?
+    [std.f32.from_bits(load_u32(s.bytes, at + i * 4, s.big)) for i in 0..count]
+}
+
+priv fn shorts(s: Sections, slot: u64, count: u64) -> Vec<u16> fails { Error } {
+    let at = locate(s, slot, count, 2)?
+    [load_u16(s.bytes, at + i * 2, s.big) for i in 0..count]
+}
+
+priv fn octets(s: Sections, slot: u64, count: u64) -> [u8] from { s } fails { Error } {
+    let at = locate(s, slot, count, 1)?
+    s.bytes[at..at + count]
+}
+
+/// Nothing else bounds the count of a section that is not there.
+priv fn check_absent(s: Sections, slot: u64, count: u64) fails { Error } {
+    if count > s.bytes.len() { fail damaged("section $slot has more elements than the file has bytes") }
+}
+
+/// [[ints]], or `count` times `missing` for a section that older versions lack.
+priv fn ints_or(s: Sections, slot: u64, count: u64, missing: i32) -> Vec<i32> fails { Error } {
+    if has_section(s, slot) { return ints(s, slot, count)? }
+    check_absent(s, slot, count)?
+    Vec.filled(count, missing)
+}
+
+priv fn floats_or(s: Sections, slot: u64, count: u64, missing: f32) -> Vec<f32> fails { Error } {
+    if has_section(s, slot) { return floats(s, slot, count)? }
+    check_absent(s, slot, count)?
+    Vec.filled(count, missing)
+}
+
+/// Three sections with a color channel each.
+priv fn colors(s: Sections, slot: u64, count: u64, missing: f32) -> Vec<[f32; 3]> fails { Error } {
+    let r = floats_or(s, slot, count, missing)?
+    let g = floats_or(s, slot + 1, count, missing)?
+    let b = floats_or(s, slot + 2, count, missing)?
+    [[r[i], g[i], b[i]] for i in 0..count]
+}
+
+/// Names of 64 bytes, padded with zeros.
+priv fn ids(s: Sections, slot: u64, count: u64) -> Vec<str> fails { Error } {
+    let at = locate(s, slot, count, ID_BYTES)?
+    let out: Vec<str> = Vec.with_capacity(count)
+    for i in 0..count {
+        let raw = s.bytes[at + i * ID_BYTES..at + (i + 1) * ID_BYTES]
+        let end = std.bytes.find_byte_opt(raw, 0) ?? ID_BYTES
+        out.push(std.text.from_utf8_lossy(raw[0..end]))
+    }
+    out
+}
+
+/// The run that `from` and `count` name, if it lies inside of `len` elements.
+priv fn span_in(from: i32, count: i32, len: u64, what: str) -> Span fails { Error } {
+    if from < 0 || count < 0 { fail damaged("$what range is negative") }
+    let s = Span { from: from.to_u64(), count: count.to_u64() }
+    if span_end(s) > len { fail damaged("$what range is outside of its section") }
+    s
+}
+
+/// Every index once, parents before their children. `.None` if a parent does not exist or the
+/// parents form a cycle.
+priv fn hierarchy_order(parents: [i32]) -> Option<Vec<u64>> {
+    let count = parents.len()
+    // 0 for an index not seen yet, 1 for one in `path`, 2 for one in `order`.
+    let state: Vec<u8> = Vec.filled(count, 0)
+    let order: Vec<u64> = Vec.with_capacity(count)
+    let path: Vec<u64> = []
+    for start in 0..count {
+        let at = start
+        while state[at] != 2 {
+            if state[at] == 1 { return .None }
+            state[at] = 1
+            path.push(at)
+            if parents[at] < 0 { break }
+            at = parents[at].to_u64()
+            if at >= count { return .None }
+        }
+        while path.try_pop() is .Some(i) {
+            state[i] = 2
+            order.push(i)
+        }
+    }
+    .Some(order)
+}
+
+/// The size and the unit of the drawing board.
+@derive(Copy, Eq, Show)
+pub struct Canvas {
+    pub pixels_per_unit: f32,
+    pub origin: [f32; 2],
+    /// In pixels.
+    pub width: f32,
+    pub height: f32,
+    /// Whether the Y axis goes down.
+    pub flipped: bool,
+}
+
+priv fn float_at(s: Sections, at: u64) -> f32 { std.f32.from_bits(load_u32(s.bytes, at, s.big)) }
+
+priv fn read_canvas(s: Sections) -> Canvas fails { Error } {
+    let at = s.offsets[1].to_u64()
+    if s.bytes.len() - at < CANVAS_BYTES { fail damaged("canvas is incomplete") }
+    Canvas {
+        pixels_per_unit: float_at(s, at), origin: [float_at(s, at + 4), float_at(s, at + 8)], width: float_at(s, at + 12), height: float_at(s, at + 16)
+        flipped: s.bytes[at + 20] & 1 == 1
+    }
+}

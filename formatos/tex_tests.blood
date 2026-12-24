@@ -1,0 +1,398 @@
+namespace formatos
+
+@derive(Copy)
+struct TexSpec {
+    format: u32 = 0,
+    flags: u32 = 0,
+    tex: (u32, u32),
+    img: (u32, u32),
+    codec: i32 = -1,
+    lz4: bool = false,
+}
+
+fn push_tex_header(mut out: Vec<u8>, spec: TexSpec) {
+    out.push_bytes(b"TEXV0005\0TEXI0001\0")
+    out.push_u32_le(spec.format)
+    out.push_u32_le(spec.flags)
+    out.push_u32_le(spec.tex.0)
+    out.push_u32_le(spec.tex.1)
+    out.push_u32_le(spec.img.0)
+    out.push_u32_le(spec.img.1)
+    out.push_u32_le(0)
+}
+
+/// Builds a `TEXB0003` texture with one mipmap.
+fn build_tex(spec: TexSpec, mip: [u8]) -> Vec<u8> fails { lz4.Error } {
+    let out: Vec<u8> = []
+    push_tex_header(mut out, spec)
+    out.push_bytes(b"TEXB0003\0")
+    out.push_u32_le(1)
+    out.push_u32_le(spec.codec.to_u32())
+    out.push_u32_le(1)
+    out.push_u32_le(spec.tex.0)
+    out.push_u32_le(spec.tex.1)
+    if spec.lz4 {
+        let packed = lz4.compress_block(mip)?
+        out.push_u32_le(1)
+        out.push_u32_le(mip.len().to_u32())
+        out.push_u32_le(packed.len().to_u32())
+        out.push_bytes(packed)
+    } else {
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le(mip.len().to_u32())
+        out.push_bytes(mip)
+    }
+    out
+}
+
+fn square(side: u32, codec: i32) -> TexSpec { TexSpec { tex: (side, side), img: (side, side), codec } }
+
+fn tex_error(bytes: [u8]) -> str {
+    try { let _ = TexFile.from_bytes(bytes)?; "" } catch { e => "$e" }
+}
+
+fn decode_error(bytes: [u8]) -> str {
+    try { let _ = TexFile.from_bytes(bytes)?.decode_rgba(0)?; "" } catch { e => "$e" }
+}
+
+/// A file of `images` images with one mipmap each that promises to unpack to `promised` bytes.
+fn lz4_tex(images: u32, side: u32, promised: u32) -> Vec<u8> fails { lz4.Error } {
+    let pixels = [0u8; 64]
+    let out = build_tex(TexSpec { lz4: true, ..square(side, -1) }, pixels)?
+    let count_at: u64 = 9 + 9 + 28 + 9
+    let first = count_at + 8
+    out.put_u32_le(count_at, images)
+    out.put_u32_le(first + 16, promised)
+    let one = out.view_of()[first..].to_vec()
+    for _ in 1..images { out.push_bytes(one) }
+    out
+}
+
+test "tex row sizes beyond 32 bits do not trap" {
+    // 2^30 pixels wide and 0 high: no pixels, but the row size does not fit 32 bits.
+    for img in [(1u32 << 30, 1u32), (5, 1)] {
+        for format in [0u32, 4, 6, 7, 8, 9] {
+            let tex = TexFile.from_bytes(build_tex(TexSpec { format, tex: (1 << 30, 0), img }, [])?)?
+            let pixels = tex.decode_rgba(0)?
+            assert pixels.height == 0 && pixels.pixels.len() == 0
+            assert tex.gpu_mip(0, 0)?.data.len() == 0
+        }
+    }
+    for format in [0u32, 4, 6, 7, 8, 9] {
+        let max = std.u32.MAX
+        let bytes = build_tex(TexSpec { format, tex: (max, max), img: (max, max) }, [1, 2, 3, 4])?
+        assert decode_error(bytes).starts_with("Bounds/size violation")
+        assert TexFile.from_bytes(bytes)?.decoded_rgba_bytes(0) is .None
+    }
+}
+
+test "tex mipmaps cannot unpack to more than their pixels" {
+    assert tex_error(lz4_tex(1, 8, 8 * 8 * 4)?) == ""
+    assert tex_error(lz4_tex(1, 8, 200 << 20)?).contains("too large for its mipmap")
+    assert tex_error(lz4_tex(1, 8, (256 << 20) + 1)?).contains("exceeds safety cap")
+}
+
+test "tex images of one file have a total limit" {
+    // 4096x4096 RGBA pages, 64 MiB each.
+    let page: u32 = 4096 * 4096 * 4
+    assert tex_error(lz4_tex(16, 4096, page)?) == ""
+    assert tex_error(lz4_tex(17, 4096, page)?).contains("total safety cap")
+    let two = lz4_tex(2, 4096, page)?
+    let _ = TexFile.from_bytes_capped(two, 128 << 20)?
+    let capped = try { let _ = TexFile.from_bytes_capped(two, (128 << 20) - 1)?; "" } catch { e => "$e" }
+    assert capped.contains("total safety cap")
+}
+
+test "tex rejects damaged LZ4 blocks" {
+    let pixels = [7u8; 64]
+    let good = build_tex(TexSpec { lz4: true, ..square(4, -1) }, pixels)?
+    let less = good.clone()
+    // The block unpacks to more than the header promises.
+    less.put_u32_le(9 + 9 + 28 + 9 + 8 + 16, 32)
+    assert tex_error(less).starts_with("LZ4 decompression failed")
+    let empty = good.view_of()[..9 + 9 + 28 + 9 + 8 + 20].to_vec()
+    empty.push_u32_le(0)
+    assert tex_error(empty).starts_with("LZ4 decompression failed")
+}
+
+fn png_chunk(mut out: Vec<u8>, kind: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[start..])
+    out.push_u32_be(crc)
+}
+
+/// A PNG header for `w`x`h` gray pixels and an image chunk without pixels.
+fn png_header_only(w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"\x89PNG\x0d\x0a\x1a\x0a")
+    let ihdr: Vec<u8> = []
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_bytes([8, 0, 0, 0, 0])
+    png_chunk(mut out, b"IHDR", ihdr)
+    png_chunk(mut out, b"IDAT", [])
+    png_chunk(mut out, b"IEND", [])
+    out
+}
+
+fn solid_png(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0..w * h { pixels.push_bytes(color) }
+    image.png_encode(image.Image { w, h, pixels: move pixels })?
+}
+
+test "tex embedded pictures have a size limit" {
+    // Known from the header, before any pixel is decoded.
+    let big = TexFile.from_bytes(build_tex(square(8192, 13), png_header_only(8192, 8192))?)?
+    assert big.decoded_rgba_bytes(0) == .Some(8192 * 8192 * 4)
+    let huge = TexFile.from_bytes(build_tex(square(4, 13), png_header_only(16_384, 16_384))?)?
+    assert huge.decoded_rgba_bytes(0) == .Some(16_384 * 16_384 * 4)
+    assert decode_error(build_tex(square(4, 13), png_header_only(16_384, 16_384))?).contains("PixelLimit")
+
+    let small = TexFile.from_bytes(build_tex(square(4, 13), solid_png(64, 32, [1, 2, 3, 255])?)?)?
+    assert small.decoded_rgba_bytes(0) == .Some(64 * 32 * 4)
+    let wide = TexFile.from_bytes(build_tex(square(4, 13), solid_png(16_384, 2, [0, 0, 0, 255])?)?)?
+    assert wide.decode_rgba(0)?.width == 16_384
+    let wider = build_tex(square(4, 13), solid_png(16_385, 2, [0, 0, 0, 255])?)?
+    assert decode_error(wider).contains("PixelLimit")
+    assert TexFile.from_bytes(wider)?.decoded_rgba_bytes(0) is .None
+}
+
+test "tex names the embedded codecs it cannot decode" {
+    // An 18-byte TGA header that promises 1 GiB.
+    let tga: Vec<u8> = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 64, 32, 8]
+    let bytes = build_tex(square(4, 17), tga)?
+    assert decode_error(bytes) == "Unsupported embedded image codec: TGA"
+    assert TexFile.from_bytes(bytes)?.decoded_rgba_bytes(0) is .None
+    assert decode_error(build_tex(square(4, 18), b"II*\0\x08\0\0\0")?) == "Unsupported embedded image codec: TIFF"
+    assert decode_error(build_tex(square(4, -1), b"MM\0*\0\0\0\x08")?) == "Unsupported embedded image codec: TIFF"
+    assert decode_error(build_tex(square(4, -1), b"#?RADIANCE\n")?) == "Unsupported embedded image codec: HDR"
+    assert decode_error(build_tex(square(4, 24), b"DDS ")?) == "Unsupported embedded image codec: FreeImage format 24"
+    // The decoder package also reads QOI and PPM, which are not texture formats.
+    assert decode_error(build_tex(square(4, 14), b"P3 1 1 255 1 2 3 ")?) == "Unsupported embedded image codec: FreeImage format 14"
+    assert decode_error(build_tex(square(4, 13), b"\x89PNG\x0d\x0a\x1a\x0a")?).starts_with("Embedded image decode error")
+}
+
+test "tex decodes an LZ4 DXT5 texture and crops its padding" {
+    // An 8x8 texture of four BC3 blocks with a 6x5 picture. The 3D flag without a depth is ignored.
+    let blocks: Vec<u8> = []
+    for _ in 0..4 { blocks.push_bytes([255, 0, 0, 0, 0, 0, 0, 0, 0x00, 0xf8, 0, 0, 0, 0, 0, 0]) }
+    let spec = TexSpec { format: 4, flags: TEX_FLAG_IS_3D, tex: (8, 8), img: (6, 5), lz4: true }
+    let tex = TexFile.from_bytes(build_tex(spec, blocks)?)?
+    assert tex.header.format == .Dxt5
+    assert tex.header.unknown_flag_bits() == 0
+    assert tex.images[0].mipmaps[0].was_lz4_compressed
+    assert tex.trailing_bytes == 0
+
+    let decoded = tex.decode_rgba(0)?
+    assert decoded.width == 6 && decoded.height == 5
+    assert decoded.pixels.len() == 6 * 5 * 4
+    assert all_pixels(decoded.pixels, [255, 0, 0, 255])
+
+    let mip = tex.gpu_mip(0, 0)?
+    assert mip.format == .Dxt5 && mip.width == 8 && mip.height == 8
+    assert mip.row_bytes == 32 && mip.rows == 2
+    assert std.bytes.eq(mip.data, blocks)
+}
+
+test "tex reports unsupported formats by their ID" {
+    let bytes = build_tex(TexSpec { format: 99, ..square(4, -1) }, [0u8; 16])?
+    let tex = TexFile.from_bytes(bytes)?
+    assert tex.header.format == .Unsupported(99)
+    assert tex.header.format.raw_id() == 99
+    let decode_id = try { let _ = tex.decode_rgba(0)?; 0 } catch { Error.UnsupportedTexFormat { format_id } => format_id, _ => 0 }
+    let upload_id = try { let _ = tex.gpu_mip(0, 0)?; 0 } catch { Error.UnsupportedTexFormat { format_id } => format_id, _ => 0 }
+    assert decode_id == 99 && upload_id == 99
+}
+
+test "tex decodes R8 RG88 RGBA8888 and an embedded PNG" {
+    let r8 = TexFile.from_bytes(build_tex(TexSpec { format: 9, ..square(2, -1) }, [10, 20, 30, 40])?)?
+    assert std.bytes.eq(r8.decode_rgba(0)?.pixels, [10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255, 40, 40, 40, 255])
+    let rg = TexFile.from_bytes(build_tex(TexSpec { format: 8, tex: (2, 1), img: (2, 1) }, [11, 22, 33, 44])?)?
+    assert std.bytes.eq(rg.decode_rgba(0)?.pixels, [11, 22, 0, 255, 33, 44, 0, 255])
+
+    // The second column and row are padding.
+    let padded: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let rgba = TexFile.from_bytes(build_tex(TexSpec { tex: (2, 2), img: (1, 2) }, padded)?)?
+    assert std.bytes.eq(rgba.decode_rgba(0)?.pixels, [1, 2, 3, 4, 9, 10, 11, 12])
+    let gray = TexFile.from_bytes(build_tex(TexSpec { format: 9, tex: (2, 2), img: (1, 2) }, [1, 2, 3, 4])?)?
+    assert std.bytes.eq(gray.decode_rgba(0)?.pixels, [1, 1, 1, 255, 3, 3, 3, 255])
+    assert decode_error(build_tex(square(2, -1), [0u8; 15])?).starts_with("Bounds/size violation")
+
+    let spec = TexSpec { tex: (3, 2), img: (3, 2), codec: 13 }
+    let png = TexFile.from_bytes(build_tex(spec, solid_png(3, 2, [12, 34, 56, 255])?)?)?
+    let decoded = png.decode_rgba(0)?
+    assert decoded.decoded_via_embedded_codec
+    assert decoded.width == 3 && decoded.height == 2
+    assert decoded.pixels.len() == 24 && all_pixels(decoded.pixels, [12, 34, 56, 255])
+    assert png.is_encoded_image(0)
+    let no_pixels = try { let _ = png.gpu_mip(0, 0)?; false } catch { Error.MissingImageData { .. } => true, _ => false }
+    assert no_pixels
+
+    let again = image.decode(r8.encode_png(0)?, image.Caps.default())?
+    assert std.bytes.eq(again.pixels, r8.decode_rgba(0)?.pixels)
+}
+
+test "tex reads every mipmap and rejects missing ones" {
+    let bytes = build_tex(TexSpec { format: 9, ..square(2, -1) }, [1, 2, 3, 4])?
+    bytes.put_u32_le(9 + 9 + 28 + 9 + 8, 2)
+    for field in [1u32, 1, 0, 0, 1] { bytes.push_u32_le(field) }
+    bytes.push(9)
+    let tex = TexFile.from_bytes(bytes)?
+    assert tex.images[0].mipmaps.len() == 2
+    assert std.bytes.eq(tex.gpu_mip(0, 1)?.data, [9])
+    for at in [(0u64, 2u64), (1, 0)] {
+        let missing = try { let _ = tex.gpu_mip(at.0, at.1)?; false } catch { Error.MissingImageData { .. } => true, _ => false }
+        assert missing
+    }
+}
+
+fn fake_mp4() -> Vec<u8> { std.bytes.of_str("\0\0\0\x18ftypmp42\0\0\0\0mp42isom") }
+
+test "tex exposes the MP4 file of a video texture" {
+    for condition in ["", "{\"a\":1}"] {
+        let out: Vec<u8> = []
+        push_tex_header(mut out, TexSpec { flags: TEX_FLAG_IS_VIDEO_TEXTURE, tex: (640, 360), img: (640, 360) })
+        out.push_bytes(b"TEXB0004\0")
+        for field in [1u32, 0xffff_ffff, 1, 1, 0, 0] { out.push_u32_le(field) }
+        out.push_str(condition)
+        out.push(0)
+        for field in [0u32, 640, 360, 0, 0, fake_mp4().len().to_u32()] { out.push_u32_le(field) }
+        out.push_bytes(fake_mp4())
+        let tex = TexFile.from_bytes(out)?
+        assert tex.is_video_mp4
+        assert tex.images[0].mipmaps[0].condition_json == (if condition == "" { Option.None } else { Option.Some(condition.clone()) })
+        let .Some(mp4) = tex.video_mp4_bytes() else { assert false; return }
+        assert std.bytes.eq(mp4, fake_mp4())
+    }
+
+    // An MP4 without the flags is still a video and never noise.
+    for packed in [false, true] {
+        let bytes = build_tex(TexSpec { lz4: packed, ..square(2, -1) }, fake_mp4())?
+        let tex = TexFile.from_bytes(bytes)?
+        assert !tex.is_video_mp4 && tex.is_video()
+        let .Some(mp4) = tex.video_mp4_bytes() else { assert false; return }
+        assert std.bytes.eq(mp4, fake_mp4())
+        assert decode_error(bytes).contains("embedded MP4 video stream")
+    }
+}
+
+test "tex reads old containers and TEXB0004 without video" {
+    for version in ["TEXB0001", "TEXB0002", "TEXB0004"] {
+        let out: Vec<u8> = []
+        push_tex_header(mut out, TexSpec { format: 9, ..square(2, -1) })
+        out.push_str(version)
+        out.push(0)
+        out.push_u32_le(1)
+        if version == "TEXB0004" {
+            out.push_u32_le(0xffff_ffff)
+            out.push_u32_le(0)
+        }
+        for field in [1u32, 2, 2] { out.push_u32_le(field) }
+        if version != "TEXB0001" {
+            out.push_u32_le(0)
+            out.push_u32_le(0)
+        }
+        out.push_u32_le(4)
+        out.push_bytes([1, 2, 3, 4])
+        let tex = TexFile.from_bytes(out)?
+        assert tex.container_magic == version
+        assert tex.free_image_format == -1
+        assert std.bytes.eq(tex.gpu_mip(0, 0)?.data, [1, 2, 3, 4])
+    }
+}
+
+test "tex reads the three sprite sheet versions" {
+    for version in 1u32..4 {
+        let out = build_tex(TexSpec { format: 9, flags: TEX_FLAG_IS_GIF, ..square(2, -1) }, [1, 2, 3, 4])?
+        out.push_str("TEXS000$version")
+        out.push(0)
+        out.push_u32_le(2)
+        if version == 3 {
+            out.push_u32_le(320)
+            out.push_u32_le(200)
+        }
+        for image_id in 0u32..2 {
+            out.push_u32_le(image_id)
+            out.push_u32_le(std.f32.to_bits(0.25))
+            for value in [10i32, -20, 30, 0, 0, 40] {
+                out.push_u32_le(if version == 1 { value.to_u32() } else { std.f32.to_bits(value.to_f32()) })
+            }
+        }
+        out.push(7)
+        let tex = TexFile.from_bytes(out)?
+        assert tex.trailing_bytes == 1
+        let .Some(sheet) = tex.spritesheet else { assert false; return }
+        assert sheet.gif_width == (if version == 3 { Option.Some(320) } else { Option.None })
+        assert sheet.gif_height == (if version == 3 { Option.Some(200) } else { Option.None })
+        assert sheet.frames.len() == 2
+        assert sheet.frames[1] == TexSpriteFrame { image_id: 1, frame_time: 0.25, x: 10.0, y: -20.0, width: 30.0, width_y: 0.0, height_x: 0.0, height: 40.0 }
+
+        // The table must be whole.
+        let cut = out.view_of()[..out.len() - 2]
+        assert tex_error(cut).starts_with("Unexpected EOF")
+    }
+}
+
+test "tex rejects unknown magics and counts beyond the caps" {
+    let good = build_tex(TexSpec { format: 9, ..square(2, -1) }, [1, 2, 3, 4])?
+    for at in [7u64, 16, 53] {
+        let bad = good.clone()
+        bad[at] = '9'
+        assert tex_error(bad).starts_with("Unsupported .tex TEX")
+    }
+    let sprites = good.clone()
+    sprites.push_bytes(b"TEXS0009\0")
+    assert tex_error(sprites).starts_with("Unsupported .tex TEXS")
+    let frames = good.clone()
+    frames.push_bytes(b"TEXS0002\0")
+    frames.push_u32_le(16_385)
+    assert tex_error(frames).contains("exceeds cap 16384")
+    let images = good.clone()
+    images.put_u32_le(55, 4097)
+    assert tex_error(images).contains("exceeds cap 4096")
+    let mipmaps = good.clone()
+    mipmaps.put_u32_le(63, 33)
+    assert tex_error(mipmaps).contains("exceeds cap 32")
+    for cut in 0..good.len() { assert tex_error(good.view_of()[..cut]) != "" }
+}
+
+/// Builds a 3D `TEXB0004` texture of 2x2 pixels and `depth` slices.
+fn build_3d(format: u32, codec: i32, depth: u32, mip: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"TEXV0005\0TEXI0001\0")
+    for field in [format, TEX_FLAG_IS_3D | TEX_FLAG_CLAMP_UVS, 2, 2, 2 * depth, 2, depth, 0xff80_4020] { out.push_u32_le(field) }
+    out.push_bytes(b"TEXB0004\0")
+    for field in [1u32, codec.to_u32(), 0, 1, 2, 2, depth, 0, 0, mip.len().to_u32()] { out.push_u32_le(field) }
+    out.push_bytes(mip)
+    out
+}
+
+test "tex reads 3D textures with an embedded picture or raw slices" {
+    let strip = solid_png(2, 6, [9, 8, 7, 255])?
+    let lut = TexFile.from_bytes(build_3d(0, 13, 3, strip))?
+    assert lut.header.depth == 3 && lut.header.unk_int0 == 0xff80_4020
+    assert lut.header.unknown_flag_bits() == 0
+    assert lut.images[0].mipmaps[0].depth == 3
+    assert lut.trailing_bytes == 0
+    assert lut.decoded_rgba_bytes(0) == .Some(2 * 6 * 4)
+    let picture = lut.decode_rgba(0)?
+    assert picture.width == 2 && picture.height == 6 && picture.depth == 3
+    assert all_pixels(picture.pixels, [9, 8, 7, 255])
+
+    let raw = TexFile.from_bytes(build_3d(9, -1, 3, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]))?
+    let mip = raw.gpu_mip(0, 0)?
+    assert mip.depth == 3 && mip.rows == 2 && mip.row_bytes == 2 && mip.data.len() == 12
+    assert raw.decoded_rgba_bytes(0) == .Some(48)
+    let slices = raw.decode_rgba(0)?
+    assert slices.height == 6 && slices.pixels.len() == 48
+    for i in 0u64..12 { assert slices.pixels[i * 4] == (i + 1).to_u8() }
+
+    assert decode_error(build_3d(9, -1, 3, [0u8; 11])).starts_with("Bounds/size violation")
+    assert decode_error(build_3d(9, -1, 0, [])) == ""
+    assert tex_error(build_3d(9, -1, 2049, [])).contains("exceeds cap 2048")
+}

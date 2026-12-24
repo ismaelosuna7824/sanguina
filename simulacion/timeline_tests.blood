@@ -1,0 +1,97 @@
+namespace simulacion
+
+priv fn track_of(text: str) -> Track fails { NotFound, std.json.Bad } {
+    let .Some(t) = Track.from_json(std.json.Value.parse(text)?) else { fail NotFound {} }
+    t
+}
+
+priv fn near(a: f32, b: f32, within: f32) -> bool { (a - b).abs() < within }
+
+test "a relative loop with handles returns to its start" {
+    let t = track_of(r#"{
+        "c0": [{ "frame": 0, "value": 0.0 }],
+        "c1": [
+            { "frame": 0, "value": 0.0, "front": { "enabled": true, "x": 0.0, "y": 0.0 } },
+            { "frame": 60, "value": 6.283185307179586, "back": { "enabled": true, "x": 0.0, "y": 0.0 } }
+        ],
+        "c2": [{ "frame": 0, "value": 0.0 }],
+        "options": { "fps": 0.5, "length": 60, "mode": "loop" },
+        "relative": true
+    }"#)?
+    let base: [f32; 3] = [-1.98, 0.0, 0.0]
+    let start = t.eval_vec3(t.frame_at(0.0), base)
+    assert near(start[0], -1.98, 1e-4) && near(start[1], 0.0, 1e-4)
+    assert near(t.eval_vec3(t.frame_at(60.0), base)[1], std.f32.PI, 0.05)
+    assert near(t.eval_vec3(t.frame_at(120.0), base)[1], 0.0, 1e-3)
+}
+
+test "mirror goes back and single holds its last value" {
+    let mirror = track_of(r#"{ "c0": [{ "frame": 0, "value": 0 }, { "frame": 10, "value": 1 }], "options": { "fps": 10, "length": 10, "mode": "Mirror" } }"#)?
+    assert near(mirror.eval_f32(mirror.frame_at(0.5), 0.0), 0.5, 1e-4)
+    assert near(mirror.eval_f32(mirror.frame_at(1.0), 0.0), 1.0, 1e-4)
+    assert near(mirror.eval_f32(mirror.frame_at(1.5), 0.0), 0.5, 1e-4)
+    let single = track_of(r#"{ "c0": [{ "frame": 0, "value": 0 }, { "frame": 10, "value": 2 }], "options": { "fps": 10, "length": 10, "mode": "single" } }"#)?
+    assert near(single.eval_f32(single.frame_at(5.0), 0.0), 2.0, 1e-4)
+}
+
+test "knows the values that a timeline reaches" {
+    let keys = r#""c0": [{ "frame": 0, "value": 1.5 }, { "frame": 10, "value": 3.0 }, { "frame": 30, "value": 1.0 }]"#
+    let single = track_of("{ $keys, \"options\": { \"length\": 40, \"mode\": \"single\" } }")?
+    assert near(single.largest_f32(0.0), 3.0, 1e-4)
+    assert single.resting_f32(0.0) == .Some(1.0)
+    let endless = track_of("{ $keys, \"options\": { \"length\": 40, \"mode\": \"loop\" } }")?
+    assert endless.resting_f32(0.0) == .None
+}
+
+test "reads what scripts and linked timelines need" {
+    let t = track_of(r#"{
+        "c0": [{ "frame": 60, "value": 0 }, { "frame": 0, "value": 1 }],
+        "options": {
+            "fps": 60, "length": 60, "mode": "single", "name": "Blend Cover",
+            "startpaused": true, "parent": { "key": "origin" }, "wraploop": null,
+            "events": [{ "frame": 12, "name": "half" }, { "name": "no frame" }, 3]
+        }
+    }"#)?
+    assert t.name == "Blend Cover" && t.fps == 60.0 && t.length == 60.0
+    assert t.starts_paused
+    assert t.linked_to == .Some("origin")
+    assert t.events == [TrackEvent { frame: 12.0, name: "half" }]
+    assert t.eval_f32(0.0, 5.0) == 1.0
+    assert t.eval_vec2(30.0, [5.0, 7.0]) == [0.5, 7.0]
+}
+
+test "wraploop blends the last keyframe into the first" {
+    let t = track_of(r#"{ "c0": [{ "frame": 10, "value": 0 }, { "frame": 30, "value": 4 }], "options": { "length": 40, "wraploop": true } }"#)?
+    // From frame 30 to frame 50, which is frame 10 again.
+    assert near(t.eval_f32(35.0, 0.0), 3.0, 1e-4)
+    assert near(t.eval_f32(0.0, 0.0), 2.0, 1e-4)
+}
+
+test "a timeline without usable keyframes is none" {
+    for text in ["{}", "[]", "3", r#"{ "c0": [] }"#, r#"{ "c0": [{ "frame": "x", "value": 1 }] }"#, r#"{ "c0": { "frame": 1 } }"#] {
+        assert Track.from_json(std.json.Value.parse(text)?).is_none()
+    }
+}
+
+test "a paused timeline is due once, and its leader decides" {
+    let keys = r#""c0": [{ "frame": 0, "value": 0 }, { "frame": 30, "value": 1 }]"#
+    let leader = track_of("{ $keys, \"options\": { \"startpaused\": true } }")?
+    let paused = BoundTrack.new(track_of("{ $keys }")?, .Some(leader), .None)
+    assert paused.starts_paused
+    assert paused.frame_due(1.0, .None) == .Some(0.0)
+    assert paused.frame_due(2.0, .None) == .None
+
+    let playing = BoundTrack.new(track_of("{ $keys }")?, .None, .None)
+    assert playing.frame_due(0.5, .None) == .Some(15.0)
+    assert playing.frame_due(0.5, .None) == .Some(15.0)
+    assert playing.frame_due(0.5, .Some([3.0])) == .None
+}
+
+test "scripts say where their timelines are" {
+    let t = BoundTrack.new(track_of(r#"{ "c0": [{ "frame": 0, "value": 0 }, { "frame": 30, "value": 1 }], "options": { "mode": "single" } }"#)?, .None, .Some(1))
+    assert t.frame_due(9.0, .None) == .None
+    assert t.frame_due(9.0, .Some([4.0, 7.0])) == .Some(7.0)
+    assert t.frame_due(9.5, .Some([4.0, 7.0])) == .None
+    assert t.frame(9.0, []) == 0.0
+    assert t.opening_sec() == 1.0
+}

@@ -1,0 +1,65 @@
+/// Errors shared by the `.pkg`, `.tex` and `.mdl` readers.
+namespace formatos
+
+/// Why a container, a texture or a model could not be read.
+@derive(Eq)
+pub enum Error {
+    /// The input ends inside `context`.
+    UnexpectedEof { context: str, offset: u64 },
+    /// A header or path string is not UTF-8.
+    InvalidUtf8 { context: str },
+    /// A count, a length or an offset exceeds its safety cap or the file.
+    OutOfBounds { context: str },
+    /// The archive magic is not `PKGV` and a version from `0001`.
+    UnsupportedPkgVersion { found: str },
+    /// Unknown magic of a `TEXV`, `TEXI`, `TEXB` or `TEXS` section.
+    UnsupportedTexMagic { expected: str, found: str },
+    /// Pixel format that has no decoder.
+    UnsupportedTexFormat { format_id: u32 },
+    /// The texture holds an MP4 stream, not pixels.
+    EmbeddedVideoTexture,
+    /// The LZ4 block of a mipmap is damaged.
+    Lz4Decompress { cause: lz4.Error },
+    /// The embedded picture is damaged or too large.
+    ImageCodec { cause: image.Error },
+    /// The embedded picture uses a codec without a decoder here, such as `"TGA"`.
+    UnsupportedImageCodec { codec: str },
+    /// The entry path is empty, rooted, or leaves the extraction folder.
+    UnsafeEntryPath { path: str },
+    /// The texture has no such image, mipmap or pixels.
+    MissingImageData { context: str },
+    /// Unknown magic of an `MDLV`, `MDLS`, `MDAT` or `MDLA` section.
+    UnsupportedMdlMagic { expected: str, found: str },
+    /// The vertices of a submesh have attributes of unknown size.
+    UnsupportedMdlVertexFlags { flags: u32, unknown_bits: u32 },
+}
+
+priv fn hex_u32(x: u32) -> str {
+    let digits: Vec<u8> = []
+    digits.push_str("0x")
+    digits.push_hex(x.to_u64(), 8, .Lower)
+    digits.into_str() ?? "0x"
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .UnexpectedEof { context, offset } =>
+                s.push("Unexpected EOF while reading `$context` at byte offset $offset"),
+            .InvalidUtf8 { context } => s.push("Invalid UTF-8 in `$context`"),
+            .OutOfBounds { context } => s.push("Bounds/size violation: $context"),
+            .UnsupportedPkgVersion { found } => s.push("Unsupported .pkg version magic: `$found`"),
+            .UnsupportedTexMagic { expected, found } => s.push("Unsupported .tex $expected magic: `$found`"),
+            .UnsupportedTexFormat { format_id } => s.push("Unsupported .tex pixel format ID $format_id (known decoded: 0=RGBA8888, 4=DXT5, 6=DXT3, 7=DXT1, 8=RG88, 9=R8)"),
+            .EmbeddedVideoTexture => s.push(".tex contains an embedded MP4 video stream, not a static image"),
+            .Lz4Decompress { cause } => s.push("LZ4 decompression failed: $cause"),
+            .ImageCodec { cause } => s.push("Embedded image decode error: $cause"),
+            .UnsupportedImageCodec { codec } => s.push("Unsupported embedded image codec: $codec"),
+            .UnsafeEntryPath { path } => s.push("Unsafe archive entry path rejected: `$path`"),
+            .MissingImageData { context } => s.push("Missing texture image data: $context"),
+            .UnsupportedMdlMagic { expected, found } => s.push("Unsupported .mdl $expected magic: `$found`"),
+            .UnsupportedMdlVertexFlags { flags, unknown_bits } =>
+                s.push("Unsupported .mdl vertex_flags ${hex_u32(flags)} (unknown bits ${hex_u32(unknown_bits)})"),
+        }
+    }
+}

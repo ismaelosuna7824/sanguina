@@ -1,0 +1,234 @@
+/// The pointer over the layers of a scene. Points of the screen go from (0, 0) at the top left to
+/// (1, 1).
+namespace escena
+
+/// A layer that listens to the pointer or stops clicks.
+@derive(Copy)
+priv struct CursorTarget {
+    node: u64
+    /// What it covers in its own units. Texts change theirs. `.None` if it is not known what it covers
+    /// on the screen, as in 3D: the pointer is always over it.
+    bounds: Option<Bounds>
+    /// Whether it gets events and stops clicks. Scripts can change it.
+    is_solid: bool
+    stops_clicks: bool
+}
+
+/// What the pointer is doing. Layers are places in `targets`.
+priv struct Cursor {
+    /// From bottom to top.
+    targets: Vec<CursorTarget> = []
+    /// Where it was last, in the scene.
+    world: [f32; 3] = [0.0; 3]
+    /// Layers it is over.
+    over: Vec<u64> = []
+    /// Whether the button was pressed, and on which layers.
+    is_pressed: bool = false
+    pressed: Vec<u64> = []
+    /// Left and right button down, left and right clicked, as `g_PointerState`.
+    buttons: [f32; 4] = [0.0; 4]
+    /// Whether scripts got events whose effects nobody has taken yet.
+    has_news: bool = false
+}
+
+/// A target, and the point of it under the pointer from its top left corner.
+@derive(Copy)
+priv struct Hit { target: u64, local: [f32; 2] }
+
+/// What the pointer means for the shaders. The click is seen by one frame.
+pub fn Scene.set_buttons(mut s: Scene, left_down: bool, left_clicked: bool) {
+    s.cursor.buttons[0] = if left_down { 1.0 } else { 0.0 }
+    if left_clicked { s.cursor.buttons[2] = 1.0 }
+}
+
+/// The main button is pressed at a point of the screen.
+pub fn Scene.pointer_down(mut s: Scene, at: [f32; 2]) needs { guion.Js } {
+    // The same press can be noticed twice.
+    if s.cursor.is_pressed { return }
+    s.pointer_follow(.Some(at))
+    let world = s.world_at(at)
+    let hits = s.clicks_at(world)
+    s.cursor.is_pressed = true
+    s.cursor.pressed = [h.target for h in hits]
+    s.tell_button(true)
+    s.send_event(.Down, world, hits)
+}
+
+/// The main button is released at a point of the screen.
+pub fn Scene.pointer_up(mut s: Scene, at: [f32; 2]) needs { guion.Js } {
+    if !s.cursor.is_pressed { return }
+    s.cursor.is_pressed = false
+    let pressed = std.mem.take(mut s.cursor.pressed)
+    let world = s.world_at(at)
+    let released = s.clicks_at(world)
+    let clicked = [h for h in released if pressed.contains(h.target)]
+    // The layers where the button was pressed notice the release wherever it is.
+    for t in pressed {
+        let is_clicked = false
+        for h in clicked { if h.target == t { is_clicked = true } }
+        if !is_clicked { released.push(Hit { target: t, local: s.point_in(t, world) }) }
+    }
+    s.tell_button(false)
+    s.send_event(.Up, world, released)
+    s.send_event(.Click, world, clicked)
+    s.pointer_follow(.Some(at))
+}
+
+/// The main button is released where the wallpaper is not told: no layer is clicked.
+pub fn Scene.pointer_release(mut s: Scene) needs { guion.Js } {
+    if !s.cursor.is_pressed { return }
+    s.cursor.is_pressed = false
+    let world = s.cursor.world
+    let released = [Hit { target: t, local: s.point_in(t, world) } for t in std.mem.take(mut s.cursor.pressed)]
+    s.tell_button(false)
+    s.send_event(.Up, world, released)
+}
+
+/// The pointer moves to a point of the screen.
+pub fn Scene.pointer_move(mut s: Scene, at: [f32; 2]) needs { guion.Js } {
+    s.pointer_follow(.Some(at))
+    let world = s.world_at(at)
+    s.cursor.world = world
+    // Until the button is released, only the layers where it was pressed are told.
+    let hits = if s.cursor.is_pressed { [Hit { target: t, local: s.point_in(t, world) } for t in s.cursor.pressed] } else { s.targets_at(world) }
+    s.send_event(.Move, world, hits)
+}
+
+/// Tells the layers that the pointer enters or leaves them. For every frame, since layers also move
+/// under a pointer that is still. `.None` if it is not over the wallpaper.
+pub fn Scene.pointer_follow(mut s: Scene, at: Option<[f32; 2]>) needs { guion.Js } {
+    if s.cursor.targets.is_empty() || s.cursor.is_pressed { return }
+    let hits: Vec<Hit> = []
+    if at is .Some(p) {
+        s.cursor.world = s.world_at(p)
+        hits = s.targets_at(s.cursor.world)
+    }
+    let world = s.cursor.world
+    let over = [h.target for h in hits]
+    let before = std.mem.replace(mut s.cursor.over, over.clone())
+    let left = [Hit { target: t, local: s.point_in(t, world) } for t in before if !over.contains(t)]
+    let entered = [h for h in hits if !before.contains(h.target)]
+    s.send_event(.Leave, world, left)
+    s.send_event(.Enter, world, entered)
+}
+
+/// Names of the layers at a point of the screen that listen to the pointer, from top to bottom.
+pub fn Scene.layers_under(s: Scene, at: [f32; 2]) -> Vec<str> {
+    [s.nodes[s.cursor.targets[h.target].node].name.clone() for h in s.targets_at(s.world_at(at))]
+}
+
+fn Scene.tell_button(mut s: Scene, is_down: bool) needs { guion.Js } {
+    if !s.scripts.is_empty() { s.scripts[0].set_cursor_button(is_down) }
+}
+
+fn Scene.send_event(mut s: Scene, event: guion.CursorEvent, world: [f32; 3], hits: Vec<Hit>) needs { guion.Js } {
+    if hits.is_empty() || s.scripts.is_empty() { return }
+    let list = [guion.CursorHit { layer: s.nodes[s.cursor.targets[h.target].node].name.clone(), local: h.local } for h in hits]
+    s.scripts[0].send_cursor_event(event, world, list)
+    s.cursor.has_news = true
+}
+
+/// The point of the scene under a point of the screen.
+fn Scene.world_at(s: Scene, at: [f32; 2]) -> [f32; 3] {
+    if s.camera.projection is .Flat {
+        let c = s.view_center()
+        let size = s.camera.visible_size
+        return [c[0] + (at[0] - 0.5) * size[0], c[1] + (0.5 - at[1]) * size[1], 0.0]
+    }
+    let c = s.camera.view.center
+    [c[0] + (at[0] - 0.5) * s.canvas[0], c[1] + (0.5 - at[1]) * s.canvas[1], c[2]]
+}
+
+/// Point of a flat scene at the center of the screen.
+fn Scene.view_center(s: Scene) -> [f32; 2] {
+    let c = s.camera.offset
+    let eye = s.camera.view.eye
+    [s.canvas[0] * 0.5 + c[0] + eye[0], s.canvas[1] * 0.5 + c[1] + eye[1]]
+}
+
+/// [[Scene.targets_at]] down to the first layer that keeps the clicks for itself.
+fn Scene.clicks_at(s: Scene, world: [f32; 3]) -> Vec<Hit> {
+    let hits = s.targets_at(world)
+    for i in 0..hits.len() {
+        if s.cursor.targets[hits[i].target].stops_clicks {
+            hits.truncate(i + 1)
+            break
+        }
+    }
+    hits
+}
+
+/// Targets at a point of the scene, from top to bottom. Hidden layers count: scenes use them as
+/// buttons, or show them when the pointer enters.
+fn Scene.targets_at(s: Scene, world: [f32; 3]) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let count = s.cursor.targets.len()
+    for k in 0..count {
+        let target = count - 1 - k
+        if !s.cursor.targets[target].is_solid { continue }
+        let local = s.point_in(target, world)
+        if s.bounds_of(target) is .Some(b) {
+            let is_over = local[0] >= 0.0 && local[0] <= b.x1 - b.x0 && local[1] >= 0.0 && local[1] <= b.y1 - b.y0
+            if !is_over { continue }
+        }
+        out.push(Hit { target, local })
+    }
+    out
+}
+
+/// What a target covers in its own units, if it is known.
+fn Scene.bounds_of(s: Scene, target: u64) -> Option<Bounds> {
+    let t = s.cursor.targets[target]
+    if t.bounds is .None { return .None }
+    let .Some(text) = s.text_of(t.node) else { return t.bounds }
+    let b = s.texts[text].text.text_bounds()
+    .Some(Bounds { x0: b[0], x1: b[1], y0: b[2], y1: b[3] })
+}
+
+/// Place in [[Scene]]`.texts` of the text of a layer.
+fn Scene.text_of(s: Scene, node: u64) -> Option<u64> {
+    match s.nodes[node].kind {
+        .Text { at } => .Some(at)
+        .Image { at } => s.images[at].text
+        _ => .None
+    }
+}
+
+/// Where a point of the scene is from the top left corner of a target.
+fn Scene.point_in(s: Scene, target: u64, world: [f32; 3]) -> [f32; 2] {
+    let outside: [f32; 2] = [std.f32.INFINITY, std.f32.INFINITY]
+    let .Some(inverse) = s.layer_matrix(s.cursor.targets[target].node).invert() else { return outside }
+    // A layer can be turned in space: this is where the line of sight crosses it.
+    let near = inverse.transform([world[0], world[1], 0.0])
+    let far = inverse.transform([world[0], world[1], 1.0])
+    let step = far[2] - near[2]
+    if std.f32.abs(step) < 1e-6 { return outside }
+    let k = -near[2] / step
+    let b = s.bounds_of(target) ?? Bounds { x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0 }
+    [near[0] + (far[0] - near[0]) * k - b.x0, b.y1 - (near[1] + (far[1] - near[1]) * k)]
+}
+
+/// Where a layer is drawn in the scene.
+fn Scene.layer_matrix(s: Scene, node: u64) -> Mat4 {
+    if s.nodes[node].kind is .Image { at } && s.images[at].fullscreen {
+        let c = s.view_center()
+        return Mat4.translate(c[0], c[1], 0.0)
+    }
+    s.node_matrix(node, s.camera.parallax_shift)
+}
+
+/// Where a layer is, unless it covers the screen. `parallax` is how far it moves layers of depth 1.
+fn Scene.node_matrix(s: Scene, node: u64, parallax: [f32; 2]) -> Mat4 {
+    let n: view Node = s.nodes[node]
+    let state = n.state
+    let moves = n.kind is .Image { .. } | .Text { .. } | .Controller
+    // Flat layers can have no depth, which would leave nothing to invert.
+    if state.scale[2] == 0.0 { state.scale[2] = 1.0 }
+    let local = state.local(if moves { [parallax[0] * n.depth[0], parallax[1] * n.depth[1]] } else { [0.0, 0.0] })
+    let place = state.parent.mul(local)
+    if n.kind is .Image { at } {
+        let shift = s.images[at].shift
+        return place.mul(Mat4.translate(shift[0], shift[1], 0.0))
+    }
+    place
+}

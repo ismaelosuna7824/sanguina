@@ -1,0 +1,422 @@
+/// A loaded scene.
+namespace escena
+
+/// Smallest zoom, so that the view keeps a size.
+priv const MIN_ZOOM: f32 = 0.01
+
+/// A scene that is ready to draw. It holds textures and buffers of the `Gpu` it was opened with, and
+/// the process of its scripts, until [[Scene.close]].
+pub linear struct Scene {
+    priv report: LoadReport = LoadReport {}
+    priv format: grafica.Format
+    priv quality: Quality
+    priv canvas: [f32; 2]
+    /// From bottom to top.
+    priv nodes: Vec<Node> = []
+    priv images: Vec<ImageLayer> = []
+    priv models: Vec<ModelLayer> = []
+    priv particles: Vec<ParticleLayer> = []
+    priv texts: Vec<TextLayer> = []
+    priv rigs: Vec<simulacion.Rig> = []
+    /// Every object with an id, for the transforms of its children.
+    priv places: Vec<Place3> = []
+    /// Place in `places` of each id.
+    priv place_of: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    priv has_parents: bool = false
+    priv camera: CameraState
+    priv textures: Textures = Textures {}
+    /// Buffers and pipelines to free.
+    priv buffers: Vec<grafica.Buffer> = []
+    priv pipelines: Vec<grafica.Pipeline> = []
+    /// By path. They have to outlive the texts.
+    priv fonts: std.BTreeMap<str, grafica.Font> = std.BTreeMap.new()
+    priv text_pipeline: grafica.Pipeline = grafica.Pipeline.NONE
+    priv full_quad: grafica.Buffer = grafica.Buffer.NONE
+    priv stage: Stage3
+    /// The scripts, or nothing if no object has one. Never more than one engine.
+    priv scripts: Vec<guion.Engine>
+    priv scripts_failed: bool = false
+    /// Whether scripts can play timelines, and whether shader constants have scripts.
+    priv has_script_timelines: bool = false
+    priv has_scripted_constants: bool = false
+    priv templates: Vec<Template> = []
+    priv created: Vec<CreatedLayer> = []
+    priv pending: Pending = Pending {}
+    /// Scripts on the volume of sound layers.
+    priv volumes: Vec<ScriptedVolume> = []
+    priv sounds: Vec<SoundSpec> = []
+    priv cursor: Cursor = Cursor {}
+    priv uses: Uses = Uses {}
+    priv run: FrameState
+}
+
+/// What the scene reacts to.
+@derive(Copy)
+priv struct Uses { audio: bool = false, media: bool = false, buttons: bool = false, pointer: bool = false }
+
+/// What changes from one frame to the next, and the memory that frames reuse.
+struct FrameState {
+    values: FrameValues = FrameValues {}
+    arrays: DrawArrays = DrawArrays {}
+    commands: grafica.Frame
+    block: std.bytes.Bytes = std.bytes.Bytes.new()
+    vertices: Vec<u8> = []
+    particle_block: Vec<u8> = []
+    blends: Vec<Option<f32>> = []
+    /// Where scripts left the timelines that they can play, by number.
+    script_frames: Vec<f32> = []
+    steps: Vec<guion.Step> = []
+    step_targets: Vec<StepTarget> = []
+    last_time: Option<f32> = .None
+    last_pointer: Option<[f32; 2]> = .None
+    /// What is playing.
+    media: Option<guion.Media> = .None
+    cover: Option<Cover> = .None
+    previous_cover: Option<Cover> = .None
+    /// Camera that scripts know of.
+    told_camera: Option<guion.Camera> = .None
+    /// The draws to the scene that share a pass, and what was cleared in this frame.
+    batch: Batch = Batch {}
+    seed: u64 = 1
+    is_paused: bool = false
+}
+
+/// The layer that an object became.
+struct Node {
+    /// Unique.
+    name: str
+    /// Place of its object in the document.
+    object: u64
+    /// Place among the objects that scripts know, for the layers they create in between.
+    order: u64
+    kind: NodeKind
+    state: LayerState
+    depth: [f32; 2] = [0.0; 2]
+    parent: Option<u64> = .None
+    /// Bone of the parent that it follows.
+    attachment: Option<str> = .None
+    scripts: LayerScripts = LayerScripts {}
+    tweens: Vec<Tween> = []
+    /// Values of the timelines that scripts already know.
+    told: guion.LayerChanges = guion.LayerChanges {}
+    /// Size of its text that scripts already know, if some script asks for sizes.
+    told_size: Option<[f32; 2]> = .None
+    /// Whether scripts read its bones.
+    tells_bones: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum NodeKind {
+    Image { at: u64 }
+    Model { at: u64 }
+    Particles { at: u64 }
+    Text { at: u64 }
+    /// Draws nothing, but its scripts run.
+    Controller
+}
+
+/// What every layer has. Angles are in radians.
+@derive(Copy)
+struct LayerState {
+    /// Whether the layer itself is shown.
+    visible: bool = true
+    /// Whether all its parents are.
+    parents_shown: bool = true
+    alpha: f32 = 1.0
+    color: [f32; 3] = [1.0; 3]
+    brightness: f32 = 1.0
+    origin: [f32; 3] = [0.0; 3]
+    scale: [f32; 3] = [1.0; 3]
+    angles: [f32; 3] = [0.0; 3]
+    parent: Mat4 = IDENTITY
+}
+
+fn LayerState.is_shown(s: LayerState) -> bool { s.visible && s.parents_shown }
+
+/// Place of the layer from its parent, moved by `shift`.
+fn LayerState.local(s: LayerState, shift: [f32; 2]) -> Mat4 {
+    Mat4.place([s.origin[0] + shift[0], s.origin[1] + shift[1], s.origin[2]], s.angles, s.scale)
+}
+
+/// An object in the tree of transforms.
+priv struct Place3 {
+    parent: Option<u64>
+    attachment: Option<str>
+    node: Option<u64> = .None
+    depth: [f32; 2]
+    /// Where it is if it is not a layer.
+    own: Mat4
+    visible: bool
+    world: Mat4 = IDENTITY
+    /// 0 before a frame, 1 while its parents are looked at, 2 once `world` is right.
+    seen: u8 = 0
+}
+
+/// A mesh with [[VERTEX_STRIDE]] bytes for each vertex.
+@derive(Copy)
+priv struct Mesh { vertices: grafica.Buffer, indices: grafica.Buffer, count: u32 }
+
+/// Copy of a mesh whose vertices follow the morph targets of its clips.
+struct MorphMesh {
+    slots: Vec<formatos.MdlMorphSlot>
+    /// Position of every vertex without morphs.
+    rest: Vec<[f32; 3]>
+    vertices: std.bytes.Bytes
+    /// Weights that the buffer was last written with.
+    weights: Vec<f32> = []
+    next: Vec<f32> = []
+}
+
+@derive(Copy)
+priv struct SheetUse {
+    /// Place in [[Textures]]`.sheet_list`.
+    sheet: u64
+    /// Frame that a script chose.
+    forced: Option<u64> = .None
+}
+
+struct ImageLayer {
+    /// A parent is hidden and nothing can show it.
+    group_hidden: bool = false
+    /// Size of the quad, and its center as a fraction of that size.
+    size: [f32; 2] = [0.0; 2]
+    pivot: [f32; 2] = [0.0; 2]
+    /// How far a script moved the quad by changing the alignment.
+    shift: [f32; 2] = [0.0; 2]
+    ortho: Mat4
+    fullscreen: bool = false
+    /// Its image is the scene below it.
+    is_compose: bool = false
+    /// Faces the camera.
+    is_sprite: bool = false
+    camera_relative: bool = false
+    /// A visualizer that shows nothing without sound.
+    skip_when_silent: bool = false
+    /// Where to copy the scene before the passes.
+    capture_into: grafica.Texture = grafica.Texture.NONE
+    /// What to clear before the passes.
+    clear_first: grafica.Texture = grafica.Texture.NONE
+    /// Never drawn itself: the finished image, and the copy that other layers sample.
+    composite: Option<ImageCopy> = .None
+    quad: grafica.Buffer
+    /// The quad with the whole image, if the texture of the layer has padding.
+    whole_quad: grafica.Buffer
+    /// Full size of its images, for `g_TexelSize`.
+    image_size: [f32; 2]
+    fitted: Option<FittedSize> = .None
+    puppet: Option<Mesh> = .None
+    /// Place in [[Scene]]`.rigs`.
+    rig: Option<u64> = .None
+    /// One or nothing.
+    morph: Vec<MorphMesh> = []
+    channels: Vec<ChannelMesh> = []
+    sheet: Option<SheetUse> = .None
+    /// Place in [[Scene]]`.texts` of the text that it shows with effects.
+    text: Option<u64> = .None
+    passes: Vec<Pass> = []
+    effects: Vec<SwitchedEffect> = []
+}
+
+@derive(Copy, Eq)
+priv struct ImageCopy { from: grafica.Texture, to: grafica.Texture }
+
+/// Part of a puppet that is drawn over its image, before the bones move it.
+priv struct ChannelMesh { mesh: Mesh, pass: Pass, ortho: Mat4 }
+
+/// Effect that scripts show and hide.
+priv struct SwitchedEffect {
+    script: Option<guion.ScriptHandle> = .None
+    handle: Option<guion.EffectHandle> = .None
+    /// Its place among the effects of the layer.
+    index: u64
+    shown: bool
+}
+
+priv struct ModelLayer {
+    parts: Vec<ModelPart>
+    rig: Option<u64>
+    reflected: bool
+    casts_shadow: bool
+}
+
+priv struct ModelPart { mesh: Mesh, pass: Pass, is_skinned: bool }
+
+priv struct ParticleLayer {
+    particles: simulacion.Particles
+    /// How to draw each system.
+    draws: Vec<ParticleDraw>
+}
+
+struct ParticleDraw {
+    pipeline: grafica.Pipeline
+    texture: grafica.Texture
+    /// Bump map of a system that refracts the scene.
+    normals: grafica.Texture
+    /// The pass of a material with its own shader. One or nothing.
+    custom: Vec<Pass> = []
+}
+
+struct TextLayer {
+    text: grafica.Text
+    initial: str
+    /// Text that scripts set.
+    shown: Option<str> = .None
+}
+
+/// Something that scripts can create layers from.
+priv struct Template {
+    /// Path as scripts write it, folded.
+    key: str
+    /// One or nothing of each.
+    image: Vec<TemplateImage> = []
+    particles: Vec<ParticleLayer> = []
+}
+
+priv struct TemplateImage { quad: grafica.Buffer, size: [f32; 2], sheet: Option<u64>, pass: Pass }
+
+/// A layer that a script created.
+priv struct CreatedLayer {
+    name: str
+    template: u64
+    /// Place in the drawing order that a script gave it.
+    order: Option<u64> = .None
+    state: LayerState = LayerState {}
+    pivot: [f32; 2] = [0.0; 2]
+    /// Its own particles. One or nothing.
+    particles: Vec<ParticleLayer> = []
+    /// In this frame.
+    is_drawn: bool = false
+}
+
+/// What scripts asked for between frames.
+priv struct Pending {
+    layers: Vec<guion.LayerOp> = []
+    /// Changes of layers that are still to be created.
+    changes: Vec<guion.ChangedLayer> = []
+    sounds: Vec<guion.SoundOp> = []
+}
+
+/// The pass that draws to the scene, while nothing else needs one.
+@derive(Copy)
+priv struct Batch {
+    is_open: bool = false
+    is_cleared: bool = false
+    is_depth_cleared: bool = false
+}
+
+priv struct ScriptedVolume { name: str, script: guion.ScriptHandle, volume: f32 }
+
+/// A sound layer, for the player of the application.
+pub struct SoundSpec {
+    pub name: str
+    /// Sound files, as they are in the scene.
+    pub tracks: Vec<std.bytes.Bytes>
+    /// 0 to 1.
+    pub volume: f32
+    pub mode: SoundMode
+    /// Whether it waits for a script.
+    pub start_silent: bool
+    /// Shortest and longest pause in seconds between the sounds of a `Random` layer.
+    pub delays: (f32, f32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SoundMode {
+    Loop
+    /// A track at random, a pause, and again.
+    Random
+    Single
+}
+
+priv fn sound_mode(name: Option<str>) -> SoundMode {
+    match std.text.ascii_lower_str((name ?? "loop").trim()) {
+        "random" => .Random
+        "single" => .Single
+        _ => .Loop
+    }
+}
+
+/// Picture of an album, in RGBA.
+pub struct Cover { pub id: u64, pub width: u32, pub height: u32, pub rgba: Vec<u8> }
+
+/// Where the scene is seen from.
+priv struct CameraState {
+    projection: Projection
+    path: Option<CameraPath> = .None
+    /// Whether a camera object is active. Scripts cannot move that one.
+    has_object: bool = false
+    /// The view without a path. In a flat scene, `eye` is how far it is from the center.
+    view: View
+    zoom: f32 = 1.0
+    zoom_script: Option<guion.ScriptHandle> = .None
+    /// One or nothing.
+    zoom_track: Vec<Tween> = []
+    /// How far a camera object moves the view of a flat scene from its center.
+    offset: [f32; 2] = [0.0; 2]
+    offset_track: Vec<Tween> = []
+    parallax: guion.Parallax = guion.Parallax {}
+    /// Where the pointer has taken the parallax, from the center of the screen and upwards.
+    parallax_at: [f32; 2] = [0.0; 2]
+    /// How far that moves the layers of depth 1.
+    parallax_shift: [f32; 2] = [0.0; 2]
+    /// Size of the part of a flat scene that the last frame showed.
+    visible_size: [f32; 2]
+    /// Pixels that a unit of the scene takes without zoom. Infinite if it depends on the depth.
+    pixels_per_unit: f32 = std.f32.INFINITY
+}
+
+/// The images that the whole scene is drawn to, and what is done to them.
+priv struct Stage3 {
+    clear_color: [f32; 3] = [0.0; 3]
+    clears: bool = true
+    /// Whether there are meshes.
+    has_depth: bool = false
+    depth: grafica.Texture = grafica.Texture.NONE
+    depth_size: (u32, u32)
+    /// Image of the scene, if it cannot be drawn straight to its target.
+    image: grafica.Texture = grafica.Texture.NONE
+    image_size: (u32, u32)
+    /// Copy of the scene for the particles that refract it.
+    below: grafica.Texture = grafica.Texture.NONE
+    reflection: Option<ReflectionPass> = .None
+    shadows: Option<ShadowPass> = .None
+    ssao: Option<SsaoPass> = .None
+    blit: Option<BlitPass> = .None
+    bloom: Option<BloomPass> = .None
+}
+
+@derive(Copy)
+priv struct ReflectionPass { image: grafica.Texture, depth: grafica.Texture, size: (u32, u32) }
+
+@derive(Copy)
+priv struct ShadowPass {
+    /// Side of the image, with one or four tiles.
+    side: u32
+    tile: u32
+    image: grafica.Texture
+    depth: grafica.Texture
+    pipeline: grafica.Pipeline
+}
+
+@derive(Copy)
+priv struct SsaoPass {
+    size: (u32, u32)
+    distance: grafica.Texture
+    depth: grafica.Texture
+    image: grafica.Texture
+    distance_pipeline: grafica.Pipeline
+    pipeline: grafica.Pipeline
+    uniforms: [f32; 8]
+}
+
+@derive(Copy)
+priv struct BlitPass { pipeline: grafica.Pipeline, uniforms: [f32; 8] }
+
+@derive(Copy)
+priv struct BloomPass {
+    image: grafica.Texture
+    extract: grafica.Pipeline
+    blur: grafica.Pipeline
+    extract_uniforms: [f32; 8]
+    blur_uniforms: [f32; 8]
+}

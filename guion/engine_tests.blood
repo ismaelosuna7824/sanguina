@@ -1,0 +1,908 @@
+namespace guion
+
+priv const SILENT: Spectrum = Spectrum {}
+priv const ORIGIN: [f32; 3] = [0.0, 0.0, 0.0]
+
+priv fn no_props() -> std.BTreeMap<str, std.json.Value> { std.BTreeMap.new() }
+
+priv fn start() -> Engine needs { Js } fails { Error } { Engine.open(100, 100, no_props())? }
+
+priv fn named(name: str) -> Layer { Layer { name: name.clone() } }
+
+/// Compiles a script of the layer `Cover`.
+priv fn compile_for(mut e: Engine, move target: Target, source: str, initial: Value) -> ScriptHandle needs { Js } fails { Error } {
+    e.compile(Script { label: "test", source: source.clone(), initial: initial.clone(), layer: named("Cover"), target: move target })?.script
+}
+
+priv fn compile_on(mut e: Engine, layer: str, source: str, initial: Value) -> Compiled needs { Js } fails { Error } {
+    e.compile(Script { label: "$layer.test", source: source.clone(), initial: initial.clone(), layer: named(layer) })?
+}
+
+priv fn frame(mut e: Engine, time: f32) needs { Js } { e.begin_frame(0.1, time, SILENT, ORIGIN) }
+
+/// Changes of a layer. One without any has none of them.
+priv fn of(all: [ChangedLayer], layer: str) -> LayerChanges {
+    for c in all { if c.layer == layer { return c.changes.clone() } }
+    LayerChanges {}
+}
+
+priv fn shared_text(mut e: Engine, key: str) -> str needs { Js } {
+    if e.shared_values().get_view(key) is .Some(v) { v.encode() } else { "" }
+}
+
+priv fn cover(id: u64, red: f32) -> Option<Cover> { .Some(Cover { id, primary: [red, 0.0, 0.0] }) }
+
+priv fn close_to(a: f32, b: f32) -> bool { std.f64.abs((a - b).to_f64()) < 0.0001 }
+
+test "a volume script can swap music layers" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        for name in ["day", "night"] {
+            e.register_layer(named(name), .None)
+            e.set_sound_state(name, false, 0.5)
+        }
+        let source = "
+'use strict';
+let day = 'day', night = 'night';
+export function init(value) {
+    day = thisScene.getLayer(day);
+    night = thisScene.getLayer(night);
+    day.stop();
+    night.stop();
+    return value;
+}
+export function update(value) {
+    if (night.isPlaying()) night.stop();
+    if (!day.isPlaying()) day.play();
+    day.volume = 0.25;
+    return value;
+}"
+        let script = compile_on(mut e, "day", source, .Float(0.5))?.script
+        assert e.take_scene_ops().sounds == [SoundOp.Stop { layer: "day" }, SoundOp.Stop { layer: "night" }]
+
+        e.begin_frame(0.016, 0.016, SILENT, ORIGIN)
+        assert e.update_f32(script, 0.5) == 0.5
+        assert e.take_scene_ops().sounds == [SoundOp.Play { layer: "day" }, SoundOp.Volume { layer: "day", volume: 0.25 }]
+        // Playing already and at that volume: nothing more to ask for.
+        e.begin_frame(0.016, 0.032, SILENT, ORIGIN)
+        let _ = e.update_f32(script, 0.5)
+        assert e.take_scene_ops().sounds.is_empty()
+        // The player saying the track ended brings the next `play()`.
+        e.set_sound_playing("day", false)
+        e.begin_frame(0.016, 0.048, SILENT, ORIGIN)
+        let _ = e.update_f32(script, 0.5)
+        assert e.take_scene_ops().sounds == [SoundOp.Play { layer: "day" }]
+    }
+}
+
+test "a clock formats local time and respects the choice of the user" {
+    provide { Js } {
+        let source = "
+'use strict';
+export var scriptProperties = createScriptProperties()
+    .addCheckbox({ name: 'use24hFormat', label: '24h', value: true })
+    .addCheckbox({ name: 'showSeconds', label: 'sec', value: false })
+    .addText({ name: 'delimiter', label: 'delim', value: ':' })
+    .finish();
+
+export function update(value) {
+    let time = new Date();
+    var hours = time.getHours();
+    if (!scriptProperties.use24hFormat) {
+        hours %= 12;
+        if (hours == 0) hours = 12;
+    }
+    hours = ('00' + hours).slice(-2);
+    let minutes = ('00' + time.getMinutes()).slice(-2);
+    value = hours + scriptProperties.delimiter + minutes;
+    if (scriptProperties.showSeconds) {
+        let seconds = ('00' + time.getSeconds()).slice(-2);
+        value += scriptProperties.delimiter + seconds;
+    }
+    return value + (scriptProperties.use24hFormat ? '' : '!');
+}"
+        for uses_24h in [true, false] {
+            let props = no_props()
+            props.insert("_24hrsformat", .Bool { value: uses_24h })
+            let e = Engine.open(1920, 1080, move props)?
+            defer e.close()
+            let given = "{\"delimiter\": \":\", \"showSeconds\": true, \"use24hFormat\": {\"user\": \"_24hrsformat\", \"value\": true}}"
+            let script = e.compile(Script {
+                label: "Clock.text", source: source.clone(), initial: .Str("12:34"), layer: Layer {}
+                properties: .Some(std.json.Value.parse(given)?)
+            })?.script
+            assert !e.uses_audio()
+            e.begin_frame(0.016, 0.016, SILENT, ORIGIN)
+            let text = e.update_str(script, "12:34")
+            assert text.ends_with("!") == !uses_24h
+            let parts = text.replace("!", "").split(":")
+            assert parts.len() == 3
+            assert std.num.parse_u64(parts[0])? < (if uses_24h { 24 } else { 13 })
+            assert std.num.parse_u64(parts[1])? < 60
+            assert std.num.parse_u64(parts[2])? < 60
+        }
+    }
+}
+
+test "scripts with the same names do not share them" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let flicker = "
+'use strict';
+export var scriptProperties = createScriptProperties()
+    .addSlider({ name: 'speed', value: 1, min: 0, max: 2 })
+    .addSlider({ name: 'min', value: 0, min: 0, max: 1 })
+    .addSlider({ name: 'max', value: 1, min: 0, max: 1 })
+    .addSlider({ name: 'smooth', value: 0.5, min: 0, max: 1 })
+    .finish();
+var initialValue;
+var flickerBase = 0;
+var flickerUpdateTimer = 0.0;
+var lastFlickerValue = 0.0;
+var nextFlickerValue = 0.0;
+const referenceDelay = 0.1;
+export function update() {
+    flickerUpdateTimer -= engine.frametime * scriptProperties.speed;
+    if (flickerUpdateTimer <= 0.0) {
+        ++flickerBase;
+        lastFlickerValue = nextFlickerValue;
+        var dotProduct = flickerBase * 12.9898 + flickerBase * 78.233;
+        nextFlickerValue = (Math.sin(dotProduct) * 43758.5453123) % 1.0;
+        flickerUpdateTimer = referenceDelay;
+    }
+    var flickerTime = Math.pow(flickerUpdateTimer / referenceDelay, scriptProperties.smooth);
+    var flickerValue = (nextFlickerValue + (lastFlickerValue - nextFlickerValue) * flickerTime);
+    return initialValue + (scriptProperties.min + flickerValue * (scriptProperties.max - scriptProperties.min));
+}
+export function init(value) { initialValue = value; }"
+        let other = "
+'use strict';
+export var scriptProperties = createScriptProperties()
+    .addText({ name: 'speed', value: 'NOT_A_NUMBER' })
+    .finish();
+export function update(v) { return scriptProperties.speed; }"
+        let given = std.json.Value.parse("{\"speed\": 0.5, \"min\": 0.0, \"max\": 0.5, \"smooth\": 1.0}")?
+        let first = e.compile(Script {
+            label: "Head sway.blend", source: flicker, initial: .Float(1.0), layer: Layer {}, properties: .Some(move given)
+        })?.script
+        let second = compile_on(mut e, "", other, .Str(""))?.script
+        let low = std.f32.INFINITY
+        let high = std.f32.NEG_INFINITY
+        for i in 0..120 {
+            e.begin_frame(0.016, (i.to_f64() / 60.0).to_f32(), SILENT, ORIGIN)
+            let v = e.update_f32(first, 1.0)
+            if v < low { low = v }
+            if v > high { high = v }
+        }
+        assert high > low + 0.01
+        assert low >= 0.5 && high <= 1.5
+        assert e.update_str(second, "") == "NOT_A_NUMBER"
+    }
+}
+
+test "audio, WEMath and timers fade a layer in" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let source = "
+'use strict';
+import * as WEMath from 'WEMath';
+export var scriptProperties = createScriptProperties()
+    .addCheckbox({ name: 'media', value: false })
+    .addCheckbox({ name: 'invert', value: false })
+    .addSlider({ name: 'min', value: 0 })
+    .addSlider({ name: 'max', value: 1 })
+    .addSlider({ name: 'timerIn', value: 0.05 })
+    .addSlider({ name: 'timerOut', value: 0.05 })
+    .addSlider({ name: 'fadeInDur', value: 0.1 })
+    .addSlider({ name: 'fadeOutDur', value: 0.1 })
+    .finish();
+const vecToggles = new Vec3(1, 1, 1);
+const audioBuffer = engine.registerAudioBuffers(16);
+let state, oldState, target, dur = 0, isVector, stopTimeout;
+export function update(value) {
+    if (oldState == undefined) {
+        oldState = state;
+        target = state ? scriptProperties.max : scriptProperties.min;
+        return target = isVector ? lerp(value, new Vec3(target), vecToggles) : target;
+    }
+    if (!scriptProperties.media) state = !!(audioBuffer.average.reduce((a, b) => a + b)) ^ scriptProperties.invert;
+    if (oldState != state) {
+        oldState = state;
+        if (stopTimeout) stopTimeout();
+        if (state) stopTimeout = engine.setTimeout(() => { setTarget(scriptProperties.max, scriptProperties.fadeInDur); }, scriptProperties.timerIn * 1000);
+        else stopTimeout = engine.setTimeout(() => { setTarget(scriptProperties.min, scriptProperties.fadeOutDur); }, scriptProperties.timerOut * 1000);
+    }
+    return lerp(value, target, dur);
+}
+function setTarget(targ, fadeDur) {
+    target = isVector ? new Vec3(targ) : targ;
+    dur = engine.frametime / Math.max(0.0001, fadeDur);
+    dur = isVector ? vecToggles.multiply(dur) : dur;
+}
+function lerp(a, b, value) {
+    return Math.max(scriptProperties.min, Math.min(WEMath.mix(a, b, value), scriptProperties.max));
+}
+export function init(value) {
+    isVector = value.hasOwnProperty('x');
+    dur = isVector ? new Vec3(dur) : dur;
+    if (!scriptProperties.media) {
+        state = !!(audioBuffer.average.reduce((a, b) => a + b)) ^ scriptProperties.invert;
+        target = state ? scriptProperties.max : scriptProperties.min;
+        return target;
+    }
+}"
+        let compiled = compile_on(mut e, "AudioFade", source, .Float(1.0))?
+        assert e.uses_audio()
+        assert compiled.value == Value.Float(0.0)
+        let loud = Spectrum { left: [0.6; 64], right: [0.6; 64], peak: 0.6 }
+        let value: f32 = 0.0
+        for i in 1..=30 {
+            e.begin_frame(0.016666668, (i.to_f64() / 60.0).to_f32(), loud, ORIGIN)
+            value = e.update_f32(compiled.script, value)
+        }
+        assert value > 0.5
+    }
+}
+
+test "audio buffers average the bands of each resolution" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let source = "const [all, half, few] = [64, 32, 7].map((n) => engine.registerAudioBuffers(n));
+            export function update() {
+                return [all.left.length, half.left.length, few.left.length, all.left[63], half.left[31], few.left[15],
+                    few.right[15], few.average[15]].join(); }"
+        let script = compile_on(mut e, "", source, .Str(""))?.script
+        let s = Spectrum { peak: 1.0 }
+        for i in 60..64 {
+            s.left[i] = (i - 59).to_f32()
+            s.right[i] = 0.5
+        }
+        e.begin_frame(0.1, 0.1, s, ORIGIN)
+        assert e.update_str(script, "") == "64,32,16,4,3.5,2.5,0.5,1.5"
+        // Silence is sent once, so that the last bands do not stay.
+        e.begin_frame(0.1, 0.2, SILENT, ORIGIN)
+        assert e.update_str(script, "") == "64,32,16,0,0,0,0,0"
+    }
+}
+
+test "media listeners get the artist and scripts read other layers" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let artist = "
+'use strict';
+export let __workshopId = '2877039332';
+var mediaData = '';
+export function update(value) { return mediaData; }
+export function mediaPropertiesChanged(event) { mediaData = event.artist; }"
+        let sibling = "
+'use strict';
+export function update(v) {
+    const other = thisScene.getLayer('Artist Name');
+    return other ? other.alpha : -1;
+}"
+        let first = e.compile(Script {
+            label: "Artist Name.text", source: artist, initial: .Str("Artist Name"), layer: Layer { name: "Artist Name", alpha: 0.42 }
+        })?.script
+        let second = compile_on(mut e, "Sibling", sibling, .Float(1.0))?.script
+        assert e.uses_media()
+        assert e.update_str(first, "Artist Name") == ""
+        e.dispatch_media(Media { title: "Suburbs", artist: "ChillLofi", state: .Playing, position: 12.5, duration: 180.0 })
+        assert e.update_str(first, "") == "ChillLofi"
+        assert close_to(e.update_f32(second, 1.0), 0.42)
+    }
+}
+
+test "media timeline and status events arrive in order" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let source = "
+let lastSummary = 'waiting';
+export function mediaStatusChanged(ev) { if (ev && ev.enabled) lastSummary = 'enabled'; }
+export function mediaTimelineChanged(ev) { lastSummary += ' ' + Math.round(ev.position) + '/' + Math.round(ev.duration); }
+export function update() { return lastSummary; }"
+        let script = compile_on(mut e, "Lyrics", source, .Str("waiting"))?.script
+        assert e.uses_media()
+        e.dispatch_media(Media { title: "Song", state: .Playing, position: 42.0, duration: 210.0 })
+        assert e.update_str(script, "") == "enabled 42/210"
+    }
+}
+
+test "the event of a cover is sent once per cover" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let source = "
+            let log = '';
+            export function mediaThumbnailChanged(event) {
+                log += event.hasThumbnail ? 'cover ' + event.primaryColor.x.toFixed(1) + ';' : 'none;';
+            }
+            export function mediaPropertiesChanged(event) { log += event.title + ';'; }
+            export function mediaPlaybackChanged(event) { log += event.state + ';'; }
+            export function update() { return log; }"
+        let log = compile_for(mut e, Target {}, source, .Str(""))?
+        // The first call describes everything, even if nothing is playing.
+        let media = Media {}
+        e.dispatch_media(media)
+        assert e.update_str(log, "") == ";none;0;"
+        media.title = "A"
+        media.cover = cover(1, 1.0)
+        media.state = .Playing
+        e.dispatch_media(media)
+        // The next track of the album has the same cover.
+        media.title = "B"
+        e.dispatch_media(media)
+        media.state = .Paused
+        e.dispatch_media(media)
+        media.cover = cover(2, 0.5)
+        e.dispatch_media(media)
+        assert e.update_str(log, "") == ";none;0;A;cover 1.0;1;B;2;cover 0.5;"
+    }
+}
+
+test "layers with the same name are told apart" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let second = "Spiral${LAYER_KEY_SEPARATOR}2"
+        e.set_layer_order(["Spiral", "Bars", second.clone()])
+        let source = "
+            export function init() {
+                thisLayer.text = thisLayer.name + ' ' + thisScene.getLayerIndex(thisLayer) + ' '
+                    + thisScene.getLayerIndex('Spiral');
+            }
+            export function update(value) { return value; }"
+        e.register_layer(Layer { name: "Spiral", visible: false }, .None)
+        e.register_layer(named(second), .None)
+        let _ = compile_on(mut e, second, source, .Bool(true))?
+        let changes = e.take_layer_changes()
+        assert changes.len() == 1
+        assert changes[0].layer == second
+        assert changes[0].changes == LayerChanges { text: .Some("Spiral 2 0") }
+    }
+}
+
+test "a click changes other layers" {
+    provide { Js } {
+        let e = Engine.open(343, 193, no_props())?
+        defer e.close()
+        let source = "
+'use strict';
+let jumpVelocity = 0.0;
+let pos, walkLayer, jumpLayer;
+export function init() {
+    pos = thisLayer.origin;
+    walkLayer = thisLayer;
+    jumpLayer = thisScene.getLayer('vita_jump');
+    localStorage.set('highscore', 7, localStorage.LOCATION_GLOBAL);
+    shared.score = localStorage.get('highscore');
+}
+export function cursorDown(event) {
+    if (walkLayer.visible) {
+        jumpVelocity = 700;
+        walkLayer.visible = false;
+        jumpLayer.visible = true;
+    }
+}
+export function update() {
+    const dt = engine.frametime;
+    if (jumpVelocity > 50.0) {
+        pos.y += jumpVelocity * dt;
+        jumpVelocity -= jumpVelocity * dt;
+    }
+    jumpLayer.origin = pos;
+    walkLayer.origin = pos;
+}"
+        let walk = Layer { name: "mario_walk_1", origin: [107.0, 22.8, 0.0] }
+        e.register_layer(walk, .None)
+        e.register_layer(Layer { name: "vita_jump", origin: [68.0, 63.0, 0.0], visible: false }, .None)
+        let script = e.compile(Script { label: "walk", source, initial: .Bool(true), layer: move walk })?.script
+        assert e.has_cursor_handlers()
+        assert shared_text(mut e, "score") == "7"
+        let click: Vec<CursorHit> = [CursorHit { layer: "mario_walk_1", local: [0.0, 0.0] }]
+        e.send_cursor_event(.Down, [150.0, 100.0, 0.0], click)
+        e.send_cursor_event(.Click, [150.0, 100.0, 0.0], click)
+        let clicked = e.take_layer_changes()
+        assert of(clicked, "mario_walk_1").visible == .Some(false)
+        assert of(clicked, "vita_jump").visible == .Some(true)
+
+        e.begin_frame(0.033333335, 0.033333335, SILENT, [150.0, 100.0, 0.0])
+        let _ = e.update_bool(script, false)
+        let moved = of(e.take_layer_changes(), "vita_jump")
+        assert moved.origin is .Some(p) && p[1] > 40.0
+    }
+}
+
+test "scripts place the layers they create next to their own" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        // Two layers share a name, and one has none.
+        e.set_layer_order(["Spiral", "", "Spiral", "Bars"])
+        let source = "
+            export function init() {
+                const bar = thisScene.createLayer('models/bar.json');
+                bar.alignment = 'bottom';
+                thisScene.sortLayer(bar, thisScene.getLayerIndex(thisLayer));
+            }
+            export function update(value) { return value; }"
+        let _ = compile_on(mut e, "Bars", source, .Bool(true))?
+        let ops = e.take_scene_ops().layers
+        assert ops == [LayerOp.Create { name: "__dyn_1", asset: "models/bar.json" }, LayerOp.Sort { name: "__dyn_1", index: 3 }]
+        assert of(e.take_layer_changes(), "__dyn_1").alignment == .Some("bottom")
+    }
+}
+
+test "the frames of a texture stop, play and are set" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let set = "export function update(value) { thisLayer.getTextureAnimation().setFrame(1); return value; }"
+        let first = compile_on(mut e, "number", set, .Bool(true))?.script
+        assert !e.has_cursor_handlers()
+        let _ = e.update_bool(first, true)
+        assert of(e.take_layer_changes(), "number").tex_frame == .Some(1)
+
+        let source = "
+let started = false;
+export function update(value) {
+    const ani = thisLayer.getTextureAnimation();
+    if (!started) {
+        started = true;
+        ani.stop();
+        if (ani.frameCount !== 10 || Math.abs(ani.duration - 2.0) > 0.01) return false;
+        engine.setTimeout(() => { ani.play(); }, 500);
+    }
+    return value;
+}"
+        e.register_layer(named("firework"), .None)
+        e.set_layer_texture_animation("firework", 10, 2.0)
+        let script = compile_on(mut e, "firework", source, .Bool(true))?.script
+        e.begin_frame(0.1, 0.1, SILENT, ORIGIN)
+        assert e.update_bool(script, true)
+        assert of(e.take_layer_changes(), "firework").tex_frame == .Some(0)
+        // Still stopped, as the timer has not fired.
+        e.begin_frame(0.2, 0.3, SILENT, ORIGIN)
+        assert e.update_bool(script, true)
+        assert e.take_layer_changes().is_empty()
+        // It fires at 0.6 s, and 0.6 s later it shows the frame 0.6 / 2 × 10.
+        e.begin_frame(0.3, 0.6, SILENT, ORIGIN)
+        let _ = e.update_bool(script, true)
+        let _ = e.take_layer_changes()
+        e.begin_frame(0.6, 1.2, SILENT, ORIGIN)
+        assert of(e.take_layer_changes(), "firework").tex_frame == .Some(3)
+    }
+}
+
+test "the rest of the documented API answers" {
+    provide { Js } {
+        let e = Engine.open(1920, 1080, no_props())?
+        defer e.close()
+        let source = "
+'use strict';
+import * as WEMath from 'WEMath';
+import * as WEVector from 'WEVector';
+import { hsv2rgb, rgb2hsv } from 'WEColor';
+export function init(value) {
+    shared.greeting = 'ok';
+    const tod = engine.timeOfDay;
+    const fx = thisLayer.getEffect('blur');
+    const anim = thisLayer.getAnimationLayer(0);
+    const initLayer = thisScene.getInitialLayer('BG');
+    const angle = WEVector.angleVector3(new Vec3(0, 90, 0));
+    const color = hsv2rgb(rgb2hsv(new Vec3(0.2, 0.4, 0.6)));
+    const place = Mat4.compose(new Vec3(1, 2, 3), new Vec3(0, 0, 90), new Vec3(2, 2, 2)).multiply(new Mat4());
+    const checks = [
+        shared.greeting === 'ok',
+        tod >= 0.0 && tod < 1.0,
+        fx && fx.visible === true,
+        anim && anim.isPlaying(),
+        initLayer && initLayer.name === 'BG',
+        engine.isDesktopDevice() && engine.isLandscape(),
+        WEMath.fract(1.75) > 0.7,
+        angle.z > 0.9,
+        Math.abs(color.y - 0.4) < 1e-6,
+        new Vec3('1 2 3').add(new Vec3(1)).toString() === '2 3 4',
+        new Vec2(3, 4).length() === 5,
+        place.translation().y === 2 && Math.abs(place.m[1] - 2) < 1e-6,
+        input.cursorWorldPosition instanceof Vec3,
+    ];
+    return checks.indexOf(false) + 43;
+}"
+        assert compile_on(mut e, "BG", source, .Float(1.0))?.value == Value.Float(42.0)
+    }
+}
+
+test "dates have the spelling of their locale" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let source = "
+export function update() {
+    const d = new Date(2026, 11, 22, 14, 5, 9);
+    const enDate = d.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+    const zhDate = d.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+    const time24 = d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+    const time12 = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+    const intlJa = new Intl.DateTimeFormat('ja-JP', { year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short' }).format(d);
+    return [enDate, zhDate, time24, time12, intlJa].join(' | ');
+}"
+        let script = compile_on(mut e, "DateClock", source, .Str(""))?.script
+        assert e.update_str(script, "") == "Tuesday, December 22, 2026 | 2026年十二月22日 星期二 | 14:05 | 2:05 PM | 2026/12/22 火"
+    }
+}
+
+priv fn timeline(owner: str, property: str, name: str, leader: u64) -> Timeline {
+    Timeline {
+        owner: owner.clone(), layer: "", property: property.clone(), name: name.clone()
+        fps: 10.0, length: 20.0, mode: .Single, starts_paused: true, leader
+    }
+}
+
+priv fn frames_at(mut e: Engine, time: f32) -> Vec<f32> needs { Js } {
+    frame(mut e, time)
+    e.timeline_frames()
+}
+
+test "scripts play the timeline of their property" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        e.add_timelines([
+            timeline("Cover/effect", "multiply", "Blend Cover", 0),
+            timeline("Cover", "alpha", "", 2),
+            timeline("Cover", "origin", "Slide", 2),
+        ])
+        let play = "export function mediaThumbnailChanged(event) { thisObject.getAnimation().play(); }"
+        let _ = compile_for(mut e, Target { owner: "Cover/effect", property: "multiply" }, play, .Float(1.0))?
+        // `alpha` is linked to `origin`, so both move.
+        let _ = compile_for(mut e, Target { owner: "Cover", property: "alpha" }, play, .Float(1.0))?
+        assert frames_at(mut e, 5.0) == [0.0, 0.0, 0.0]
+        let media = Media { cover: cover(1, 1.0) }
+        e.dispatch_media(media)
+        assert frames_at(mut e, 6.0) == [10.0, 10.0, 10.0]
+        assert frames_at(mut e, 9.0) == [20.0, 20.0, 20.0]
+        // Once over, it starts again from the beginning.
+        media.cover = cover(2, 1.0)
+        e.dispatch_media(media)
+        assert frames_at(mut e, 9.5) == [5.0, 5.0, 5.0]
+
+        let source = "
+            export function update(value) {
+                const slide = thisLayer.getAnimation('Slide');
+                if (value === 1) slide.pause();
+                if (value === 2) slide.setFrame(3);
+                if (value === 3) slide.stop();
+                return thisLayer.getAnimation('nothing').isPlaying() ? slide.getFrame() : -1;
+            }"
+        let control = compile_for(mut e, Target { owner: "Cover", property: "scale" }, source, .Float(1.0))?
+        assert e.update_f32(control, 1.0) == 5.0
+        assert frames_at(mut e, 10.0) == [10.0, 5.0, 5.0]
+        assert e.update_f32(control, 2.0) == 3.0
+        assert e.update_f32(control, 3.0) == 0.0
+    }
+}
+
+/// The events that scripts hear while the time goes on, and the opacity they leave.
+priv fn told(mode: Playback, times: [f32]) -> (str, Option<f32>) needs { Js } fails { Error } {
+    let e = start()?
+    defer e.close()
+    let timelines: Vec<Timeline> = []
+    for i in 0..2 {
+        let name = if i == 0 { "a" } else { "b" }
+        timelines.push(Timeline {
+            owner: "Cover/$name", layer: "Cover", property: "point", name: name.clone(), fps: 10.0, length: 10.0
+            mode: if i == 0 { mode } else { Playback.Loop }
+            starts_paused: i == 1, leader: i
+            events: [
+                TimelineEvent { frame: 0.0, name: "${name}0" },
+                TimelineEvent { frame: 4.0, name: "${name}4" },
+                TimelineEvent { frame: 10.0, name: "${name}10" },
+            ]
+        })
+    }
+    e.add_timelines(timelines)
+    let source = "shared.told = '';
+        export function animationEvent(event, value) {
+            shared.told += event.name + ' ';
+            if (event.frame === 4) return value / 2; }"
+    let _ = compile_for(mut e, Target { owner: "Cover", property: "alpha" }, source, .Float(1.0))?
+    for time in times { frame(mut e, time) }
+    let alpha = of(e.take_layer_changes(), "Cover").alpha
+    (shared_text(mut e, "told"), alpha)
+}
+
+test "scripts are told when a timeline reaches an event" {
+    provide { Js } {
+        // Each one once, and the last frame counts. The paused one says nothing.
+        let (names, alpha) = told(.Single, [0.1, 0.3, 0.5, 0.6, 1.5, 3.0])?
+        assert names == "\"a0 a4 a10 \""
+        assert alpha == .Some(0.5)
+        // The last frame of a loop is the first one of the next.
+        assert told(.Loop, [0.1, 0.5, 0.9, 1.1, 1.5])?.0 == "\"a0 a4 a0 a10 a4 \""
+        // Back and forth: the frame 4 comes again at 16.
+        assert told(.Mirror, [0.5, 1.2, 1.5, 1.7])?.0 == "\"a0 a4 a10 a4 \""
+    }
+}
+
+test "scripts read the bones of a puppet" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let source = "const about = () => [thisLayer.getBoneCount(), thisLayer.getBoneIndex('head'),
+                thisLayer.getBoneIndex('tail'), thisLayer.getBoneParentIndex('head')].join();
+            export function update(value) {
+                shared.bones = about();
+                if (value === 0) return value;
+                const at = thisLayer.getBoneTransform('head').translation();
+                const angle = thisLayer.getLocalBoneAngles(0).z;
+                shared.head = [at.x, at.y, thisLayer.getLocalBoneOrigin(1).x, angle].map(Math.round);
+                shared.angle = angle;
+                return value; }"
+        let script = compile_for(mut e, Target {}, source, .Float(0.0))?
+        e.set_puppets([Puppet { layer: "Cover", bones: [Bone { name: "hip", parent: -1 }, Bone { name: "head", parent: 0 }] }])
+        let _ = e.update_f32(script, 0.0)
+        assert shared_text(mut e, "bones") == "\"2,1,-1,0\""
+        assert e.take_scene_ops().read_puppets is .None
+
+        // The layer is at (100, 50) and twice as big, and the hip turns the head to its left.
+        let place: [f32; 16] = [2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 100.0, 50.0, 0.0, 1.0]
+        let hip: [f32; 16] = [0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 1.0]
+        let head: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0]
+        e.set_poses([Pose { layer: "Cover", place, bones: [hip, head] }])
+        let _ = e.update_f32(script, 1.0)
+        assert shared_text(mut e, "head") == "[120,60,5,2]"
+        assert shared_text(mut e, "angle").starts_with("1.57079")
+        assert e.take_scene_ops().read_puppets == .Some(["Cover"])
+        let _ = e.update_f32(script, 1.0)
+        assert e.take_scene_ops().read_puppets is .None
+    }
+}
+
+priv fn shown_at(mut e: Engine, time: f32, script: ScriptHandle, effect: EffectHandle) -> bool needs { Js } {
+    frame(mut e, time)
+    e.update_effect(script, effect)
+}
+
+test "scripts show and hide the effect they belong to" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        // From a media player of the Workshop: shows the last cover for a second.
+        let source = "
+            let cancel;
+            export function mediaThumbnailChanged(event) {
+                if (cancel) { cancel(); cancel = undefined; }
+                thisObject.visible = event.hasThumbnail;
+                if (event.hasThumbnail) {
+                    cancel = engine.setTimeout(() => { thisObject.visible = false; }, 1000);
+                }
+            }
+            export function init() { thisLayer.alpha = thisLayer.visible ? 0.5 : 0; }"
+        let effect = e.add_effect("Cover", 0, false)
+        let script = compile_for(mut e, Target { owner: "Cover/effect", property: "visible", effect: .Some(effect) }, source, .Bool(false))?
+        // The layer itself stays visible.
+        assert of(e.take_layer_changes(), "Cover") == LayerChanges { alpha: .Some(0.5) }
+        assert !shown_at(mut e, 0.0, script, effect)
+        e.dispatch_media(Media { cover: cover(1, 1.0) })
+        assert shown_at(mut e, 0.5, script, effect)
+        assert !shown_at(mut e, 1.5, script, effect)
+
+        let blink = "export function update(value) { return !value; }"
+        let blinking = compile_for(mut e, Target { owner: "Cover/effect", property: "visible", effect: .Some(effect) }, blink, .Bool(false))?
+        assert e.update_effect(blinking, effect)
+        assert !e.update_effect(blinking, effect)
+    }
+}
+
+test "held scripts start when all of them are loaded" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        e.hold_scripts()
+        let first = compile_on(mut e, "", "export function init(value) { shared.first = 5; return value + 1; }", .Float(1.0))?.script
+        // Workshop 2887099508: a script empties `shared` while it loads.
+        let second = compile_on(mut e, "", "shared.first = 0; export function init() { return shared.first; }", .Float(1.0))?.script
+        let needed = compile_on(mut e, "", "let ready; export function init() { ready = true; }
+            export function update() { return ready ? 3 : -1; }", .Float(1.0))?.script
+        let broken = compile_on(mut e, "", "export function init() { nothing(); } export function update() { return 9; }", .Float(1.0))?.script
+        let silent = compile_on(mut e, "", "export function init() {} export function cursorClick() {}", .Float(1.0))?.script
+        let taken = compile_on(mut e, "", "export function init() { return 8; }", .Float(1.0))?.script
+        // It starts if it is needed.
+        assert e.update_f32(needed, 1.0) == 3.0
+        e.start_scripts()
+        assert e.has_cursor_handlers()
+        assert e.take_started(taken) == .Some(Value.Float(8.0))
+        assert e.take_started(taken) is .None
+        assert e.update_f32(first, 1.0) == 2.0
+        // Only the first time.
+        assert e.update_f32(first, 7.0) == 7.0
+        assert e.update_f32(second, 1.0) == 5.0
+        assert e.update_f32(broken, 1.0) == 1.0
+        assert e.take_reports().len() == 1
+        // The value that a timeline gave to the property meanwhile is kept.
+        assert e.update_f32(silent, 0.25) == 0.25
+    }
+}
+
+test "a scene finds the animations of its layers" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        e.add_timelines([timeline("Title", "alpha", "fade", 0)])
+        let source = "export function init() {
+            if (thisScene.getAnimation('nothing') !== null) return -1;
+            thisScene.getAnimation('fade').play();
+            return thisScene.getAnimation('alpha').isPlaying() ? 1 : 0; }"
+        assert compile_on(mut e, "", source, .Float(0.0))?.value == Value.Float(1.0)
+    }
+}
+
+test "scripts read the values of timelines without changing them" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        e.register_layer(named("Guide"), .None)
+        let source = "export function update() {
+            const guide = thisScene.getLayer('Guide');
+            return guide.visible ? -1 : guide.origin.x + guide.alpha; }"
+        let script = compile_on(mut e, "", source, .Float(0.0))?.script
+        e.set_layer_values("Guide", LayerChanges { origin: .Some([30.0, 0.0, 0.0]), alpha: .Some(0.5), visible: .Some(false) })
+        assert e.update_f32(script, 0.0) == 30.5
+        assert e.take_layer_changes().is_empty()
+    }
+}
+
+test "cursor events reach only the layers they are for" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let click = "export function cursorClick(event) {
+            const { localPosition: local, worldPosition: world } = event;
+            shared[thisLayer.name] = [local.x, local.y, world.x, thisLayer.size.x, input.cursorLeftDown]; }"
+        let _ = compile_on(mut e, "Open", click, .Float(0.0))?
+        let _ = compile_on(mut e, "Close", click, .Float(0.0))?
+        let _ = compile_on(mut e, "Picture", "export function update(value) { return value; }", .Float(0.0))?
+        e.set_layer_sizes([LayerSize { layer: "Open", size: [8.0, 4.0] }, LayerSize { layer: "Close", size: [6.0, 2.0] }])
+        let listening = e.cursor_layers()
+        assert listening.len() == 2 && listening.contains("Open") && listening.contains("Close")
+        let hits: Vec<CursorHit> = [CursorHit { layer: "Close", local: [3.0, 1.0] }]
+        e.send_cursor_event(.Down, [10.0, 20.0, 0.0], hits)
+        assert e.shared_values().len() == 0
+        e.set_cursor_button(true)
+        e.send_cursor_event(.Click, [10.0, 20.0, 0.0], hits)
+        assert e.shared_values().encode() == "{\"Close\":[3,1,10,6,true]}"
+    }
+}
+
+priv fn puppet_step(mut e: Engine, script: ScriptHandle, time: f32, step: f32) -> (f32, Option<Vec<Animation>>) needs { Js } {
+    frame(mut e, time)
+    let at = e.update_f32(script, step)
+    (at, of(e.take_layer_changes(), "Cover").animations)
+}
+
+test "scripts play the animation layers of a puppet" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let source = "export function update(step) {
+            const idle = thisLayer.getAnimationLayer('Idle');
+            if (step === 1) idle.visible = true;
+            if (step === 2) idle.pause();
+            if (step === 3) {
+                const turn = thisLayer.playSingleAnimation('Turn');
+                turn.addEndedCallback(() => { shared.ended = thisLayer.getAnimationLayerCount(); });
+            }
+            const missing = [thisLayer.getAnimationLayer(5), thisLayer.playSingleAnimation('Fly')];
+            return missing.every((found) => found === null) ? idle.getFrame() : -1; }"
+        let script = compile_for(mut e, Target {}, source, .Float(0.0))?
+        e.set_puppets([Puppet {
+            layer: "Cover"
+            clips: [
+                Clip { id: 1, name: "Breath", fps: 10.0, length: 16.0, mode: .Loop },
+                Clip { id: 2, name: "Turn", fps: 10.0, length: 10.0, mode: .Single },
+            ]
+            animations: [AnimationLayer { source: 4, clip: 1, name: "Idle", rate: 2.0, blend: 1.0, visible: false, additive: false }]
+        }])
+        // A hidden layer does not advance.
+        let (at, none) = puppet_step(mut e, script, 1.0, 0.0)
+        assert at == 0.0 && none is .None
+        let idle = Animation {
+            source: .Some(4), clip: 1, additive: false, controlled: true, visible: true, blend: .None
+            frame: 0.0, speed: 20.0, since: 2.0, once: false, fades: [0.0, 0.0]
+        }
+        assert puppet_step(mut e, script, 2.0, 1.0).1 == .Some([idle])
+        assert puppet_step(mut e, script, 2.5, 0.0).0 == 10.0
+        let paused = Animation { frame: 20.0, speed: 0.0, since: 3.0, ..idle }
+        let (frame_at, stopped) = puppet_step(mut e, script, 3.0, 2.0)
+        assert frame_at == 4.0
+        assert stopped == .Some([paused])
+        let turn = Animation {
+            source: .None, clip: 2, blend: .Some(1.0), speed: 10.0, since: 4.0, frame: 0.0, once: true, fades: [0.5, 0.5], ..paused
+        }
+        assert puppet_step(mut e, script, 4.0, 3.0).1 == .Some([Animation { since: 4.0, ..paused }, turn])
+        // It is removed when it ends.
+        assert puppet_step(mut e, script, 4.9, 0.0).1 is .None
+        assert puppet_step(mut e, script, 5.0, 0.0).1 == .Some([Animation { since: 5.0, ..paused }])
+        assert shared_text(mut e, "ended") == "1"
+    }
+}
+
+test "scripts switch effects, clicks and the parallax" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let effects: Vec<Effect> = [Effect { name: "Blush", visible: false }, Effect { name: "", visible: true }]
+        e.register_layer(Layer { name: "Cover", effects: .Some(move effects) }, .None)
+        let parallax = Parallax { enabled: true, amount: 0.5, delay: 0.25, mouse_influence: 1.0 }
+        e.set_parallax(parallax)
+        let source = "export function update(on) {
+            if (thisLayer.getEffect('Glow') !== null || thisLayer.getEffectCount() !== 2) return -1;
+            thisLayer.getEffect('Blush').visible = on;
+            thisLayer.getEffect(1).visible = !on;
+            if (on) { thisLayer.solid = false; thisScene.cameraparallaxmouseinfluence = 0; }
+            return thisScene.cameraparallaxamount; }"
+        let script = compile_for(mut e, Target {}, source, .Float(0.0))?
+        assert e.update_f32(script, 0.0) == 0.5
+        assert e.take_layer_changes().is_empty()
+        assert e.take_scene_ops().parallax is .None
+        let _ = e.update_f32(script, 1.0)
+        assert of(e.take_layer_changes(), "Cover") == LayerChanges { effects: .Some([true, false]), solid: .Some(false) }
+        assert e.take_scene_ops().parallax == .Some(Parallax { mouse_influence: 0.0, ..parallax })
+    }
+}
+
+test "scripts read and change the static camera" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let camera = Camera { eye: [1.0, 2.0, 3.0], center: [4.0, 5.0, 6.0], up: [0.0, 1.0, 0.0], zoom: 3.0 }
+        e.set_camera(camera)
+        let source = "export function update(value) {
+            const camera = thisScene.getCameraTransforms();
+            if (thisScene.setCameraTransforms(null) || thisScene.setCameraTransforms(7)) return -1;
+            camera.eye.x += 10;
+            const kept = { center: 'nowhere', zoom: NaN };
+            const changed = thisScene.setCameraTransforms({ eye: camera.eye, ...kept });
+            return changed ? thisScene.getInitialCameraTransforms().eye.x : -2; }"
+        let script = compile_on(mut e, "", source, .Float(0.0))?.script
+        assert e.update_f32(script, 0.0) == 1.0
+        assert e.take_scene_ops().camera == .Some(Camera { eye: [11.0, 2.0, 3.0], ..camera })
+        assert e.take_scene_ops().camera is .None
+    }
+}
+
+test "scripts only report what they change and read what others compute" {
+    provide { Js } {
+        let e = start()?
+        defer e.close()
+        let at: [f32; 3] = [10.0, 0.0, 0.0]
+        e.register_layer(Layer { name: "Group", origin: at }, .None)
+        e.register_layer(Layer { name: "Cover", origin: at }, .Some("Group"))
+        let grow = e.compile(Script {
+            label: "Group.scale", initial: .Vec3([1.0, 1.0, 1.0]), layer: named("Group"), target: Target { owner: "Group", property: "scale" }
+            source: "export function update(value) { return new Vec3(value.x + 1, 1, 1); }"
+        })?.script
+        let follow = compile_for(mut e, Target { owner: "Cover", property: "alpha" }, "export function update() {
+                const group = thisLayer.getParent();
+                group.visible = group.getChildren().length === 2;
+                return thisLayer.getTransformMatrix().m[12] / 100;
+            }", .Float(0.0))?
+        frame(mut e, 0.1)
+        // 10 of the group plus 10 of the cover, which the group makes 3 times bigger.
+        let steps: Vec<Step> = [
+            Step.Property { script: grow, current: .Vec3([2.0, 1.0, 1.0]) },
+            Step.Property { script: follow, current: .Float(0.0) },
+        ]
+        let f = e.run_frame(steps)
+        assert f.values[0] == Value.Vec3([3.0, 1.0, 1.0])
+        assert f.values[1] is .Float(x) && close_to(x, 0.4)
+        assert f.changes == [ChangedLayer { layer: "Group", changes: LayerChanges { visible: .Some(false) } }]
+        assert e.take_layer_changes().is_empty()
+    }
+}

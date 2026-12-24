@@ -1,0 +1,86 @@
+namespace fondo
+
+/// What the arguments say.
+pub struct Options {
+    pub path: str = ""
+    pub settings: Settings = Settings {}
+    /// Values for the parameters of a shader.
+    pub given: Vec<shader.Setting> = []
+}
+
+priv fn number(arg: str, value: str, min: f64, max: f64) -> f64 fails { Failure } {
+    let n = std.num.parse_f64(value) catch { std.Malformed { .. } => fail failure(.BadArgument, arg) }
+    if !(n >= min && n <= max) { fail failure(.BadArgument, arg) }
+    n
+}
+
+/// The language that the arguments ask for, also when they are wrong.
+priv fn language_of(args: [str]) -> Language {
+    let out: Language = .English
+    for a in args { if a.starts_with("idioma=") { out = Language.parse(a[7..a.len()].clone()) ?? out } }
+    out
+}
+
+pub fn parse_args(args: [str]) -> Options fails { Failure } {
+    let o = Options {}
+    let s = Settings {}
+    for a in args {
+        let eq = a.find("=") catch { NotFound => {
+            if !o.path.is_empty() { fail failure(.BadArgument, a) }
+            o.path = a.clone()
+            continue
+        } }
+        let key: str = a[0..eq].clone()
+        let value: str = a[eq + 1..a.len()].clone()
+        match key {
+            "modo" => { s.fit = Fit.parse(value) ?? fail failure(.BadArgument, a) }
+            "fps" => { s.fps = number(a, value, 1.0, 240.0)? }
+            "escala" => { s.scale = .Some(number(a, value, 0.1, 1.0)?) }
+            "recursos" => { s.assets = value }
+            "volumen" => { s.volume = number(a, value, 0.0, 1.0)? }
+            "velocidad" => { s.rate = number(a, value, 0.25, 2.0)? }
+            "espejo" => {
+                if value != "x" && value != "y" && value != "xy" { fail failure(.BadArgument, a) }
+                s.flip_x = value.contains("x")
+                s.flip_y = value.contains("y")
+            }
+            "tapado" => { s.hidden_from = number(a, value, 50.0, 100.0)? }
+            "pausa" => { s.never_pause = !yes_or_no(a, value)? }
+            "escuchar" => { s.listen = yes_or_no(a, value)? }
+            "idioma" => { s.language = Language.parse(value) ?? fail failure(.BadArgument, a) }
+            _ => o.given.push(shader.Setting { name: key, value })
+        }
+    }
+    o.settings = s
+    o
+}
+
+priv fn yes_or_no(arg: str, value: str) -> bool fails { Failure } {
+    if value == "si" { return true }
+    if value == "no" { return false }
+    fail failure(.BadArgument, arg)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    provide { Host, audio.Bridge, audio.Live, grafica.Metal, guion.Js } {
+        Host.lean()
+        let args = std.os.args()
+        let l = language_of(args)
+        let o = try { parse_args(args)? } catch { e => {
+            std.sys.Stdio.eprintln("fondo: ${e.say(l)}\n${Note.Usage.say(l, [])}")
+            return 2
+        } }
+        if o.path.is_empty() {
+            std.sys.Stdio.eprintln(Note.Usage.say(l, []))
+            return 2
+        }
+        let x = Session.start(o.settings)
+        let ended = try play(mut x, o)
+        x.close()
+        if ended is .Err(why) {
+            x.report(why)
+            return 1
+        }
+        0
+    }
+}

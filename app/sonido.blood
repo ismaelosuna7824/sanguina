@@ -1,0 +1,102 @@
+/// Who may be heard: the wallpaper, the music that the user added in its place, or nobody.
+namespace fondo
+
+/// Largest music file: it is held in memory while it plays.
+priv const MAX_MUSIC_BYTES: u64 = 104_857_600
+
+/// The volume left after everything that asks for silence.
+pub fn audible_volume(s: Settings, is_running: bool, is_rule_muted: bool, is_other_playing: bool) -> f64 {
+    if s.muted || !is_running || is_rule_muted || is_other_playing { 0.0 } else { s.volume }
+}
+
+pub struct Sound {
+    /// Of the wallpaper's own sound.
+    pub level: f64 = 0.0
+    priv music: Option<audio.SoundPlayer> = .None
+    /// The file that was asked for last, also if it could not be played.
+    priv music_path: str = ""
+    priv music_level: f64 = 0.0
+    priv other: Option<audio.OtherAudio> = .None
+    priv ignored: Vec<str> = []
+}
+
+/// Whether it has to be looked at often.
+pub fn Sound.is_listening(a: Sound) -> bool { a.other is .Some(_) }
+
+/// Applies the settings and what other apps play. Returns whether `level` changed.
+pub fn Sound.step(mut a: Sound, s: Settings, is_running: bool, is_rule_muted: bool, now: f64) -> bool needs {
+    audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
+} {
+    if s.music != a.music_path { a.load_music(s, now) }
+    let could_sound = audible_volume(s, is_running, is_rule_muted, false)
+    // Hearing other apps needs the same permission as the spectrum, so it waits for the same yes.
+    a.listen(s, s.mute_on_other && s.listen && could_sound > 0.0, now)
+    let is_other_playing = if a.other is .Some(o) { o.is_playing(now) } else { false }
+    let volume = audible_volume(s, is_running, is_rule_muted, is_other_playing)
+    if move std.mem.replace(mut a.music, .None) is .Some(player) {
+        if volume != a.music_level {
+            if volume > 0.0 { player.set_master_volume(volume.to_f32()) }
+            player.set_paused(volume <= 0.0, now)
+            a.music_level = volume
+        }
+        player.tick(now)
+        a.music = .Some(player)
+        volume = 0.0
+    }
+    let changed = volume != a.level
+    a.level = volume
+    changed
+}
+
+/// Watches the other apps while `is_wanted`.
+priv fn Sound.listen(mut a: Sound, s: Settings, is_wanted: bool, now: f64) needs { audio.Taps, audio.Processes, audio.Tools } {
+    let ignored = s.quiet_apps()
+    let current = std.mem.replace(mut a.other, .None)
+    if move current is .Some(o) {
+        if is_wanted && ignored == a.ignored {
+            o.tick(now)
+            a.other = .Some(o)
+            return
+        }
+        o.set_paused(true)
+    }
+    if !is_wanted { return }
+    let o = audio.OtherAudio.new(ignored)
+    a.ignored = ignored
+    o.tick(now)
+    a.other = .Some(o)
+}
+
+priv fn Sound.load_music(mut a: Sound, s: Settings, now: f64) needs { audio.Voices, std.sys.Fs, std.sys.Stdio } {
+    a.stop_music()
+    a.music_path = s.music.clone()
+    if s.music.is_empty() { return }
+    let track = biblioteca.read_file(s.music, MAX_MUSIC_BYTES) catch { std.sys.IoError { .. } => {
+        a.refuse_music(s)
+        return
+    } }
+    // It waits for the first `step` that lets it be heard.
+    let player = audio.SoundPlayer.start([audio.SoundSpec {
+        name: "music", tracks: [track.into_vec()], volume: 1.0, mode: .Loop, start_silent: false, min_delay: 0.0, max_delay: 0.0
+    }], 1.0, true, 1, now)
+    if player.layer_count() == 0 {
+        a.refuse_music(s)
+        return
+    }
+    a.music_level = 0.0
+    a.music = .Some(player)
+}
+
+priv fn Sound.refuse_music(a: Sound, s: Settings) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fondo: ${Note.NoMusicFile.say(s.language, [a.music_path.clone()])}")
+}
+
+priv fn Sound.stop_music(mut a: Sound) needs { audio.Voices } {
+    if move std.mem.replace(mut a.music, .None) is .Some(m) { m.stop() }
+}
+
+/// Stops the music and lets go of the other apps.
+pub fn Sound.close(mut a: Sound) needs { audio.Taps, audio.Tools, audio.Voices } {
+    a.stop_music()
+    if move std.mem.replace(mut a.other, .None) is .Some(o) { o.set_paused(true) }
+}

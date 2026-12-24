@@ -1,0 +1,193 @@
+/// Where a model is, what it may read, and its pictures.
+namespace live2d
+
+fn put_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+fn chosen(entries: [(str, str)]) -> std.BTreeMap<str, std.json.Value> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    for e in entries { out.insert(e.0.clone(), std.json.Value.Str(e.1.clone())) }
+    out
+}
+
+test "colors are three numbers" {
+    assert parse_color("0.1 0.2 0.3") == .Some([0.1, 0.2, 0.3])
+    assert parse_color("2.0 -1.0 0.5") == .Some([1.0, 0.0, 0.5])
+    for wrong in ["invalid", "0.1 0.2", "", "nan 0 0", "1e99 0 0"] { assert parse_color(wrong) == .None }
+}
+
+test "the model of a wallpaper, its color and its picture" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live2d-find")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/item"
+        assert (try find(dir, chosen([]))) is .Err(e) && e == Error.NoModel { path: dir.clone() }
+        put_text("$dir/b.model3.json", "{}")?
+        put_text("$dir/A.MODEL3.JSON", "{}")?
+        put_text("$dir/back.png", "x")?
+        put_text("$root/mine.png", "x")?
+        put_text("$root/secret.model3.json", "{}")?
+        // Without a project, the first by name.
+        assert find(dir, chosen([]))? == Found { path: "$dir/A.MODEL3.JSON" }
+        assert find("$dir/b.model3.json", chosen([]))?.path == "$dir/b.model3.json"
+        assert (try find("$dir/none.model3.json", chosen([]))).is_err()
+
+        put_text("$dir/project.json", project_json("b.model3.json", "back.png"))?
+        assert find(dir, chosen([]))? == Found { path: "$dir/b.model3.json", title: "Doll", color: [0.5, 0.25, 1.0], background: .Some("$dir/back.png") }
+        // A project may only name what is in its folder. The user may choose any file.
+        put_text("$dir/project.json", project_json("b.model3.json", "../mine.png"))?
+        assert find(dir, chosen([]))?.background == .None
+        let mine = find(dir, chosen([("backgroundimage", "$root/mine.png"), ("schemecolor", "1 1 1"), ("backgroundcolor", "0 0 0")]))?
+        assert mine.background == .Some("$root/mine.png") && mine.color == [1.0, 1.0, 1.0]
+        assert find(dir, chosen([("backgroundimage", ""), ("schemecolor", "red")]))? == Found { path: "$dir/b.model3.json", title: "Doll", color: [0.5, 0.25, 1.0] }
+        // One that names something else does not say how the model is.
+        for wrong in ["../secret.model3.json", "none.model3.json"] {
+            put_text("$dir/project.json", project_json(wrong, "back.png"))?
+            assert find(dir, chosen([]))? == Found { path: "$dir/A.MODEL3.JSON" }
+        }
+    }
+}
+
+fn project_json(file: str, picture: str) -> str {
+    "{\"type\":\"scene\",\"title\":\" Doll \",\"file\":\"$file\",\"general\":{\"properties\":{\"schemecolor\":{\"type\":\"color\",\"value\":\"0.5 0.25 1\"},\"backgroundimage\":{\"type\":\"file\",\"value\":\"$picture\"}}}}"
+}
+
+test "a model reads only regular files of its own folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live2d-inner")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/model"
+        put_text("$dir/motions/a.json", "in")?
+        put_text("$root/secret.json", "out")?
+        std.sys.Fs.symlink("$root/secret.json", "$dir/link.json")?
+        // Reading a pipe would never end.
+        let cmd = std.sys.command("mkfifo")
+        std.sys.arg(mut cmd, "$dir/pipe.json")
+        assert std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0 }
+        assert read_inner(dir, "motions/a.json")?.to_str()? == "in"
+        assert read_inner(dir, "./motions/a.json")?.to_str()? == "in"
+        for wrong in ["../secret.json", "motions/../../secret.json", "$root/secret.json", "link.json", "pipe.json", "motions", "none.json", ""] {
+            assert (try read_inner(dir, wrong)) is .Err(e) && e is Error.File { .. }
+        }
+    }
+}
+
+test "a model that is not whole says why" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live2d-broken")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let files = random_model(2, 5, false, 6, 1)?
+        let path = write_model(tmp.path(), files)?
+        let _ = read_actor(path)?
+        for name in ["doll.moc3", "doll.physics3.json", "doll.pose3.json"] {
+            let whole = std.sys.Fs.read("${tmp.path()}/$name")?
+            std.sys.Fs.write("${tmp.path()}/$name", whole.view_of()[0..whole.len() / 2].to_vec())?
+            assert (try read_actor(path)) is .Err(e) && (e is Error.Moc { .. } || e is Error.Json { .. })
+            std.sys.Fs.remove("${tmp.path()}/$name")?
+            assert (try read_actor(path)) is .Err(e) && e is Error.File { .. }
+            std.sys.Fs.write("${tmp.path()}/$name", whole)?
+        }
+        // Motions and expressions are not needed.
+        for name in ["motions/tap.motion3.json", "smile.exp3.json"] { std.sys.Fs.write("${tmp.path()}/$name", b"{")? }
+        let (a, _) = read_actor(path)?
+        assert a.motions.len() == 3 && a.expression_names == ["sad"]
+    }
+}
+
+test "colors under transparent texels do not leak" {
+    let rgba: [u8; 12] = [255, 128, 64, 0, 200, 100, 50, 128, 10, 20, 30, 255]
+    premultiply(mut rgba)
+    assert rgba == [0, 0, 0, 0, 100, 50, 25, 128, 10, 20, 30, 255]
+}
+
+fn flat_picture(w: u32, h: u32) -> image.Image { image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 200) } }
+
+test "textures must be PNG, and fit" {
+    let png = image.png_encode(flat_picture(8, 8))?
+    let budget: u64 = 300
+    assert read_texture(png, "a.png", mut budget)?.w == 8 && budget == 44
+    assert (try read_texture(png, "a.png", mut budget)) is .Err(e) && e == Error.Texture { path: "a.png", why: "model textures are too large" }
+    assert budget == 44
+    let much: u64 = MAX_TEXTURE_BYTES
+    assert (try read_texture(b"not a picture", "a.png", mut much)).is_err()
+    assert (try read_texture(png.view_of()[0..60], "a.png", mut much)).is_err()
+}
+
+test "the decoder of large pictures agrees with the other one" {
+    // Every filter, with rows that ask for each.
+    let d = Dice { state: 9 }
+    for texel in [3u64, 4] {
+        let (w, h): (u64, u64) = (13, 25)
+        let raw: Vec<u8> = []
+        for y in 0..h {
+            raw.push((y % 5).to_u8())
+            for _ in 0..w * texel { raw.push(below(mut d, 256).to_u8()) }
+        }
+        let png: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec()
+        let head: Vec<u8> = []
+        head.push_u32_be(w.to_u32())
+        head.push_u32_be(h.to_u32())
+        head.push_bytes([8, if texel == 3 { 2 } else { 6 }, 0, 0, 0])
+        push_chunk(mut png, b"IHDR", head)
+        push_chunk(mut png, b"IDAT", stored_zlib(raw))
+        push_chunk(mut png, b"IEND", [])
+        let own = decode_large_png(png)?
+        let other = image.png_decode(png, PICTURE_CAPS, .Libpng)?
+        assert own.w == 13 && own.h == 25 && own.pixels == other.pixels
+        for cut in [png.len() - 13, png.len() - 30, 41] { assert (try decode_large_png(png.view_of()[0..cut])).is_err() }
+    }
+}
+
+fn push_chunk(mut out: Vec<u8>, name: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let from = out.len()
+    out.push_bytes(name)
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32(out.view_of()[from..out.len()]))
+}
+
+/// Not compressed, in one block.
+@overflow(wrap)
+fn stored_zlib(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x78, 1, 1]
+    out.push_u16_le(raw.len().to_u16())
+    out.push_u16_le(~raw.len().to_u16())
+    out.push_bytes(raw)
+    let a: u32 = 1
+    let b: u32 = 0
+    for x in raw {
+        a = (a + x.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    out.push_u32_be(b << 16 | a)
+    out
+}
+
+test "a picture wider than the GPU takes is made smaller" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live2d-wide")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write("${tmp.path()}/wide.png", image.png_encode(flat_picture(16_400, 4))?)?
+        let p = read_background("${tmp.path()}/wide.png").get()?
+        assert p.w == 16_384 && p.h == 4 && p.pixels[0] == 200
+        std.sys.Fs.write("${tmp.path()}/bad.png", b"PNG")?
+        assert read_background("${tmp.path()}/bad.png").is_none() && read_background("${tmp.path()}/none.png").is_none()
+    }
+}
+
+test "the command line" {
+    assert parse_command(["m", "--tamano", "640x360", "--tiempo", "1.5", "--salida", "a.png"]) == .Some(Command { path: "m", out: "a.png", width: 640, height: 360, seconds: 1.5 })
+    assert parse_command(["--salida", "a.png", "m"]) == .Some(Command { path: "m", out: "a.png" })
+    assert parse_command(["m", "--salida", "a", "--tamano", "1x99999"]) == .Some(Command { path: "m", out: "a", width: 64, height: 4320 })
+    for wrong in [["m", "--salida"], ["m", "--nada"], ["m", "n"]] {
+        assert parse_command(wrong) == .None
+    }
+    for wrong in [["m", "--salida", "a", "--tiempo", "-1"], ["m", "--salida", "a", "--tiempo", "nan"], ["m", "--salida", "a", "--tamano", "640"], ["m", "n", "--salida", "a", "p"]] {
+        assert parse_command(wrong) == .None
+    }
+    assert parse_command([]) == .None && parse_command(["m"]) == .None && parse_command(["--salida", "a"]) == .None
+}

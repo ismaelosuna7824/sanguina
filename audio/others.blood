@@ -1,0 +1,213 @@
+/// Whether another app is audibly playing, for the mute and pause rules. Ported from frame-rust's
+/// `macos/other_audio.rs`.
+///
+/// Core Audio only says which processes have output running, and some keep it running while silent.
+/// So the others are tapped on their own, and only real sound counts.
+namespace audio
+
+priv const SCAN_INTERVAL: f64 = 0.75
+priv const READ_INTERVAL: f64 = 0.1
+/// Sound keeps counting this long, so that pauses between tracks do not unmute the wallpaper.
+priv const HOLD: f64 = 2.0
+priv const AUDIBLE: f32 = 0.001
+priv const LSOF_TIMEOUT: f64 = 3.0
+priv const MAX_LSOF_BYTES: u64 = 1 << 20
+
+/// Who hosts a WebKit audio service, as `lsof` last told.
+@derive(Copy)
+priv struct HostLookup {
+    pid: i32
+    /// Whether it plays another app's sound; `.None` while unknown.
+    foreign: Option<bool> = .None
+    at: f64 = 0.0
+    /// Reads in a row that found no host.
+    misses: u32 = 0
+    tool: Option<u64> = .None
+}
+
+pub struct OtherAudio {
+    /// Executable names and bundle ids whose sound never counts.
+    priv ignored: Vec<str>
+    priv own_known: bool = false
+    priv paused: bool = false
+    priv scan: Option<u64> = .None
+    priv next_scan: f64 = 0.0
+    priv running: Vec<Process> = []
+    priv tapped: Vec<u32> = []
+    priv tap: Option<u64> = .None
+    priv next_read: f64 = 0.0
+    priv samples: Vec<f32> = []
+    priv heard: Option<f64> = .None
+    priv hosts: Vec<HostLookup> = []
+    priv bundles: Map<str, Option<str>> = Map.new()
+}
+
+/// An `ignored` entry is an executable name or a bundle id. Bundle ids ignore case and match the
+/// outermost `.app` around a process, or the host of a WebKit audio service. This process and the
+/// others that run the same program never count.
+pub fn OtherAudio.new(ignored: [str]) -> OtherAudio { OtherAudio { ignored: [i.clone() for i in ignored] } }
+
+/// Whether another app made a sound in the last two seconds.
+pub fn OtherAudio.is_playing(o: OtherAudio, now: f64) -> bool { if o.heard is .Some(at) { now - at < HOLD } else { false } }
+
+/// Releases the tap and forgets what was heard while nobody needs the answer.
+pub fn OtherAudio.set_paused(mut o: OtherAudio, paused: bool) needs { Taps, Tools } {
+    o.paused = paused
+    if !paused { return }
+    if o.tap is .Some(tap) { Taps.close(tap) }
+    o.tap = .None
+    o.tapped.clear()
+    o.heard = .None
+    o.scan = .None
+    o.next_scan = 0.0
+    for h in o.hosts { if h.tool is .Some(tool) { Tools.close(tool) } }
+    o.hosts.clear()
+}
+
+/// Moves the work along; call it on every pass of the main loop.
+pub fn OtherAudio.tick(mut o: OtherAudio, now: f64) needs { Taps, Tools, Processes } {
+    if o.paused { return }
+    if !o.own_known {
+        o.own_known = true
+        if Processes.path(Processes.own_pid()) is .Some(path) {
+            o.ignored.push(file_name(path).to_owned())
+            // WebKit names the host by its bundle id when it has one.
+            if app_id(path) is .Some(id) { o.ignored.push(id) }
+        }
+    }
+    o.read_hosts(now)
+    if o.scan is .None && now >= o.next_scan {
+        o.scan = .Some(Processes.scan())
+        o.next_scan = now + SCAN_INTERVAL
+    }
+    if o.scan is .Some(number) {
+        if Processes.scanned(number, mut o.running).is_some() {
+            o.scan = .None
+            o.retap(now)
+        }
+    }
+    let .Some(tap) = o.tap else { return }
+    if now < o.next_read { return }
+    o.next_read = now + READ_INTERVAL
+    if Taps.state(tap) is .Failed { .. } {
+        // The same processes would fail again; another set gets another try.
+        Taps.close(tap)
+        o.tap = .None
+        return
+    }
+    if o.samples.is_empty() { o.samples = Vec.filled(MAX_PENDING, 0.0f32) }
+    let n = Taps.read(tap, mut o.samples)
+    for x in o.samples[0..n] {
+        if x > AUDIBLE || x < -AUDIBLE {
+            o.heard = .Some(now)
+            break
+        }
+    }
+}
+
+/// Listens to the other apps with output running, if they changed.
+priv fn OtherAudio.retap(mut o: OtherAudio, now: f64) needs { Taps, Tools, Processes } {
+    let others: Vec<u32> = []
+    for i in 0..o.running.len() {
+        let p = o.running[i]
+        if o.counts(p.pid, now) { others.push(p.object) }
+    }
+    others.sort()
+    if others == o.tapped { return }
+    if o.tap is .Some(tap) { Taps.close(tap) }
+    o.tap = if others.is_empty() { .None } else { .Some(Taps.open_only(others)) }
+    o.tapped = move others
+}
+
+/// Whether the sound of a process is another app's and not ignored.
+priv fn OtherAudio.counts(mut o: OtherAudio, pid: i32, now: f64) -> bool needs { Tools, Processes } {
+    let .Some(path) = Processes.path(pid) else { return true }
+    let name = file_name(path)
+    if name == WEBKIT_GPU { return o.is_foreign(pid, now) }
+    if o.ignored.contains(name.to_owned()) { return false }
+    let .Some(app) = outermost_app(path) else { return true }
+    let key = app.to_owned()
+    if !o.bundles.contains(key) { o.bundles.insert(key.clone(), Processes.bundle_id(key)) }
+    let id = o.bundles.lookup(key) ?? .None
+    if id is .Some(found) { !is_ignored(o.ignored, found) } else { true }
+}
+
+/// Whether a WebKit audio service plays another app's sound. False while unknown: missing another
+/// app's sound is better than a wallpaper that mutes itself.
+priv fn OtherAudio.is_foreign(mut o: OtherAudio, pid: i32, now: f64) -> bool needs { Tools } {
+    let at = o.hosts.len()
+    for i in 0..o.hosts.len() { if o.hosts[i].pid == pid { at = i } }
+    if at == o.hosts.len() { o.hosts.push(HostLookup { pid }) }
+    let stale = o.hosts[at].misses == 0 && o.hosts[at].foreign is .None
+        || now - o.hosts[at].at >= lookup_valid_for(o.hosts[at].foreign.is_some(), o.hosts[at].misses)
+    if stale && o.hosts[at].tool is .None {
+        o.hosts[at].tool = .Some(Tools.start(["/usr/sbin/lsof", "-n", "-P", "-w", "-Fn", "-p", "$pid"], LSOF_TIMEOUT, MAX_LSOF_BYTES, false))
+    }
+    o.hosts[at].foreign ?? false
+}
+
+/// Takes the answers of `lsof` and forgets services that went away.
+priv fn OtherAudio.read_hosts(mut o: OtherAudio, now: f64) needs { Tools } {
+    for i in 0..o.hosts.len() {
+        let .Some(tool) = o.hosts[i].tool else { continue }
+        let output: Vec<u8> = []
+        let state = Tools.poll(tool, mut output)
+        if state is .Running { continue }
+        Tools.close(tool)
+        let foreign: Option<bool> = .None
+        if state is .Done { if webkit_host(std.text.from_utf8_lossy(output)) is .Some(host) { foreign = .Some(!is_ignored(o.ignored, host)) } }
+        o.hosts[i].tool = .None
+        o.hosts[i].at = now
+        o.hosts[i].misses = if foreign.is_some() { 0 } else { o.hosts[i].misses + 1 }
+        o.hosts[i].foreign = foreign
+        // Look at the processes again with the answer.
+        o.next_scan = now
+    }
+    o.hosts.retain { h => h.tool.is_some() || now - h.at < 120.0 }
+}
+
+/// How long an answer stays valid, in seconds: an unknown host is looked up less and less often.
+priv fn lookup_valid_for(known: bool, misses: u32) -> f64 {
+    if known || misses >= 3 { 60.0 } else if misses == 2 { 10.0 } else { 3.0 }
+}
+
+/// The host name in `.../com.apple.WebKit.GPU+<host>/...` among a process's open files.
+priv fn webkit_host(open_files: str) -> Option<str> {
+    let mark = "/com.apple.WebKit.GPU+"
+    let from = open_files.find(mark) catch { NotFound => return .None }
+    from += mark.len()
+    let end = from
+    while end < open_files.len() && open_files.byte(end) != '/' && open_files.byte(end) != '\n' { end += 1 }
+    if end == from { .None } else { .Some(open_files[from..end].clone()) }
+}
+
+priv fn is_ignored(ignored: [str], id: str) -> bool {
+    for i in ignored { if std.text.eq_ignore_ascii_case(i, id) { return true } }
+    false
+}
+
+priv fn file_name(path: str) -> view str {
+    let from = (path.rfind("/") catch { NotFound => return path }) + 1
+    path[from..]
+}
+
+priv fn executable_name(pid: i32) -> Option<str> needs { Processes } {
+    if Processes.path(pid) is .Some(path) { .Some(file_name(path).to_owned()) } else { .None }
+}
+
+/// The bundle id of the app around `path`.
+priv fn app_id(path: str) -> Option<str> needs { Processes } {
+    let app: str = if outermost_app(path) is .Some(a) { a.to_owned() } else { "" }
+    if app.is_empty() { .None } else { Processes.bundle_id(app) }
+}
+
+/// The outermost `.app` bundle around `path`: a helper inside an app counts as that app.
+priv fn outermost_app(path: str) -> Option<view str> {
+    let from: u64 = 0
+    while from <= path.len() {
+        let end = path.find_from("/", from) catch { NotFound => path.len() }
+        if end - from > 4 && path[from..end].ends_with(".app") { return .Some(path[..end]) }
+        from = end + 1
+    }
+    .None
+}

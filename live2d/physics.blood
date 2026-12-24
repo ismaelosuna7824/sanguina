@@ -1,0 +1,311 @@
+/// `physics3.json`: strands of particles that swing as some parameters move, and move others.
+namespace live2d
+
+priv const PHYSICS3: str = "physics3.json"
+priv const AIR_RESISTANCE: f32 = 5.0
+/// Seconds without a frame after which the time is forgotten.
+priv const MAX_PENDING_SECONDS: f32 = 5.0
+/// Part of the range below which a particle counts as centered.
+priv const MOVEMENT_THRESHOLD: f32 = 0.001
+/// Real files say 30 to 120. Each frame takes as many steps as this asks for.
+priv const MAX_PHYSICS_FPS: f32 = 1000.0
+
+@derive(Copy, Eq, Show)
+priv enum Quantity { X, Y, Angle }
+
+/// `parameter` is `.None` if the model does not have it.
+@derive(Copy)
+priv struct PhysicsInput { parameter: Option<u64>, kind: Quantity, reflect: bool, weight: f32 }
+
+@derive(Copy)
+priv struct PhysicsOutput {
+    parameter: Option<u64>,
+    /// Particle that it measures, from the one before.
+    particle: u64,
+    kind: Quantity,
+    reflect: bool,
+    scale: f32,
+    weight: f32,
+    /// What it measured in the last two steps.
+    now: f32 = 0.0,
+    before: f32 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+priv struct Particle {
+    position: [f32; 2],
+    velocity: [f32; 2] = [0.0, 0.0],
+    last_gravity: [f32; 2] = [0.0, 1.0],
+    mobility: f32,
+    delay: f32,
+    acceleration: f32,
+    radius: f32,
+}
+
+@derive(Copy, Eq, Show)
+priv struct Range { min: f32, default: f32, max: f32 }
+
+priv struct Strand {
+    inputs: Vec<PhysicsInput>,
+    outputs: Vec<PhysicsOutput>,
+    particles: Vec<Particle>,
+    position: Range,
+    angle: Range,
+}
+
+priv struct Physics {
+    strands: Vec<Strand>,
+    /// Steps per second; 0 for one step per frame.
+    fps: f32,
+    pending: f32 = 0.0,
+    /// Parameters at the last step, and as the strands left them.
+    seen: Vec<f32> = [],
+    work: Vec<f32> = [],
+}
+
+priv fn read_physics(source: [u8], parameters: std.BTreeMap<str, u64>) -> Physics fails { Error } {
+    let doc = parse_json(source, PHYSICS3)?
+    let root = doc.root()
+    check_version(root, PHYSICS3)?
+    let meta = need_object(root, "Meta", PHYSICS3)?
+    for key in ["PhysicsSettingCount", "TotalInputCount", "TotalOutputCount", "VertexCount"] { let _ = need_u32(meta, key, PHYSICS3)? }
+    // The forces of the file must be there, but the runtime uses its own.
+    let forces = need_object(meta, "EffectiveForces", PHYSICS3)?
+    for key in ["Gravity", "Wind"] { let _ = read_vector(forces, key)? }
+    let fps = optional_f32(meta, "Fps", PHYSICS3)? ?? 0.0
+    if fps > MAX_PHYSICS_FPS { fail wrong(PHYSICS3, "`Fps` is larger than $MAX_PHYSICS_FPS") }
+    let strands: Vec<Strand> = []
+    if optional_list(root, "PhysicsSettings", PHYSICS3)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(setting) { strands.push(read_strand(setting, parameters)?) }
+    }
+    Physics { strands: move strands, fps: if fps > 0.0 && fps.is_finite() { fps } else { 0.0 } }
+}
+
+priv fn read_vector(n: std.json.DocNode, key: str) -> [f32; 2] fails { Error } {
+    let v = need_object(n, key, PHYSICS3)?
+    [need_f32(v, "X", PHYSICS3)?, need_f32(v, "Y", PHYSICS3)?]
+}
+
+priv fn read_range(n: std.json.DocNode, key: str) -> Range fails { Error } {
+    let v = need_object(n, key, PHYSICS3)?
+    Range { min: need_f32(v, "Minimum", PHYSICS3)?, default: need_f32(v, "Default", PHYSICS3)?, max: need_f32(v, "Maximum", PHYSICS3)? }
+}
+
+priv fn read_quantity(n: std.json.DocNode) -> Quantity fails { Error } {
+    match need_str(n, "Type", PHYSICS3)? {
+        "X" => .X
+        "Y" => .Y
+        "Angle" => .Angle
+        other => fail wrong(PHYSICS3, "unknown type `$other`")
+    }
+}
+
+/// The parameter that `key` names.
+priv fn read_parameter(n: std.json.DocNode, key: str, parameters: std.BTreeMap<str, u64>) -> Option<u64> fails { Error } {
+    let v = need_object(n, key, PHYSICS3)?
+    let _ = need_str(v, "Target", PHYSICS3)?
+    parameters.get_cloned(need_str(v, "Id", PHYSICS3)?)
+}
+
+priv fn read_strand(setting: std.json.DocNode, parameters: std.BTreeMap<str, u64>) -> Strand fails { Error } {
+    let _ = need_str(setting, "Id", PHYSICS3)?
+    let inputs: Vec<PhysicsInput> = []
+    if optional_list(setting, "Input", PHYSICS3)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(v) {
+            inputs.push(PhysicsInput {
+                parameter: read_parameter(v, "Source", parameters)?, kind: read_quantity(v)?
+                reflect: need_bool(v, "Reflect", PHYSICS3)?, weight: need_f32(v, "Weight", PHYSICS3)?
+            })
+        }
+    }
+    let outputs: Vec<PhysicsOutput> = []
+    if optional_list(setting, "Output", PHYSICS3)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(v) {
+            outputs.push(PhysicsOutput {
+                parameter: read_parameter(v, "Destination", parameters)?, particle: need_u32(v, "VertexIndex", PHYSICS3)?, kind: read_quantity(v)?
+                reflect: need_bool(v, "Reflect", PHYSICS3)?, scale: need_f32(v, "Scale", PHYSICS3)?, weight: need_f32(v, "Weight", PHYSICS3)?
+            })
+        }
+    }
+    let particles: Vec<Particle> = []
+    if optional_list(setting, "Vertices", PHYSICS3)? is .Some(list) {
+        let y: f32 = 0.0
+        let it = list.elems()
+        while it.next(list) is .Some(v) {
+            let _ = read_vector(v, "Position")?
+            let radius = need_f32(v, "Radius", PHYSICS3)?
+            // They hang in a line, whatever position the file gives.
+            if !particles.is_empty() { y += radius }
+            particles.push(Particle {
+                position: [0.0, y], mobility: need_f32(v, "Mobility", PHYSICS3)?, delay: need_f32(v, "Delay", PHYSICS3)?
+                acceleration: need_f32(v, "Acceleration", PHYSICS3)?, radius
+            })
+        }
+    }
+    let normalization = need_object(setting, "Normalization", PHYSICS3)?
+    Strand {
+        inputs: move inputs, outputs: move outputs, particles: move particles
+        position: read_range(normalization, "Position")?, angle: read_range(normalization, "Angle")?
+    }
+}
+
+/// Moves `value` from the range of its parameter to `to`, middle to middle.
+priv fn normalize_value(value: f32, p: Parameter, to: Range, reflect: bool) -> f32 {
+    let max = std.f32.max(p.max, p.min)
+    let min = std.f32.min(p.max, p.min)
+    let middle = min + (max - min).abs() / 2.0
+    let offset = limit(value, min, max) - middle
+    let end = if offset > 0.0 { std.f32.max(to.min, to.max) } else { std.f32.min(to.min, to.max) }
+    let length = if offset > 0.0 { max - middle } else { min - middle }
+    let out = if offset == 0.0 { to.default } else if length == 0.0 { 0.0 } else { offset * ((end - to.default) / length) + to.default }
+    if reflect { out } else { -out }
+}
+
+/// What the inputs push the root of a strand to: x, y and degrees.
+priv fn read_inputs(s: Strand, parameters: [Parameter], values: [f32]) -> [f32; 3] {
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for input in s.inputs {
+        let .Some(p) = input.parameter else { continue }
+        let (at, range): (u64, Range) = match input.kind { .X => (0, s.position), .Y => (1, s.position), .Angle => (2, s.angle) }
+        out[at] = out[at] + normalize_value(values[p], parameters[p], range, input.reflect) * (input.weight / 100.0)
+    }
+    out
+}
+
+/// Where the root of a strand goes for its inputs.
+priv fn root_position(input: [f32; 3]) -> [f32; 2] {
+    let (sin, cos) = std.f32.sin_cos(-input[2] / 180.0 * std.f32.PI)
+    // The second line takes the new x, as Cubism does.
+    let x = input[0] * cos - input[1] * sin
+    [x, x * sin + input[1] * cos]
+}
+
+priv fn gravity_at(degrees: f32) -> [f32; 2] {
+    let (sin, cos) = std.f32.sin_cos(degrees / 180.0 * std.f32.PI)
+    normalized([sin, cos])
+}
+
+priv fn normalized(v: [f32; 2]) -> [f32; 2] {
+    let length = (v[0] * v[0] + v[1] * v[1]).sqrt()
+    if length == 0.0 { v } else { [v[0] / length, v[1] / length] }
+}
+
+/// The angle from one direction to another, in radians, from -pi to pi.
+priv fn angle_between(from: [f32; 2], to: [f32; 2]) -> f32 {
+    let out = std.f32.atan2(to[1], to[0]) - std.f32.atan2(from[1], from[0])
+    while out < -std.f32.PI { out += std.f32.PI * 2.0 }
+    while out > std.f32.PI { out -= std.f32.PI * 2.0 }
+    out
+}
+
+/// Swings a strand for `seconds`, with its root at `root` and turned by `degrees`.
+priv fn swing(mut strand: Vec<Particle>, root: [f32; 2], degrees: f32, threshold: f32, seconds: f32) {
+    if strand.is_empty() { return }
+    strand[0].position = root
+    let gravity = gravity_at(degrees)
+    let above = root
+    for i in 1..strand.len() {
+        let p = strand[i]
+        let last = p.position
+        let delay = p.delay * seconds * 30.0
+        let (sin, cos) = std.f32.sin_cos(angle_between(p.last_gravity, gravity) / AIR_RESISTANCE)
+        let away = minus(p.position, above)
+        let x = cos * away[0] - away[1] * sin
+        let turned: [f32; 2] = [x, sin * x + away[1] * cos]
+        let moved = plus(plus(plus(above, turned), times(p.velocity, delay)), times(times(gravity, p.acceleration), delay * delay))
+        p.position = plus(above, times(normalized(minus(moved, above)), p.radius))
+        if p.position[0].abs() < threshold { p.position[0] = 0.0 }
+        if delay != 0.0 {
+            let step = minus(p.position, last)
+            p.velocity = times([step[0] / delay, step[1] / delay], p.mobility)
+        }
+        p.last_gravity = gravity
+        strand[i] = p
+        above = p.position
+    }
+}
+
+/// Puts a strand where it would rest.
+priv fn settle(mut strand: Vec<Particle>, root: [f32; 2], degrees: f32, threshold: f32) {
+    if strand.is_empty() { return }
+    strand[0].position = root
+    let gravity = gravity_at(degrees)
+    let above = root
+    for i in 1..strand.len() {
+        let p = strand[i]
+        p.velocity = [0.0, 0.0]
+        p.position = plus(above, times(normalized(times(gravity, p.acceleration)), p.radius))
+        if p.position[0].abs() < threshold { p.position[0] = 0.0 }
+        p.last_gravity = gravity
+        strand[i] = p
+        above = p.position
+    }
+}
+
+/// What an output reads from the strand. `.None` for a particle that has none before it.
+priv fn measure(strand: [Particle], o: PhysicsOutput) -> Option<f32> {
+    if o.particle == 0 || o.particle >= strand.len() { return .None }
+    let own = minus(strand[o.particle].position, strand[o.particle - 1].position)
+    let out = match o.kind {
+        .X => own[0]
+        .Y => own[1]
+        .Angle => angle_between(if o.particle >= 2 { minus(strand[o.particle - 1].position, strand[o.particle - 2].position) } else { [0.0, 1.0] }, own)
+    }
+    .Some(if o.reflect { -out } else { out })
+}
+
+priv fn apply_output(mut values: [f32], parameters: [Parameter], o: PhysicsOutput, measured: f32) {
+    let .Some(p) = o.parameter else { return }
+    let value = limit(measured * o.scale, parameters[p].min, parameters[p].max)
+    let weight = o.weight / 100.0
+    values[p] = if weight >= 1.0 { value } else { values[p] * (1.0 - weight) + value * weight }
+}
+
+/// Moves the strands for `seconds` with fixed steps, and mixes the last two into `values`.
+priv fn step_physics(mut physics: Physics, parameters: [Parameter], mut values: [f32], seconds: f32) {
+    if !(seconds > 0.0) || !seconds.is_finite() { return }
+    physics.pending += seconds
+    if physics.pending > MAX_PENDING_SECONDS { physics.pending = 0.0 }
+    if physics.seen.len() != values.len() {
+        physics.seen = values.to_vec()
+        physics.work = values.to_vec()
+    }
+    let step = if physics.fps > 0.0 { 1.0 / physics.fps } else { seconds }
+    if !step.is_finite() { return }
+    while physics.pending >= step {
+        let weight = step / physics.pending
+        for i in 0..values.len() {
+            let v = physics.seen[i] * (1.0 - weight) + values[i] * weight
+            physics.work[i] = v
+            physics.seen[i] = v
+        }
+        for s in mut physics.strands {
+            let input = read_inputs(s, parameters, physics.work)
+            swing(mut s.particles, root_position(input), input[2], MOVEMENT_THRESHOLD * s.position.max, step)
+            for i in 0..s.outputs.len() {
+                s.outputs[i].before = s.outputs[i].now
+                if measure(s.particles, s.outputs[i]) is .Some(x) {
+                    s.outputs[i].now = x
+                    apply_output(mut physics.work, parameters, s.outputs[i], x)
+                }
+            }
+        }
+        physics.pending -= step
+    }
+    let t = physics.pending / step
+    for s in physics.strands {
+        for o in s.outputs { apply_output(mut values, parameters, o, o.before * (1.0 - t) + o.now * t) }
+    }
+}
+
+/// Settles every strand for `values`, and moves them.
+priv fn settle_physics(mut physics: Physics, parameters: [Parameter], mut values: [f32]) {
+    for s in mut physics.strands {
+        let input = read_inputs(s, parameters, values)
+        settle(mut s.particles, root_position(input), input[2], MOVEMENT_THRESHOLD * s.position.max)
+        for o in s.outputs { if measure(s.particles, o) is .Some(x) { apply_output(mut values, parameters, o, x) } }
+    }
+}

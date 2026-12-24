@@ -1,0 +1,28 @@
+/// Wallpaper Engine scenes: loads one and draws its frames.
+namespace escena
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "escena"
+
+/// Why a scene cannot be shown.
+@derive(Eq)
+pub enum Error {
+    /// A file of the scene is missing or malformed.
+    Asset { message: str }
+    Texture { message: str }
+    Shader { message: str }
+    Gpu { message: str }
+    Io { message: str }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Asset { message } => s.push("scene asset: $message")
+            .Texture { message } => s.push("texture: $message")
+            .Shader { message } => s.push("shader: $message")
+            .Gpu { message } => s.push("GPU: $message")
+            .Io { message } => s.push(message)
+        }
+    }
+}

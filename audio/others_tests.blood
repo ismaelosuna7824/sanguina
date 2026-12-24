@@ -1,0 +1,138 @@
+namespace audio
+
+priv const SAFARI_GPU: str = "/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU"
+
+test "an unknown WebKit host is looked up less and less often" {
+    assert lookup_valid_for(false, 1) == 3.0
+    assert lookup_valid_for(false, 2) == 10.0
+    assert lookup_valid_for(false, 3) == 60.0
+    assert lookup_valid_for(false, 9) == 60.0
+    assert lookup_valid_for(true, 0) == 60.0
+}
+
+test "the WebKit host is read from the cache path" {
+    let files = "p42\nn/System/Library/x\nn/private/var/folders/a/C/com.apple.WebKit.GPU+fondo/com.apple.metal/f\n"
+    assert webkit_host(files) == .Some("fondo")
+    assert webkit_host("n/C/com.apple.WebKit.GPU+com.apple.Safari/x") == .Some("com.apple.Safari")
+    assert webkit_host("n/C/com.apple.WebKit.GPU+com.apple.Safari") == .Some("com.apple.Safari")
+    assert webkit_host("n/C/com.apple.WebKit.GPU+/x") is .None
+    assert webkit_host("n/System/Library/x") is .None
+}
+
+priv fn app_of(path: str) -> str { if outermost_app(path) is .Some(a) { a.to_owned() } else { "-" } }
+
+test "helpers count as their outermost app" {
+    let helper = "/Applications/Browser.app/Contents/Frameworks/Browser Framework.framework/Helpers/Browser Helper (Renderer).app/Contents/MacOS/Browser Helper (Renderer)"
+    assert app_of(helper) == "/Applications/Browser.app"
+    assert app_of("/Applications/Player.app/Contents/MacOS/Player") == "/Applications/Player.app"
+    assert app_of("/usr/libexec/coreaudiod") == "-"
+    assert app_of("/opt/tools/.app/bin/x") == "-"
+    assert app_of("") == "-"
+}
+
+test "only real sound from another app counts, and it holds for two seconds" {
+    provide { FakeTaps, FakeTools, FakeProcesses } {
+        let o = OtherAudio.new([])
+        o.tick(100.0)
+        assert TapsControl.count() == 0
+        // Another worker of ours and a player that keeps its output running while silent.
+        ProcessesControl.set_running(21, 901, "/elsewhere/fondo")
+        ProcessesControl.set_running(12, 900, PLAYER)
+        o.tick(100.8)
+        assert TapsControl.opened(1) == ([12], true)
+        TapsControl.set_state(1, .Running(48000))
+        TapsControl.feed(1, [0.0005, -0.0005])
+        o.tick(100.9)
+        assert !o.is_playing(100.9)
+        TapsControl.feed(1, [0.0, -0.2])
+        o.tick(101.1)
+        assert o.is_playing(101.1)
+        assert o.is_playing(103.0)
+        assert !o.is_playing(103.2)
+        // The same processes keep their tap; without them it goes.
+        o.tick(102.0)
+        assert TapsControl.count() == 1
+        ProcessesControl.clear_running()
+        o.tick(103.0)
+        assert !TapsControl.is_open(1)
+        assert TapsControl.count() == 1
+    }
+}
+
+test "ignored apps are matched by executable or bundle id" {
+    provide { FakeTaps, FakeTools, FakeProcesses } {
+        let o = OtherAudio.new(["COM.example.player", "mpv"])
+        ProcessesControl.set_running(12, 900, PLAYER)
+        ProcessesControl.set_running(13, 901, "/usr/local/bin/mpv")
+        ProcessesControl.set_running(15, 903, "/Applications/Safari.app/Contents/MacOS/Safari")
+        ProcessesControl.set_running(14, 902, "/usr/bin/afplay")
+        o.tick(1.0)
+        assert TapsControl.opened(1) == ([14, 15], true)
+    }
+}
+
+test "a WebKit service counts once its host is known to be another app" {
+    provide { FakeTaps, FakeTools, FakeProcesses } {
+        let o = OtherAudio.new([])
+        ProcessesControl.set_running(31, 910, SAFARI_GPU)
+        ProcessesControl.set_running(32, 911, SAFARI_GPU)
+        o.tick(1.0)
+        assert TapsControl.count() == 0
+        assert ToolsControl.command(1) == "/usr/sbin/lsof -n -P -w -Fn -p 910"
+        assert ToolsControl.count() == 2
+        ToolsControl.finish(1, "n/C/com.apple.WebKit.GPU+com.apple.Safari/x\n", 1.1)
+        ToolsControl.finish(2, "n/C/com.apple.WebKit.GPU+fondo/x\n", 1.1)
+        o.tick(1.2)
+        assert ToolsControl.closed(1) && ToolsControl.closed(2)
+        // Ours stays out: a wallpaper must not mute itself.
+        assert TapsControl.opened(1) == ([31], true)
+        o.tick(30.0)
+        assert ToolsControl.count() == 2
+    }
+}
+
+test "a WebKit host that cannot be read is asked again later" {
+    provide { FakeTaps, FakeTools, FakeProcesses } {
+        let o = OtherAudio.new([])
+        ProcessesControl.set_running(31, 910, SAFARI_GPU)
+        let asked: Vec<f64> = []
+        for i in 0u64..700 {
+            let now = i.to_f64() * 0.1
+            let before = ToolsControl.count()
+            o.tick(now)
+            if ToolsControl.count() > before {
+                asked.push(now)
+                ToolsControl.break_tool(before + 1)
+            }
+        }
+        assert asked.len() == 3
+        assert asked[1] - asked[0] < 5.0
+        assert asked[2] - asked[1] > 10.0
+        assert TapsControl.count() == 0
+    }
+}
+
+test "pausing releases everything, and a tap that fails is not opened in a loop" {
+    provide { FakeTaps, FakeTools, FakeProcesses } {
+        let o = OtherAudio.new([])
+        ProcessesControl.set_running(12, 900, PLAYER)
+        ProcessesControl.set_running(31, 910, SAFARI_GPU)
+        o.tick(1.0)
+        TapsControl.set_state(1, .Running(48000))
+        TapsControl.feed(1, [0.5, 0.5])
+        o.tick(1.2)
+        assert o.is_playing(1.2)
+        o.set_paused(true)
+        assert !o.is_playing(1.2)
+        assert !TapsControl.is_open(1)
+        assert ToolsControl.closed(1)
+        o.tick(9.0)
+        assert TapsControl.count() == 1
+        o.set_paused(false)
+        o.tick(9.1)
+        TapsControl.set_state(2, .Failed { step: .Start, code: 1 })
+        for i in 0u64..100 { o.tick(9.2 + i.to_f64() * 0.1) }
+        assert TapsControl.count() == 2
+        assert !o.is_playing(20.0)
+    }
+}

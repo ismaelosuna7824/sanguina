@@ -1,0 +1,153 @@
+/// What the tests draw with.
+namespace grafica
+
+/// Draws `rect` (left, bottom, right, top in clip space, then depth) in one color, from uniforms.
+fn flat_msl() -> str { r#"
+#include <metal_stdlib>
+using namespace metal;
+struct U { float4 rect; float4 color; float depth; };
+struct V { float4 at [[position]]; };
+vertex V vs(uint i [[vertex_id]], constant U &u [[buffer(0)]]) {
+    float2 c = float2(i == 1 || i == 2 || i == 4, i == 2 || i == 4 || i == 5);
+    return {float4(mix(u.rect.xy, u.rect.zw, c), u.depth, 1)};
+}
+fragment float4 fs(V v [[stage_in]], constant U &u [[buffer(0)]]) { return u.color; }
+"# }
+
+/// Covers the target with texture 0, whose top left texel goes to the top left. `level` is a uniform.
+fn picture_msl() -> str { r#"
+#include <metal_stdlib>
+using namespace metal;
+struct U { float level; float scale; };
+struct V { float4 at [[position]]; float2 uv; };
+vertex V vs(uint i [[vertex_id]]) {
+    float2 c = float2((i << 1) & 2, i & 2);
+    return {float4(c * float2(2, -2) + float2(-1, 1), 0, 1), c};
+}
+fragment float4 fs(V v [[stage_in]], constant U &u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return t.sample(s, v.uv * u.scale, metal::level(u.level));
+}
+"# }
+
+fn floats(xs: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in xs { out.push_u32_le(std.f32.to_bits(x)) }
+    out
+}
+
+fn flat(blend: Blend, depth: Option<Depth>) -> PipelineDesc {
+    PipelineDesc { msl: flat_msl(), vertex: "vs", fragment: "fs", blend, depth }
+}
+
+fn picture() -> PipelineDesc { PipelineDesc { msl: picture_msl(), vertex: "vs", fragment: "fs" } }
+
+/// Compiles a pipeline that must work.
+fn ready(mut g: Gpu, d: PipelineDesc) -> Pipeline needs { Metal, std.test.Asserts } {
+    let p = g.pipeline(d)
+    g.wait_pipelines()
+    match g.pipeline_state(p) {
+        .Failed { log } => std.test.fail_msg(log)
+        s => { assert s is .Ready }
+    }
+    p
+}
+
+fn canvas(mut g: Gpu, side: u32) -> Texture needs { Metal } fails { Error } { g.target(TargetDesc { width: side, height: side })? }
+
+const FULL: [f32; 4] = [-1.0, -1.0, 1.0, 1.0]
+
+fn fill(mut f: Frame, p: Pipeline, rect: [f32; 4], color: [f32; 4], depth: f32) {
+    f.set_pipeline(p)
+    f.set_uniforms(.Both, floats([rect[0], rect[1], rect[2], rect[3], color[0], color[1], color[2], color[3], depth, 0.0, 0.0, 0.0]))
+    f.draw(6, 1)
+}
+
+fn cleared(t: Texture, c: [f32; 4]) -> Pass { Pass { color: t, load: .Clear { r: c[0], g: c[1], b: c[2], a: c[3] } } }
+
+fn pixel(rgba: [u8], width: u64, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * width + x) * 4
+    [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+}
+
+/// Largest difference between two pictures.
+fn gap(a: [u8], b: [u8]) -> u8 {
+    let most: u8 = 0
+    if a.len() != b.len() { return 255 }
+    for i in 0..a.len() { most = std.num.max(most, difference(a[i], b[i])) }
+    most
+}
+
+/// Why a frame is refused, or nothing.
+fn refusal(mut g: Gpu, mut f: Frame) -> str needs { Metal } {
+    try { let _ = g.submit(mut f)?; "" } catch { Error.BadCommand { why, .. } => why, e => "$e" }
+}
+
+fn le32(xs: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in xs { out.push_u32_le(x) }
+    out
+}
+
+struct Mip { width: u32, height: u32, bytes: Vec<u8> }
+
+/// A `TEXB0003` file whose images have the given mipmaps, and an optional table of frames.
+fn tex_bytes(format: u32, flags: u32, visible: (u32, u32), free_image: i32, images: [Vec<Mip>], frames: [formatos.TexSpriteFrame]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let first: (u32, u32) = if images.len() > 0 && images[0].len() > 0 { (images[0][0].width, images[0][0].height) } else { visible }
+    out.push_bytes(b"TEXV0005\0TEXI0001\0")
+    out.push_bytes(le32([format, flags, first.0, first.1, visible.0, visible.1, 0]))
+    out.push_bytes(b"TEXB0003\0")
+    out.push_bytes(le32([images.len().to_u32(), free_image.to_u32()]))
+    for mips in images {
+        out.push_u32_le(mips.len().to_u32())
+        for m in mips {
+            out.push_bytes(le32([m.width, m.height, 0, 0, m.bytes.len().to_u32()]))
+            out.push_bytes(m.bytes)
+        }
+    }
+    if frames.len() > 0 {
+        out.push_bytes(b"TEXS0002\0")
+        out.push_u32_le(frames.len().to_u32())
+        for f in frames {
+            out.push_u32_le(f.image_id)
+            out.push_bytes(floats([f.frame_time, f.x, f.y, f.width, f.width_y, f.height_x, f.height]))
+        }
+    }
+    out
+}
+
+fn one_mip(width: u32, height: u32, bytes: [u8]) -> Vec<Vec<Mip>> { [[Mip { width, height, bytes: bytes.to_vec() }]] }
+
+/// Repeatable noise.
+fn noise(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x: u64 = 0x9e37_79b9
+    for _ in 0..n {
+        x = x ^ ((x << 13) & 0xffff_ffff)
+        x = x ^ (x >> 17)
+        x = x ^ ((x << 5) & 0xffff_ffff)
+        out.push((x >> 8).to_u8())
+    }
+    out
+}
+
+/// What the GPU reads from a level of a texture, at its size.
+fn shown(mut g: Gpu, t: Texture, level: u32, width: u32, height: u32, scale: f32) -> Vec<u8> needs { Metal, std.test.Asserts } fails { Error } {
+    let target = g.target(TargetDesc { width, height })?
+    let p = ready(mut g, picture())
+    let nearest = g.sampler(SamplerDesc.NEAREST_CLAMP)
+    let f = Frame.new()
+    f.begin_pass(cleared(target, [0.0, 0.0, 0.0, 0.0]))
+    f.set_pipeline(p)
+    f.set_texture(.Fragment, 0, t)
+    f.set_sampler(.Fragment, 0, nearest)
+    f.set_uniforms(.Fragment, floats([level.to_f32(), scale]))
+    f.draw(3, 1)
+    f.end_pass()
+    let done = g.submit(mut f)?
+    assert done.draws == 1 && done.skipped_draws == 0
+    let out = g.read_rgba(target)?
+    g.free_texture(target)
+    g.release_pipeline(p)
+    out
+}

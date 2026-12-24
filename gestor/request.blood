@@ -1,0 +1,241 @@
+/// What the page may ask for. Everything here comes from a web view and is untrusted: unknown
+/// commands and wrong types are refused, and the handlers check every path, id and range.
+namespace gestor
+
+/// Largest message accepted from the page. Property sets and playlists are the biggest ones.
+pub const MAX_REQUEST_BYTES: u64 = 8_388_608
+
+@derive(std.Json)
+@std.Json(tag: "cmd", rename_all: "camelCase")
+pub enum UiRequest {
+    /// The page has loaded and wants the state.
+    Bootstrap
+    SetLanguage { language: str }
+    RefreshLibrary
+    /// Look for a newer version now.
+    CheckUpdate
+    /// Install the version that was found.
+    InstallUpdate
+    CancelUpdate
+    /// Open the page of the version that was found.
+    OpenReleasePage
+    OpenDisplaySettings
+    ApplyWallpaper {
+        path: str,
+        title: Option<str> = .None,
+        /// `default` for all displays.
+        monitor_key: Option<str> = .None,
+    }
+    StopWallpaper
+    TogglePause
+    ToggleMute
+    ReloadWallpaper
+    SaveWallpaperProperties { path: str, overrides: std.json.Value, apply_now: Option<bool> = .None }
+    ResetWallpaperProperties { path: str, apply_now: Option<bool> = .None }
+    /// `volume` `.None` follows the main volume.
+    SaveWallpaperAudio { path: str, muted: bool, volume: Option<u8> = .None, apply_now: Option<bool> = .None }
+    PickWallpaperMusic { path: str }
+    ClearWallpaperMusic { path: str }
+    SaveWallpaperDisplay {
+        path: str,
+        alignment: str,
+        playback_speed: f32,
+        saturation: Option<f32> = .None,
+        hue: Option<f32> = .None,
+        brightness: Option<f32> = .None,
+        contrast: Option<f32> = .None,
+        gamma: Option<f32> = .None,
+        flip_x: Option<bool> = .None,
+        flip_y: Option<bool> = .None,
+        apply_now: Option<bool> = .None,
+    }
+    SetDisplayMode { mode: str }
+    SetDefaultMonitor { monitor_key: str }
+    SaveAppRules { rules: Vec<RuleForm> }
+    SavePlaylists { playlists: Vec<PlaylistForm>, active_playlist_id: Option<str> = .None }
+    NextWallpaper
+    NextWallpaperForMonitor { @std.Json(rename: "monitorKey", alias: "monitor_key") monitor_key: str }
+    SetMonitorPlaylist {
+        @std.Json(rename: "monitorKey", alias: "monitor_key") monitor_key: str,
+        /// A playlist, `__all__` or `__off__`; `.None` follows the common settings.
+        @std.Json(rename: "playlistId", alias: "playlist_id") playlist_id: Option<str> = .None,
+        @std.Json(rename: "intervalMinutes", alias: "interval_minutes") interval_minutes: Option<u32> = .None,
+    }
+    DeleteDownloadedWallpaper { path: str }
+    HideWallpaper { path: str }
+    RestoreHiddenWallpapers
+    SaveSettings { @std.Json(flatten: true) form: SettingsForm }
+    CompleteOnboarding { @std.Json(flatten: true) form: OnboardingForm }
+    SetAutostart { enabled: bool }
+    DismissWorkshopNotice
+    FetchExternalSource { query: ExternalQuery }
+    DownloadExternalWallpaper { item: fuentes.Item, apply: bool = false }
+    TryWallpaper { path: str, title: Option<str> = .None, monitor_key: Option<str> = .None }
+    TryExternalWallpaper { item: fuentes.Item }
+    TryCatalogItem { id: str }
+    /// `id` is [[UiTrial]]'s, so that a late click cannot act on a newer trial.
+    TryKeep { id: u64 }
+    TryGoBack { id: u64 }
+    ToggleFavorite { path: str }
+    /// `target` is `weAssets` or `extraDir`.
+    BrowseFolder { target: str }
+    ImportWallpaperFile
+    ImportWallpaperFolder
+    RemoveImported { path: str }
+    FetchWorkshop { query: WorkshopQuery }
+    OpenSteamWorkshop { id: str }
+    OpenSteamWorkshopBrowser { id: str }
+    ListRunningApps
+    SteamStatus
+    SteamSignIn
+    SteamSignOut
+    WorkshopDownload { id_or_link: str }
+    WeFilesDownload
+    SteamCancel
+    SetToggle { setting: ToggleSetting, value: bool }
+    InstallCatalogItem { id: str, apply: bool = false }
+    OpenExternalUrl { url: str }
+    OpenLogsFolder
+    CheckYtdlp
+    ProbeYouTubeUrl { url: str }
+    DownloadYouTubeWallpaper { url: str, quality: str, include_audio: bool = false, apply: bool = true }
+    CancelYouTubeTask
+    SaveMusicSettings {
+        music: MusicForm,
+        @std.Json(rename: "applyIfActive", alias: "apply_if_active") apply_if_active: bool = true,
+    }
+    ApplyMusicWallpaper {
+        @std.Json(rename: "monitorKey", alias: "monitor_key") monitor_key: Option<str> = .None,
+        music: Option<MusicForm> = .None,
+    }
+    OpenFolder { path: str }
+    Picker { action: PickerAction }
+}
+
+/// Settings that are saved the moment they are switched.
+@derive(Eq, Copy, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum ToggleSetting { CloseToTray, GlobalHotkeys }
+
+/// What the folder picker of the page asks.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "op", rename_all: "camelCase")
+pub enum PickerAction {
+    /// Ask for a folder and scan it.
+    Choose
+    /// Close the picker, cancelling a running scan.
+    Close
+    /// Add the ticked items of `session` to the library.
+    Add { session: u64, ids: Vec<u64> }
+}
+
+@derive(Eq, std.Json)
+pub struct RuleForm {
+    /// Bundle id.
+    pub exe_name: str
+    /// `pause`, `keep_running` or `mute`.
+    pub action: str
+}
+
+@derive(Eq, std.Json)
+pub struct PlaylistForm {
+    pub id: str
+    pub name: str
+    pub items: Vec<str> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MusicForm {
+    pub source_filter: str = "all"
+    pub visualizer_enabled: bool = true
+    pub visualizer_style: str = "bars"
+    pub backdrop_style: str = "blur"
+    pub show_album_art: bool = true
+    pub show_track_info: bool = true
+    pub show_progress: bool = true
+    pub exclude_browsers: bool = false
+    pub show_controls: bool = true
+}
+
+/// A search in an online source; the answer carries `request` back, so that the page can drop an
+/// answer that a newer search has overtaken.
+@derive(std.Json)
+pub struct ExternalQuery {
+    pub request: u64 = 0
+    @std.Json(flatten: true) pub query: fuentes.Query
+}
+
+@derive(std.Json)
+pub struct WorkshopQuery {
+    pub request: u64 = 0
+    @std.Json(flatten: true) pub query: fuentes.workshop.Query
+}
+
+/// The settings page. `.None` leaves a setting as it is.
+@derive(std.Json)
+pub struct SettingsForm {
+    pub quality_preset: Option<str> = .None
+    pub target_fps: u32
+    pub render_scale_percent: Option<u8> = .None
+    pub particle_density_percent: Option<u8> = .None
+    pub bloom_enabled: Option<bool> = .None
+    pub shadow_quality: Option<str> = .None
+    pub reflections_enabled: Option<bool> = .None
+    pub ssao_enabled: Option<bool> = .None
+    pub master_volume: u8
+    pub muted: bool
+    pub pause_on_fullscreen: bool
+    pub pause_on_maximized: bool
+    pub pause_on_battery_saver: bool
+    pub pause_on_battery: Option<bool> = .None
+    pub pause_free_memory: Option<bool> = .None
+    pub mute_on_other_audio: Option<bool> = .None
+    pub listen: Option<bool> = .None
+    pub pause_hidden_percent: Option<u8> = .None
+    pub display_mode: Option<str> = .None
+    pub default_monitor: Option<str> = .None
+    pub global_hotkeys_enabled: Option<bool> = .None
+    pub single_decode_clone: Option<bool> = .None
+    pub close_to_tray: Option<bool> = .None
+    pub hide_desktop_icons_minutes: Option<u32> = .None
+    pub start_with_windows: Option<bool> = .None
+    pub check_for_updates: Option<bool> = .None
+    pub include_prereleases: Option<bool> = .None
+    pub allow_web_redirects: Option<bool> = .None
+    pub allow_web_pointer_input: Option<bool> = .None
+    pub playlist_interval_minutes: Option<u32> = .None
+    pub playlist_favorites_only: Option<bool> = .None
+    pub playlist_shuffle: Option<bool> = .None
+    pub we_assets_override: Option<str> = .None
+    pub extra_library_dirs: Vec<str>
+    /// Sent on every change of a control: success then shows no message.
+    pub auto: bool = false
+}
+
+/// The first-run questions.
+@derive(std.Json)
+pub struct OnboardingForm {
+    pub quality_preset: Option<str> = .None
+    pub target_fps: Option<u32> = .None
+    pub render_scale_percent: Option<u8> = .None
+    pub particle_density_percent: Option<u8> = .None
+    pub bloom_enabled: Option<bool> = .None
+    pub shadow_quality: Option<str> = .None
+    pub reflections_enabled: Option<bool> = .None
+    pub ssao_enabled: Option<bool> = .None
+    pub pause_on_fullscreen: Option<bool> = .None
+    pub pause_on_maximized: Option<bool> = .None
+    pub pause_on_battery_saver: Option<bool> = .None
+    pub close_to_tray: Option<bool> = .None
+    pub start_with_windows: Option<bool> = .None
+}
+
+/// Why a message from the page was refused.
+@derive(Eq, Show)
+pub struct BadRequest { pub why: str }
+
+pub fn UiRequest.parse(raw: str) -> UiRequest fails { BadRequest } {
+    if raw.len() > MAX_REQUEST_BYTES { fail BadRequest { why: "message too large" } }
+    try { std.json.decode<UiRequest>(raw)? } catch { e => fail BadRequest { why: e.format() } }
+}

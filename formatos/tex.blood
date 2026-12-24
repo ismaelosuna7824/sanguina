@@ -1,0 +1,641 @@
+/// `.tex` textures: `TEXV` and `TEXI` headers, a `TEXB` container with images and their mipmaps,
+/// and an optional `TEXS` table of animation frames.
+namespace formatos
+
+priv const TEX_MAX_MAGIC: u64 = 16
+priv const TEX_MAX_JSON_LEN: u64 = 65_536
+priv const TEX_MAX_IMAGES: u32 = 4096
+priv const TEX_MAX_MIPMAPS: u32 = 32
+priv const TEX_MAX_SPRITE_FRAMES: u32 = 16_384
+/// Safety cap for one mipmap after LZ4.
+priv const TEX_MAX_MIP_BYTES: u64 = 268_435_456
+/// Safety cap for one image with its mipmaps: 8192x8192 RGBA takes 341 MiB with them.
+priv const TEX_MAX_IMAGE_BYTES: u64 = 536_870_912
+/// Safety cap for a file with several images, the pages of an animated texture.
+priv const TEX_MAX_ATLAS_BYTES: u64 = 1_073_741_824
+/// Longest side of an embedded picture, the largest texture of desktop GPUs.
+priv const TEX_MAX_IMAGE_SIDE: u32 = 16_384
+/// `FIF_TARGA` of FreeImage. TGA has no magic, so only this number tells it.
+priv const FREE_IMAGE_TGA: i32 = 17
+
+pub const TEX_FLAG_NO_INTERPOLATION: u32 = 0x01
+pub const TEX_FLAG_CLAMP_UVS: u32 = 0x02
+/// Animated texture, with a `TEXS` table.
+pub const TEX_FLAG_IS_GIF: u32 = 0x04
+pub const TEX_FLAG_PLACEHOLDER: u32 = 0x08
+pub const TEX_FLAG_NO_MIP: u32 = 0x10
+pub const TEX_FLAG_IS_VIDEO_TEXTURE: u32 = 0x20
+/// 3D texture, such as a color lookup table. Its headers have one field more, the depth.
+pub const TEX_FLAG_IS_3D: u32 = 0x40
+priv const TEX_KNOWN_FLAGS: u32 = 0x7f
+/// Bit of unknown meaning whose mipmaps may be larger than their size says.
+priv const TEX_FLAG_OTHER_SIZES: u32 = 0x80
+/// Most slices of a 3D texture. Metal allows 2048.
+priv const TEX_MAX_DEPTH: u32 = 2048
+
+/// Pixel format of the mipmaps, from the `TEXI` header.
+@derive(Copy, Eq, Show)
+pub enum TexFormat {
+    Rgba8888,
+    /// BC3.
+    Dxt5,
+    /// BC2.
+    Dxt3,
+    /// BC1.
+    Dxt1,
+    Rg88,
+    R8,
+    /// Any other format ID, which cannot be decoded.
+    Unsupported { id: u32 },
+}
+
+pub fn TexFormat.from_id(id: u32) -> TexFormat {
+    match id {
+        0 => .Rgba8888,
+        4 => .Dxt5,
+        6 => .Dxt3,
+        7 => .Dxt1,
+        8 => .Rg88,
+        9 => .R8,
+        _ => .Unsupported { id },
+    }
+}
+
+pub fn TexFormat.raw_id(f: TexFormat) -> u32 {
+    match f {
+        .Rgba8888 => 0,
+        .Dxt5 => 4,
+        .Dxt3 => 6,
+        .Dxt1 => 7,
+        .Rg88 => 8,
+        .R8 => 9,
+        .Unsupported { id } => id,
+    }
+}
+
+/// Whether [[TexFile.decode_rgba]] and [[TexFile.gpu_mip]] know the format.
+pub fn TexFormat.is_supported(f: TexFormat) -> bool {
+    !(f is .Unsupported { .. })
+}
+
+/// Revision of the `TEXB` container.
+@derive(Copy, Eq, Show)
+pub enum TexContainerVersion { V1, V2, V3, V4 }
+
+/// Fields of the `TEXV` and `TEXI` sections.
+@derive(Eq, Show)
+pub struct TexHeader {
+    /// Such as `TEXV0005`.
+    pub version_magic: str,
+    /// Always `TEXI0001`.
+    pub info_magic: str,
+    pub format: TexFormat,
+    pub flags_raw: u32,
+    /// Size of the GPU texture, often padded to a power of two.
+    pub texture_width: u32,
+    pub texture_height: u32,
+    /// Size of the visible picture.
+    pub image_width: u32,
+    pub image_height: u32,
+    /// Slices of a 3D texture, 1 in the others.
+    pub depth: u32 = 1,
+    /// Unknown field, which looks like an ARGB color.
+    pub unk_int0: u32,
+}
+
+/// Flag bits without a known meaning.
+pub fn TexHeader.unknown_flag_bits(h: TexHeader) -> u32 { h.flags_raw & ~TEX_KNOWN_FLAGS }
+
+pub fn TexHeader.has_flag(h: TexHeader, flag: u32) -> bool { h.flags_raw & flag != 0 }
+
+/// One mipmap level.
+pub struct TexMipmap {
+    pub width: u32,
+    pub height: u32,
+    /// Slices of a 3D texture, 1 in the others.
+    pub depth: u32 = 1,
+    pub was_lz4_compressed: bool,
+    /// Condition of a `TEXB0004` video, if it has one.
+    pub condition_json: Option<str>,
+    /// Payload after LZ4: GPU pixels, an encoded picture or an MP4 file.
+    pub data: Vec<u8>,
+}
+
+/// One image, or one page of an animated texture. The first mipmap is the largest one.
+pub struct TexImage {
+    pub mipmaps: Vec<TexMipmap>,
+}
+
+/// One frame of an animated texture: a parallelogram in one of the images.
+@derive(Copy, Eq, Show)
+pub struct TexSpriteFrame {
+    /// Index into [[TexFile]]`.images`.
+    pub image_id: u32,
+    /// Seconds.
+    pub frame_time: f32,
+    pub x: f32,
+    pub y: f32,
+    /// Horizontal side, as `(width, width_y)`.
+    pub width: f32,
+    pub width_y: f32,
+    /// Vertical side, as `(height_x, height)`.
+    pub height_x: f32,
+    pub height: f32,
+}
+
+/// The `TEXS` section.
+pub struct TexSpritesheet {
+    /// `TEXS0001`, `TEXS0002` or `TEXS0003`.
+    pub magic: str,
+    /// Canvas size, only in `TEXS0003`.
+    pub gif_width: Option<u32>,
+    pub gif_height: Option<u32>,
+    pub frames: Vec<TexSpriteFrame>,
+}
+
+/// Tightly packed RGBA8 pixels.
+pub struct TexPixels {
+    pub width: u32,
+    /// Rows of all the slices, which are stored one below the other.
+    pub height: u32,
+    /// Slices of a 3D texture, 1 in the others.
+    pub depth: u32 = 1,
+    pub pixels: Vec<u8>,
+    /// Whether they come from an embedded picture such as a PNG, not from GPU pixels.
+    pub decoded_via_embedded_codec: bool,
+}
+
+/// GPU pixels of one mipmap, ready to upload. Borrows the [[TexFile]].
+@derive(Copy)
+pub struct TexGpuMip {
+    pub format: TexFormat,
+    pub width: u32,
+    pub height: u32,
+    /// Slices of a 3D texture, 1 in the others.
+    pub depth: u32,
+    /// Bytes per row of pixels, or per row of 4x4 blocks in the DXT formats.
+    pub row_bytes: u64,
+    /// Rows of pixels or of blocks in one slice.
+    pub rows: u64,
+    /// Exactly `row_bytes * rows * depth` bytes.
+    pub data: [u8],
+}
+
+/// Parsed `.tex` file.
+pub struct TexFile {
+    pub header: TexHeader,
+    pub container_version: TexContainerVersion,
+    /// Such as `TEXB0003`.
+    pub container_magic: str,
+    /// FreeImage format of the embedded pictures, or -1 for GPU pixels.
+    pub free_image_format: i32,
+    /// Whether a `TEXB0004` container says that it holds an MP4 file.
+    pub is_video_mp4: bool,
+    pub images: Vec<TexImage>,
+    pub spritesheet: Option<TexSpritesheet>,
+    /// Bytes after the last known section.
+    pub trailing_bytes: u64,
+}
+
+pub fn TexFile.from_bytes(bytes: [u8]) -> TexFile fails { Error } {
+    TexFile.from_bytes_capped(bytes, std.u64.MAX)?
+}
+
+/// Like [[TexFile.from_bytes]], but fails if the LZ4 mipmaps unpack to more than `max_unpacked`
+/// bytes in total.
+pub fn TexFile.from_bytes_capped(bytes: [u8], max_unpacked: u64) -> TexFile fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let (header, is_3d) = parse_tex_header(mut r)?
+
+    let container_magic = read_nul_str(mut r, TEX_MAX_MAGIC, "texb_magic")?
+    let container_version: TexContainerVersion = match container_magic {
+        "TEXB0001" => .V1,
+        "TEXB0002" => .V2,
+        "TEXB0003" => .V3,
+        "TEXB0004" => .V4,
+        _ => fail .UnsupportedTexMagic { expected: "TEXB", found: move container_magic },
+    }
+    let image_count = read_u32(mut r, "texb_image_count")?
+    if image_count > TEX_MAX_IMAGES {
+        fail out_of_bounds("texb image_count $image_count exceeds cap $TEX_MAX_IMAGES")
+    }
+    let has_codec = container_version is .V3 | .V4
+    let free_image_format = if has_codec { read_i32(mut r, "texb_free_image_fmt")? } else { -1 }
+    let is_video_mp4 = container_version is .V4
+        && read_u32(mut r, "texb_is_video_mp4")? != 0
+        && free_image_format == -1
+
+    let budget = UnpackBudget {
+        cap: std.num.min(max_unpacked, if image_count > 1 { TEX_MAX_ATLAS_BYTES } else { TEX_MAX_IMAGE_BYTES }),
+        // Embedded pictures and videos and unknown formats have other sizes.
+        plain_pixels: free_image_format < 0
+            && !is_video_mp4
+            && !header.has_flag(TEX_FLAG_IS_VIDEO_TEXTURE | TEX_FLAG_OTHER_SIZES)
+            && header.format.is_supported(),
+    }
+    let images: Vec<TexImage> = Vec.with_capacity(image_count.to_u64())
+    for _ in 0..image_count {
+        let mipmap_count = read_u32(mut r, "tex_mipmap_count")?
+        if mipmap_count > TEX_MAX_MIPMAPS {
+            fail out_of_bounds("tex mipmap_count $mipmap_count exceeds cap $TEX_MAX_MIPMAPS")
+        }
+        let mipmaps: Vec<TexMipmap> = Vec.with_capacity(mipmap_count.to_u64())
+        for _ in 0..mipmap_count {
+            mipmaps.push(parse_mipmap(mut r, container_version, is_video_mp4, is_3d, mut budget)?)
+        }
+        images.push(TexImage { mipmaps: move mipmaps })
+    }
+
+    let spritesheet: Option<TexSpritesheet> = if r.remaining() >= 9 && next_is(r, b"TEXS") {
+        .Some(parse_spritesheet(mut r)?)
+    } else {
+        .None
+    }
+    TexFile {
+        header: move header,
+        container_version,
+        container_magic: move container_magic,
+        free_image_format,
+        is_video_mp4,
+        images: move images,
+        spritesheet: move spritesheet,
+        trailing_bytes: r.remaining(),
+    }
+}
+
+/// Also returns whether the mipmaps have a depth.
+priv fn parse_tex_header(mut r: std.bytes.Reader) -> (TexHeader, bool) fails { Error } {
+    let version_magic = read_nul_str(mut r, TEX_MAX_MAGIC, "tex_version_magic")?
+    let known = match version_magic {
+        "TEXV0001" | "TEXV0002" | "TEXV0003" | "TEXV0004" | "TEXV0005" => true,
+        _ => false,
+    }
+    if !known { fail .UnsupportedTexMagic { expected: "TEXV", found: move version_magic } }
+    let info_magic = read_nul_str(mut r, TEX_MAX_MAGIC, "tex_info_magic")?
+    if info_magic != "TEXI0001" {
+        fail .UnsupportedTexMagic { expected: "TEXI", found: move info_magic }
+    }
+    let header = TexHeader {
+        version_magic: move version_magic,
+        info_magic: move info_magic,
+        format: TexFormat.from_id(read_u32(mut r, "texi_format")?),
+        flags_raw: read_u32(mut r, "texi_flags")?,
+        texture_width: read_u32(mut r, "texi_texture_width")?,
+        texture_height: read_u32(mut r, "texi_texture_height")?,
+        image_width: read_u32(mut r, "texi_image_width")?,
+        image_height: read_u32(mut r, "texi_image_height")?,
+        unk_int0: read_u32(mut r, "texi_unk_int0")?,
+    }
+    // The depth comes before the last field. Without it, the container would start here.
+    let is_3d = header.has_flag(TEX_FLAG_IS_3D) && !next_is(r, b"TEXB")
+    if is_3d {
+        header.depth = check_depth(header.unk_int0)?
+        header.unk_int0 = read_u32(mut r, "texi_unk_int0")?
+    }
+    (move header, is_3d)
+}
+
+priv fn check_depth(depth: u32) -> u32 fails { Error } {
+    if depth > TEX_MAX_DEPTH { fail out_of_bounds("tex depth $depth exceeds cap $TEX_MAX_DEPTH") }
+    depth
+}
+
+/// What the LZ4 mipmaps of a file may still unpack to.
+priv struct UnpackBudget {
+    cap: u64,
+    used: u64 = 0,
+    /// The mipmaps hold pixels of a known format, so their size bounds what they unpack to.
+    plain_pixels: bool,
+}
+
+priv fn parse_mipmap(mut r: std.bytes.Reader, version: TexContainerVersion, is_video: bool, is_3d: bool, mut budget: UnpackBudget) -> TexMipmap fails { Error } {
+    let condition_json: Option<str> = .None
+    // The other TEXB0004 files have the same mipmaps as TEXB0003.
+    if is_video {
+        skip_bytes(mut r, 4, "texb4_param1")?
+        skip_bytes(mut r, 4, "texb4_param2")?
+        let condition = read_nul_str(mut r, TEX_MAX_JSON_LEN, "texb4_condition_json")?
+        skip_bytes(mut r, 4, "texb4_param3")?
+        if condition.len() > 0 { condition_json = .Some(move condition) }
+    }
+    let width = read_u32(mut r, "mip_width")?
+    let height = read_u32(mut r, "mip_height")?
+    let depth = if is_3d { check_depth(read_u32(mut r, "mip_depth")?)? } else { 1 }
+    let has_lz4 = version is .V2 | .V3 | .V4
+    let is_lz4 = has_lz4 && read_u32(mut r, "mip_is_lz4")? != 0
+    let unpacked = if has_lz4 { read_u32(mut r, "mip_decompressed_bytes")?.to_u64() } else { 0 }
+    let byte_count = read_u32(mut r, "mip_byte_count")?.to_u64()
+    let raw = read_bytes(mut r, byte_count, "mip_payload")?
+    let data = if is_lz4 { unpack_mipmap(raw, unpacked, largest_mip_bytes(width, height, depth), mut budget)? } else { raw.to_vec() }
+    TexMipmap { width, height, depth, was_lz4_compressed: is_lz4, condition_json: move condition_json, data: move data }
+}
+
+priv fn unpack_mipmap(raw: [u8], unpacked: u64, largest: u64, mut budget: UnpackBudget) -> Vec<u8> fails { Error } {
+    if unpacked > TEX_MAX_MIP_BYTES {
+        fail out_of_bounds("LZ4 decompressed size $unpacked exceeds safety cap")
+    }
+    if budget.plain_pixels && unpacked > largest {
+        // LZ4 keeps the start of a file readable, so an MP4 without its flags shows.
+        let start = std.num.min(raw.len(), 32)
+        if std.bytes.find(raw, 0, start, b"ftyp") == start {
+            fail out_of_bounds("LZ4 decompressed size $unpacked is too large for its mipmap (at most $largest)")
+        }
+    }
+    budget.used += unpacked
+    if budget.used > budget.cap {
+        fail out_of_bounds("LZ4 decompressed images exceed the total safety cap of ${budget.cap} bytes")
+    }
+    // An LZ4 block has at least a token, but the decoder takes no bytes for an empty block.
+    if raw.len() == 0 { fail .Lz4Decompress { cause: .Truncated } }
+    // No byte of LZ4 unpacks to more than 255, so a small file cannot reserve what it promises.
+    let data = Vec.with_capacity_u8(std.num.min(unpacked, raw.len() * 255 + 64))
+    let _ = lz4.decompress_block_into(raw, unpacked, mut data) catch { cause => fail Error.Lz4Decompress { cause } }
+    data
+}
+
+/// Upper bound for the pixels of one mipmap: RGBA, the largest known format, with the size rounded
+/// up to whole 4x4 blocks. A little extra room keeps padded files loading.
+priv fn largest_mip_bytes(width: u32, height: u32, depth: u32) -> u64 {
+    let across = (std.num.max(width, 1).to_u64() + 3) / 4
+    let down = (std.num.max(height, 1).to_u64() + 3) / 4
+    let blocks = across * down
+    if blocks > TEX_MAX_MIP_BYTES { return std.u64.MAX }
+    blocks * 64 * std.num.max(depth, 1).to_u64() + 4096
+}
+
+priv fn parse_spritesheet(mut r: std.bytes.Reader) -> TexSpritesheet fails { Error } {
+    let magic = read_nul_str(mut r, TEX_MAX_MAGIC, "texs_magic")?
+    let (whole_numbers, has_canvas) = match magic {
+        "TEXS0001" => (true, false),
+        "TEXS0002" => (false, false),
+        "TEXS0003" => (false, true),
+        _ => fail .UnsupportedTexMagic { expected: "TEXS", found: move magic },
+    }
+    let frame_count = read_u32(mut r, "texs_frame_count")?
+    if frame_count > TEX_MAX_SPRITE_FRAMES {
+        fail out_of_bounds("texs frame_count $frame_count exceeds cap $TEX_MAX_SPRITE_FRAMES")
+    }
+    let gif_width: Option<u32> = .None
+    let gif_height: Option<u32> = .None
+    if has_canvas {
+        gif_width = .Some(read_u32(mut r, "texs3_gif_width")?)
+        gif_height = .Some(read_u32(mut r, "texs3_gif_height")?)
+    }
+    let frames: Vec<TexSpriteFrame> = Vec.with_capacity(frame_count.to_u64())
+    for _ in 0..frame_count {
+        frames.push(TexSpriteFrame {
+            image_id: read_u32(mut r, "texs_frame_image_id")?,
+            frame_time: read_f32(mut r, "texs_frame_time")?,
+            x: read_sprite_number(mut r, whole_numbers, "texs_x")?,
+            y: read_sprite_number(mut r, whole_numbers, "texs_y")?,
+            width: read_sprite_number(mut r, whole_numbers, "texs_w")?,
+            width_y: read_sprite_number(mut r, whole_numbers, "texs_wy")?,
+            height_x: read_sprite_number(mut r, whole_numbers, "texs_hx")?,
+            height: read_sprite_number(mut r, whole_numbers, "texs_h")?,
+        })
+    }
+    TexSpritesheet { magic: move magic, gif_width, gif_height, frames: move frames }
+}
+
+priv fn read_sprite_number(mut r: std.bytes.Reader, whole: bool, context: str) -> f32 fails { Error } {
+    if whole { read_i32(mut r, context)?.to_f32() } else { read_f32(mut r, context)? }
+}
+
+/// The MP4 file in the texture, if it holds one. Files without the video flags are recognized by
+/// their content. Borrows the texture.
+pub fn TexFile.video_mp4_bytes(t: TexFile) -> Option<[u8]> {
+    if t.images.len() == 0 || t.images[0].mipmaps.len() == 0 { return .None }
+    let data = t.images[0].mipmaps[0].data.view_of()
+    if data.len() == 0 || !(t.is_video_mp4 || looks_like_mp4(data)) { return .None }
+    .Some(data)
+}
+
+/// Whether the texture is a video, even one that cannot be read.
+pub fn TexFile.is_video(t: TexFile) -> bool {
+    t.is_video_mp4
+        || (t.header.has_flag(TEX_FLAG_IS_VIDEO_TEXTURE) && t.free_image_format < 0)
+        || t.video_mp4_bytes() is .Some(_)
+}
+
+/// Whether image `image_index` is an encoded picture such as a PNG instead of GPU pixels.
+pub fn TexFile.is_encoded_image(t: TexFile, image_index: u64) -> bool {
+    if image_index >= t.images.len() || t.images[image_index].mipmaps.len() == 0 { return false }
+    is_encoded(t, t.images[image_index].mipmaps[0].data)
+}
+
+priv fn is_encoded(t: TexFile, data: [u8]) -> bool {
+    t.free_image_format >= 0 || !(sniff_picture(data) is .Unknown)
+}
+
+priv fn mip_at(t: TexFile, image_index: u64, level: u64) -> view TexMipmap from { t } fails { Error } {
+    if t.is_video() { fail .EmbeddedVideoTexture }
+    if image_index >= t.images.len() { fail .MissingImageData { context: "image index out of range" } }
+    if level >= t.images[image_index].mipmaps.len() {
+        fail .MissingImageData { context: if level == 0 { "image contains zero mipmaps" } else { "mipmap level out of range" } }
+    }
+    t.images[image_index].mipmaps[level]
+}
+
+/// GPU pixels of a mipmap in their own format, without decoding or copying them. Fails for videos,
+/// embedded pictures and unknown formats, and if the payload is too short.
+pub fn TexFile.gpu_mip(t: TexFile, image_index: u64, level: u64) -> TexGpuMip from { t } fails { Error } {
+    let mip = mip_at(t, image_index, level)?
+    if is_encoded(t, mip.data) {
+        fail .MissingImageData { context: "an embedded picture has no GPU pixels" }
+    }
+    let (row_bytes, rows) = mip_layout(t.header.format, mip.width, mip.height)?
+    let slice_bytes = check_pixels(mip, row_bytes, rows)?
+    TexGpuMip {
+        format: t.header.format,
+        width: mip.width,
+        height: mip.height,
+        depth: mip.depth,
+        row_bytes,
+        rows,
+        data: mip.data.view_range(0, slice_bytes * mip.depth.to_u64()),
+    }
+}
+
+/// Bytes per row and number of rows of a mipmap, in pixels or in 4x4 blocks.
+priv fn mip_layout(format: TexFormat, width: u32, height: u32) -> (u64, u64) fails { Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    match format {
+        .Rgba8888 => (w * 4, h),
+        .Rg88 => (w * 2, h),
+        .R8 => (w, h),
+        .Dxt1 => ((w + 3) / 4 * 8, (h + 3) / 4),
+        .Dxt3 | .Dxt5 => ((w + 3) / 4 * 16, (h + 3) / 4),
+        .Unsupported { id } => fail .UnsupportedTexFormat { format_id: id },
+    }
+}
+
+/// Fails unless every slice of the mipmap has `rows` rows of `row_bytes` bytes, whose product may not
+/// fit 64 bits, and returns that product.
+priv fn check_pixels(mip: TexMipmap, row_bytes: u64, rows: u64) -> u64 fails { Error } {
+    let have = mip.data.len()
+    if row_bytes > 0 && mip.depth > 0 && rows > have / mip.depth.to_u64() / row_bytes {
+        fail out_of_bounds("mipmap too small: $have bytes for ${mip.depth} slices of $rows rows of $row_bytes bytes")
+    }
+    if mip.depth == 0 { 0 } else { row_bytes * rows }
+}
+
+/// Decodes the largest mipmap of an image to RGBA8 and crops the padding of the GPU texture. The
+/// slices of a 3D texture come one below the other.
+pub fn TexFile.decode_rgba(t: TexFile, image_index: u64) -> TexPixels fails { Error } {
+    let mip = mip_at(t, image_index, 0)?
+    if is_encoded(t, mip.data) { return decode_picture(mip, t.free_image_format)? }
+
+    // The visible size of a 3D texture is the one of its unrolled source picture.
+    let flat = mip.depth == 1
+    let width = if flat { visible_side(t.header.image_width, mip.width) } else { mip.width }
+    let height = if flat { visible_side(t.header.image_height, mip.height) } else { mip.height }
+    let (row_bytes, rows) = mip_layout(t.header.format, mip.width, mip.height)?
+    let slice_bytes = check_pixels(mip, row_bytes, rows)?
+    let all_rows = height.to_u64() * mip.depth.to_u64()
+    if all_rows > std.u32.MAX.to_u64() { fail out_of_bounds("tex height of all slices $all_rows") }
+    let pixels: Vec<u8> = []
+    for z in 0..mip.depth.to_u64() {
+        let slice = decode_slice(t.header.format, mip, mip.data.view_range(z * slice_bytes, (z + 1) * slice_bytes), width, height)?
+        if flat { pixels = move slice } else { pixels.push_bytes(slice) }
+    }
+    TexPixels { width, height: all_rows.to_u32(), depth: mip.depth, pixels: move pixels, decoded_via_embedded_codec: false }
+}
+
+/// Decodes the top left `width`x`height` pixels of a slice, whose size was checked.
+priv fn decode_slice(format: TexFormat, mip: TexMipmap, data: [u8], width: u32, height: u32) -> Vec<u8> fails { Error } {
+    let (row_bytes, _) = mip_layout(format, mip.width, mip.height)?
+    match format {
+        .Dxt1 => decode_blocks(data, mip.width, mip.height, width, height, .Bc1)?,
+        .Dxt3 => decode_blocks(data, mip.width, mip.height, width, height, .Bc2)?,
+        .Dxt5 => decode_blocks(data, mip.width, mip.height, width, height, .Bc3)?,
+        .Rgba8888 => crop_rows(data, row_bytes, width.to_u64() * 4, height.to_u64()),
+        .Rg88 => expand_rg88(data, row_bytes, width.to_u64(), height.to_u64()),
+        .R8 => expand_r8(data, row_bytes, width.to_u64(), height.to_u64()),
+        .Unsupported { id } => fail .UnsupportedTexFormat { format_id: id },
+    }
+}
+
+/// Visible part of a padded side.
+priv fn visible_side(visible: u32, padded: u32) -> u32 {
+    if visible > 0 && visible <= padded { visible } else { padded }
+}
+
+priv fn crop_rows(data: [u8], stride: u64, row_bytes: u64, rows: u64) -> Vec<u8> {
+    if row_bytes == stride { return data[..stride * rows].to_vec() }
+    let out = Vec.with_capacity_u8(row_bytes * rows)
+    for y in 0..rows { out.push_bytes(data[y * stride..y * stride + row_bytes]) }
+    out
+}
+
+priv fn expand_rg88(data: [u8], stride: u64, width: u64, height: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(width * height * 4)
+    let dst: [u8] = out.view_of_mut()
+    for y in 0..height {
+        let row = data[y * stride..y * stride + width * 2]
+        let to = y * width * 4
+        for x in 0..width {
+            let rg = std.bytes.load_u16_le(row, x * 2).to_u32()
+            std.bytes.store_u32_le_slice(mut dst, to + x * 4, rg | 0xff00_0000)
+        }
+    }
+    out
+}
+
+priv fn expand_r8(data: [u8], stride: u64, width: u64, height: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(width * height * 4)
+    let dst: [u8] = out.view_of_mut()
+    for y in 0..height {
+        let row = data[y * stride..y * stride + width]
+        let to = y * width * 4
+        for x in 0..width {
+            std.bytes.store_u32_le_slice(mut dst, to + x * 4, row[x].to_u32() * 0x0001_0101 | 0xff00_0000)
+        }
+    }
+    out
+}
+
+/// Bytes that [[TexFile.decode_rgba]] needs for an image before it crops the padding, read from the
+/// headers only. `None` if they cannot be read.
+pub fn TexFile.decoded_rgba_bytes(t: TexFile, image_index: u64) -> Option<u64> {
+    if image_index >= t.images.len() || t.images[image_index].mipmaps.len() == 0 { return .None }
+    let mip = t.images[image_index].mipmaps[0]
+    let w = mip.width
+    let h = mip.height
+    let depth = mip.depth.to_u64()
+    if is_encoded(t, mip.data) {
+        let .Some(size) = picture_size(mip.data) else { return .None }
+        w = size.0
+        h = size.1
+        depth = 1
+    }
+    let pixels = w.to_u64() * h.to_u64()
+    if depth > 0 && pixels > std.u64.MAX / 4 / depth { .None } else { .Some(pixels * 4 * depth) }
+}
+
+/// Decodes an image like [[TexFile.decode_rgba]] and encodes it as a PNG file.
+pub fn TexFile.encode_png(t: TexFile, image_index: u64) -> Vec<u8> fails { Error } {
+    let TexPixels { width, height, pixels, .. } = t.decode_rgba(image_index)?
+    image.png_encode(image.Image { w: width, h: height, pixels: move pixels }) catch {
+        cause => fail Error.ImageCodec { cause }
+    }
+}
+
+/// What the first bytes of an embedded picture say it is.
+@derive(Copy, Eq)
+priv enum PictureKind { Decodable, Tiff, Hdr, Unknown }
+
+priv fn sniff_picture(data: [u8]) -> PictureKind {
+    if data.starts_with(b"\x89PNG\x0d\x0a\x1a\x0a")
+        || data.starts_with(b"\xff\xd8\xff")
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || data.starts_with(b"BM")
+        || (data.len() >= 12 && data.starts_with(b"RIFF") && data[8..12].eq(b"WEBP"))
+    {
+        return .Decodable
+    }
+    if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") { return .Tiff }
+    if data.starts_with(b"#?RADIANCE") || data.starts_with(b"#?RGBE") { return .Hdr }
+    .Unknown
+}
+
+priv fn looks_like_mp4(data: [u8]) -> bool {
+    data.len() >= 12 && data[4..8].eq(b"ftyp")
+}
+
+/// Limits for an embedded picture. Its chunks cannot be more than its bytes, and the default limit
+/// refuses ordinary files of a few megabytes.
+priv fn picture_caps(data: [u8]) -> image.Caps {
+    image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: std.num.max(data.len(), image.DEFAULT_MAX_CHUNKS) }
+}
+
+/// Size in the header of an embedded picture, unless a side is too long.
+priv fn picture_size(data: [u8]) -> Option<(u32, u32)> {
+    if !(sniff_picture(data) is .Decodable) { return .None }
+    let (w, h) = try { let header = image.inspect(data, picture_caps(data))?; (header.w, header.h) } catch {
+        image.Error.PixelLimit { w, h } => (w, h),
+        image.Error.Malformed | image.Error.Unsupported => return .None,
+    }
+    if w > TEX_MAX_IMAGE_SIDE || h > TEX_MAX_IMAGE_SIDE { .None } else { .Some((w, h)) }
+}
+
+priv fn decode_picture(mip: TexMipmap, free_image_format: i32) -> TexPixels fails { Error } {
+    let data = mip.data.view_of()
+    match sniff_picture(data) {
+        .Decodable => {},
+        .Tiff => fail .UnsupportedImageCodec { codec: "TIFF" },
+        .Hdr => fail .UnsupportedImageCodec { codec: "HDR" },
+        .Unknown => fail .UnsupportedImageCodec {
+            codec: if free_image_format == FREE_IMAGE_TGA { "TGA" } else { "FreeImage format $free_image_format" }
+        },
+    }
+    let caps = picture_caps(data)
+    let header = image.inspect(data, caps) catch { cause => fail Error.ImageCodec { cause } }
+    if header.w > TEX_MAX_IMAGE_SIDE || header.h > TEX_MAX_IMAGE_SIDE {
+        fail .ImageCodec { cause: .PixelLimit { w: header.w, h: header.h } }
+    }
+    let picture = image.decode(data, caps) catch { cause => fail Error.ImageCodec { cause } }
+    let has_slices = picture.w == mip.width && picture.h.to_u64() == mip.height.to_u64() * mip.depth.to_u64()
+    TexPixels { width: picture.w, height: picture.h, depth: if has_slices { mip.depth } else { 1 }, pixels: move picture.pixels, decoded_via_embedded_codec: true }
+}

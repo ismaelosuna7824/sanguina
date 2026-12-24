@@ -1,0 +1,242 @@
+/// `particles/*.json`: particle systems, and what a scene changes in the ones it uses.
+namespace biblioteca
+
+/// `particles/*.json`
+pub struct ParticleDefinition {
+    /// `materials/*.json`
+    pub material: Option<str> = .None,
+    /// Most particles alive at once.
+    pub maxcount: Option<u32> = .None,
+    /// Seconds simulated before the first frame.
+    pub starttime: Option<f32> = .None,
+    /// Speed of the sprite sheet.
+    pub sequencemultiplier: Option<f32> = .None,
+    /// `sequence`, `randomframe`, ...
+    pub animationmode: Option<str> = .None,
+    pub flags: Option<u32> = .None,
+    pub emitter: Vec<ParticleEntry> = [],
+    /// Run once for each new particle.
+    pub initializer: Vec<ParticleEntry> = [],
+    /// Run for every particle in every frame.
+    pub operator: Vec<ParticleEntry> = [],
+    /// `sprite`, `spritetrail`, `rope`
+    pub renderer: Vec<ParticleEntry> = [],
+    pub controlpoint: Vec<ParticleControlPoint> = [],
+    /// Systems that follow this one.
+    pub children: Option<Vec<ParticleChild>> = .None,
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for ParticleDefinition {
+    fn from_value(move v: std.json.Value) -> ParticleDefinition fails { JsonError } {
+        let m = members(move v, "particle")?
+        let out = ParticleDefinition {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "material" => { out.material = flex_opt_str(move item) }
+                "maxcount" => { out.maxcount = flex_u32(item) }
+                "starttime" => { out.starttime = flex_f32(item) }
+                "sequencemultiplier" => { out.sequencemultiplier = flex_f32(item) }
+                "animationmode" => { out.animationmode = flex_opt_str(move item) }
+                "flags" => { out.flags = flex_u32(item) }
+                "emitter" => { out.emitter = if item.is_null() { [] } else { flex_list(move item) } }
+                "initializer" => { out.initializer = if item.is_null() { [] } else { flex_list(move item) } }
+                "operator" => { out.operator = if item.is_null() { [] } else { flex_list(move item) } }
+                "renderer" => { out.renderer = if item.is_null() { [] } else { flex_list(move item) } }
+                "controlpoint" => { out.controlpoint = if item.is_null() { [] } else { flex_list(move item) } }
+                "children" => { out.children = if item.is_array() { .Some(flex_list(move item)) } else { .None } }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// Reads the bytes of a `particles/*.json`.
+pub fn ParticleDefinition.parse(src: [u8]) -> ParticleDefinition fails { JsonError } {
+    ParticleDefinition.from_value(parse_jsonc(src)?)?
+}
+
+/// An emitter, initializer, operator or renderer.
+pub struct ParticleEntry {
+    pub id: Option<u64> = .None,
+    /// What it does (`sphererandom`, `lifetimerandom`, `movement`, `spritetrail`).
+    pub name: str = "",
+    /// The rest, by name; each kind has its own.
+    pub params: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for ParticleEntry {
+    fn from_value(move v: std.json.Value) -> ParticleEntry fails { JsonError } {
+        let m = members(move v, "particle entry")?
+        let out = ParticleEntry {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "id" => { out.id = flex_u64(item) }
+                "name" => { out.name = flex_str(move item) }
+                name => { out.params.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// A number, or a numeric string.
+pub fn ParticleEntry.get_f32(e: ParticleEntry, key: str) -> Option<f32> {
+    if e.params.get_view(key) is .Some(v) { value_f32(v) } else { .None }
+}
+
+/// `"x y z"`, or one number for all three.
+pub fn ParticleEntry.get_vec3(e: ParticleEntry, key: str) -> Option<[f32; 3]> {
+    if e.params.get_view(key) is .Some(v) { value_vec3(v) } else { .None }
+}
+
+/// A colour from 0 to 1; one written from 0 to 255 is scaled.
+pub fn ParticleEntry.get_color_rgb(e: ParticleEntry, key: str) -> Option<[f32; 3]> {
+    let rgb = unit_rgb(e.get_vec3(key)?)
+    for i in 0..3 { rgb[i] = std.f32.clamp(rgb[i], 0.0, 2.0) }
+    .Some(rgb)
+}
+
+/// An anchor that emitters and operators refer to.
+pub struct ParticleControlPoint {
+    pub id: u32 = 0,
+    pub flags: u32 = 0,
+    /// `"x y z"`
+    pub offset: Option<str> = .None,
+}
+
+impl FromValue for ParticleControlPoint {
+    fn from_value(move v: std.json.Value) -> ParticleControlPoint fails { JsonError } {
+        let m = members_or_list(move v, "controlpoint", ["id", "flags", "offset"])?
+        let out = ParticleControlPoint {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "id" => { out.id = flex_u32(item) ?? 0 }
+                "flags" => { out.flags = flex_u32(item) ?? 0 }
+                "offset" => { out.offset = flex_opt_str(move item) }
+                _ => {}
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// Another particle system, placed relative to its parent.
+pub struct ParticleChild {
+    pub id: Option<u64> = .None,
+    /// `particles/*.json`
+    pub name: str = "",
+    /// `static`, `eventfollow`, ...
+    pub child_type: Option<str> = .None,
+    /// Vectors are `"x y z"`.
+    pub origin: Option<str> = .None,
+    pub scale: Option<str> = .None,
+    pub angles: Option<str> = .None,
+    pub maxcount: Option<u32> = .None,
+}
+
+impl FromValue for ParticleChild {
+    fn from_value(move v: std.json.Value) -> ParticleChild fails { JsonError } {
+        let m = members_or_list(move v, "children", ["id", "name", "type", "origin", "scale", "angles", "maxcount"])?
+        let out = ParticleChild {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "id" => { out.id = flex_u64(item) }
+                "name" => { out.name = flex_str(move item) }
+                "type" => { out.child_type = flex_opt_str(move item) }
+                "origin" => { out.origin = flex_opt_str(move item) }
+                "scale" => { out.scale = flex_opt_str(move item) }
+                "angles" => { out.angles = flex_opt_str(move item) }
+                "maxcount" => { out.maxcount = flex_u32(item) }
+                _ => {}
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// What a scene object changes in its particle system; numbers multiply.
+@derive(Copy)
+pub struct ParticleInstanceOverride {
+    pub alpha: f32 = 1.0,
+    pub count: f32 = 1.0,
+    pub lifetime: f32 = 1.0,
+    pub rate: f32 = 1.0,
+    pub size: f32 = 1.0,
+    pub speed: f32 = 1.0,
+    /// From 0 to 1.
+    pub color_override: Option<[f32; 3]> = .None,
+}
+
+/// Reads [[SceneObject]]'s `instanceoverride`, with the user's choices in `user_props`.
+pub fn ParticleInstanceOverride.from_json(
+    v: Option<std.json.Value>,
+    user_props: std.BTreeMap<str, std.json.Value>,
+) -> ParticleInstanceOverride {
+    let out = ParticleInstanceOverride {}
+    let .Some(obj) = v else { return out }
+    out.alpha = multiplier(obj, "alpha", 0.0, user_props)
+    out.count = multiplier(obj, "count", 0.0, user_props)
+    out.lifetime = multiplier(obj, "lifetime", 0.01, user_props)
+    out.rate = multiplier(obj, "rate", 0.0, user_props)
+    out.size = multiplier(obj, "size", 0.01, user_props)
+    out.speed = multiplier(obj, "speed", 0.0, user_props)
+    let color = if obj.get_view("colorn") is .Some(c) { chosen_value(c, user_props).to_owned() }
+        else if obj.get_view("color") is .Some(c) { chosen_value(c, user_props).to_owned() }
+        else { std.json.Value.Null }
+    if value_vec3(color) is .Some(rgb) { out.color_override = .Some(unit_rgb(rgb)) }
+    out
+}
+
+/// The number at `key`, at least `least`; 1 when there is none.
+priv fn multiplier(obj: std.json.Value, key: str, least: f32, user_props: std.BTreeMap<str, std.json.Value>) -> f32 {
+    let .Some(v) = obj.get_view(key) else { return 1.0 }
+    let .Some(x) = value_f32(chosen_value(v, user_props)) else { return 1.0 }
+    if x > least { x } else { least }
+}
+
+/// The user's choice for a bound value, its base value, or `v` itself when it is not bound.
+priv fn chosen_value(
+    v: std.json.Value,
+    user_props: std.BTreeMap<str, std.json.Value>,
+) -> view std.json.Value from { v, user_props } {
+    if v.get_view("user") is .Some(user) && user.as_str() is .Some(name) && user_props.get_view(name) is .Some(chosen) {
+        return chosen
+    }
+    if v.get_view("value") is .Some(base) { base } else { v }
+}
+
+priv fn unit_rgb(c: [f32; 3]) -> [f32; 3] {
+    if c[0] > 1.0 || c[1] > 1.0 || c[2] > 1.0 { [c[0] / 255.0, c[1] / 255.0, c[2] / 255.0] } else { c }
+}
+
+priv fn value_f32(v: std.json.Value) -> Option<f32> {
+    match v {
+        .Number { .. } => {
+            let .Some(x) = v.as_f64() else { return .None }
+            .Some(x.to_f32())
+        }
+        .Str { value } => word_f32(trim(value)),
+        _ => .None,
+    }
+}
+
+priv fn value_vec3(v: std.json.Value) -> Option<[f32; 3]> {
+    match v {
+        .Str { value } => parse_vec3_str(value),
+        .Number { .. } => {
+            let .Some(x) = value_f32(v) else { return .None }
+            .Some([x, x, x])
+        }
+        _ => .None,
+    }
+}

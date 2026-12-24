@@ -1,0 +1,11 @@
+/// `formatos`: Wallpaper Engine containers: `.pkg` archives, `.tex` textures and `.mdl` models.
+Package {
+    name: "formatos"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "lz4", source: .Blood }
+    ]
+}

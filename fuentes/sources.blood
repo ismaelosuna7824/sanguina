@@ -1,0 +1,326 @@
+/// Free wallpaper sources that need no account:
+///
+/// 1. Wallhaven (`wallhaven.cc/api/v1`): still wallpapers, only those rated safe for work.
+/// 2. NASA (`images-api.nasa.gov`): public domain videos.
+/// 3. Wikimedia Commons: videos under open licenses, with their author and license.
+/// 4. MotionBGs (`motionbgs.com`): animated wallpapers, read from its HTML.
+/// 5. Wallsflow (`wallsflow.com`): a listing read from HTML. Browse only: a card's
+///    `data-video-src` is a short preview, the full file is handed out only on the site's own pages,
+///    and `robots.txt` disallows its search (`do=search`).
+///
+/// The scraped sources are for personal use: respect each site's terms and do not redistribute.
+namespace fuentes
+
+priv const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024
+priv const MAX_WALLPAPER_BYTES: u64 = 150 * 1024 * 1024
+priv const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024
+priv const PAGE_TIMEOUT_S: u64 = 30
+priv const DOWNLOAD_TIMEOUT_S: u64 = 1800
+
+/// What to list.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Query {
+    /// `wallhaven`, `nasa`, `wikimedia`, `motionbgs` or `wallsflow`.
+    pub source: str
+    pub search: str = ""
+    /// Wallhaven only: `toplist`, `views`, `favorites`, `date_added`, `random` or `relevance`.
+    pub sort: str = ""
+    /// Wallhaven only: smallest size, such as `2560x1440`.
+    pub resolution: str = ""
+    /// Wallhaven only: leaves the Anime category out.
+    pub hide_anime: bool = false
+    /// Counts from 1.
+    pub page: u32 = 1
+}
+
+/// One wallpaper of a source.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Item {
+    /// Stable, with the source's prefix: `wh-9dp318`, `nasa-...`, `wm-...`, `mb-42`, `wf-1825`.
+    pub id: str
+    pub source: str
+    pub title: str
+    pub description: str = ""
+    pub preview_url: str = ""
+    /// The media file, or the page or manifest that names it; empty when browse only.
+    pub download_url: str = ""
+    /// The wallpaper's own page, for attribution.
+    pub source_url: str = ""
+    pub author: str = ""
+    pub license: str = ""
+    /// `Video` or `Image`.
+    pub wallpaper_type: str
+    pub resolution: Option<str> = .None
+    /// 0 when unknown.
+    pub file_size_bytes: u64 = 0
+    pub tags: Vec<str> = []
+    pub installed: bool = false
+}
+
+/// One page of a source.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Page {
+    pub source: str
+    pub page: u64
+    pub total_pages: u64
+    /// 0 when the source does not say.
+    pub total_count: u64
+    pub items: Vec<Item>
+}
+
+@derive(Eq, Show, Copy)
+pub enum Stage { Connecting, Downloading, Saving }
+
+@derive(Eq, Show, Copy)
+pub struct Progress {
+    pub stage: Stage
+    /// 0 to 100.
+    pub percent: u64
+    pub downloaded_bytes: u64
+    /// 0 when unknown.
+    pub total_bytes: u64
+}
+
+/// Lists one page of a source. Items whose ID is in `installed` are marked.
+pub fn search(query: Query, installed: Set<str>) -> Page needs { std.sys.Process } fails { Error } {
+    let page = std.num.max(query.page, 1u32).to_u64()
+    let text = fuentes.text.trim(query.search).to_owned()
+    if query.source == "wallhaven" { return fuentes.wallhaven.search(query, page, installed)? }
+    if query.source == "nasa" { return fuentes.nasa.search(text, page, installed)? }
+    if query.source == "wikimedia" { return fuentes.wikimedia.search(text, page, installed)? }
+    if query.source == "motionbgs" { return fuentes.motionbgs.search(text, page, installed)? }
+    if query.source == "wallsflow" { return fuentes.wallsflow.search(page, installed)? }
+    fail .Refused { why: "Unsupported external source `${query.source}`" }
+}
+
+/// Looks up one wallpaper by the ID a listing gave it, or by the source's own name for it: a
+/// Wallhaven ID, a NASA ID, a Commons file title or link, a MotionBGs page name or link.
+pub fn find_item(source: str, id: str) -> Item needs { std.sys.Process } fails { Error } {
+    let name = fuentes.text.trim(id).to_owned()
+    if name.is_empty() { fail .Refused { why: "Invalid external wallpaper identifier" } }
+    if source == "wallhaven" { return fuentes.wallhaven.find_item(name)? }
+    if source == "nasa" { return fuentes.nasa.find_item(name)? }
+    if source == "wikimedia" { return fuentes.wikimedia.find_item(name)? }
+    if source == "motionbgs" { return fuentes.motionbgs.find_item(name)? }
+    if source == "wallsflow" { fail browse_only() }
+    fail .Refused { why: "Unsupported external source `$source`" }
+}
+
+priv fn browse_only() -> Error {
+    .Refused { why: "Wallsflow wallpapers are downloaded on wallsflow.com" }
+}
+
+/// Contents of `project.json`, as the wallpaper library reads them.
+@derive(std.Json)
+priv struct Project {
+    contentrating: str
+    description: str
+    file: str
+    preview: Option<str>
+    tags: Vec<str>
+    title: str
+    @std.Json(rename: "type")
+    kind: str
+    workshopid: str
+}
+
+/// Downloads `item` into `<root>/<slug>/` with its preview and a `project.json`, and returns that
+/// folder. A media file that is already there is kept. `cancelled` is asked while bytes arrive.
+pub fn download(
+    root: str,
+    item: Item,
+    cancelled: || -> bool,
+    on_progress: |Progress| -> (),
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    if item.source == "wallsflow" { fail browse_only() }
+    let slug = fuentes.text.slug(item.id)
+    if slug.is_empty() { fail .Refused { why: "Invalid external wallpaper identifier" } }
+    let dir = std.path.join(root, slug)
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail Error.local("Failed to create download folder", e) }
+    defer remove_if_empty(dir)
+
+    let known = item.file_size_bytes
+    on_progress(Progress { stage: .Connecting, percent: 0, downloaded_bytes: 0, total_bytes: known })
+    let media_url = if item.source == "nasa" {
+        fuentes.nasa.media_url(item.download_url, cancelled)?
+    } else if item.source == "motionbgs" {
+        fuentes.motionbgs.media_url(item.download_url, cancelled)?
+    } else {
+        item.download_url.clone()
+    }
+    check_media_url(media_url)?
+    if cancelled() { fail .Cancelled }
+
+    let is_image = std.text.eq_ignore_ascii_case(item.wallpaper_type, "Image")
+    let media_name = "wallpaper.${media_extension(media_url, item.wallpaper_type)}"
+    let media_path = std.path.join(dir, media_name)
+    if !is_file(media_path) {
+        fetch_file(media_url, media_path, MAX_WALLPAPER_BYTES, known, item.source == "motionbgs", cancelled, on_progress)?
+    }
+    on_progress(Progress { stage: .Saving, percent: 100, downloaded_bytes: known, total_bytes: known })
+
+    let preview = save_preview(dir, item.preview_url, cancelled)
+    if preview.is_none() && is_image { preview = .Some(media_name.clone()) }
+    if cancelled() { fail .Cancelled }
+
+    let notes: Vec<str> = []
+    push_note(mut notes, "", item.description)
+    push_note(mut notes, "Credit: ", item.author)
+    push_note(mut notes, "License: ", item.license)
+    push_note(mut notes, "Source: ", item.source_url)
+    let project = std.json.encode_pretty(Project {
+        contentrating: "Everyone"
+        description: std.text.join(notes, " · ")
+        file: media_name
+        preview
+        tags: item.tags.clone()
+        title: item.title.clone()
+        // The player shows still pictures through the same path as videos.
+        kind: "video"
+        workshopid: item.id.clone()
+    })
+    try { std.sys.Fs.write_atomic(std.path.join(dir, "project.json"), project)? } catch {
+        e => fail Error.local("Failed to write project.json", e),
+    }
+    dir.clone()
+}
+
+priv fn push_note(mut notes: Vec<str>, label: str, value: str) {
+    let text = fuentes.text.trim(value)
+    if !text.is_empty() { notes.push("$label$text") }
+}
+
+/// Saves the preview for offline use and returns its file name; a wallpaper is still usable
+/// without one.
+priv fn save_preview(dir: str, url: str, cancelled: || -> bool) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if url.is_empty() || !is_media_url(url) { return .None }
+    let name = "preview.${image_extension(url)}"
+    let path = std.path.join(dir, name)
+    if !is_file(path) && (try fetch_file(url, path, MAX_PREVIEW_BYTES, 0, false, cancelled, { _p => () })) is .Err(_) {
+        return .None
+    }
+    .Some(name)
+}
+
+/// Downloads `url` beside `path`, checks who sent it and what it is, and only then renames it.
+priv fn fetch_file(
+    url: str,
+    path: str,
+    max_bytes: u64,
+    known_bytes: u64,
+    video_only: bool,
+    cancelled: || -> bool,
+    on_progress: |Progress| -> (),
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let tmp = "$path.tmp"
+    check_media_url(url)?
+    let final_url = fuentes.curl.download(url, tmp, max_bytes, known_bytes, DOWNLOAD_TIMEOUT_S, cancelled, on_progress)?
+    errdefer remove_quiet(tmp)
+    check_media_url(final_url)?
+    let head = file_head(tmp)
+    // A scraped link can start answering with an error or challenge page and a 200 status.
+    if video_only && !is_video(head) { fail .Malformed { why: "The server did not send a video file" } }
+    if !is_media(head) { fail .Malformed { why: "The server did not send a picture or video" } }
+    try { std.sys.Fs.rename(tmp, path)? } catch { e => fail Error.local("Failed to save download", e) }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// `remove` refuses a folder that holds anything.
+priv fn remove_if_empty(dir: str) needs { std.sys.Fs } {
+    remove_quiet(dir)
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// The first 64 bytes of a file, or fewer; empty when it cannot be read.
+priv fn file_head(path: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.new()
+    if move (try std.sys.Fs.open(path, .Read)) is .Ok(fd) {
+        let _ = try std.sys.Fs.read_at(fd, 0, 64, mut head)
+        std.sys.Fs.close_quiet(move fd)
+    }
+    head
+}
+
+/// Whether a file that starts with `head` can be a picture or video: not empty and not the start
+/// of a web page or JSON, which a server or sign-in portal can send with a 200 status.
+pub fn is_media(head: [u8]) -> bool {
+    for b in head {
+        if !std.text.is_ascii_space(b) { return b != '<' && b != '{' }
+    }
+    false
+}
+
+/// Whether `head` starts like an MP4 (`ftyp` box) or a WebM (EBML header).
+pub fn is_video(head: [u8]) -> bool {
+    if head.len() < 12 { return false }
+    let mp4 = head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p'
+    mp4 || (head[0] == 0x1A && head[1] == 0x45 && head[2] == 0xDF && head[3] == 0xA3)
+}
+
+/// Whether `url` is HTTPS on one of the sources' own hosts.
+pub fn is_media_url(url: str) -> bool {
+    try { check_media_url(url)?; true } catch { _ => false }
+}
+
+pub fn check_media_url(url: str) fails { Error } {
+    fuentes.curl.check_url(url)?
+    let host = std.text.ascii_lower_str(fuentes.curl.host_of(url).to_owned())
+    for allowed in [
+        "wallhaven.cc", "w.wallhaven.cc", "th.wallhaven.cc", "images-api.nasa.gov",
+        "images-assets.nasa.gov", "commons.wikimedia.org", "upload.wikimedia.org",
+        "thumb.wikimedia.org", "motionbgs.com", "www.motionbgs.com", "wallsflow.com",
+        "www.wallsflow.com", "cloud.wallsflow.com",
+    ] {
+        if host == allowed { return }
+    }
+    fail .Refused { why: "Untrusted download host `$host` blocked" }
+}
+
+/// A page of one of the sources, refused when a redirect left their hosts.
+pub fn fetch_page(url: str, cancelled: || -> bool) -> std.bytes.Bytes needs { std.sys.Process } fails { Error } {
+    check_media_url(url)?
+    let body = fuentes.curl.get(url, MAX_JSON_BYTES, PAGE_TIMEOUT_S, cancelled)?
+    check_media_url(body.final_url)?
+    body.bytes
+}
+
+/// [[fetch_page]] parsed as JSON; `what` names the answer in the error.
+pub fn fetch_json(url: str, what: str, cancelled: || -> bool) -> std.json.Doc needs { std.sys.Process } fails { Error } {
+    let bytes = fetch_page(url, cancelled)?
+    let doc = std.json.Doc.new()
+    try { doc.parse_bytes_into(bytes)? } catch { e => fail .Malformed { why: "Invalid $what: ${e.format()}" } }
+    doc
+}
+
+pub fn fetch_html(url: str, cancelled: || -> bool) -> str needs { std.sys.Process } fails { Error } {
+    std.text.from_utf8_lossy(fetch_page(url, cancelled)?)
+}
+
+priv fn url_path(url: str) -> str {
+    std.text.ascii_lower_str(url[0..(fuentes.text.find(url, "?", 0) ?? url.len())].clone())
+}
+
+pub fn media_extension(url: str, wallpaper_type: str) -> str {
+    let base = url_path(url)
+    for ext in ["mp4", "webm", "ogv", "jpg", "png", "webp", "gif"] {
+        if base.ends_with(".$ext") { return ext.clone() }
+    }
+    if base.ends_with(".jpeg") || !std.text.eq_ignore_ascii_case(wallpaper_type, "Video") { "jpg" } else { "mp4" }
+}
+
+pub fn image_extension(url: str) -> str {
+    let base = url_path(url)
+    for ext in ["png", "webp", "gif"] {
+        if base.ends_with(".$ext") { return ext.clone() }
+    }
+    "jpg"
+}

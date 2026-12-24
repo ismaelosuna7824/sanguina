@@ -1,0 +1,84 @@
+namespace guion
+
+test "exports are dropped wherever they are" {
+    let cases = [
+        (
+            "'use strict';\nexport function update(value) {\n    return value;\n}\n",
+            "'use strict';\nfunction update(value) {\n    return value;\n}\n",
+        ),
+        (
+            "const a=[1];(function(){}());export function update(v){return v;}export let b=2;",
+            "const a=[1];(function(){}());function update(v){return v;}let b=2;",
+        ),
+        ("export default function init() {}", "function init() {}"),
+        ("export  async function init() {}", "async function init() {}"),
+        (
+            "function u(){}function i(){}export{u as update, i as init};",
+            "function u(){}function i(){}const update = u;const init = i;;",
+        ),
+        ("let update; export { update };", "let update; ;"),
+        ("export default\u{3000}init;", "init;"),
+        ("export let defaults = 1;", "let defaults = 1;"),
+    ]
+    for c in cases { assert module_to_body(c.0) == c.1 }
+}
+
+test "imports become constants" {
+    let modules = "globalThis.__WE_MODULES[\"WEMath\"] || {};"
+    let cases = [
+        ("import * as WEMath from 'WEMath';", "WEMath"),
+        ("import*as m from\"WEMath\"", "m"),
+        ("import { mix, clamp as c } from 'WEMath';", "{ mix, clamp: c }"),
+        ("import{mix}from'WEMath';", "{mix}"),
+    ]
+    for c in cases {
+        assert module_to_body("${c.0}let a = 1;") == "const ${c.1} = ${modules}let a = 1;"
+    }
+    let expression = "const later = import('WEMath');"
+    assert module_to_body(expression) == expression
+    assert module_to_body("import 'WEMath';let a;") == "let a;"
+}
+
+test "words inside other things are kept" {
+    let sources = [
+        "let a = 'export function';",
+        "// export function a() {}\nlet b;",
+        "/* export function a() {} */ let b;",
+        "let a = `export $${ { b: `export $${1}` }.b } export`; let c;",
+        "let a = /['\"`/]export/g.test(b);",
+        "let a = b / 2; let c = \"it's / export\";",
+        "a.export = { export: 1, import: 2 }; if (x) { a.import(); }",
+        "let a = 'it\\'s export';",
+        "if (a) /[']export/.test(b);",
+    ]
+    for source in sources { assert module_to_body(source) == source }
+    assert module_to_body("let a = b / 2; let c = `$${ a / 2 }`; export let d = /}/;")
+        == "let a = b / 2; let c = `$${ a / 2 }`; let d = /}/;"
+}
+
+test "a script that never ends is read to the end" {
+    for source in ["let a = 'x", "let a = `x$${", "let a = /x", "/* x", "export {", "export", "import", "'\\", "while", "for", "for(", "while(é", "import 'x", ")]}", ""] {
+        assert guard_loops(module_to_body(source)).len() < source.len() + 64
+    }
+}
+
+test "every loop with a condition asks whether to go on" {
+    let cases = [
+        ("while (true) {}", "while (__weLoop(),true) {}"),
+        ("do a(); while /* b */ (c)", "do a(); while /* b */ (__weLoop(),c)"),
+        ("for (;;) {}", "for (;__weLoop();) {}"),
+        ("for (let i = 0, f = () => { a; }; i < 9; i++) for (; b ;) c;", "for (let i = 0, f = () => { a; };__weLoop(), i < 9; i++) for (;__weLoop(), b ;) c;"),
+        ("for(const a of b){c;d;}", "for(const a of b){c;d;}"),
+        ("for (const a in b) while(c) d;", "for (const a in b) while(__weLoop(),c) d;"),
+        ("`$${() => { while(1); }}`", "`$${() => { while(__weLoop(),1); }}`"),
+        ("a.while(1); 'while(1)'; /while(1)/; // for(;;)", "a.while(1); 'while(1)'; /while(1)/; // for(;;)"),
+    ]
+    for c in cases { assert guard_loops(c.0) == c.1 }
+}
+
+test "only scripts with renamed variables are obfuscated" {
+    assert !is_obfuscated("const color = 0x_ff; let a_0x1 = 1; // _0x1")
+    let names = ""
+    for i in 0..12 { names.push("var _0x4864a$i=1;") }
+    assert is_obfuscated(names)
+}

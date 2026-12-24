@@ -1,0 +1,604 @@
+/// Runs the wallpaper processes: one for all displays, or one for each. A change of wallpaper keeps
+/// the old process until the new one has drawn, a process that dies is started again after a wait
+/// that grows, and one wallpaper on several displays is heard once.
+namespace gestor
+
+/// How long an old process waits for the first frame of the new one.
+priv const HANDOFF_MAX_NS: u64 = 60_000_000_000
+/// A process that never says that it reads its input counts as drawn after this.
+priv const SILENT_READY_NS: u64 = 3_000_000_000
+/// A process that ran this long forgets its earlier failures.
+priv const STABLE_NS: u64 = 60_000_000_000
+/// Starts in a row that may fail; fewer for a wallpaper that never drew at all.
+priv const MAX_FAILURES: u64 = 8
+priv const MAX_NEVER_DREW: u64 = 3
+/// The key of the process that covers all displays.
+pub const ALL_DISPLAYS: str = "default"
+
+/// What one display, or all of them, show.
+priv struct Slot {
+    path: str,
+    title: str,
+    /// `.None` while paused without a process, or between two starts.
+    child: Option<u64> = .None,
+    /// Muted because another process plays the sound of the same wallpaper.
+    quiet: bool = false,
+    /// The settings it has.
+    config: WorkerConfig,
+    /// It reads its input.
+    listens: bool = false,
+    ready: bool = false,
+    /// It got changes before it was known to read them.
+    unsure: bool = false,
+    /// The user still has to hear that the wallpaper is there.
+    announce: bool = false,
+    /// It drew at least once since it was chosen.
+    drew: bool = false,
+    started_at: u64 = 0,
+    failures: u64 = 0,
+    retry_at: Option<u64> = .None,
+    /// The last thing it complained about.
+    complaint: Complaint = Complaint {},
+}
+
+/// An old process that stays until its replacement has drawn.
+priv struct Retiring {
+    child: u64,
+    /// The display it covered.
+    key: str,
+    /// The displays that take over from it.
+    heirs: Vec<str>,
+    path: str,
+    title: str,
+    config: WorkerConfig,
+    listens: bool,
+    since: u64,
+}
+
+/// What runs, to return to it after trying another wallpaper.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub paused: bool
+    /// Display, path and title.
+    pub slots: Vec<(str, str, str)>
+}
+
+/// What the page shows about the wallpapers.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    /// `running`, `paused`, `stopped` or `error`.
+    pub state: str
+    pub active_path: Option<str>
+    /// The wallpapers with a live process.
+    pub playing_paths: Vec<str>
+    pub active_title: Option<str>
+    pub worker_count: u64
+    pub pid: Option<i32>
+    pub memory_mb: Option<f64>
+    pub music_active: bool
+    pub paused: bool
+    pub muted: bool
+    pub last_error: Option<str>
+}
+
+pub struct Supervisor {
+    /// The program that plays wallpapers.
+    pub program: str,
+    /// Where its complaints go.
+    pub log: str = "",
+    /// Ids of the connected displays.
+    pub displays: Vec<str> = [],
+    /// Wallpaper Engine's `assets/`.
+    pub we_assets: Option<str> = .None,
+    priv slots: std.BTreeMap<str, Slot> = std.BTreeMap.new(),
+    priv retiring: Vec<Retiring> = [],
+    priv is_paused: bool = false,
+    priv last_error: Option<Complaint> = .None,
+    priv ready_titles: Vec<str> = [],
+}
+
+pub fn Supervisor.paused(s: Supervisor) -> bool { s.is_paused }
+
+pub fn Supervisor.error(s: Supervisor) -> Option<Complaint> { s.last_error.clone() }
+
+/// The displays with a wallpaper, [[ALL_DISPLAYS]] for a shared one.
+pub fn Supervisor.keys(s: Supervisor) -> Vec<str> { s.slots.keys_cloned() }
+
+/// What `key` shows.
+pub fn Supervisor.path_of(s: Supervisor, key: str) -> Option<str> {
+    let .Some(slot) = s.slots.get_view(key) else { return .None }
+    .Some(slot.path.clone())
+}
+
+/// The wallpaper that all displays show, or that of the first one.
+pub fn Supervisor.active_path(s: Supervisor) -> Option<str> {
+    if s.path_of(ALL_DISPLAYS) is .Some(p) { return .Some(p) }
+    let keys = s.slots.keys_cloned()
+    if keys.is_empty() { .None } else { s.path_of(keys[0]) }
+}
+
+/// Whether some display is set to show the wallpaper `key` ([[biblioteca.normalize_wallpaper_key]]).
+pub fn Supervisor.shows(s: Supervisor, key: str) -> bool {
+    let found = false
+    s.slots.for_each { _, slot => if biblioteca.normalize_wallpaper_key(slot.path) == key { found = true } }
+    found
+}
+
+/// Whether a process shows `path` now.
+pub fn Supervisor.has_live(s: Supervisor, path: str) -> bool {
+    let found = false
+    s.slots.for_each { _, slot => if slot.child.is_some() && slot.path == path { found = true } }
+    found
+}
+
+/// Whether some process is still starting, so that polling soon is worth it.
+pub fn Supervisor.settling(s: Supervisor) -> bool {
+    if !s.retiring.is_empty() { return true }
+    let found = false
+    s.slots.for_each { _, slot => if (slot.child.is_some() && !slot.ready) || slot.retry_at.is_some() { found = true } }
+    found
+}
+
+/// The titles that drew their first frame since the last call.
+pub fn Supervisor.take_ready_titles(mut s: Supervisor) -> Vec<str> { std.mem.take(mut s.ready_titles) }
+
+/// Whether a process of a display other than `except` plays the sound of `path`.
+priv fn Supervisor.has_sound(s: Supervisor, path: str, except: str) -> bool {
+    let found = false
+    s.slots.for_each { key, slot => if key != except && !slot.quiet && slot.child.is_some() && slot.path == path { found = true } }
+    found
+}
+
+priv fn Supervisor.place(s: Supervisor, key: str, quiet: bool) -> WorkerPlace {
+    WorkerPlace { display: key.clone(), quiet, paused: s.is_paused, we_assets: s.we_assets.clone() }
+}
+
+/// Starts the process of one display.
+priv fn Supervisor.start(mut s: Supervisor, key: str, path: str, title: str, settings: biblioteca.AppSettings) -> Slot needs { Children, std.sys.Clock } fails { CannotStart } {
+    // A shared process takes over from every other one.
+    let quiet = key != ALL_DISPLAYS && s.has_sound(path, key)
+    let place = s.place(key, quiet)
+    let argv: Vec<str> = [s.program.clone()]
+    for a in move worker_args(settings, path, place) { argv.push(a) }
+    let config = worker_config(settings, path, place)
+    let child = Children.start(argv, s.log)?
+    Children.send(child, config.full_line())
+    Slot { path: path.clone(), title: title.clone(), child: .Some(child), quiet, config, started_at: std.sys.Clock.now() }
+}
+
+/// Shows `path` on `display`, [[ALL_DISPLAYS]] or one id. The other displays keep what they show.
+pub fn Supervisor.apply(mut s: Supervisor, display: str, path: str, title: str, settings: biblioteca.AppSettings) needs { Children, std.sys.Clock } fails { CannotStart } {
+    // One display given what all of them show needs no process of its own.
+    let key = if trim(display).is_empty() || (s.slots.get_view(ALL_DISPLAYS) is .Some(all) && all.path == path) { ALL_DISPLAYS } else { display.clone() }
+    let was_paused = std.mem.replace(mut s.is_paused, false)
+    s.last_error = .None
+    // Choosing a wallpaper ends the pause, for the other displays too.
+    if was_paused { s.wake(settings, key) }
+
+    let new_slot = s.start(key, path, title, settings)?
+    new_slot.announce = true
+
+    // At most one old process stays under the new one; the hand-overs of other displays go on.
+    s.drop_retiring(key)
+    if key == ALL_DISPLAYS {
+        for old_key in s.slots.keys_cloned() { if s.slots.remove(old_key) is .Some(old) { s.retire(move old, ALL_DISPLAYS, [ALL_DISPLAYS]) } }
+        s.slots.insert(key, move new_slot)
+        return
+    }
+    if s.slots.remove(key) is .Some(old) { s.retire(move old, key, [key.clone()]) }
+    let shared = s.slots.remove(ALL_DISPLAYS)
+    s.slots.insert(key.clone(), move new_slot)
+    let .Some(all) = move shared else {
+        s.restore_audio(settings)
+        return
+    }
+    // The other displays keep the shared wallpaper, each in a process of its own.
+    let heirs: Vec<str> = [key.clone()]
+    for monitor in s.displays.clone() {
+        if s.slots.contains(monitor) { continue }
+        match try s.start(monitor, all.path, all.title, settings) {
+            .Ok(copy) => {
+                s.slots.insert(monitor.clone(), move copy)
+                heirs.push(monitor.clone())
+            }
+            .Err(e) => s.last_error = .Some(Complaint { message: "cannot start `${e.program}`" }),
+        }
+    }
+    s.retire(move all, ALL_DISPLAYS, heirs)
+    s.restore_audio(settings)
+}
+
+/// Keeps the process of `old` until `heirs` have drawn.
+priv fn Supervisor.retire(mut s: Supervisor, move old: Slot, key: str, heirs: [str]) needs { std.sys.Clock } {
+    let .Some(child) = old.child else { return }
+    s.retiring.push(Retiring {
+        child,
+        key: key.clone(),
+        heirs: heirs.to_vec(),
+        path: old.path.clone(),
+        title: old.title.clone(),
+        config: old.config.clone(),
+        listens: old.listens,
+        since: std.sys.Clock.now(),
+    })
+}
+
+/// Ends the old processes under `key`, all of them for [[ALL_DISPLAYS]].
+priv fn Supervisor.drop_retiring(mut s: Supervisor, key: str) needs { Children } {
+    let kept: Vec<Retiring> = []
+    for r in move std.mem.take(mut s.retiring) {
+        if key == ALL_DISPLAYS || r.key == key { Children.stop(r.child) } else { kept.push(r) }
+    }
+    s.retiring = kept
+}
+
+/// Gives the sound to one of the muted copies when the process that had it is gone.
+priv fn Supervisor.restore_audio(mut s: Supervisor, settings: biblioteca.AppSettings) needs { Children, std.sys.Clock } {
+    for key in s.slots.keys_cloned() {
+        let .Some(slot) = s.slots.get_view(key) else { continue }
+        if slot.quiet && slot.child.is_some() && !s.has_sound(slot.path, key) {
+            if s.slots.remove(key) is .Some(own) {
+                own.quiet = false
+                s.slots.insert(key.clone(), move own)
+            }
+        }
+    }
+    s.update(settings)
+}
+
+/// Starts what a pause ended, except on `except`.
+priv fn Supervisor.wake(mut s: Supervisor, settings: biblioteca.AppSettings, except: str) needs { Children, std.sys.Clock } {
+    for key in s.slots.keys_cloned() {
+        let .Some(slot) = s.slots.get_view(key) else { continue }
+        if slot.child.is_some() || key == except || except == ALL_DISPLAYS { continue }
+        let (path, title) = (slot.path.clone(), slot.title.clone())
+        s.restart(key, path, title, settings)
+    }
+    s.update(settings)
+}
+
+/// Starts `key` again without an old process to keep.
+priv fn Supervisor.restart(mut s: Supervisor, key: str, path: str, title: str, settings: biblioteca.AppSettings) needs { Children, std.sys.Clock } {
+    match try s.start(key, path, title, settings) {
+        .Ok(slot) => { s.slots.insert(key.clone(), move slot) }
+        .Err(e) => s.last_error = .Some(Complaint { message: "cannot start `${e.program}`" }),
+    }
+}
+
+/// Ends everything and forgets it.
+pub fn Supervisor.stop(mut s: Supervisor) needs { Children } {
+    s.drop_retiring(ALL_DISPLAYS)
+    s.slots.for_each { _, slot => if slot.child is .Some(c) { Children.stop(c) } }
+    s.slots.clear()
+    s.is_paused = false
+    s.last_error = .None
+}
+
+pub fn Supervisor.stop_display(mut s: Supervisor, key: str, settings: biblioteca.AppSettings) needs { Children, std.sys.Clock } {
+    s.drop_retiring(key)
+    if s.slots.remove(key) is .Some(slot) && slot.child is .Some(c) { Children.stop(c) }
+    if s.slots.is_empty() { s.stop() } else { s.restore_audio(settings) }
+}
+
+/// Ends the processes that show the wallpaper `norm_key`; returns their displays.
+pub fn Supervisor.stop_wallpaper(mut s: Supervisor, norm_key: str, settings: biblioteca.AppSettings) -> Vec<str> needs { Children, std.sys.Clock } {
+    let keys: Vec<str> = []
+    s.slots.for_each { key, slot => if biblioteca.normalize_wallpaper_key(slot.path) == norm_key { keys.push(key.clone()) } }
+    for key in keys { s.stop_display(key, settings) }
+    keys
+}
+
+/// Pauses or resumes. A process that reads its input stays and only stops drawing; any other one
+/// ends, and starts again afterwards.
+pub fn Supervisor.set_paused(mut s: Supervisor, paused: bool, settings: biblioteca.AppSettings) needs { Children, std.sys.Clock } {
+    if s.is_paused == paused { return }
+    s.is_paused = paused
+    if !paused {
+        s.last_error = .None
+        s.wake(settings, "")
+        return
+    }
+    s.drop_retiring(ALL_DISPLAYS)
+    for key in s.slots.keys_cloned() {
+        let .Some(slot) = s.slots.remove(key) else { continue }
+        if !slot.listens && slot.child is .Some(c) {
+            Children.stop(c)
+            slot.child = .None
+        }
+        slot.retry_at = .None
+        s.slots.insert(key.clone(), move slot)
+    }
+    s.update(settings)
+}
+
+/// Brings the changed settings to the processes that they concern. One that cannot take a change
+/// is replaced without a gap.
+pub fn Supervisor.update(mut s: Supervisor, settings: biblioteca.AppSettings) needs { Children, std.sys.Clock } {
+    let replace: Vec<str> = []
+    for key in s.slots.keys_cloned() {
+        let .Some(slot) = s.slots.remove(key) else { continue }
+        if slot.child is .Some(child) {
+            let config = worker_config(settings, slot.path, s.place(key, slot.quiet))
+            let lines = config.changes(slot.config)
+            if !lines.is_empty() {
+                // One that is still starting reads them when it can.
+                for l in lines { Children.send(child, l) }
+                if !slot.listens { if slot.ready { replace.push(key.clone()) } else { slot.unsure = true } }
+                slot.config = config
+            }
+        }
+        s.slots.insert(key.clone(), move slot)
+    }
+    for key in replace { s.replace(key, settings) }
+}
+
+/// Starts a new process for what `key` shows, and keeps the old one until it has drawn.
+priv fn Supervisor.replace(mut s: Supervisor, key: str, settings: biblioteca.AppSettings) needs { Children, std.sys.Clock } {
+    if s.is_paused { return }
+    let .Some(old) = s.slots.remove(key) else { return }
+    match try s.start(key, old.path, old.title, settings) {
+        .Ok(slot) => {
+            slot.drew = old.drew
+            s.drop_retiring(key)
+            s.slots.insert(key.clone(), move slot)
+            s.retire(move old, key, [key.clone()])
+        }
+        .Err(e) => {
+            s.last_error = .Some(Complaint { message: "cannot start `${e.program}`" })
+            s.slots.insert(key.clone(), move old)
+        }
+    }
+}
+
+/// Starts everything again, without a gap.
+pub fn Supervisor.reload(mut s: Supervisor, settings: biblioteca.AppSettings) needs { Children, std.sys.Clock } {
+    if s.is_paused { return }
+    s.last_error = .None
+    for key in s.slots.keys_cloned() { s.replace(key, settings) }
+}
+
+/// Reads what the processes say; returns whether the page has something new to show.
+pub fn Supervisor.poll(mut s: Supervisor, settings: biblioteca.AppSettings) -> bool needs { Children, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let changed = false
+    let rolled: Vec<str> = []
+    let replace: Vec<str> = []
+    let again: Vec<str> = []
+    for key in s.slots.keys_cloned() {
+        let .Some(slot) = s.slots.remove(key) else { continue }
+        if slot.retry_at is .Some(at) && now >= at {
+            slot.retry_at = .None
+            again.push(key.clone())
+        }
+        if slot.child is .Some(child) {
+            while Children.line(child) is .Some(l) {
+                match WorkerEvent.parse(l) {
+                    .Some(.Hola) => slot.listens = true,
+                    .Some(.Listo) => { if !slot.ready { changed = s.drawn(mut slot) || changed } }
+                    .Some(.NoAplicado) => replace.push(key.clone()),
+                    .Some(.Error { codigo, mensaje, detalle }) => slot.complaint = Complaint { code: codigo, message: shorten(mensaje), detail: shorten(detalle) },
+                    .None => {}
+                }
+            }
+            if !slot.ready && !slot.listens && now >= slot.started_at + SILENT_READY_NS {
+                changed = s.drawn(mut slot) || changed
+                if slot.unsure { replace.push(key.clone()) }
+            }
+            if slot.failures > 0 && slot.ready && now >= slot.started_at + STABLE_NS { slot.failures = 0 }
+            if Children.ended(child) is .Some(end) {
+                Children.stop(child)
+                slot.child = .None
+                changed = true
+                let why = if !slot.complaint.code.is_empty() { slot.complaint.clone() }
+                    else if !end.why.is_empty() { Complaint { message: end.why } }
+                    else if !slot.complaint.message.is_empty() { slot.complaint.clone() }
+                    else { Complaint { message: "the wallpaper process ended" } }
+                s.last_error = .Some(why)
+                if !slot.ready && s.has_retiring(key) { rolled.push(key.clone()) } else {
+                    slot.failures += 1
+                    let most = if slot.drew { MAX_FAILURES } else { MAX_NEVER_DREW }
+                    if slot.failures < most { slot.retry_at = .Some(now + retry_wait_ns(slot.failures)) }
+                }
+            }
+        }
+        s.slots.insert(key.clone(), move slot)
+    }
+    // A replacement that died before it drew gives its place back.
+    for key in rolled { s.roll_back(key) }
+    for key in again { s.start_again(key, settings) }
+    for key in replace { s.replace(key, settings) }
+    if s.poll_retiring(now) { changed = true }
+    if changed { s.restore_audio(settings) }
+    changed
+}
+
+/// 1, 2, 4 ... seconds, at most a minute.
+pub fn retry_wait_ns(failures: u64) -> u64 {
+    if failures == 0 { return 0 }
+    if failures > 6 { return 60_000_000_000 }
+    std.num.min((1u64 << (failures - 1)) * 1_000_000_000, 60_000_000_000)
+}
+
+/// Notes the first frame of `slot`.
+priv fn Supervisor.drawn(mut s: Supervisor, mut slot: Slot) -> bool {
+    slot.ready = true
+    slot.drew = true
+    s.last_error = .None
+    if slot.announce {
+        slot.announce = false
+        s.ready_titles.push(slot.title.clone())
+    }
+    true
+}
+
+priv fn Supervisor.start_again(mut s: Supervisor, key: str, settings: biblioteca.AppSettings) needs { Children, std.sys.Clock } {
+    let .Some(old) = s.slots.remove(key) else { return }
+    match try s.start(key, old.path, old.title, settings) {
+        .Ok(slot) => {
+            slot.failures = old.failures
+            slot.drew = old.drew
+            slot.announce = old.announce
+            s.slots.insert(key.clone(), move slot)
+        }
+        .Err(e) => {
+            s.last_error = .Some(Complaint { message: "cannot start `${e.program}`" })
+            s.slots.insert(key.clone(), move old)
+        }
+    }
+}
+
+priv fn Supervisor.has_retiring(s: Supervisor, key: str) -> bool {
+    for r in s.retiring { if r.heirs.contains(key) { return true } }
+    false
+}
+
+/// Brings back the process that the failed `key` was taking over from. After a split, its other
+/// heirs end too.
+priv fn Supervisor.roll_back(mut s: Supervisor, key: str) needs { Children, std.sys.Clock } {
+    let back: Option<Retiring> = .None
+    let kept: Vec<Retiring> = []
+    for r in move std.mem.take(mut s.retiring) {
+        if back is .None && r.heirs.contains(key) && Children.ended(r.child) is .None { back = .Some(r) } else { kept.push(r) }
+    }
+    s.retiring = kept
+    let .Some(old) = move back else { return }
+    for heir in old.heirs { if s.slots.remove(heir) is .Some(slot) && slot.child is .Some(c) { Children.stop(c) } }
+    s.slots.insert(old.key.clone(), Slot {
+        path: old.path.clone(),
+        title: old.title.clone(),
+        child: .Some(old.child),
+        config: old.config.clone(),
+        listens: old.listens,
+        ready: true,
+        drew: true,
+        started_at: std.sys.Clock.now(),
+    })
+}
+
+/// Ends the old processes whose heirs have all drawn, or are gone; returns whether there was one.
+priv fn Supervisor.poll_retiring(mut s: Supervisor, now: u64) -> bool needs { Children } {
+    let kept: Vec<Retiring> = []
+    let changed = false
+    for r in move std.mem.take(mut s.retiring) {
+        let waiting = false
+        for heir in r.heirs { if s.slots.get_view(heir) is .Some(slot) && slot.child.is_some() && !slot.ready { waiting = true } }
+        if waiting && now < r.since + HANDOFF_MAX_NS && Children.ended(r.child) is .None { kept.push(r) } else {
+            Children.stop(r.child)
+            changed = true
+        }
+    }
+    s.retiring = kept
+    changed
+}
+
+/// What runs now, for [[Supervisor.restore]].
+pub fn Supervisor.snapshot(s: Supervisor) -> Snapshot {
+    let slots: Vec<(str, str, str)> = []
+    s.slots.for_each { key, slot =>
+        if s.is_paused || slot.child.is_some() || slot.retry_at.is_some() { slots.push((key.clone(), slot.path.clone(), slot.title.clone())) }
+    }
+    Snapshot { paused: s.is_paused, slots }
+}
+
+/// Shows again what `before` says. Processes that already do are left alone.
+pub fn Supervisor.restore(mut s: Supervisor, before: Snapshot, settings: biblioteca.AppSettings) needs { Children, std.sys.Clock } {
+    s.last_error = .None
+    if before.paused || before.slots.is_empty() {
+        s.stop()
+        s.is_paused = before.paused
+        for (key, path, title) in before.slots {
+            s.slots.insert(key.clone(), Slot { path: path.clone(), title: title.clone(), config: worker_config(settings, path, s.place(key, false)) })
+        }
+        return
+    }
+    s.is_paused = false
+    s.drop_retiring(ALL_DISPLAYS)
+    let started: Vec<str> = []
+    let old: Vec<(str, Slot)> = []
+    for key in s.slots.keys_cloned() {
+        let .Some(slot) = s.slots.remove(key) else { continue }
+        let stays = false
+        for (k, path, _) in before.slots { if k == key && path == slot.path && slot.child.is_some() { stays = true } }
+        if stays { s.slots.insert(key.clone(), move slot) } else { old.push((key.clone(), move slot)) }
+    }
+    for (key, path, title) in before.slots {
+        if s.slots.contains(key) { continue }
+        // A display that was unplugged meanwhile has nothing to show.
+        if key != ALL_DISPLAYS && !s.displays.is_empty() && !s.displays.contains(key) { continue }
+        s.restart(key, path, title, settings)
+        started.push(key.clone())
+    }
+    for (key, slot) in move old {
+        let heirs: Vec<str> = if key == ALL_DISPLAYS { started.clone() } else if started.contains(ALL_DISPLAYS) { [ALL_DISPLAYS] } else if started.contains(key) { [key.clone()] } else { [] }
+        s.retire(move slot, if started.contains(ALL_DISPLAYS) { ALL_DISPLAYS } else { key.clone() }, heirs)
+    }
+    s.restore_audio(settings)
+}
+
+/// Whether the memory of `fondo` is all that the wallpaper at `path` uses. Pages, WebM and Matroska play in
+/// processes of WebKit, which belong to the system and cannot be counted. When it is not known, no.
+priv fn holds_its_memory(path: str) -> bool needs { std.sys.Fs } {
+    if !is_dir(path) { return !plays_in_webkit(path) }
+    if biblioteca.is_music_wallpaper_dir(path) { return true }
+    let .Some(p) = biblioteca.WallpaperProject.load_or_infer_from_dir(path) else { return false }
+    match p.wallpaper_type() {
+        .Scene | .Live2D => true,
+        .Video => !plays_in_webkit(trim(p.file).to_owned()),
+        // A preset can be of anything.
+        _ => false,
+    }
+}
+
+priv fn plays_in_webkit(file: str) -> bool {
+    match extension(file) {
+        "html" | "htm" | "webm" | "mkv" => true,
+        _ => false,
+    }
+}
+
+pub fn Supervisor.status(s: Supervisor, settings: biblioteca.AppSettings, texts: Texts) -> Status needs { Children, std.sys.Fs } {
+    let playing: Vec<str> = []
+    let bytes: u64 = 0
+    let pid: Option<i32> = .None
+    let is_whole = true
+    s.slots.for_each { _, slot =>
+        if slot.child is .Some(c) {
+            if !holds_its_memory(slot.path) { is_whole = false }
+            if !playing.contains(slot.path) { playing.push(slot.path.clone()) }
+            bytes += Children.memory(c)
+        }
+    }
+    let running = s.running_count()
+    let first = s.slots.get_view(ALL_DISPLAYS)
+    if first is .None { s.slots.for_each { _, slot => if pid is .None && slot.child is .Some(c) { pid = .Some(Children.pid(c)) } } }
+    else if first is .Some(f) && f.child is .Some(c) { pid = .Some(Children.pid(c)) }
+    let title: Option<str> = .None
+    if s.slots.len() > 1 {
+        title = .Some(texts.with("status.displaysActive", [("count", "${s.slots.len()}")]))
+    } else {
+        s.slots.for_each { _, slot => title = .Some(slot.title.clone()) }
+    }
+    let music = false
+    for p in playing { if biblioteca.is_music_wallpaper_dir(p) { music = true } }
+    Status {
+        state: if s.is_paused && !s.slots.is_empty() { "paused" } else if running > 0 { "running" } else if s.last_error.is_some() { "error" } else { "stopped" },
+        active_path: s.active_path(),
+        playing_paths: playing,
+        active_title: title,
+        worker_count: running,
+        pid,
+        memory_mb: if bytes > 0 && is_whole { .Some(bytes.to_f64() / 1_048_576.0) } else { .None },
+        music_active: music,
+        paused: s.is_paused,
+        muted: settings.muted,
+        last_error: if s.last_error is .Some(c) { .Some(texts.complaint(c)) } else { .None },
+    }
+}
+
+/// Displays, or all of them as one, with a live process.
+pub fn Supervisor.running_count(s: Supervisor) -> u64 {
+    let n: u64 = 0
+    s.slots.for_each { _, slot => if slot.child.is_some() { n += 1 } }
+    n
+}

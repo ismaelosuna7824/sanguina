@@ -1,0 +1,15 @@
+{
+  "title": "Golden Bokeh Drift",
+  "type": "web",
+  "file": "index.html",
+  "preview": "preview.svg",
+  "tags": ["Abstract", "Relaxing"],
+  "general": {
+    "properties": {
+      "schemecolor": { "order": 0, "text": "Primary Bokeh Color", "type": "color", "value": "0.96 0.58 0.08" },
+      "accentcolor": { "order": 1, "text": "Accent Bokeh Color", "type": "color", "value": "0.99 0.85 0.32" },
+      "count": { "order": 2, "text": "Orb Count", "type": "slider", "min": 15, "max": 90, "step": 5, "value": 42 },
+      "speed": { "order": 3, "text": "Drift Speed", "type": "slider", "min": 0.2, "max": 2.5, "step": 0.1, "value": 1.0 }
+    }
+  }
+}

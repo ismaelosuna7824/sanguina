@@ -1,0 +1,718 @@
+/// Drawing a frame of a scene.
+namespace escena
+
+/// What a frame needs to know of the world.
+pub struct Input {
+    /// Seconds since the scene started.
+    pub time: f32
+    /// The pointer on the target, from (0, 0) at the top left to (1, 1). `.None` if it is not over it.
+    pub pointer: Option<[f32; 2]> = .None
+    pub audio: guion.Spectrum = guion.Spectrum {}
+    /// Whether this is the frame of the time before for another display. Nothing moves then.
+    pub is_repeat: bool = false
+}
+
+/// What the draws of a frame share, besides [[FrameValues]].
+@derive(Copy)
+priv struct Shot {
+    /// The target of the frame, and where the scene is drawn: the same one, or the image of the scene.
+    target: grafica.Texture
+    scene: grafica.Texture
+    target_size: [f32; 2]
+    size: [f32; 2]
+    vp: Mat4
+    projection: Mat4
+    view: View
+    /// Center of the screen in a flat scene.
+    center: [f32; 2]
+    /// Position of the pointer in the scene, if it is over it.
+    pointer: Option<[f32; 3]>
+}
+
+/// Draws a frame to `to`: a target or a layer of the format that the scene was opened for. A paused
+/// scene draws nothing.
+pub fn Scene.frame(mut s: Scene, mut g: grafica.Gpu, to: grafica.Texture, input: Input) needs { grafica.Metal, guion.Js } fails { Error } {
+    if s.run.is_paused { return }
+    let time = input.time
+    s.fit_targets(mut g, time)?
+    if s.cursor.has_news {
+        s.cursor.has_news = false
+        s.take_news()
+    }
+    s.step_timelines(time, .None)
+
+    let is_repeat = input.is_repeat && s.run.last_time == .Some(time)
+    let target = target_size(g, to).drawn
+    let pointer = input.pointer ?? [0.5, 0.5]
+    s.start_values(input, pointer, is_repeat)
+    let shot = s.frame_shot(to, target, input.pointer)
+
+    s.run.commands.clear()
+    s.run.batch = Batch {}
+    if s.stage.shadows is .Some(_) || s.stage.ssao is .Some(_) || s.stage.reflection is .Some(_) {
+        s.update_transforms(time, s.camera.parallax_shift)
+        if s.camera.projection is .Flat { s.draw_shadows([0.0; 3]) } else { s.draw_shadows(shot.view.center) }
+        s.draw_ssao(shot.vp, shot.size)
+        if s.camera.projection is .Perspective { .. } { s.draw_reflection(shot.projection, Mat4.look_at(shot.view)) }
+    }
+    for i in 0..s.textures.videos.len() {
+        let video = s.textures.videos[i]
+        if !g.video_has_started(video) || s.is_texture_shown(g.video_texture(video)) { g.request_video(video, time.to_f64()) }
+    }
+    if !s.scripts.is_empty() && !is_repeat { s.run_scripts(pointer, input.audio) }
+    s.update_transforms(time, s.camera.parallax_shift)
+
+    if s.stage.has_depth { s.fit_depth(mut g, target_size(g, shot.scene).drawn)? }
+    for c in mut s.created { c.is_drawn = false }
+    for n in 0..s.nodes.len() {
+        if !s.created.is_empty() { s.draw_created(g, shot, .Some(s.nodes[n].order)) }
+        match s.nodes[n].kind {
+            .Image { at } => s.draw_image(mut g, shot, n, at)?
+            .Model { at } => s.draw_model(shot, n, at)
+            .Particles { at } => s.draw_particles(shot, n, at)
+            .Text { at } => s.draw_text(mut g, shot, n, at)?
+            .Controller => {}
+        }
+    }
+    s.draw_created(g, shot, .None)
+    s.end_batch(shot)
+    s.draw_post(to)
+    let _ = g.submit(mut s.run.commands) catch { e => fail gpu_error(e) }
+}
+
+/// Moves the clock, the pointer and the parallax.
+fn Scene.start_values(mut s: Scene, input: Input, pointer: [f32; 2], is_repeat: bool) {
+    let time = input.time
+    let last = std.mem.replace(mut s.run.last_time, .Some(time))
+    s.run.values.time = time
+    s.run.values.frametime = if is_repeat { 0.0 } else if last is .Some(t) { std.f32.clamp(time - t, 1.0 / 240.0, 0.1) } else { 1.0 / 60.0 }
+    s.run.values.pointer = pointer
+    s.run.values.pointer_last = std.mem.replace(mut s.run.last_pointer, .Some(pointer)) ?? pointer
+    s.run.values.pointer_state = s.cursor.buttons
+    s.cursor.buttons[2] = 0.0
+    s.cursor.buttons[3] = 0.0
+    s.run.values.audio = input.audio.clone()
+
+    let p = s.camera.parallax
+    if !(p.enabled && s.camera.projection is .Flat) {
+        s.camera.parallax_at = [0.0, 0.0]
+    } else if !is_repeat {
+        let smooth = if p.delay <= 1e-3 { 1.0 } else { std.f32.clamp(1.0 - std.f32.exp(-s.run.values.frametime / p.delay), 0.01, 1.0) }
+        // Up is positive in the scene, and down for the pointer.
+        let wanted: [f32; 2] = [(pointer[0] - 0.5) * p.mouse_influence, (0.5 - pointer[1]) * p.mouse_influence]
+        for i in 0u64..2 { s.camera.parallax_at[i] += (wanted[i] - s.camera.parallax_at[i]) * smooth }
+    }
+    let at = s.camera.parallax_at
+    s.run.values.parallax = [0.5 + at[0], 0.5 + at[1]]
+    // The layers go the other way: what is on the side of the pointer comes into view.
+    s.camera.parallax_shift = [-at[0] * p.amount * s.canvas[0], -at[1] * p.amount * s.canvas[1]]
+}
+
+/// The part of a flat scene that a display of a shape shows, without zoom.
+priv fn visible_size(canvas: [f32; 2], display: [f32; 2], alignment: Alignment) -> [f32; 2] {
+    let shape = display[0] / display[1]
+    let is_wider = shape > canvas[0] / canvas[1]
+    match alignment {
+        .Cover => if is_wider { [canvas[0], canvas[0] / shape] } else { [canvas[1] * shape, canvas[1]] }
+        .Contain => if is_wider { [canvas[1] * shape, canvas[1]] } else { [canvas[0], canvas[0] / shape] }
+        .Stretch => canvas
+        .Center => display
+    }
+}
+
+/// Places the camera of a frame.
+fn Scene.frame_shot(mut s: Scene, to: grafica.Texture, target: (u32, u32), pointer: Option<[f32; 2]>) -> Shot {
+    let display: [f32; 2] = [std.num.max(target.0, 1).to_f32(), std.num.max(target.1, 1).to_f32()]
+    let has_image = !s.stage.image.is_none()
+    let whole = visible_size(s.canvas, display, s.quality.alignment)
+    s.camera.visible_size = [whole[0] / s.camera.zoom, whole[1] / s.camera.zoom]
+    let half: [f32; 2] = [s.camera.visible_size[0] * 0.5, s.camera.visible_size[1] * 0.5]
+    let c = s.view_center()
+    let view = View { eye: [c[0], c[1], 1000.0], center: [c[0], c[1], 0.0], up: [0.0, 1.0, 0.0] }
+    let projection = Mat4.ortho(c[0] - half[0], c[0] + half[0], c[1] - half[1], c[1] + half[1], -10000.0, 10000.0)
+    let vp = projection
+    let axes = Axes { right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], forward: [0.0, 0.0, -1.0] }
+    if s.camera.projection is .Perspective { fov, near, far } {
+        view = if s.camera.path is .Some(path) { path.at(s.run.values.time) } else { s.camera.view }
+        projection = Mat4.perspective(radians(std.f32.clamp(fov / s.camera.zoom, 5.0, 160.0)), display[0] / display[1], near, far)
+        vp = projection.mul(Mat4.look_at(view))
+        axes = Axes.of(view)
+    }
+    s.run.values.eye = view.eye
+    s.run.values.right = axes.right
+    s.run.values.up = axes.up
+    s.run.values.forward = axes.forward
+    Shot {
+        target: to, scene: if has_image { s.stage.image } else { to }, target_size: display
+        size: if has_image { [s.stage.image_size.0.to_f32(), s.stage.image_size.1.to_f32()] } else { display }
+        vp, projection, view, center: c, pointer: if pointer is .Some(p) { .Some(s.world_at(p)) } else { .None }
+    }
+}
+
+/// Makes the depth of the meshes as large as the scene.
+fn Scene.fit_depth(mut s: Scene, mut g: grafica.Gpu, size: (u32, u32)) needs { grafica.Metal } fails { Error } {
+    if s.stage.depth_size == size { return }
+    if !s.stage.depth.is_none() { s.textures.drop_target(mut g, s.stage.depth) }
+    s.stage.depth = s.depth_target(mut g, size)?
+    s.stage.depth_size = size
+}
+
+/// Draws the effects of each layer at the size that the layer has on screen.
+fn Scene.fit_targets(mut s: Scene, mut g: grafica.Gpu, time: f32) needs { grafica.Metal } fails { Error } {
+    s.step_camera(time, .None)
+    let pixels = s.camera.pixels_per_unit * s.camera.zoom
+    // Layers that share their images still share them after a change to the same size.
+    let changed: Vec<ImageCopy> = []
+    for n in 0..s.nodes.len() {
+        let .Image { at } = s.nodes[n].kind else { continue }
+        let .Some(fitted) = s.images[at].fitted else { continue }
+        let must_change = fitted.follow(pixels * unit_length(s.nodes[n].state.parent, s.nodes[n].state.scale), time)
+        s.images[at].fitted = .Some(fitted)
+        if !must_change { continue }
+        let size = fitted.size()
+        for old in s.images[at].fitted_targets(g) {
+            let new = grafica.Texture.NONE
+            for c in changed { if c.from == old && target_size(g, c.to) == size { new = c.to } }
+            if new.is_none() {
+                new = s.textures.target(mut g, target_desc(size))?
+                changed.push(ImageCopy { from: old, to: new })
+            }
+            s.images[at].replace_target(g, old, new)
+        }
+    }
+    for c in changed { if !s.is_target_used(c.from) { s.textures.drop_target(mut g, c.from) } }
+}
+
+/// The images of a layer that follow its size on screen.
+fn ImageLayer.fitted_targets(l: ImageLayer, g: grafica.Gpu) -> Vec<grafica.Texture> {
+    let out: Vec<grafica.Texture> = []
+    for p in l.passes {
+        if p.target is .Image { texture } { add_fitted(g, texture, mut out) }
+        for c in p.copies {
+            add_fitted(g, c.from, mut out)
+            add_fitted(g, c.to, mut out)
+        }
+    }
+    for c in l.channels { if c.pass.target is .Image { texture } { add_fitted(g, texture, mut out) } }
+    out
+}
+
+priv fn add_fitted(g: grafica.Gpu, t: grafica.Texture, mut out: Vec<grafica.Texture>) {
+    if g.info(t) is .Some(i) && i.shader_size is .Some(_) && !out.contains(t) { out.push(t) }
+}
+
+fn ImageLayer.replace_target(mut l: ImageLayer, g: grafica.Gpu, old: grafica.Texture, new: grafica.Texture) {
+    for p in mut l.passes { p.replace_target(g, old, new) }
+    for c in mut l.channels { c.pass.replace_target(g, old, new) }
+}
+
+/// Draws to `new` what went to `old`, and reads it where that was read.
+fn Pass.replace_target(mut p: Pass, g: grafica.Gpu, old: grafica.Texture, new: grafica.Texture) {
+    p.replace_texture(g, old, new)
+    if p.target is .Image { texture } && texture == old { p.target = .Image { texture: new } }
+    for c in mut p.copies {
+        if c.from == old { c.from = new }
+        if c.to == old { c.to = new }
+    }
+}
+
+/// Frees the images that layers asked for while they loaded and then did without, such as the second
+/// one of a chain with a single effect.
+fn Scene.drop_unused_targets(mut s: Scene, mut g: grafica.Gpu, move pool: TargetPool) needs { grafica.Metal } {
+    let TargetPool { shared, tinted, kept, exact } = move pool
+    for list in [shared, tinted, exact] { for x in list { kept.push(x.texture) } }
+    for t in kept { if !s.is_target_used(t) { s.textures.drop_target(mut g, t) } }
+}
+
+/// Whether some layer still draws to an image or reads it.
+fn Scene.is_target_used(s: Scene, t: grafica.Texture) -> bool {
+    for l in s.images {
+        if l.capture_into == t || l.clear_first == t || (l.composite is .Some(c) && (c.from == t || c.to == t)) { return true }
+        for p in l.passes { if p.uses_image(t) { return true } }
+        for c in l.channels { if c.pass.uses_image(t) { return true } }
+    }
+    false
+}
+
+fn Pass.uses_image(p: Pass, t: grafica.Texture) -> bool {
+    if p.reads(t) || (p.target is .Image { texture } && texture == t) { return true }
+    for c in p.copies { if c.from == t || c.to == t { return true } }
+    false
+}
+
+/// Whether something on screen reads a texture. Scenes with several versions stack their videos and
+/// leave all but one transparent: decoding those would be wasted.
+fn Scene.is_texture_shown(s: Scene, t: grafica.Texture) -> bool {
+    let is_hidden = false
+    for n in s.nodes {
+        let .Image { at } = n.kind else { continue }
+        let l: view ImageLayer = s.images[at]
+        let reads = false
+        for p in l.passes { if p.reads(t) { reads = true } }
+        if !reads { continue }
+        if n.state.is_shown() && (l.fullscreen || l.passes.len() > 1 || n.state.alpha > 1e-4) { return true }
+        is_hidden = true
+    }
+    if !is_hidden { return true }
+    // What else reads it, such as particles, counts as visible.
+    for l in s.images { for c in l.channels { if c.pass.reads(t) { return true } } }
+    for m in s.models { for p in m.parts { if p.pass.reads(t) { return true } } }
+    for l in s.particles { for d in l.draws { if d.reads(t) { return true } } }
+    for x in s.templates {
+        for i in x.image { if i.pass.reads(t) { return true } }
+        for l in x.particles { for d in l.draws { if d.reads(t) { return true } } }
+    }
+    false
+}
+
+fn ParticleDraw.reads(d: ParticleDraw, t: grafica.Texture) -> bool {
+    if d.texture == t || d.normals == t { return true }
+    for p in d.custom { if p.reads(t) { return true } }
+    false
+}
+
+// ---- the pass of the scene ---------------------------------------------------------------------
+
+/// Starts drawing to the scene, unless the last draw already did.
+fn Scene.batch(mut s: Scene, f: Shot) {
+    if s.run.batch.is_open { return }
+    let load: grafica.Load = if s.run.batch.is_cleared || !s.stage.clears { .Keep } else { load_of(s.stage.clear_color) }
+    s.run.commands.begin_pass(grafica.Pass {
+        color: f.scene, load, depth: s.stage.depth
+        depth_load: if s.run.batch.is_depth_cleared { grafica.DepthLoad.Keep } else { grafica.DepthLoad.Clear { depth: 1.0 } }
+    })
+    s.run.batch = Batch { is_open: true, is_cleared: true, is_depth_cleared: true }
+}
+
+/// Finishes what was being drawn to the scene, because something reads it or needs another target.
+fn Scene.end_batch(mut s: Scene, f: Shot) {
+    if !s.run.batch.is_open && !s.run.batch.is_cleared && s.stage.clears { s.batch(f) }
+    if !s.run.batch.is_open { return }
+    s.run.commands.end_pass()
+    s.run.batch.is_open = false
+}
+
+// ---- passes ------------------------------------------------------------------------------------
+
+/// Records the pipeline, the uniforms and the textures of a pass.
+fn FrameState.set_pass(mut r: FrameState, p: Pass, d: DrawValues, input: PassInput, page: u64) {
+    r.commands.set_pipeline(p.pipeline)
+    if p.vertex.has_uniforms() {
+        p.vertex.write(r.values, d, r.arrays, p.resolutions, p.texels, mut r.block)
+        r.commands.set_uniforms(.Vertex, r.block)
+    }
+    if p.fragment.has_uniforms() {
+        p.fragment.write(r.values, d, r.arrays, p.resolutions, p.texels, mut r.block)
+        r.commands.set_uniforms(.Fragment, r.block)
+    }
+    for b in p.bindings {
+        // Slots without a texture read white, and an empty color table changes nothing.
+        if b.is_volume != (p.volumes.get_cloned(b.slot) ?? false) { continue }
+        let t = p.texture_in(b, input, page)
+        if !t.is_none() { r.commands.set_texture(b.stage, b.index, t) }
+    }
+}
+
+fn Pass.texture_in(p: Pass, b: Binding, input: PassInput, page: u64) -> grafica.Texture {
+    if input == .Tinted && p.tinted is .Some(list) { return list.get_cloned(b.slot) ?? grafica.Texture.NONE }
+    if input == .Untouched && p.untouched is .Some(u) && u.textures is .Some(list) { return list.get_cloned(b.slot) ?? grafica.Texture.NONE }
+    if b.slot == 0 && page < p.pages.len() && b.stage == .Fragment { return p.pages[page] }
+    p.textures.get_cloned(b.slot) ?? grafica.Texture.NONE
+}
+
+/// Works out the constants that scripts and timelines change.
+fn FrameState.set_constants(mut r: FrameState, p: Pass) {
+    r.arrays.scripted.clear()
+    r.arrays.animated.clear()
+    for c in p.scripted { r.arrays.scripted.push(c.shown) }
+    for a in p.animated { r.arrays.animated.push(a.track.track.eval_vec4(a.track.frame(r.values.time, r.script_frames), a.base)) }
+}
+
+fn FrameState.draw_mesh(mut r: FrameState, m: Mesh) {
+    r.commands.set_vertex_buffer(m.vertices, 0)
+    r.commands.set_index_buffer(m.indices)
+    r.commands.draw_indexed(0, m.count, 0, 1)
+}
+
+fn FrameState.draw_quad(mut r: FrameState, b: grafica.Buffer) {
+    r.commands.set_vertex_buffer(b, 0)
+    r.commands.draw(6, 1)
+}
+
+// ---- images ------------------------------------------------------------------------------------
+
+/// Whether an image layer draws anything in this frame.
+fn Scene.draws_image(s: Scene, node: u64, at: u64) -> bool {
+    let l: view ImageLayer = s.images[at]
+    if l.skip_when_silent && s.run.values.audio.is_silent() { return false }
+    if l.composite is .Some(c) && !s.is_sampled(c.to) { return false }
+    let state = s.nodes[node].state
+    if !state.is_shown() || l.group_hidden { return false }
+    // Opacity is about the image of the layer, before its effects. The ones that write their own
+    // alpha stay visible on a transparent layer, and a composition layer has no image of its own.
+    let has_effects = l.passes.len() > 1 && !l.is_compose
+    l.fullscreen || has_effects || state.alpha > 1e-4
+}
+
+/// Whether a visible layer reads the image of another one.
+fn Scene.is_sampled(s: Scene, t: grafica.Texture) -> bool {
+    for n in s.nodes {
+        if n.kind is .Image { at } && n.state.is_shown() { for p in s.images[at].passes { if p.textures.contains(t) { return true } } }
+    }
+    false
+}
+
+/// Place of an image layer in the scene.
+fn Scene.image_matrix(s: Scene, f: Shot, node: u64, at: u64) -> Mat4 {
+    let l: view ImageLayer = s.images[at]
+    let n: view Node = s.nodes[node]
+    let v: view FrameValues = s.run.values
+    let model = if l.fullscreen {
+        Mat4.translate(f.center[0], f.center[1], 0.0)
+    } else if l.is_sprite {
+        let place = n.state.origin
+        if l.camera_relative { for i in 0u64..3 { place[i] += v.eye[i] } }
+        let k = n.state.scale
+        n.state.parent.mul(Mat4 { m: [
+            v.right[0] * k[0], v.right[1] * k[0], v.right[2] * k[0], 0.0
+            v.up[0] * k[1], v.up[1] * k[1], v.up[2] * k[1], 0.0
+            v.forward[0] * k[2], v.forward[1] * k[2], v.forward[2] * k[2], 0.0
+            place[0], place[1], place[2], 1.0
+        ] })
+    } else {
+        let shift = s.camera.parallax_shift
+        n.state.parent.mul(n.state.local([shift[0] * n.depth[0], shift[1] * n.depth[1]]))
+    }
+    if l.shift == [0.0, 0.0] { model } else { model.mul(Mat4.translate(l.shift[0], l.shift[1], 0.0)) }
+}
+
+fn Scene.draw_image(mut s: Scene, mut g: grafica.Gpu, f: Shot, node: u64, at: u64) needs { grafica.Metal } fails { Error } {
+    if !s.draws_image(node, at) { return }
+    let state = s.nodes[node].state
+    if s.images[at].text is .Some(text) {
+        let tint: [f32; 3] = [state.color[0] * state.brightness, state.color[1] * state.brightness, state.color[2] * state.brightness]
+        if !s.texts[text].sync(mut g, .Some(tint))? { return }
+    }
+    if !s.images[at].capture_into.is_none() && !s.stage.image.is_none() {
+        s.end_batch(f)
+        s.run.commands.copy_texture(s.stage.image, s.images[at].capture_into)
+    }
+    if !s.images[at].clear_first.is_none() {
+        s.end_batch(f)
+        s.run.commands.begin_pass(grafica.Pass { color: s.images[at].clear_first, load: .Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } })
+        s.run.commands.end_pass()
+    }
+    s.pose_image(mut g, node, at)?
+
+    let model = s.image_matrix(f, node, at)
+    let world = f.vp.mul(model)
+    let is_tinted = state.is_tinted()
+    let base = DrawValues {
+        mvp: world, effect_mvp: world, model, vp: f.vp, ortho: .Some(s.images[at].ortho), color: state.color, brightness: state.brightness
+        alpha: state.alpha, viewport: f.size, texel_viewport: f.size
+    }
+    for k in 0..s.images[at].passes.len() {
+        let l: view ImageLayer = s.images[at]
+        let p: view Pass = l.passes[k]
+        if !l.runs(p, is_tinted) { continue }
+        if !p.copies.is_empty() {
+            s.end_batch(f)
+            for c in p.copies { s.run.commands.copy_texture(c.from, c.to) }
+        }
+        let d = base
+        let page: u64 = 0
+        if k == 0 && l.sheet is .Some(x) { page = place_frame(s.textures.sheet_list[x.sheet], x.forced, s.run.values.time, mut d) }
+        s.run.set_constants(p)
+        let input = l.input_of(p, is_tinted)
+        match p.target {
+            .Scene => {
+                // A composition layer that covers the scene reads it as the screen shows it, so the
+                // camera must not move it again.
+                let is_flat_view = l.fullscreen && (l.is_compose || s.camera.projection is .Perspective { .. })
+                d.mvp = if p.geometry == .Full { IDENTITY } else if is_flat_view { l.ortho } else { world }
+                s.batch(f)
+                s.run.set_pass(p, d, input, page)
+                s.run.draw_geometry(l, p.geometry, s.full_quad)
+            }
+            .Final => {
+                d.mvp = if p.geometry == .Full { IDENTITY } else { l.ortho }
+                d.viewport = f.target_size
+                d.texel_viewport = f.target_size
+                s.end_batch(f)
+                s.run.commands.begin_pass(grafica.Pass { color: f.target, load: .DontCare })
+                s.run.set_pass(p, d, input, page)
+                s.run.draw_geometry(l, p.geometry, s.full_quad)
+                s.run.commands.end_pass()
+            }
+            .Image { texture } => {
+                d.mvp = if p.geometry == .Full { IDENTITY } else if p.geometry == .Capture { world } else { l.ortho }
+                d.viewport = drawn_size(g, texture)
+                // It is always about the whole layer or scene, also in a smaller image.
+                d.texel_viewport = if l.fullscreen { f.size } else { l.image_size }
+                s.end_batch(f)
+                let load: grafica.Load = if p.geometry == .Full || p.geometry == .Capture { .DontCare } else { .Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+                s.run.commands.begin_pass(grafica.Pass { color: texture, load })
+                s.run.set_pass(p, d, input, page)
+                s.run.draw_geometry(l, p.geometry, s.full_quad)
+                s.run.commands.end_pass()
+                if k == 0 && !l.channels.is_empty() { s.draw_channels(g, node, at) }
+            }
+        }
+    }
+    if s.images[at].composite is .Some(c) {
+        s.end_batch(f)
+        s.run.commands.copy_texture(c.from, c.to)
+    }
+}
+
+priv fn drawn_size(g: grafica.Gpu, t: grafica.Texture) -> [f32; 2] {
+    let size = target_size(g, t).drawn
+    [size.0.to_f32(), size.1.to_f32()]
+}
+
+fn FrameState.draw_geometry(mut r: FrameState, l: ImageLayer, what: Geometry, full: grafica.Buffer) {
+    match what {
+        .Puppet => { if l.puppet is .Some(m) { r.draw_mesh(m) } }
+        .Quad | .Capture => r.draw_quad(l.quad)
+        .WholeQuad => r.draw_quad(l.whole_quad)
+        .Full => r.draw_quad(full)
+    }
+}
+
+/// Works out the bones of a puppet, and moves the vertices that its clips change one by one.
+fn Scene.pose_image(mut s: Scene, mut g: grafica.Gpu, node: u64, at: u64) needs { grafica.Metal } fails { Error } {
+    s.run.arrays.clear()
+    let .Some(r) = s.images[at].rig else { return }
+    let time = s.run.values.time
+    fill_blends(s.nodes[node].scripts, s.rigs[r].layer_sources().len(), mut s.run.blends)
+    if !s.images[at].morph.is_empty() && s.images[at].puppet is .Some(mesh) {
+        let changed = s.images[at].morph[0].pose(mut s.rigs[r], time, s.run.blends)
+        if changed { g.write_buffer(mesh.vertices, 0, s.images[at].morph[0].vertices) catch { e => fail gpu_error(e) } }
+    }
+    if s.rigs[r].has_bone_alpha() { s.rigs[r].bone_alphas(time, s.run.blends, mut s.run.arrays.bone_alphas) }
+    s.run.pose_bones(mut s.rigs[r])
+}
+
+/// Makes room for `size` bytes.
+priv fn grow(mut b: Vec<u8>, size: u64) { if b.len() < size { b.resize_u8(size, 0) } }
+
+fn FrameState.pose_bones(mut r: FrameState, mut rig: simulacion.Rig) {
+    r.arrays.bones.truncate(rig.bone_count() * simulacion.BONE_BYTES)
+    grow(mut r.arrays.bones, rig.bone_count() * simulacion.BONE_BYTES)
+    let _ = rig.write_bones(r.values.time, r.blends, mut r.arrays.bones[..])
+}
+
+/// Moves the vertices to where the morph targets are at `time`. False if they already were there.
+fn MorphMesh.pose(mut m: MorphMesh, mut rig: simulacion.Rig, time: f32, blends: [Option<f32>]) -> bool {
+    m.next.clear()
+    rig.morph_weights(time, blends, mut m.next)
+    if m.next == m.weights { return false }
+    for x in m.slots {
+        let v = x.vertex.to_u64()
+        if v >= m.rest.len() { continue }
+        let offset = rig.morph_offset(m.next, x.slot)
+        let at = m.rest[v]
+        write_f32s(mut m.vertices, v * VERTEX_STRIDE.to_u64(), 12, [at[0] + offset[0], at[1] + offset[1], at[2] + offset[2]])
+    }
+    std.mem.swap(mut m.weights, mut m.next)
+    true
+}
+
+/// Paints the channels of a puppet over its image.
+fn Scene.draw_channels(mut s: Scene, g: grafica.Gpu, node: u64, at: u64) {
+    if s.images[at].rig is .Some(r) { s.rigs[r].blend_weights(s.run.values.time, s.run.blends, mut s.run.arrays.blend_weights) }
+    let is_painted = false
+    for w in s.run.arrays.blend_weights { if w > 1e-4 { is_painted = true } }
+    if is_painted {
+        let bones = std.mem.take(mut s.run.arrays.bones)
+        let alphas = std.mem.take(mut s.run.arrays.bone_alphas)
+        s.run.arrays.scripted.clear()
+        s.run.arrays.animated.clear()
+        for c in s.images[at].channels {
+            let .Image { texture } = c.pass.target else { continue }
+            let size = drawn_size(g, texture)
+            s.run.commands.begin_pass(grafica.Pass { color: texture })
+            s.run.set_pass(c.pass, DrawValues { mvp: c.ortho, effect_mvp: c.ortho, model: IDENTITY, vp: c.ortho, viewport: size, texel_viewport: size }, .Own, 0)
+            s.run.draw_mesh(c.mesh)
+            s.run.commands.end_pass()
+        }
+        s.run.arrays.bones = move bones
+        s.run.arrays.bone_alphas = move alphas
+    }
+    s.run.arrays.blend_weights.clear()
+}
+
+// ---- everything else ---------------------------------------------------------------------------
+
+/// Draws a part of a mesh in the current pass.
+fn Scene.draw_model_part(mut s: Scene, at: u64, part: u64, d: DrawValues) {
+    let p: view ModelPart = s.models[at].parts[part]
+    s.run.set_pass(p.pass, d, .Own, 0)
+    s.run.draw_mesh(p.mesh)
+}
+
+fn Scene.draw_model(mut s: Scene, f: Shot, node: u64, at: u64) {
+    let state = s.nodes[node].state
+    if !state.is_shown() || state.alpha <= 1e-4 { return }
+    s.run.arrays.clear()
+    if s.models[at].rig is .Some(r) {
+        fill_blends(s.nodes[node].scripts, s.rigs[r].layer_sources().len(), mut s.run.blends)
+        s.run.pose_bones(mut s.rigs[r])
+    }
+    let depth = s.nodes[node].depth
+    let shift = s.camera.parallax_shift
+    let model = state.parent.mul(state.local([shift[0] * depth[0], shift[1] * depth[1]]))
+    let mvp = f.vp.mul(model)
+    s.batch(f)
+    for k in 0..s.models[at].parts.len() {
+        s.run.set_constants(s.models[at].parts[k].pass)
+        s.draw_model_part(at, k, DrawValues {
+            mvp, effect_mvp: mvp, model, vp: f.vp, color: state.color, brightness: state.brightness, alpha: state.alpha, viewport: f.size, texel_viewport: f.size
+        })
+    }
+}
+
+fn Scene.draw_particles(mut s: Scene, f: Shot, node: u64, at: u64) {
+    let state = s.nodes[node].state
+    if !state.is_shown() || state.alpha <= 1e-4 { return }
+    if s.particles[at].particles.needs_scene_capture() && !s.stage.below.is_none() {
+        s.end_batch(f)
+        s.run.commands.copy_texture(s.stage.image, s.stage.below)
+    }
+    let depth = s.nodes[node].depth
+    let shift = s.camera.parallax_shift
+    let model = state.parent.mul(state.local([shift[0] * depth[0], shift[1] * depth[1]]))
+    s.batch(f)
+    s.run.draw_systems(mut s.particles[at], f, model, s.stage.below)
+}
+
+/// Moves the particles of a layer and draws them in the current pass.
+fn FrameState.draw_systems(mut r: FrameState, mut l: ParticleLayer, f: Shot, model: Mat4, below: grafica.Texture) {
+    l.particles.update(r.values.time, model.m, f.pointer)
+    r.arrays.clear()
+    for i in 0..std.num.min(l.particles.systems.len(), l.draws.len()) {
+        let x: view simulacion.ParticleSystem = l.particles.systems[i]
+        let d: view ParticleDraw = l.draws[i]
+        if x.live() == 0 { continue }
+        if !d.custom.is_empty() {
+            grow(mut r.vertices, 6 * simulacion.VERTEX_BYTES * std.num.max(x.max_count, 1))
+            let count = x.write_vertices(mut r.vertices[..])
+            if count == 0 { continue }
+            let place = Mat4 { m: x.model }
+            let mvp = f.vp.mul(place)
+            r.set_pass(d.custom[0], DrawValues { mvp, effect_mvp: mvp, model: place, vp: f.vp, viewport: f.size, texel_viewport: f.size, render_vars: [x.render_var0(), x.render_var1()] }, .Own, 0)
+            r.commands.set_vertices(r.vertices.view_of()[..count.to_u64() * simulacion.VERTEX_BYTES])
+            r.commands.draw(count, 1)
+            continue
+        }
+        grow(mut r.vertices, simulacion.INSTANCE_BYTES * std.num.max(x.max_count, 1))
+        let count = x.write_instances(mut r.vertices[..])
+        if count == 0 { continue }
+        grow(mut r.particle_block, simulacion.UNIFORM_BYTES)
+        let _ = x.write_uniforms(f.vp.m, mut r.particle_block[..])
+        r.commands.set_pipeline(d.pipeline)
+        r.commands.set_uniforms(.Both, r.particle_block)
+        r.commands.set_texture(.Fragment, 0, d.texture)
+        if x.refracts {
+            r.commands.set_texture(.Fragment, 1, d.normals)
+            r.commands.set_texture(.Fragment, 2, below)
+        }
+        r.commands.set_instances(r.vertices.view_of()[..count.to_u64() * simulacion.INSTANCE_BYTES])
+        r.commands.draw(6, count)
+    }
+}
+
+/// Brings the picture of a text up to date. False if there is nothing to draw.
+fn TextLayer.sync(mut t: TextLayer, mut g: grafica.Gpu, tint: Option<[f32; 3]>) -> bool needs { grafica.Metal } fails { Error } {
+    if t.shown is .Some(now) { sync_text(mut t.text, mut g, now, tint)? } else { sync_text(mut t.text, mut g, t.initial, tint)? }
+}
+
+priv fn sync_text(mut t: grafica.Text, mut g: grafica.Gpu, now: str, tint: Option<[f32; 3]>) -> bool needs { grafica.Metal } fails { Error } {
+    try {
+        if tint is .Some(rgb) { t.sync_tinted(mut g, now, rgb)? } else { t.sync(mut g, now)? }
+    } catch { e => fail gpu_error(e) }
+}
+
+fn Scene.draw_text(mut s: Scene, mut g: grafica.Gpu, f: Shot, node: u64, at: u64) needs { grafica.Metal } fails { Error } {
+    let state = s.nodes[node].state
+    if s.quality.skip_text || !state.is_shown() || state.alpha <= 1e-4 { return }
+    if !s.texts[at].sync(mut g, .None)? { return }
+    let depth = s.nodes[node].depth
+    let shift = s.camera.parallax_shift
+    let mvp = f.vp.mul(state.parent.mul(state.local([shift[0] * depth[0], shift[1] * depth[1]])))
+    s.batch(f)
+    s.texts[at].text.draw(mut s.run.commands, s.text_pipeline, mvp.m, state.color, state.brightness, state.alpha)
+}
+
+/// Draws the layers that scripts created: the ones whose place is up to `order`, or the rest.
+fn Scene.draw_created(mut s: Scene, g: grafica.Gpu, f: Shot, order: Option<u64>) {
+    for i in 0..s.created.len() {
+        if s.created[i].is_drawn { continue }
+        if order is .Some(limit) && !(s.created[i].order is .Some(place) && place <= limit) { continue }
+        s.created[i].is_drawn = true
+        let state = s.created[i].state
+        if !state.visible || state.alpha <= 1e-4 { continue }
+        if !s.created[i].particles.is_empty() {
+            s.batch(f)
+            s.run.draw_systems(mut s.created[i].particles[0], f, state.local([0.0, 0.0]), s.stage.below)
+            continue
+        }
+        let template = s.created[i].template
+        if s.templates[template].image.is_empty() { continue }
+        let t: view TemplateImage = s.templates[template].image[0]
+        let pivot = s.created[i].pivot
+        let model = state.local([0.0, 0.0]).mul(Mat4.translate(pivot[0] * t.size[0], pivot[1] * t.size[1], 0.0))
+        let mvp = f.vp.mul(model)
+        let d = DrawValues { mvp, effect_mvp: mvp, model, vp: f.vp, color: state.color, alpha: state.alpha, viewport: f.size, texel_viewport: f.size }
+        let page: u64 = 0
+        if t.sheet is .Some(k) { page = place_frame(s.textures.sheet_list[k], .None, s.run.values.time, mut d) }
+        s.batch(f)
+        s.run.arrays.clear()
+        s.run.set_pass(t.pass, d, .Own, page)
+        s.run.draw_quad(t.quad)
+    }
+}
+
+/// Chooses the frame of an animated texture: `forced`, or the one of `time`. Returns its page.
+priv fn place_frame(x: grafica.SpriteSheet, forced: Option<u64>, time: f32, mut d: DrawValues) -> u64 {
+    if x.frames.is_empty() { return 0 }
+    let k: u64 = 0
+    if forced is .Some(n) {
+        k = std.num.min(n, x.frames.len() - 1)
+    } else if x.total_duration > 1e-5 {
+        let t = time - std.f32.floor(time / x.total_duration) * x.total_duration
+        let end: f32 = 0.0
+        for i in 0..x.frames.len() {
+            end += grafica.frame_duration(x.frames[i])
+            if t < end {
+                k = i
+                break
+            }
+        }
+    }
+    let f = x.frames[k]
+    let page = std.num.min(f.image_id.to_u64(), std.num.max(x.page_sizes.len(), 1) - 1)
+    let size: (u32, u32) = if page < x.page_sizes.len() { x.page_sizes[page] } else { (1, 1) }
+    let (w, h) = (std.num.max(size.0, 1).to_f32(), std.num.max(size.1, 1).to_f32())
+    d.frame_offset = [f.x / w, f.y / h]
+    d.frame_axes = [f.width / w, f.width_y / h, f.height_x / w, f.height / h]
+    page
+}
+
+/// Draws a frame of a scene of format `Rgba8` and returns its RGBA pixels. It waits for the videos of
+/// the scene.
+pub fn Scene.render_rgba(mut s: Scene, mut g: grafica.Gpu, width: u32, height: u32, input: Input) -> Vec<u8> needs { grafica.Metal, guion.Js } fails { Error } {
+    let target = g.target(grafica.TargetDesc { width, height, format: s.format }) catch { e => fail gpu_error(e) }
+    let drawn = try s.frame(mut g, target, input)
+    if drawn is .Ok(_) && !s.textures.videos.is_empty() {
+        g.wait_videos()
+        drawn = try s.frame(mut g, target, Input { is_repeat: true, ..input.clone() })
+    }
+    let pixels = try g.read_rgba(target)
+    g.free_texture(target)
+    if drawn is .Err(e) { fail e.clone() }
+    match move pixels {
+        .Ok(p) => p
+        .Err(e) => fail gpu_error(e)
+    }
+}

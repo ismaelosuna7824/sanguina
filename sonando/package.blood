@@ -1,0 +1,11 @@
+/// `sonando`: the "Now Playing" wallpaper: cover, track, progress and a spectrum, drawn with `grafica`.
+Package {
+    name: "sonando"
+    version: "0.1.0"
+    entry: "sonando.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "grafica", allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

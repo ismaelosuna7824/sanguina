@@ -1,0 +1,70 @@
+namespace biblioteca
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+test "tolerates bound objects, strings and null arrays" {
+    assert flex_f32(json("{\"user\": \"p\", \"value\": \"32.5 16.0\"}")?) == .Some(32.5)
+    assert flex_bool(json("{\"user\": \"flag\", \"value\": 1}")?) == .Some(true)
+    assert flex_u32(json("\"4.0\"")?) == .Some(4)
+    assert flex_strs(json("\"sounds/rain.mp3\"")?) == ["sounds/rain.mp3"]
+    assert flex_strs(json("null")?).is_empty()
+    assert flex_strs(json("[\"a\", 1, null, \"\"]")?) == ["a", ""]
+}
+
+test "numbers round, saturate and refuse what they cannot hold" {
+    assert flex_u32(json("2.5")?) == .Some(3)
+    assert flex_u32(json("-1")?) == .None
+    assert flex_u32(json("5000000000")?) == .Some(std.u32.MAX)
+    assert flex_u32(json("true")?) == .None
+    assert flex_u32(json("\"nan\"")?) == .None
+    assert flex_u64(json("18446744073709551615")?) == .Some(std.u64.MAX)
+    assert flex_i32(json("-2.5")?) == .Some(-3)
+    assert flex_i32(json("9999999999")?) == .Some(std.i32.MAX)
+    assert flex_i32(json("\"-7 1\"")?) == .Some(-7)
+    assert flex_f64(json("true")?) == .Some(1.0)
+    assert flex_f64(json("\"\"")?) == .None
+    assert flex_f64(json("[1]")?) == .None
+}
+
+test "bools read words in any case" {
+    for yes in ["\" TRUE \"", "\"on\"", "\"Yes\"", "0.5"] { assert flex_bool(json(yes)?) == .Some(true) }
+    for no in ["\"off\"", "\"\"", "0", "false"] { assert flex_bool(json(no)?) == .Some(false) }
+    for neither in ["\"maybe\"", "null", "[]", "{\"value\": null}"] { assert flex_bool(json(neither)?) == .None }
+}
+
+test "strings take numbers in one spelling" {
+    for pair in [("12", "12"), ("1.50", "1.5"), ("1e2", "100.0"), ("-0", "-0.0"), ("18446744073709551615", "18446744073709551615"), ("true", "true")] {
+        assert flex_str(json(pair.0)?) == pair.1
+    }
+    assert flex_opt_str(json("{\"value\": \"x\"}")?) is .None
+    assert flex_opt_str(json("null")?) is .None
+}
+
+test "vectors split at any unicode space" {
+    assert parse_vec3_str(" 960\t540  0 9") == .Some([960.0, 540.0, 0.0])
+    assert parse_vec3_str("1\u{a0}2\u{3000}3") == .Some([1.0, 2.0, 3.0])
+    assert parse_vec3_str("1 2") is .None
+    assert parse_vec3_str("1 x 3") is .None
+    assert parse_vec2_str("1920 1080") == .Some([1920.0, 1080.0])
+    assert parse_vec2_str("") is .None
+    assert trim("\u{3000} é \u{a0}") == "é"
+    assert trim(" \n") == ""
+}
+
+test "isolates malformed scene objects and reads jsonc project and scene" {
+    let doc = SceneDocument.parse("\u{feff}{\n  // Workshop comment\n  \"general\": { \"orthogonalprojection\": { \"width\": \"1920\", \"height\": 1080.0, }, },\n  \"objects\": [\n    { \"id\": 1, \"name\": \"Valid\", \"image\": \"models/bg.json\", },\n    \"completely_alien_future_node\",\n  ],\n}")?
+    assert doc.objects.len() == 1
+    assert doc.objects[0].name == "Valid"
+    let .Some(ortho) = doc.general.orthogonalprojection else { fail std.NotFound {} }
+    assert ortho.width == 1920
+    assert ortho.height == 1080
+
+    let project = WallpaperProject.parse("\u{feff}{\n  /* trailing comma + type drift */\n  \"title\": \"Test\",\n  \"type\": \"Scene\",\n  \"tags\": null,\n  \"general\": {\n    \"supportsaudioprocessing\": 1,\n    \"properties\": {\n      \"speed\": { \"order\": \"10\", \"text\": null, \"type\": \"slider\", \"min\": \"0.1\", \"max\": 5, \"options\": null, },\n    },\n  },\n}")?
+    assert project.general.supportsaudioprocessing
+    let .Some(speed) = project.general.properties.get_view("speed") else { fail std.NotFound {} }
+    assert speed.order == 10
+    assert speed.min == .Some(0.1)
+    assert speed.max == .Some(5.0)
+    assert speed.options.is_empty()
+    assert speed.kind() is .Slider
+}

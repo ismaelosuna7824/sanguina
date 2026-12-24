@@ -1,0 +1,131 @@
+namespace audio
+
+@derive(Copy)
+priv struct Area { color: [u8; 3], rows: u32 }
+
+priv fn colors_of(width: u32, areas: [Area]) -> CoverColors needs { std.test.Asserts } {
+    let rgba: Vec<u8> = []
+    let height: u32 = 0
+    for a in areas {
+        height += a.rows
+        for _i in 0..a.rows * width {
+            for c in a.color { rgba.push(c) }
+            rgba.push(255)
+        }
+    }
+    let c = Cover.from_rgba(width, height, move rgba)
+    assert c.is_some()
+    if c is .Some(made) { made.colors } else { CoverColors {} }
+}
+
+priv fn is_near(color: [f32; 3], want: [u8; 3]) -> bool {
+    for i in 0u64..3 {
+        let d = color[i] * 255.0 - want[i].to_f32()
+        if d > 12.0 || d < -12.0 { return false }
+    }
+    true
+}
+
+test "colors are the prominent hues and skip grays" {
+    let c = colors_of(8, [
+        Area { color: [128, 128, 128], rows: 60 }, Area { color: [250, 250, 250], rows: 20 }
+        Area { color: [200, 20, 20], rows: 12 }, Area { color: [210, 30, 20], rows: 4 }
+        Area { color: [20, 40, 200], rows: 8 }, Area { color: [30, 160, 40], rows: 4 }
+    ])
+    assert is_near(c.primary, [200, 20, 20])
+    assert is_near(c.secondary, [20, 40, 200])
+    assert is_near(c.tertiary, [30, 160, 40])
+    // Neither blue nor green can be read over this red.
+    assert c.high_contrast == [1.0, 1.0, 1.0]
+    assert c.text == [1.0, 1.0, 1.0]
+}
+
+test "text uses a color of the cover that contrasts" {
+    let c = colors_of(4, [Area { color: [250, 220, 60], rows: 10 }, Area { color: [30, 20, 120], rows: 4 }])
+    assert c.text == c.secondary
+    assert c.high_contrast == [0.0, 0.0, 0.0]
+    assert contrast(c.primary, c.text) >= READABLE
+}
+
+test "covers without color still give readable text" {
+    for gray in [0u8, 40u8, 128u8, 255u8] {
+        let c = colors_of(4, [Area { color: [gray, gray, gray], rows: 4 }])
+        assert contrast(c.primary, c.text) >= READABLE
+    }
+}
+
+priv fn png(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _i in 0..w * h { for c in color { pixels.push(c) } }
+    image.png_encode(image.Image { w, h, pixels: move pixels })?
+}
+
+test "files are decoded, reduced and told apart" {
+    let red = png(1024, 512, [255, 0, 0, 255])?
+    let blue = png(1024, 512, [0, 0, 255, 255])?
+    let c = Cover.decode(red)?
+    assert c.width == 512
+    assert c.height == 256
+    assert c.rgba.len() == 512 * 256 * 4
+    assert is_near(c.colors.primary, [255, 0, 0])
+    assert c.is_from(red)
+    assert !c.is_from(blue)
+}
+
+priv fn refused(file: [u8]) -> bool {
+    try { let _ = Cover.decode(file)?; false } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => true }
+}
+
+test "what is not a cover is refused" {
+    assert refused(b"not an image")
+    assert refused(b"")
+    let red = png(16, 16, [255, 0, 0, 255])?
+    assert refused(red[0..red.len() / 2])
+    // A header that claims 60000 x 60000 pixels.
+    let huge = red.clone()
+    for i in 0u64..8 { huge[16 + i] = ([0u8, 0u8, 0xeau8, 0x60u8, 0u8, 0u8, 0xeau8, 0x60u8])[i] }
+    assert refused(huge)
+    assert Cover.from_rgba(2, 2, [0, 0, 0, 255]) is .None
+    assert Cover.from_rgba(0, 0, []) is .None
+}
+
+test "a cover is cropped to the shape of the layer" {
+    // Three columns: red, green, blue.
+    let row: Vec<u8> = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
+    let .Some(c) = Cover.from_rgba(3, 1, row.clone()) else { assert false; return }
+    let (w, h, middle) = c.cropped(1.0)
+    assert w == 1 && h == 1
+    assert middle == [0, 255, 0, 255]
+    let (w3, h3, whole) = c.cropped(3.0)
+    assert w3 == 3 && h3 == 1
+    assert whole == row
+    let (wt, ht, _tall) = c.cropped(0.1)
+    assert wt == 1 && ht == 1
+}
+
+@overflow(wrap)
+priv fn scrambled(x: u32) -> u32 { x * 1664525 + 1013904223 }
+
+test "mixed pixels give the reference's colors" {
+    // Printed by frame-rust's `CoverColors::of` for the same bytes.
+    let rgba: Vec<u8> = []
+    let x: u32 = 99
+    for i in 0u32..4096 {
+        x = scrambled(x)
+        let n = x >> 24
+        let c: [u32; 3] = match i / 1024 {
+            0 => [200 - n / 8, 40 + n / 8, 60]
+            1 => [20 + n / 8, 90, 180 + n / 8]
+            2 => [n, n / 2, 255 - n]
+            _ => [n, n, n / 2 + 100]
+        }
+        for v in c { rgba.push(std.num.min(v, 255).to_u8()) }
+        rgba.push(if n < 20 { 0 } else { 255 })
+    }
+    let c = cover_colors(rgba)
+    assert_close(c.primary, [0.14408371, 0.35293967, 0.7715339], 1e-5)
+    assert_close(c.secondary, [0.72444826, 0.23679085, 0.24013038], 1e-5)
+    assert_close(c.tertiary, [0.3211051, 0.15966345, 0.67889524], 1e-5)
+    assert c.text == [1.0, 1.0, 1.0]
+    assert c.high_contrast == [1.0, 1.0, 1.0]
+}

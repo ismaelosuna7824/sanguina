@@ -1,0 +1,116 @@
+/// Damaged files: whatever they say, reading them ends in a model or an error, and moving and
+/// measuring what comes out never traps.
+namespace live2d
+
+/// Values that break a count, an offset or an index.
+const EDGES: [u32; 12] = [0, 1, 2, 7, 64, 255, 0x7fff, 0xffff, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x7f80_0000]
+
+/// Overwrites some words of `bytes` from `from` on.
+fn damage(bytes: [u8], mut d: Dice, from: u64, to: u64) -> Vec<u8> {
+    let out = bytes.to_vec()
+    for _ in 0..1 + below(mut d, 3) {
+        let at = from + below(mut d, (to - from) / 4) * 4
+        let old = std.bytes.load_u32_le(out, at)
+        out.put_u32_le(at, match below(mut d, 4) {
+            0 => EDGES[below(mut d, 12)]
+            1 => std.u32.wrapping_add(old, 1)
+            2 => std.u32.wrapping_sub(old, 1)
+            _ => roll(mut d).to_u32()
+        })
+    }
+    out
+}
+
+/// Reads a model and moves it a little. True if the file was good enough.
+fn survives(bytes: [u8], manifest: Manifest, mut d: Dice) -> bool {
+    let m = try { new_model(read_moc(bytes)?, manifest, .None)? } catch { _ => return false }
+    let (sets, _) = mask_sets(m.moc.meshes)
+    for _ in 0u64..3 {
+        for p in 0..m.values.len() { set_value(mut m, p, between(mut d, -40.0, 40.0)) }
+        let _ = make_meshes(mut m)
+        let _ = frame_of(m)
+        for i in 0..m.meshes.len() { let _ = mesh_bounds(m, i) }
+    }
+    vertex_bytes(m).len() == m.vertices.len() * VERTEX_BYTES && sets.len() <= m.meshes.len()
+}
+
+fn damage_models(rounds: u64) -> u64 fails { Error } {
+    let manifest = read_manifest(std.bytes.of_str(MODEL_JSON))?
+    let good: u64 = 0
+    for round in 0..rounds {
+        let d = Dice { state: round }
+        let bytes = random_moc(round % 24, (round % 6 + 1).to_u8(), false, 5, 1)
+        // The tables, the sections, and a file that ends too early.
+        let hurt = match round % 4 {
+            0 => damage(bytes, mut d, HEADER_BYTES, HEADER_BYTES + SLOTS * 4 + 28)
+            1 => damage(bytes, mut d, HEADER_BYTES + SLOTS * 4, HEADER_BYTES + SLOTS * 4 + 400)
+            2 => damage(bytes, mut d, HEADER_BYTES + SLOTS * 4 + 28, bytes.len())
+            _ => bytes.view_of()[0..below(mut d, bytes.len())].to_vec()
+        }
+        if survives(hurt, manifest, mut d) { good += 1 }
+    }
+    good
+}
+
+test "damaged moc3 files end in an error or in a model" {
+    let good = damage_models(400)?
+    assert good > 0 && good < 400
+}
+
+/// Changes some bytes of a text for others that JSON gives a meaning to, or numbers for huge ones.
+fn damage_text(text: str, mut d: Dice) -> Vec<u8> {
+    let out = std.bytes.of_str(text)
+    for _ in 0..1 + below(mut d, 4) {
+        let at = below(mut d, out.len())
+        out[at] = b"0-9e.,:[]{}\"tnf"[below(mut d, 15)]
+    }
+    out
+}
+
+test "damaged JSON files end in an error or in something that plays" {
+    let manifest = read_manifest(std.bytes.of_str(MODEL_JSON))?
+    let moc = random_moc(3, 5, false, 6, 1)
+    let good: u64 = 0
+    for round in 0u64..1500 {
+        let d = Dice { state: round }
+        let pose: Option<PoseFile> = try { .Some(read_pose(damage_text(POSE_JSON, mut d))?) } catch { _ => .None }
+        let m = new_model(read_moc(moc)?, manifest, pose)?
+        let _ = try read_manifest(damage_text(MODEL_JSON, mut d))
+        if (try read_physics(damage_text(random_physics(round), mut d), m.parameter_index)) is .Ok(p) {
+            let physics = Physics { strands: [Strand { inputs: s.inputs.clone(), outputs: s.outputs.clone(), particles: s.particles.clone(), position: s.position, angle: s.angle } for s in p.strands], fps: p.fps }
+            settle_physics(mut physics, m.moc.parameters, mut m.values)
+            for _ in 0u64..3 { step_physics(mut physics, m.moc.parameters, mut m.values, 0.1) }
+            good += 1
+        }
+        if (try read_expression(damage_text(EXPRESSION_JSON, mut d), m.parameter_index)) is .Ok(e) {
+            let expressions = [Expression { fade_in: e.fade_in, fade_out: e.fade_out, values: e.values.clone() }]
+            let faces = FaceStack {}
+            show_face(mut faces, expressions, 0)
+            tick_faces(mut faces, expressions, 0.1)
+            apply_faces(mut faces, expressions, mut m)
+            good += 1
+        }
+        let motions: Vec<Motion> = []
+        let motion = try { read_motion(damage_text(random_motion(round, 2.0), mut d), m)? } catch { _ => continue }
+        motions.push(move motion)
+        let q = MotionQueue {}
+        let _ = play_motion(mut q, playback_of(0, motions[0]), .Normal)
+        for _ in 0u64..5 {
+            tick_motions(mut q, motions, 0.3)
+            apply_motions(q, motions, mut m)
+            apply_pose(mut m, 0.1)
+            let _ = make_meshes(mut m)
+        }
+        good += 1
+    }
+    assert good > 100
+}
+
+test "a loop much shorter than a frame does not hang" {
+    let m = plain_model()?
+    let motion = read_motion(b"{\"Version\":3,\"Meta\":{\"Duration\":1e-30,\"Fps\":30,\"Loop\":true},\"UserData\":[{\"Time\":0,\"Value\":\"x\"}]}", m)?
+    let p = playback_of(0, motion)
+    let marks: Vec<u64> = []
+    tick_playback(mut p, motion, 0.1, mut marks)
+    assert marks.len() <= 101
+}

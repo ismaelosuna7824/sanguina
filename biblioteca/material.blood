@@ -1,0 +1,275 @@
+/// `models/*.json`, `materials/*.json` and `effects/*/effect.json`: how the layers of a scene are
+/// shaded.
+namespace biblioteca
+
+/// `models/*.json`: the shape of an image layer.
+pub struct ModelDefinition {
+    /// `materials/*.json`
+    pub material: Option<str> = .None,
+    /// `.mdl` mesh with bones.
+    pub puppet: Option<str> = .None,
+    /// Whether the size is that of the texture.
+    pub autosize: Option<bool> = .None,
+    pub width: Option<f64> = .None,
+    pub height: Option<f64> = .None,
+    pub fullscreen: Option<bool> = .None,
+    pub cropoffset: Option<str> = .None,
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for ModelDefinition {
+    fn from_value(move v: std.json.Value) -> ModelDefinition fails { JsonError } {
+        let m = members(move v, "model")?
+        let out = ModelDefinition {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "material" => { out.material = flex_opt_str(move item) }
+                "puppet" => { out.puppet = flex_opt_str(move item) }
+                "autosize" => { out.autosize = flex_bool(item) }
+                "width" => { out.width = flex_f64(item) }
+                "height" => { out.height = flex_f64(item) }
+                "fullscreen" => { out.fullscreen = flex_bool(item) }
+                "cropoffset" => { out.cropoffset = flex_opt_str(move item) }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// Reads the bytes of a `models/*.json`.
+pub fn ModelDefinition.parse(src: [u8]) -> ModelDefinition fails { JsonError } {
+    ModelDefinition.from_value(parse_jsonc(src)?)?
+}
+
+/// `materials/*.json`
+pub struct MaterialDefinition {
+    /// Drawn in order. A malformed one is left out.
+    pub passes: Vec<MaterialPass> = [],
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for MaterialDefinition {
+    fn from_value(move v: std.json.Value) -> MaterialDefinition fails { JsonError } {
+        let m = members(move v, "material")?
+        let out = MaterialDefinition {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "passes" => { out.passes = if item.is_null() { [] } else { flex_list(move item) } }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// Reads the bytes of a `materials/*.json`.
+pub fn MaterialDefinition.parse(src: [u8]) -> MaterialDefinition fails { JsonError } {
+    MaterialDefinition.from_value(parse_jsonc(src)?)?
+}
+
+/// Appends the path of every field that this model does not know, under `prefix`.
+pub fn ModelDefinition.collect_unknown_fields(m: ModelDefinition, prefix: str, mut out: Vec<str>) {
+    push_unknown(m.unknown_fields, prefix, mut out)
+}
+
+/// Appends the path of every field that this model does not know, under `prefix`.
+pub fn MaterialDefinition.collect_unknown_fields(m: MaterialDefinition, prefix: str, mut out: Vec<str>) {
+    push_unknown(m.unknown_fields, prefix, mut out)
+    for i in 0..m.passes.len() { push_unknown(m.passes[i].unknown_fields, "$prefix.passes[$i]", mut out) }
+}
+
+/// One shader run of a material.
+pub struct MaterialPass {
+    /// `normal`, `additive`, `translucent`, `multiply`, `screen`, ...
+    pub blending: Option<str> = .None,
+    /// `disabled` leaves the alpha of the canvas alone.
+    pub alphawriting: Option<str> = .None,
+    /// `nocull`, `normal`
+    pub cullmode: Option<str> = .None,
+    /// `enabled`, `disabled`
+    pub depthtest: Option<str> = .None,
+    /// `enabled`, `disabled`
+    pub depthwrite: Option<str> = .None,
+    /// Name without folder root or extension (`genericimage2`, `effects/waterwaves`).
+    pub shader: Option<str> = .None,
+    /// Texture of each slot (`g_Texture0`, ...); `.None` for an empty one.
+    pub textures: Vec<Option<str>> = [],
+    /// Shader switches (`#define NAME VALUE`).
+    pub combos: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+    /// Uniforms by material key.
+    pub constantshadervalues: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+    /// User property that sets each material key.
+    pub usershadervalues: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// Buffer to draw into.
+    pub target: Option<str> = .None,
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for MaterialPass {
+    fn from_value(move v: std.json.Value) -> MaterialPass fails { JsonError } {
+        let m = members(move v, "passes")?
+        let out = MaterialPass {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "blending" => { out.blending = flex_opt_str(move item) }
+                "alphawriting" => { out.alphawriting = flex_opt_str(move item) }
+                "cullmode" => { out.cullmode = flex_opt_str(move item) }
+                "depthtest" => { out.depthtest = flex_opt_str(move item) }
+                "depthwrite" => { out.depthwrite = flex_opt_str(move item) }
+                "shader" => { out.shader = flex_opt_str(move item) }
+                "textures" => { out.textures = flex_slots(move item) }
+                "combos" => { out.combos = flex_map(move item) }
+                "constantshadervalues" => { out.constantshadervalues = flex_map(move item) }
+                "usershadervalues" => { out.usershadervalues = flex_map(move item) }
+                "target" => { out.target = flex_opt_str(move item) }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// `effects/<name>/effect.json`: shader passes and the buffers between them.
+pub struct EffectDefinition {
+    pub version: Option<u32> = .None,
+    pub name: Option<str> = .None,
+    /// Drawn in order. A malformed one is left out.
+    pub passes: Vec<EffectPassSpec> = [],
+    /// Buffers (`_rt_*`) of the effect.
+    pub fbos: Vec<EffectFboSpec> = [],
+    pub replacementkey: Option<str> = .None,
+    /// Files that the effect needs.
+    pub dependencies: Vec<str> = [],
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for EffectDefinition {
+    fn from_value(move v: std.json.Value) -> EffectDefinition fails { JsonError } {
+        let m = members(move v, "effect")?
+        let out = EffectDefinition {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "version" => { out.version = flex_u32(item) }
+                "name" => { out.name = flex_opt_str(move item) }
+                "passes" => { out.passes = if item.is_null() { [] } else { flex_list(move item) } }
+                "fbos" => { out.fbos = if item.is_null() { [] } else { flex_list(move item) } }
+                "replacementkey" => { out.replacementkey = flex_opt_str(move item) }
+                "dependencies" => { out.dependencies = flex_strs(move item) }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// Reads the bytes of an `effect.json`.
+pub fn EffectDefinition.parse(src: [u8]) -> EffectDefinition fails { JsonError } {
+    EffectDefinition.from_value(parse_jsonc(src)?)?
+}
+
+pub struct EffectPassSpec {
+    /// `materials/effects/*.json`
+    pub material: Option<str> = .None,
+    /// Buffer to draw into; `.None` is the layer.
+    pub target: Option<str> = .None,
+    /// Buffers to read from.
+    pub bind: Vec<EffectPassBind> = [],
+    pub combos: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+    pub constantshadervalues: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+    pub textures: Vec<Option<str>> = [],
+    /// Such as `copy`, instead of a material.
+    pub command: Option<str> = .None,
+    /// Buffer that `copy` reads.
+    pub source: Option<str> = .None,
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for EffectPassSpec {
+    fn from_value(move v: std.json.Value) -> EffectPassSpec fails { JsonError } {
+        let m = members(move v, "passes")?
+        let out = EffectPassSpec {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "material" => { out.material = flex_opt_str(move item) }
+                "target" => { out.target = flex_opt_str(move item) }
+                "bind" => { out.bind = if item.is_null() { [] } else { flex_list(move item) } }
+                "combos" => { out.combos = flex_map(move item) }
+                "constantshadervalues" => { out.constantshadervalues = flex_map(move item) }
+                "textures" => { out.textures = flex_slots(move item) }
+                "command" => { out.command = flex_opt_str(move item) }
+                "source" => { out.source = flex_opt_str(move item) }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+pub struct EffectPassBind {
+    /// `previous` or a buffer (`_rt_*`).
+    pub name: str = "",
+    /// Texture slot.
+    pub index: u64 = 0,
+}
+
+impl FromValue for EffectPassBind {
+    fn from_value(move v: std.json.Value) -> EffectPassBind fails { JsonError } {
+        let m = members_or_list(move v, "bind", ["name", "index"])?
+        let out = EffectPassBind {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "name" => { out.name = flex_str(move item) }
+                "index" => { out.index = flex_u64(item) ?? 0 }
+                _ => {}
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// A buffer of an effect.
+pub struct EffectFboSpec {
+    pub name: str = "",
+    /// Divides the size of the layer: 2 is half the width and height.
+    pub scale: Option<f32> = .None,
+    /// Largest side in pixels.
+    pub fit: Option<u32> = .None,
+    /// Such as `rgba_backbuffer`, `rgba8888`, `rgba16161616f`.
+    pub format: Option<str> = .None,
+    /// Whether it keeps its content between frames.
+    pub unique: Option<bool> = .None,
+    pub unknown_fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+}
+
+impl FromValue for EffectFboSpec {
+    fn from_value(move v: std.json.Value) -> EffectFboSpec fails { JsonError } {
+        let m = members(move v, "fbos")?
+        let out = EffectFboSpec {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "name" => { out.name = flex_str(move item) }
+                "scale" => { out.scale = flex_f32(item) }
+                "fit" => { out.fit = flex_u32(item) }
+                "format" => { out.format = strict_opt_str(move item, "format")? }
+                "unique" => { out.unique = strict_opt_bool(item, "unique")? }
+                name => { out.unknown_fields.insert(name.clone(), move item) }
+            }
+            i += 1
+        }
+        out
+    }
+}

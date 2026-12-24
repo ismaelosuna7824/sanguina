@@ -1,0 +1,236 @@
+/// The texts, drawn to pixels only when they change: the block with the title, and the times.
+namespace sonando
+
+@derive(Copy)
+priv struct Fonts { regular: grafica.Font, bold: grafica.Font }
+
+/// Characters of a text that are looked at. More never fit.
+priv const MAX_CHARS: u64 = 512
+priv const ELLIPSIS: u32 = 0x2026
+
+/// Premultiplied RGBA8 pixels, for blending without dark edges.
+priv struct Sheet { width: u32, height: u32, rgba: Vec<u8> }
+
+priv fn new_sheet(width: u32, height: u32) -> Sheet {
+    Sheet { width, height, rgba: Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4) }
+}
+
+/// How a line is drawn. `whole`: its measures are rounded up to pixels, which the reference does with
+/// the artist only.
+@derive(Copy)
+priv struct Ink { px: f32, tracking: f32 = 0.0, whole: bool = false, rgb: [u8; 3], opacity: f32 }
+
+/// Loose accents, and the letters that they change, each before what it becomes. Some players and files
+/// write "ó" as two characters.
+priv const ACCENTS: [(u32, str); 8] = [
+    (0x300, "AÀEÈIÌOÒUÙaàeèiìoòuù")
+    (0x301, "AÁCĆEÉIÍLĹNŃOÓRŔSŚUÚYÝZŹaácćeéiílĺnńoórŕsśuúyýzź")
+    (0x302, "AÂCĈEÊGĜHĤIÎJĴOÔSŜUÛWŴYŶaâcĉeêgĝhĥiîjĵoôsŝuûwŵyŷ")
+    (0x303, "AÃIĨNÑOÕUŨaãiĩnñoõuũ")
+    (0x308, "AÄEËIÏOÖUÜYŸaäeëiïoöuüyÿ")
+    (0x30a, "AÅUŮaåuů")
+    (0x30c, "CČDĎEĚLĽNŇRŘSŠTŤZŽcčdďeělľnňrřsštťzž")
+    (0x327, "CÇGĢKĶLĻNŅRŖSŞTŢcçgģkķlļnņrŗsştţ")
+]
+
+/// The letter with its accent, if there is a character for both.
+priv fn accented(letter: u32, accent: u32) -> Option<u32> {
+    for row in ACCENTS {
+        if row.0 != accent { continue }
+        let is_letter = true
+        let found = false
+        for c in row.1.chars() {
+            let scalar: u32 = c
+            if found { return .Some(scalar) }
+            found = is_letter && scalar == letter
+            is_letter = !is_letter
+        }
+    }
+    .None
+}
+
+priv fn chars_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        if out.len() == MAX_CHARS { break }
+        let scalar: u32 = c
+        if scalar >= 0x300 && scalar < 0x370 && out.len() > 0 && accented(out[out.len() - 1], scalar) is .Some(both) {
+            out[out.len() - 1] = both
+            continue
+        }
+        // Tags of files have line breaks and worse.
+        out.push(if scalar < 32 || scalar == 127 { 32 } else { scalar })
+    }
+    out
+}
+
+priv fn measured(mut g: grafica.Gpu, font: grafica.Font, ink: Ink, chars: [u32]) -> Vec<grafica.Glyph> needs { grafica.Metal } {
+    let out = g.glyphs(font, ink.px, chars)
+    if ink.whole { for c in mut out { c.advance = std.f32.ceil(c.advance) } }
+    out
+}
+
+/// Whether it goes over the letter before, such as an accent, and takes no room.
+priv fn is_mark(c: grafica.Glyph) -> bool { c.advance <= 0.0 }
+
+/// Width of glyphs with their tracking, which the last one does not have.
+priv fn width_of(glyphs: [grafica.Glyph], tracking: f32) -> f32 {
+    let w: f32 = 0.0
+    for i in 0..glyphs.len() { w += glyphs[i].advance + (if i > 0 && !is_mark(glyphs[i]) { tracking } else { 0.0 }) }
+    w
+}
+
+/// The glyphs of a text that fits in `room`, cut with an ellipsis if it is longer.
+priv fn fitted(mut g: grafica.Gpu, font: grafica.Font, ink: Ink, text: str, room: f32) -> Vec<grafica.Glyph> needs { grafica.Metal } {
+    let chars = chars_of(text)
+    let glyphs = measured(mut g, font, ink, chars)
+    if width_of(glyphs, ink.tracking) <= room { return glyphs }
+    let dots = measured(mut g, font, ink, [ELLIPSIS])
+    let used = dots[0].advance
+    let kept: u64 = 0
+    while kept < glyphs.len() {
+        let next = if is_mark(glyphs[kept]) { used } else { used + glyphs[kept].advance + ink.tracking }
+        if next > room { break }
+        used = next
+        kept += 1
+    }
+    while kept > 0 && chars[kept - 1] == ' ' { kept -= 1 }
+    glyphs.truncate(kept)
+    glyphs.push(dots[0])
+    glyphs
+}
+
+/// Draws glyphs from `x` on, with the top of the line at `y`, and leaves out what goes past `end`.
+/// Every glyph starts at a whole pixel, as in the reference.
+priv fn draw_line(mut g: grafica.Gpu, mut to: Sheet, font: grafica.Font, ink: Ink, glyphs: [grafica.Glyph], x: f32, y: f32, end: f32)
+    needs { grafica.Metal } fails { grafica.Error } {
+    let ascent = g.line_metrics(font, ink.px).ascent
+    let baseline = if ink.whole { y + std.f32.ceil(ascent) } else { std.f32.round(y + ascent) }
+    let placed: Vec<grafica.GlyphAt> = Vec.with_capacity(glyphs.len())
+    let pen = x
+    // Middle of the last letter, for its accents.
+    let middle = x
+    for c in glyphs {
+        if is_mark(c) {
+            placed.push(grafica.GlyphAt { font: c.font, id: c.id, x: middle - c.x - c.width * 0.5, y: baseline })
+            continue
+        }
+        if pen + c.advance > end && pen > x { break }
+        placed.push(grafica.GlyphAt { font: c.font, id: c.id, x: std.f32.round(pen), y: baseline })
+        middle = std.f32.round(pen) + c.x + c.width * 0.5
+        pen += c.advance + ink.tracking
+    }
+    put_glyphs(mut g, mut to, ink, placed)?
+}
+
+priv fn put_glyphs(mut g: grafica.Gpu, mut to: Sheet, ink: Ink, placed: [grafica.GlyphAt]) needs { grafica.Metal } fails { grafica.Error } {
+    let coverage = g.draw_glyphs(ink.px, placed, to.width, to.height)?
+    // Light text on dark looks thin without this.
+    let alpha: [f32; 256] = [0.0; 256]
+    for i in 1u64..256 { alpha[i] = std.f32.pow(i.to_f32() / 255.0, 0.62) * ink.opacity }
+    let seen: [u8] = coverage
+    for i in 0..seen.len() { if seen[i] != 0 { blend(mut to.rgba, i * 4, ink.rgb, alpha[seen[i].to_u64()]) } }
+}
+
+@inline
+priv fn blend(mut rgba: Vec<u8>, at: u64, rgb: [u8; 3], a: f32) {
+    for i in 0u64..3 { rgba[at + i] = std.f32.round(rgb[i].to_f32() * a + rgba[at + i].to_f32() * (1.0 - a)).to_u8() }
+    rgba[at + 3] = std.f32.round(a * 255.0 + rgba[at + 3].to_f32() * (1.0 - a)).to_u8()
+}
+
+/// How the lines of a block of this height are drawn: badge, title and artist.
+priv fn inks(height: f32) -> (Ink, Ink, Ink) {
+    let small = std.f32.clamp(height * 0.12, 11.5, 16.5)
+    let large = std.f32.clamp(height * 0.34, 24.0, 62.0)
+    let badge = Ink { px: small, tracking: small * 0.12, rgb: [244, 246, 252], opacity: 0.82 }
+    let title = Ink { px: large, tracking: -large * 0.020, rgb: [255, 255, 255], opacity: 1.0 }
+    (badge, title, Ink { px: std.f32.clamp(height * 0.19, 15.0, 34.0), whole: true, rgb: [240, 243, 250], opacity: 0.90 })
+}
+
+/// Radius of the dot before a badge of this size, and the room it takes.
+priv fn dot_of(px: f32) -> (f32, f32) {
+    let r = std.f32.max(px * 0.28, 3.2)
+    (r, r * 3.1)
+}
+
+/// The badge with its dot, the title and the artist.
+priv fn info_sheet(mut g: grafica.Gpu, fonts: Fonts, lines: Lines, accent: [f32; 3], width: u32, height: u32, centered: bool) -> Sheet
+    needs { grafica.Metal } fails { grafica.Error } {
+    let to = new_sheet(width, height)
+    let w = width.to_f32()
+    let h = height.to_f32()
+
+    let (badge, title, artist) = inks(h)
+    let glyphs = g.glyphs(fonts.regular, badge.px, chars_of(lines.badge))
+    let y = std.f32.round(h * 0.05)
+    let (r, after_dot) = dot_of(badge.px)
+    let badge_w = std.f32.min(width_of(glyphs, badge.tracking), std.f32.max(w - after_dot - 8.0, 8.0))
+    let x = if centered { std.f32.max((w - (after_dot + badge_w)) * 0.5, 0.0) } else { 0.0 }
+    draw_dot(mut to, x + r + 1.0, y + badge.px * 0.58, r, accent)
+    draw_line(mut g, mut to, fonts.regular, badge, glyphs, x + after_dot, y, std.f32.max(w, x + after_dot + 8.0))?
+
+    let title_y = std.f32.round(h * 0.23)
+    draw_fitted(mut g, mut to, fonts.bold, title, lines.title, title_y, centered)?
+
+    draw_fitted(mut g, mut to, fonts.regular, artist, lines.artist, std.f32.round(title_y + title.px * 1.24), centered)?
+    to
+}
+
+priv fn draw_fitted(mut g: grafica.Gpu, mut to: Sheet, font: grafica.Font, ink: Ink, text: str, y: f32, centered: bool)
+    needs { grafica.Metal } fails { grafica.Error } {
+    if text.is_empty() { return }
+    let room = to.width.to_f32()
+    let glyphs = fitted(mut g, font, ink, text, room)
+    let x = if centered { std.f32.max((room - width_of(glyphs, ink.tracking)) * 0.5, 0.0) } else { 0.0 }
+    if ink.whole { x = std.f32.floor(x) }
+    draw_line(mut g, mut to, font, ink, glyphs, x, y, room)?
+}
+
+/// The dot before the badge, with a glow.
+priv fn draw_dot(mut to: Sheet, x: f32, y: f32, r: f32, color: [f32; 3]) {
+    let rgb = [byte_of(color[0]), byte_of(color[1]), byte_of(color[2])]
+    let x1 = std.num.min(std.f32.ceil(x + r * 3.0).to_u32(), to.width)
+    let y1 = std.num.min(std.f32.ceil(y + r * 3.0).to_u32(), to.height)
+    for py in std.f32.floor(y - r * 3.0).to_u32()..y1 {
+        for px in std.f32.floor(x - r * 3.0).to_u32()..x1 {
+            let d = std.f32.hypot(px.to_f32() + 0.5 - x, py.to_f32() + 0.5 - y)
+            let a = std.f32.max(std.f32.clamp(r + 0.6 - d, 0.0, 1.0), std.f32.exp(-d / (r * 1.4)) * 0.42)
+            if a > 0.005 { blend(mut to.rgba, (py.to_u64() * to.width.to_u64() + px.to_u64()) * 4, rgb, a) }
+        }
+    }
+}
+
+priv fn byte_of(x: f32) -> u8 { std.f32.round(x * 255.0).to_u8() }
+
+/// The position at the left and the duration at the right.
+priv fn time_sheet(mut g: grafica.Gpu, fonts: Fonts, position: f64, duration: f64, width: u32, height: u32) -> Sheet
+    needs { grafica.Metal } fails { grafica.Error } {
+    let to = new_sheet(width, height)
+    let px = std.f32.clamp(height.to_f32() * 0.56, 13.0, 22.0)
+    draw_time(mut g, mut to, fonts.regular, Ink { px, rgb: [245, 247, 252], opacity: 0.90 }, duration_text(position), false)?
+    draw_time(mut g, mut to, fonts.regular, Ink { px, rgb: [236, 240, 248], opacity: 0.82 }, duration_text(duration), true)?
+    to
+}
+
+/// Digits take the same room, so that the text does not shake as they change.
+priv fn draw_time(mut g: grafica.Gpu, mut to: Sheet, font: grafica.Font, ink: Ink, text: str, at_right: bool)
+    needs { grafica.Metal } fails { grafica.Error } {
+    let digit: f32 = 0.0
+    for c in g.glyphs(font, ink.px, chars_of("0123456789")) { digit = std.f32.max(digit, c.advance) }
+    let glyphs = g.glyphs(font, ink.px, chars_of(text))
+    let cells: Vec<f32> = [c.advance for c in glyphs]
+    let bytes: [u8] = text
+    let total: f32 = 0.0
+    for i in 0..cells.len() {
+        if bytes[i] != ':' { cells[i] = digit }
+        total += cells[i]
+    }
+    let baseline = std.f32.round((to.height.to_f32() - ink.px) * 0.5 + g.line_metrics(font, ink.px).ascent)
+    let pen = if at_right { std.f32.max(to.width.to_f32() - total, 0.0) } else { 0.0 }
+    let placed: Vec<grafica.GlyphAt> = Vec.with_capacity(glyphs.len())
+    for i in 0..glyphs.len() {
+        placed.push(grafica.GlyphAt { font: glyphs[i].font, id: glyphs[i].id, x: std.f32.round(pen + (cells[i] - glyphs[i].advance) * 0.5), y: baseline })
+        pen += cells[i]
+    }
+    put_glyphs(mut g, mut to, ink, placed)?
+}

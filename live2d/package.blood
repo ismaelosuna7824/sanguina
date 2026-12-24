@@ -1,0 +1,13 @@
+/// `live2d`: Cubism 3 to 5 models: parsing, motion, physics and drawing through `grafica`.
+Package {
+    name: "live2d"
+    version: "0.1.0"
+    entry: "live2d.main"
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Process]
+    deps: [
+        Dep { name: "grafica", allow_ffi: true }
+        Dep { name: "biblioteca", caps: [.Fs, .Env] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

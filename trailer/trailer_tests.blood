@@ -1,0 +1,146 @@
+/// The film as a function of time: the clock, the numbers it writes, and where its words are.
+namespace trailer
+
+test "times fall in frames and back" {
+    assert total_frames() == 1980
+    for i in 0..total_frames() { assert frame_at(time_of(i)) == i }
+    assert frame_at(-1.0) == 0 && frame_at(0.0166) == 0 && frame_at(0.0167) == 1
+    assert frame_at(DURATION) == total_frames() - 1 && frame_at(1e9) == total_frames() - 1
+}
+
+test "shots follow each other without holes, and every cut is on a beat" {
+    let end: f64 = 0.0
+    for i in 0..total_frames() {
+        let t = time_of(i)
+        let (_, from, to) = shot_at(t)
+        assert from <= t && t < to
+        if from != end && from > 0.0 && t == from { assert std.f64.rem_euclid(from, BEAT) == 0.0 }
+        end = from
+    }
+    for at in [HOOK_STAMP, PRESS_DISCOVER, PRESS_RESULT, PRESS_APPLY, APPLIED, COVERED, END_STAMP] { assert std.f64.rem_euclid(at, BEAT) == 0.0 }
+    assert DURATION - END >= 2.5 && DURATION >= 25.0 && DURATION <= 35.0
+}
+
+test "a followed value starts where it is told, arrives, and never jumps" {
+    let keys = [Key { at: 1.0, to: 10.0 }, Key { at: 2.0, to: 50.0 }, Key { at: 2.2, to: -30.0 }]
+    assert follow(0.0, keys, LENS) == 10.0 && follow(1.9, keys, LENS) == 10.0
+    assert (follow(9.0, keys, LENS) + 30.0).abs() < 0.01
+    for i in 0u64..600 {
+        let t = i.to_f64() / 200.0
+        assert (follow(t + 0.005, keys, LENS) - follow(t, keys, LENS)).abs() < 3.0
+    }
+}
+
+test "the wallpaper stops while the desktop is covered" {
+    assert wall_time(.Sun, COVERED) == wall_time(.Sun, COVERED + 1.0)
+    assert wall_time(.Sun, COVERED - 0.5) < wall_time(.Sun, COVERED)
+}
+
+test "readings and ratios are written as in a table" {
+    // A ratio is not rounded up: 2.19 is not 2.2.
+    assert ratio_text(10.0, 21.9) == "2.1×" && ratio_text(8.5, 42.9) == "5.0×" && ratio_text(1.0, 2.0) == "2.0×"
+    assert reading_text(.Memory, 372.94) == "373 MB" && reading_text(.Cpu, 8.703) == "8.7 %" && reading_text(.Power, 14.12) == "14.1 mW"
+}
+
+test "every case has readings, a bar that fits, and the page is there with its tie" {
+    let all = cases()
+    for m in 0..MEASURES.len() {
+        let has_page = false
+        for i in SHOWN[m] {
+            let c: view Case = all[i]
+            assert c.sanguina.of(MEASURES[m]) > 0.0 && c.frame_rust.of(MEASURES[m]) > 0.0
+            // A longer bar would run into the numbers.
+            assert part(c, MEASURES[m]) <= 1.1
+            if c.name == "WEB PAGE" { has_page = is_tie(c, MEASURES[m]) }
+        }
+        assert has_page
+        let (ours, theirs) = means(all, MEASURES[m])
+        assert ours < theirs
+    }
+    assert COVERED_CPU < PLAYING_CPU && SANGUINA_SIZE < FRAME_RUST_SIZE
+}
+
+/// Moments in which everything has arrived and can be read.
+priv const STILLS: [f64; 13] = [0.0, 2.0, 3.9, 5.4, 6.9, 8.4, 14.2, 17.0, 19.5, 22.4, 24.9, 27.4, 28.9]
+
+test "words stay inside the safe area, do not touch, and have all their characters" {
+    provide { std.sys.Host, grafica.Metal, Mac } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let c = Canvas.open(mut g, "gestor/assets/fonts", 1.0)?
+        let p = Props.open(mut g, .None)?
+        c.keeps_texts = true
+        for t in STILLS { check_words(mut c, mut g, p, t)? }
+        check_words(mut c, mut g, p, DURATION - 0.1)?
+        // And every character of every frame in between.
+        for i in 0..total_frames() / 6 { draw_shot(mut c, mut g, p, c.plain, time_of(i * 6))? }
+        std.test.assert_eq("missing characters", c.missing, "")
+    }
+}
+
+fn check_words(mut c: Canvas, mut g: grafica.Gpu, p: Props, t: f64) needs { grafica.Metal, std.test.Asserts } fails { grafica.Error } {
+    draw_shot(mut c, mut g, p, c.plain, t)?
+    // The desktop is a picture: its menus and folders are not to be read.
+    let small: Vec<str> = ["Finder", "Sanguina", "Edit   Window", "Work", "Photos", "any window"]
+    let words = [w.clone() for w in c.texts if w.alpha > 0.5 && (t >= RESULTS[0] || !small.contains(w.text))]
+    for i in 0..words.len() {
+        let a = words[i]
+        std.test.assert_eq("$t s: `${a.text}` inside: ${a.x0} ${a.y0} ${a.x1} ${a.y1}", a.x0 >= LEFT - 1.0 && a.x1 <= RIGHT + 1.0 && a.y0 >= TOP && a.y1 <= BOTTOM, true)
+        for j in 0..i {
+            let b = words[j]
+            std.test.assert_eq("$t s: `${a.text}` apart from `${b.text}`", a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0, true)
+        }
+    }
+}
+
+test "the same moment gives the same picture, whatever came before" {
+    provide { std.sys.Host, grafica.Metal, Mac } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let s = Studio.open(mut g, ".", .None, 0.25)?
+        for t in [HOOK_STAMP + 0.05, WHAT + 2.0 * KIND_LENGTH + 0.4, RESULTS[1] + 0.1] {
+            let first = s.shoot(mut g, time_of(frame_at(t)))?
+            let _ = s.shoot(mut g, time_of(frame_at(t + 1.0)))?
+            assert s.shoot(mut g, time_of(frame_at(t)))? == first
+        }
+        s.close()
+    }
+}
+
+test "a frame before a cut has nothing of the one after it" {
+    provide { std.sys.Host, grafica.Metal, Mac } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        let c = Canvas.open(mut g, "gestor/assets/fonts", 1.0)?
+        let p = Props.open(mut g, .None)?
+        c.keeps_texts = true
+        draw_shot(mut c, mut g, p, c.plain, time_of(frame_at(END) - 1) + 0.5 / FPS.to_f64())?
+        assert !c.texts.view_of().any { w => w.text == "SANGUINA" && w.y1 - w.y0 > 200.0 }
+    }
+}
+
+test "the sound has the length, the loudness and the peaks that it should" {
+    let s = make_sound()
+    assert s.len() == (DURATION * 48_000.0).to_u64() * 2
+    let peak: f32 = 0.0
+    for x in s { peak = std.f32.max(peak, x.abs()) }
+    assert peak <= 0.85 && peak > 0.3
+    assert (loudness(s) + 14.0).abs() < 0.7
+}
+
+test "loudness agrees with the standard" {
+    // A sine of 1 kHz at full scale on one side is -3.01 LUFS.
+    let s: Vec<f32> = []
+    for i in 0u64..96_000 {
+        s.push(std.f64.sin(6.283185307179586 * 1000.0 * i.to_f64() / 48_000.0).to_f32())
+        s.push(0.0)
+    }
+    assert (loudness(s) + 3.01).abs() < 0.05
+}
+
+test "commands are read, and wrong ones refused" {
+    assert parse_command(["--salida", "a.mp4"]) == .Some(Command { out: "a.mp4" })
+    assert parse_command(["--cuadro", "2.5", "--salida", "a.png", "--escala", "0.5"]) == .Some(Command { job: .Still { at: 2.5 }, out: "a.png", scale: 0.5 })
+    let wrongs: Vec<Vec<str>> = [["--cuadro", "2.5"], ["--salida"], ["--cuadro", "-1", "--salida", "a"], ["--escala", "9", "--salida", "a"], ["--otra", "1", "--salida", "a"]]
+    for wrong in wrongs { assert parse_command(wrong) is .None }
+}

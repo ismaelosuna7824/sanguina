@@ -1,0 +1,178 @@
+/// The model as a whole: what its parameters, parts, taps and files do to it.
+namespace live2d
+
+test "nothing is made again if nothing changes" {
+    let m = plain_model()?
+    assert make_meshes(mut m)
+    m.fresh = Vec.filled(m.meshes.len(), false)
+    assert make_meshes(mut m) && !m.fresh.contains(true)
+}
+
+test "small changes end where starting again does" {
+    let d = Dice { state: 4 }
+    let part_changed = false
+    for seed in 0u64..12 {
+        let manifest = read_manifest(std.bytes.of_str(MODEL_JSON))?
+        let bytes = random_moc(seed, (seed % 6 + 1).to_u8(), false, 14, 1)
+        let m = new_model(read_moc(bytes)?, manifest, .None)?
+        let _ = make_meshes(mut m)
+        for _ in 0u64..12 {
+            m.fresh = Vec.filled(m.meshes.len(), false)
+            let p = below(mut d, m.values.len())
+            set_value(mut m, p, between(mut d, PARAMETER_MIN[p], PARAMETER_MAX[p]))
+            if below(mut d, 4) == 0 { choose_part(mut m, below(mut d, 7), between(mut d, 0.0, 1.0)) }
+            assert make_meshes(mut m)
+            if m.fresh.contains(true) && m.fresh.contains(false) { part_changed = true }
+            let other = new_model(read_moc(bytes)?, manifest, .None)?
+            other.values = m.values.clone()
+            other.choices = m.choices.clone()
+            assert make_meshes(mut other)
+            let is_whole = m.meshes.all({ s => s.opacity > 0.0 })
+            for i in 0..m.meshes.len() {
+                assert m.meshes[i].opacity == other.meshes[i].opacity
+                if is_whole { assert m.meshes[i].render_order == other.meshes[i].render_order }
+                // A hidden mesh keeps its last vertices and draw order, and pulls from those glued to it.
+                let pulled = false
+                for k in 0..m.meshes.len() { if m.sets[k] == m.sets[i] && m.meshes[k].opacity <= 0.0 { pulled = true } }
+                if pulled { continue }
+                let from = m.firsts[i]
+                let to = from + m.moc.meshes.items[i].vertices
+                assert m.vertices.view_of()[from..to] == other.vertices.view_of()[from..to]
+            }
+        }
+    }
+    assert part_changed
+}
+
+test "values stay in their range, and those that repeat go around" {
+    let m = plain_model()?
+    set_value(mut m, 0, 999.0)
+    assert m.values[0] == 30.0
+    set_value(mut m, 0, -999.0)
+    assert m.values[0] == -30.0
+    set_value(mut m, 0, std.f32.NAN)
+    assert m.values[0] == -30.0
+    set_value(mut m, P_TURN, 400.0)
+    assert m.values[P_TURN] == 40.0
+    reset_values(mut m)
+    assert m.values == PARAMETER_DEFAULT
+}
+
+test "a part that goes away takes its meshes and its children with it" {
+    let m = plain_model()?
+    assert make_meshes(mut m)
+    let inside = [i for i in 0..m.meshes.len() if m.moc.offscreens.mesh_parts[i] is .Some(p) && p <= 3]
+    assert inside.any({ i => m.meshes[i].opacity > 0.0 })
+    // The others hang from this one.
+    choose_part(mut m, 0, 0.0)
+    assert make_meshes(mut m)
+    for i in inside { assert m.meshes[i].opacity == 0.0 }
+}
+
+test "models older than colors have the plain ones" {
+    let manifest = read_manifest(std.bytes.of_str(MODEL_JSON))?
+    for version in [3u8, 4] {
+        let m = new_model(read_moc(random_moc(3, version, false, 9, 1))?, manifest, .None)?
+        assert make_meshes(mut m)
+        assert m.meshes.any({ s => s.multiply != WHITE || s.screen != BLACK }) == (version == 4)
+    }
+}
+
+test "colors and offscreens" {
+    let manifest = read_manifest(std.bytes.of_str(MODEL_JSON))?
+    let m = new_model(read_moc(random_moc(5, 6, false, 9, 1))?, manifest, .None)?
+    assert make_meshes(mut m)
+    assert m.offscreens.len() == 3
+    // Part 4 is in part 5, whose offscreen is the second one.
+    assert m.offscreens[0].parent == .None && m.offscreens[2].parent == .Some(1)
+    let ranks: Vec<i32> = [s.render_order for s in m.meshes]
+    for o in m.offscreens { ranks.push(o.render_order) }
+    ranks.sort()
+    assert ranks == [i.to_i32() for i in 0u64..12]
+}
+
+test "a tap finds the hit areas, and models without them react all over" {
+    let m = plain_model()?
+    assert make_meshes(mut m)
+    assert m.has_hit_areas && m.hit_areas.len() == 1
+    let b = mesh_bounds(m, 0).get()?
+    assert hit_test(m, [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5]) == .Some("Body")
+    assert hit_test(m, [b[2] + 9.0, b[3]]) == .None
+}
+
+/// Runs an actor for some seconds.
+fn run(mut a: Actor, seconds: f32) { for _ in 0..(seconds * 60.0).to_u64() { step_actor(mut a, 1.0 / 60.0) } }
+
+test "a model lives by itself, and reacts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live2d-actor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (a, textures) = read_actor(write_model(tmp.path(), random_model(6, 1, false, 6, 1)?)?)?
+        assert textures == ["textures/0.png", "textures/1.png"]
+        // The motion whose file is missing is left out.
+        assert a.motions.len() == 4 && a.idle.len() == 2 && a.tap_groups == ["flick", "tapbody"]
+        assert a.expressions.len() == 2 && a.breaths.len() == 2 && a.blinks == [5, 6]
+
+        // It rests before the first idle motion, and between them.
+        run(mut a, 1.4)
+        assert a.next_idle == 0 && is_resting(a.queue)
+        run(mut a, 0.2)
+        assert a.next_idle == 1 && a.queue.active.len() == 1 && a.queue.active[0].priority == .Idle
+        run(mut a, 2.1)
+        assert is_resting(a.queue)
+        run(mut a, 4.6)
+        assert a.next_idle == 2 && !is_resting(a.queue)
+
+        // A tap on the area of the body stops it, and a tap out of the areas does nothing.
+        let b = mesh_bounds(a.model, 0).get()?
+        tap_actor(mut a, [b[2] + 50.0, b[3] + 50.0])
+        assert !a.queue.active.any({ m => m.priority == .Normal })
+        a.model.meshes[0].opacity = 1.0
+        tap_actor(mut a, [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5])
+        assert a.queue.active.any({ m => m.priority == .Normal && m.playback.motion == a.taps[1].motion }) && a.rest == 3.5
+
+        assert express(mut a, .Some("smile")) && !express(mut a, .Some("angry")) && express(mut a, .None)
+    }
+}
+
+test "eyes blink, follow the cursor and leave their motions alone" {
+    let blink = EyeBlink { interval: 1.0 }
+    let least: f32 = 1.0
+    for _ in 0u64..90 {
+        let x = next_blink(mut blink, 1.0 / 60.0)
+        assert x >= 0.0 && x <= 1.0
+        least = std.f32.min(least, x)
+    }
+    assert least == 0.0
+    let m = plain_model()?
+    let l = default_look(m)
+    l.target = [1.0, -1.0]
+    for _ in 0u64..200 {
+        reset_values(mut m)
+        look(mut l, 1.0 / 60.0, mut m)
+    }
+    assert m.values[0] > 10.0 && m.values[1] < -10.0 && m.values[4] > 0.3
+}
+
+test "steps that make no sense do not move the model" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live2d-steps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (a, _) = read_actor(write_model(tmp.path(), random_model(6, 1, false, 6, 1)?)?)?
+        run(mut a, 1.0)
+        let before = a.breath_seconds
+        for x in [std.f32.NAN, std.f32.INFINITY, -5.0] { step_actor(mut a, x) }
+        assert a.breath_seconds == before
+        step_actor(mut a, 60.0)
+        assert (a.breath_seconds - before - 0.1).abs() < 1e-6
+        look_at(mut a, [std.f32.NAN, 0.5])
+        assert a.look.target == [0.0, 0.0]
+        look_at(mut a, [2.0, 0.25])
+        assert a.look.target == [1.0, 0.5]
+        // What a frame needs is already there.
+        run(mut a, 3.0)
+        let count = std.perf.heap_allocs()
+        for _ in 0u64..30 { step_actor(mut a, 1.0 / 60.0) }
+        assert std.perf.heap_allocs() - count <= 4
+    }
+}

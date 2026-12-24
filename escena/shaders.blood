@@ -1,0 +1,373 @@
+/// Shaders that the renderer brings. The first ones are written like those of Wallpaper Engine, and
+/// `traductor` translates them; the rest are Metal.
+namespace escena
+
+/// Lit mesh, when the shader of a material is missing.
+priv const MODEL_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform mat4 g_ModelMatrix;
+uniform mat3 g_NormalModelMatrix;
+#if SKINNING
+uniform mat4x3 g_Bones[BONECOUNT];
+#endif
+attribute vec3 a_Position;
+attribute vec3 a_Normal;
+attribute vec2 a_TexCoord;
+#if SKINNING
+attribute uvec4 a_BlendIndices;
+attribute vec4 a_BlendWeights;
+#endif
+varying vec2 v_TexCoord;
+varying vec3 v_WorldNormal;
+varying vec3 v_WorldPos;
+
+void main() {
+    vec3 localPos = a_Position;
+#if SKINNING
+    localPos = mul(vec4(localPos, 1.0),
+        g_Bones[a_BlendIndices.x] * a_BlendWeights.x +
+        g_Bones[a_BlendIndices.y] * a_BlendWeights.y +
+        g_Bones[a_BlendIndices.z] * a_BlendWeights.z +
+        g_Bones[a_BlendIndices.w] * a_BlendWeights.w);
+#endif
+    vec4 wp = mul(vec4(localPos, 1.0), g_ModelMatrix);
+    v_WorldPos = wp.xyz;
+    v_WorldNormal = normalize(mul(a_Normal, g_NormalModelMatrix));
+    gl_Position = mul(vec4(localPos, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#
+
+priv const MODEL_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+uniform vec3 g_LightAmbientColor;
+varying vec2 v_TexCoord;
+varying vec3 v_WorldNormal;
+varying vec3 v_WorldPos;
+
+void main() {
+    vec4 tex = texSample2D(g_Texture0, v_TexCoord) * g_Color4;
+    vec3 n = normalize(v_WorldNormal);
+    float ndl = max(dot(n, normalize(vec3(0.4, 0.8, 0.5))), 0.0);
+    vec3 lit = tex.rgb * (max(g_LightAmbientColor, vec3(0.35)) + vec3(0.65) * ndl);
+    gl_FragColor = vec4(lit, tex.a);
+}
+"#
+
+/// Copies what is behind a composition layer into its image.
+priv const CAPTURE_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    v_ScreenCoord = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix).xyw;
+    vec2 ndc = vec2(a_TexCoord.x * 2.0 - 1.0, (1.0 - a_TexCoord.y) * 2.0 - 1.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+"#
+
+priv const CAPTURE_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    vec2 ndc = v_ScreenCoord.xy / v_ScreenCoord.z;
+    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    gl_FragColor = vec4(texSample2D(g_Texture0, uv).rgb, 1.0);
+}
+"#
+
+/// Blends a finished layer over a copy of the scene below it, for the modes that the GPU does not
+/// have. `BLENDMODE` chooses the formula in the stock `common_blending.h`.
+priv const BLEND_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_ScreenCoord = gl_Position.xyw;
+    v_TexCoord = a_TexCoord;
+}
+"#
+
+priv const BLEND_FRAG: str = r#"
+#include "common_blending.h"
+
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+varying vec2 v_TexCoord;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    vec2 ndc = v_ScreenCoord.xy / v_ScreenCoord.z;
+    vec4 scene = texSample2D(g_Texture1, vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5));
+    vec4 layer = texSample2D(g_Texture0, v_TexCoord);
+    gl_FragColor = vec4(ApplyBlending(BLENDMODE, scene.rgb, layer.rgb, layer.a), scene.a);
+}
+"#
+
+/// Image with a color, when the shader of a material is missing.
+priv const SPRITE_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+#if SKINNING
+uniform mat4x3 g_Bones[BONECOUNT];
+#endif
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+#if SKINNING
+attribute uvec4 a_BlendIndices;
+attribute vec4 a_BlendWeights;
+#endif
+varying vec2 v_TexCoord;
+
+void main() {
+    vec3 localPos = a_Position;
+#if SKINNING
+    localPos = mul(vec4(localPos, 1.0),
+        g_Bones[a_BlendIndices.x] * a_BlendWeights.x +
+        g_Bones[a_BlendIndices.y] * a_BlendWeights.y +
+        g_Bones[a_BlendIndices.z] * a_BlendWeights.z +
+        g_Bones[a_BlendIndices.w] * a_BlendWeights.w);
+#endif
+    gl_Position = mul(vec4(localPos, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#
+
+priv const SPRITE_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+varying vec2 v_TexCoord;
+
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * g_Color4;
+}
+"#
+
+/// Copies the image of a layer unchanged, in place of an effect that is hidden.
+priv const COPY_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord);
+}
+"#
+
+/// Applies the opacity of a text before its effects. Its texture already has the color.
+priv const TEXT_OPACITY_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+varying vec2 v_TexCoord;
+
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * vec4(1.0, 1.0, 1.0, g_Color4.a);
+}
+"#
+
+/// A triangle that covers the target, without vertex data.
+priv const FULLSCREEN_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Out { float4 pos [[position]]; float2 uv; };
+
+vertex Out fullscreen(uint i [[vertex_id]]) {
+    const float2 corners[3] = { float2(-1.0, -3.0), float2(-1.0, 1.0), float2(3.0, 1.0) };
+    float2 p = corners[i];
+    return { float4(p, 0.0, 1.0), float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) };
+}
+"#
+
+/// Copies the finished scene to the display, with its color adjustments.
+priv const BLIT_MSL: str = r#"
+// x brightness, y contrast, z saturation, w hue in radians; then x gamma, y whether colors change,
+// z and w whether it is mirrored.
+struct Blit { float4 bcsh; float4 gp; };
+
+static float3 graded(float3 rgb, constant Blit &u) {
+    if (u.gp.y < 0.5) { return rgb; }
+    rgb = pow(max(rgb, 0.0), 1.0 / max(u.gp.x, 0.05));
+    rgb *= u.bcsh.x;
+    rgb = (rgb - 0.5) * u.bcsh.y + 0.5;
+    rgb = mix(float3(dot(rgb, float3(0.2126, 0.7152, 0.0722))), rgb, u.bcsh.z);
+    float angle = u.bcsh.w;
+    if (abs(angle) > 1e-4) {
+        float3 k = float3(0.57735027);
+        float c = cos(angle);
+        rgb = rgb * c + cross(k, rgb) * sin(angle) + k * dot(k, rgb) * (1.0 - c);
+    }
+    return clamp(rgb, 0.0, 1.0);
+}
+
+fragment float4 blit(Out in [[stage_in]], constant Blit &u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 uv = select(in.uv, 1.0 - in.uv, u.gp.zw > 0.5);
+    return float4(graded(t.sample(s, uv).rgb, u), 1.0);
+}
+"#
+
+/// Glow of the bright parts of the scene, in a quarter of its size.
+priv const BLOOM_MSL: str = r#"
+struct Bloom { float2 step; float threshold; float strength; float4 tint; };
+
+static float3 bright(texture2d<float> t, sampler s, float2 uv, float threshold) {
+    float3 c = t.sample(s, uv).rgb;
+    float lum = dot(c, float3(0.2126, 0.7152, 0.0722));
+    const float knee = 0.25;
+    float soft = clamp((lum - threshold + knee) / (2.0 * knee), 0.0, 1.0);
+    return c * (max(lum - threshold, soft * soft * knee) / max(lum, 1e-4));
+}
+
+fragment float4 extract(Out in [[stage_in]], constant Bloom &u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 a = u.step * 1.384615, b = u.step * 3.230769;
+    float3 sum = bright(t, s, in.uv, u.threshold) * 0.227027;
+    sum += (bright(t, s, in.uv + a, u.threshold) + bright(t, s, in.uv - a, u.threshold)) * 0.316216;
+    sum += (bright(t, s, in.uv + b, u.threshold) + bright(t, s, in.uv - b, u.threshold)) * 0.070270;
+    return float4(sum, 1.0);
+}
+
+fragment float4 blur(Out in [[stage_in]], constant Bloom &u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 a = u.step * 1.384615, b = u.step * 3.230769;
+    float3 sum = t.sample(s, in.uv).rgb * 0.227027;
+    sum += (t.sample(s, in.uv + a).rgb + t.sample(s, in.uv - a).rgb) * 0.316216;
+    sum += (t.sample(s, in.uv + b).rgb + t.sample(s, in.uv - b).rgb) * 0.070270;
+    return float4(sum * u.tint.rgb * u.strength, 0.0);
+}
+"#
+
+/// Writes the depth of meshes: as the light sees it for shadows, and in units of the scene for the
+/// ambient occlusion.
+priv const DEPTH_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct In { float3 pos [[attribute(0)]]; };
+struct Out { float4 pos [[position]]; float w; };
+
+vertex Out mesh(In in [[stage_in]], constant float4x4 &mvp [[buffer(0)]]) {
+    float4 p = mvp * float4(in.pos, 1.0);
+    return { p, max(p.w, 0.0001) };
+}
+fragment float4 shadow_depth(Out in [[stage_in]]) { return float4(in.pos.z, 0.0, 0.0, 1.0); }
+fragment float4 scene_depth(Out in [[stage_in]]) { return float4(in.w, 0.0, 0.0, 1.0); }
+"#
+
+/// Ambient occlusion in half the size of the scene: how lit a point is, and the square root of its
+/// depth, as `common_scene_ssao.h` reads them.
+priv const SSAO_MSL: str = r#"
+struct Ssao { float2 texel; float strength; float radius; float bias; };
+
+fragment float4 occlusion(Out in [[stage_in]], constant Ssao &u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float center = t.sample(s, in.uv, level(0.0)).r;
+    if (center <= 0.0001 || center >= 99990.0) { return float4(1.0, 0.0, 0.0, 1.0); }
+    const float2 dirs[8] = {
+        float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0),
+        float2(0.7071, 0.7071), float2(-0.7071, 0.7071), float2(0.7071, -0.7071), float2(-0.7071, -0.7071),
+    };
+    float range = max(center * 0.12, 0.5);
+    float hidden = 0.0;
+    for (uint i = 0; i < 8; ++i) {
+        float2 uv = clamp(in.uv + dirs[i] * u.texel * u.radius * ((i & 1) == 1 ? 0.5 : 1.0), 0.0, 1.0);
+        float w = t.sample(s, uv, level(0.0)).r;
+        if (w > 0.0001 && w < 99990.0 && center - w > u.bias) { hidden += clamp(1.0 - (center - w) / range, 0.0, 1.0); }
+    }
+    return float4(clamp(1.0 - hidden / 8.0 * u.strength, 0.0, 1.0), sqrt(center), 0.0, 1.0);
+}
+"#
+
+/// Particles without a shader of their own. See the API of `simulacion` for the layouts.
+priv const PARTICLE_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Uniforms { float4x4 model; float4x4 vp; float4 tint; float4 params; };
+struct In {
+    float4 pos_rot [[attribute(0)]];
+    float4 axis_size [[attribute(1)]];
+    float4 color [[attribute(2)]];
+    float4 uv [[attribute(3)]];
+};
+struct Out { float4 pos [[position]]; float2 uv; float4 color; float4 clip; float4 tangents; };
+
+constant float2 CORNERS[6] = { float2(-0.5, 0.5), float2(-0.5, -0.5), float2(0.5, -0.5), float2(-0.5, 0.5), float2(0.5, -0.5), float2(0.5, 0.5) };
+
+static float2 uv_of(uint i, float4 rect) {
+    float2 c = CORNERS[i];
+    return float2(mix(rect.x, rect.z, c.x + 0.5), mix(rect.y, rect.w, 0.5 - c.y));
+}
+
+/// Quad that keeps its width on screen and stretches along the direction of the particle.
+static float3 trail(In in, float2 c, constant Uniforms &u, bool stretches, thread float2 &right, thread float2 &dir) {
+    float3 center = (u.model * float4(in.pos_rot.xyz, 1.0)).xyz;
+    float2 raw = u.model[0].xy * in.axis_size.x + u.model[1].xy * in.axis_size.y;
+    float len = length(raw);
+    dir = len > 1e-5 ? raw / len : in.axis_size.xy;
+    float z = length(u.model[2].xyz);
+    float scale = z > 1e-5 ? z : 1.0;
+    float len_scale = stretches && len > 1e-5 ? len : scale;
+    float width = in.axis_size.z;
+    // A segment of a rope goes from the width of one particle to that of the next.
+    if (in.pos_rot.w >= 1.5) { width *= mix(1.0, max(in.pos_rot.w - 2.0, 0.0), c.y + 0.5); }
+    right = float2(dir.y, -dir.x);
+    float2 offset = right * (c.x * width * scale) + dir * (c.y * in.axis_size.w * len_scale);
+    return float3(center.xy + offset, center.z);
+}
+
+vertex Out particle(uint i [[vertex_id]], In in [[stage_in]], constant Uniforms &u [[buffer(0)]]) {
+    float2 c = CORNERS[i];
+    float3 world;
+    float2 right = 0.0, dir = 0.0;
+    if (in.pos_rot.w > 0.5) {
+        world = trail(in, c, u, true, right, dir);
+    } else {
+        float2 up = in.axis_size.xy;
+        float2 offset = float2(up.y, -up.x) * (c.x * in.axis_size.z) + up * (c.y * in.axis_size.w);
+        world = (u.model * float4(in.pos_rot.xy + offset, in.pos_rot.z, 1.0)).xyz;
+    }
+    float4 pos = u.vp * float4(world, 1.0);
+    return { pos, uv_of(i, in.uv), in.color * u.tint, pos, float4(right, dir) };
+}
+
+vertex Out particle_refract(uint i [[vertex_id]], In in [[stage_in]], constant Uniforms &u [[buffer(0)]]) {
+    float2 right, dir;
+    float3 world = trail(in, CORNERS[i], u, in.pos_rot.w > 0.5, right, dir);
+    float4 pos = u.vp * float4(world, 1.0);
+    return { pos, uv_of(i, in.uv), in.color * u.tint, pos, float4(right, dir) };
+}
+
+static float4 texel(float4 raw, float channels) {
+    if (channels > 1.5) { return float4(raw.rrr, raw.g); }
+    if (channels > 0.5) { return float4(1.0, 1.0, 1.0, raw.r); }
+    return raw;
+}
+
+fragment float4 particle_color(Out in [[stage_in]], constant Uniforms &u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 c = texel(t.sample(s, in.uv), u.params.x) * in.color;
+    return float4(c.rgb * u.params.w, c.a);
+}
+
+fragment float4 particle_refraction(Out in [[stage_in]], constant Uniforms &u [[buffer(0)]],
+    texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],
+    texture2d<float> normals [[texture(1)]], sampler ns [[sampler(1)]],
+    texture2d<float> below [[texture(2)]], sampler bs [[sampler(2)]]) {
+    float4 color = texel(t.sample(s, in.uv), u.params.x) * in.color;
+    float2 offset = 0.0;
+    float4 n = normals.sample(ns, in.uv);
+    if (u.params.y > 0.5) {
+        // Compressed normal maps keep X in the alpha and a mask in the red.
+        bool swizzled = u.params.y > 1.5;
+        float2 xy = (swizzled ? n.ag : n.rg) * 2.0 - 1.0;
+        float2 d = in.tangents.xy * xy.x + in.tangents.zw * xy.y;
+        offset = float2(d.x, -d.y) * (u.params.z * (swizzled ? n.r : 1.0) * color.a);
+    }
+    float2 ndc = in.clip.xy / max(abs(in.clip.w), 1e-4);
+    float2 uv = clamp(float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) + offset, 0.001, 0.999);
+    return float4(color.rgb * below.sample(bs, uv).rgb * u.params.w, color.a);
+}
+"#

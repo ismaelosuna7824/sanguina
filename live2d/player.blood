@@ -1,0 +1,124 @@
+/// A Live2D wallpaper: opens a model, moves it with the time and the cursor, and draws it.
+namespace live2d
+
+pub struct Options {
+    /// The user's choices for the properties of the wallpaper: `schemecolor`, `backgroundcolor` and
+    /// `backgroundimage`.
+    pub properties: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new(),
+    pub alignment: Alignment = .Contain,
+    /// Of the targets that it will draw to: `grafica.Gpu.LAYER_FORMAT` for a layer.
+    pub format: grafica.Format = .Rgba8,
+}
+
+/// What was opened.
+@derive(Eq, Show)
+pub struct Report {
+    /// The `.model3.json`.
+    pub path: str,
+    /// Empty if the wallpaper has none.
+    pub title: str,
+    pub meshes: u64,
+    pub textures: u64,
+    pub idle_motions: u64,
+    pub tap_motions: u64,
+    pub expressions: u64,
+    pub physics: bool,
+    pub hit_areas: u64,
+    /// Whether there is a picture behind the model.
+    pub background: bool,
+    pub canvas: Canvas,
+}
+
+/// Points go from 0 to 1, from the top left corner of the target.
+@derive(Copy)
+pub struct Input {
+    /// Where the cursor is. `.None` if it is elsewhere: the model keeps looking at the last point.
+    pub cursor: Option<[f32; 2]> = .None,
+    /// A tap since the frame before.
+    pub tap: Option<[f32; 2]> = .None,
+}
+
+pub struct Player {
+    priv actor: Actor,
+    priv painter: Painter,
+    priv report: Report,
+    priv alignment: Alignment,
+    priv size: (u32, u32),
+    /// Seconds of the last frame. `.None` after a pause, whose time does not count.
+    priv last: Option<f64> = .None,
+    priv is_paused: bool = false,
+}
+
+/// Opens the model at `path`: a `.model3.json`, or a folder with one. The size is that of the target.
+pub fn Player.open(mut g: grafica.Gpu, path: str, width: u32, height: u32, options: Options) -> Player
+    needs { grafica.Metal, std.sys.Fs } fails { Error } {
+    let found = find(path, options.properties)?
+    let (actor, names) = read_actor(found.path)?
+    let painter = new_painter(mut g, actor.model, folder_of(found.path), names, found, options.format)?
+    let report = Report {
+        path: found.path.clone(), title: found.title.clone(), meshes: actor.model.meshes.len(), textures: painter.textures.len()
+        idle_motions: actor.idle.len(), tap_motions: actor.taps.len(), expressions: actor.expressions.len()
+        physics: !actor.model.physics.strands.is_empty(), hit_areas: actor.model.hit_areas.len()
+        background: painter.backdrop_size.is_some(), canvas: actor.model.moc.canvas
+    }
+    Player { actor: move actor, painter: move painter, report, alignment: options.alignment, size: (width, height) }
+}
+
+/// Frees what it has in the GPU.
+pub fn Player.close(move p: Player, mut g: grafica.Gpu) needs { grafica.Metal } { free_painter(p.painter, mut g) }
+
+pub fn Player.report(p: Player) -> view Report { p.report }
+
+/// The size of the target of the next frames.
+pub fn Player.resize(mut p: Player, width: u32, height: u32) { p.size = (width, height) }
+
+pub fn Player.set_alignment(mut p: Player, alignment: Alignment) { p.alignment = alignment }
+
+/// Color of the backdrop, from 0 to 1.
+pub fn Player.set_color(mut p: Player, rgb: [f32; 3]) { p.painter.color = [unit(rgb[0]), unit(rgb[1]), unit(rgb[2])] }
+
+/// Shows an expression of the model until another one; `.None` clears it. False if the model has none
+/// with that name.
+pub fn Player.express(mut p: Player, name: Option<str>) -> bool { express(mut p.actor, name) }
+
+/// What has happened to the motions since the last call, such as the marks of their files that they
+/// have gone past. Only the latest ones if nobody asks for long.
+pub fn Player.take_events(mut p: Player) -> Vec<MotionEvent> { std.mem.take(mut p.actor.queue.events) }
+
+/// While paused, [[Player.frame]] draws the model as it is.
+pub fn Player.pause(mut p: Player, paused: bool) {
+    p.is_paused = paused
+    p.last = .None
+}
+
+/// Draws the frame for `seconds`, from any start, into a target or layer of the size set.
+pub fn Player.frame(mut p: Player, mut g: grafica.Gpu, target: grafica.Texture, seconds: f64, input: Input) -> grafica.Submitted
+    needs { grafica.Metal } fails { Error } {
+    if !p.is_paused {
+        if input.cursor is .Some(at) { p.look(at) }
+        if input.tap is .Some(at) { p.tap(at) }
+        // Without time to pass there is nothing to do, and physics would let go of what it moves.
+        if p.last is .Some(last) && seconds > last { p.step((seconds - last).to_f32()) }
+        p.last = .Some(seconds)
+    }
+    p.draw(mut g, target, p.size.0, p.size.1)?
+}
+
+/// Moves the model by some seconds, at most a tenth. [[Player.frame]] does it by itself.
+pub fn Player.step(mut p: Player, seconds: f32) { step_actor(mut p.actor, seconds) }
+
+pub fn Player.look(mut p: Player, at: [f32; 2]) { look_at(mut p.actor, at) }
+
+pub fn Player.tap(mut p: Player, at: [f32; 2]) {
+    if !at[0].is_finite() || !at[1].is_finite() { return }
+    let v = view_of(p.actor.frame, p.size.0, p.size.1, p.alignment)
+    tap_actor(mut p.actor, [(unit(at[0]) * 2.0 - 1.0 - v[2]) / v[0], (1.0 - unit(at[1]) * 2.0 - v[3]) / v[1]])
+}
+
+/// Draws the model as it is into a target of any size: to show the same frame on several displays.
+pub fn Player.draw(mut p: Player, mut g: grafica.Gpu, target: grafica.Texture, width: u32, height: u32) -> grafica.Submitted
+    needs { grafica.Metal } fails { Error } {
+    let view = view_of(p.actor.frame, width, height, p.alignment)
+    paint(mut p.painter, mut g, mut p.actor.model, target, width, height, view)?
+    g.submit(mut p.painter.frame) catch { e => fail graphics(e) }
+}

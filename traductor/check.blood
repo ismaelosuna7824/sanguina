@@ -1,0 +1,682 @@
+/// Typed expressions. HLSL's implicit conversions become explicit here: vectors are cut to the
+/// width that is wanted, scalars spread over vectors, and number kinds promote.
+namespace traductor
+
+/// Deepest expression tree, which bounds the recursion that writes it out.
+priv const MAX_EXPR_DEPTH: u32 = 500
+
+priv fn measure(u: Unit, id: u32, mut depth: u32, mut effect: bool) {
+    let n = node(u, id)
+    if n.depth > depth { depth = n.depth }
+    if n.effect { effect = true }
+}
+
+priv fn measure_run(u: Unit, from: u32, n: u32, mut depth: u32, mut effect: bool) {
+    for i in from..from + n { measure(u, u.lists[i.to_u64()], mut depth, mut effect) }
+}
+
+priv fn add_known(mut u: Unit, ex: Ex, ty: Ty, line: u32, known: Known, fixed: bool) -> u32 fails { Error } {
+    let depth: u32 = 0
+    let effect = false
+    match ex {
+        .Int(_) | .Real(_) | .Bool(_) | .Var(_) => {}
+        .Swizzle { of, .. } => measure(u, of, mut depth, mut effect)
+        .Index { of, at } => { measure(u, of, mut depth, mut effect); measure(u, at, mut depth, mut effect) }
+        .Field { of, .. } => measure(u, of, mut depth, mut effect)
+        .Unary { x, .. } => measure(u, x, mut depth, mut effect)
+        .Binary { x, y, .. } => { measure(u, x, mut depth, mut effect); measure(u, y, mut depth, mut effect) }
+        .Cond { cond, yes, no } => {
+            measure(u, cond, mut depth, mut effect)
+            measure(u, yes, mut depth, mut effect)
+            measure(u, no, mut depth, mut effect)
+        }
+        .Set { to, value } => { measure(u, to, mut depth, mut effect); measure(u, value, mut depth, mut effect); effect = true }
+        .Step { x, .. } => { measure(u, x, mut depth, mut effect); effect = true }
+        .Cast(x) => measure(u, x, mut depth, mut effect)
+        .Build { args, n } => measure_run(u, args, n, mut depth, mut effect)
+        .Native { args, n, .. } => measure_run(u, args, n, mut depth, mut effect)
+        .Call { args, n, .. } => { measure_run(u, args, n, mut depth, mut effect); effect = true }
+        .Then { x, y } => { measure(u, x, mut depth, mut effect); measure(u, y, mut depth, mut effect) }
+    }
+    if depth >= MAX_EXPR_DEPTH { fail unit_error(u, line, .TooLarge, "the expression is too long") }
+    u.nodes.push(Node { ex, ty, known, fixed, effect, depth: depth + 1, line })
+    (u.nodes.len() - 1).to_u32()
+}
+
+priv fn add(mut u: Unit, ex: Ex, ty: Ty, line: u32) -> u32 fails { Error } {
+    add_known(mut u, ex, ty, line, .No, false)?
+}
+
+priv fn add_list(mut u: Unit, ids: Vec<u32>) -> u32 {
+    let from = u.lists.len().to_u32()
+    u.lists.append_copy(ids)
+    from
+}
+
+priv fn int_node(mut u: Unit, v: i64, line: u32) -> u32 fails { Error } {
+    add_known(mut u, .Int(v), INT, line, .Int(v), true)?
+}
+
+priv fn var_node(mut u: Unit, sym: u32, line: u32) -> u32 fails { Error } {
+    let s = sym.to_u64()
+    u.syms[s].used = true
+    let known = u.syms[s].known
+    // Scalar constants are written out by value, so they work wherever a literal does.
+    add_known(mut u, .Var(sym), u.syms[s].ty, line, known, !(known is .No))?
+}
+
+priv fn native(mut u: Unit, name: str, args: Vec<u32>, ty: Ty, line: u32) -> u32 fails { Error } {
+    let f = intern(mut u.names, name)
+    let n = args.len().to_u32()
+    let from = add_list(mut u, args)
+    add(mut u, .Native { f, args: from, n }, ty, line)?
+}
+
+/// A new variable of the function being read, for values the shader does not name.
+priv fn new_temp(mut u: Unit, ty: Ty) -> u32 {
+    u.copies += 1
+    let name = intern(mut u.names, "t")
+    let id = u.syms.len().to_u32()
+    u.syms.push(Sym { name, ty, place: .Local, copy: u.copies })
+    if u.current is .Some(f) { u.funcs[f.to_u64()].temps.push(id) } else { u.temps.push(id) }
+    id
+}
+
+priv fn wrap_int(v: i64, k: Kind) -> i64 {
+    if k == .Uint { v & 0xffff_ffff } else { v.to_i32().to_i64() }
+}
+
+priv fn known_as(v: Known, k: Kind) -> Known {
+    match v {
+        .No => .No
+        .Int(i) => match k {
+            .Bool => .Int(if i != 0 { 1 } else { 0 })
+            .Float => .Real(i.to_f64())
+            _ => .Int(wrap_int(i, k))
+        }
+        .Real(x) => match k {
+            .Bool => .Int(if x != 0.0 { 1 } else { 0 })
+            .Float => v
+            .Int => .Int(x.to_i32().to_i64())
+            .Uint => .Int(x.to_u32().to_i64())
+        }
+    }
+}
+
+priv fn lanes_of(n: u8) -> u32 {
+    // x, xy, xyz, xyzw
+    if n == 1 { 0 } else if n == 2 { 4 } else if n == 3 { 36 } else { 228 }
+}
+
+/// `of.xyzw[lanes]`. A scalar repeats, as in HLSL.
+priv fn swizzle(mut u: Unit, of: u32, lanes: u32, n: u8, line: u32) -> u32 fails { Error } {
+    let base = node(u, of)
+    let .Num { k, n: width } = base.ty else { fail unit_error(u, line, .Type, "${type_text(u, base.ty)} has no components") }
+    if width == 1 { return cast(mut u, of, .Num { k, n })? }
+    if n == width && lanes == lanes_of(n) { return of }
+    if base.ex is .Swizzle { of: inner, lanes: first } {
+        let joined: u32 = 0
+        for i in 0..n.to_u32() {
+            let lane = (lanes >> (i * 2)) & 3
+            joined |= ((first >> (lane * 2)) & 3) << (i * 2)
+        }
+        return add(mut u, .Swizzle { of: inner, lanes: joined }, .Num { k, n }, line)?
+    }
+    add(mut u, .Swizzle { of, lanes }, .Num { k, n }, line)?
+}
+
+priv fn mismatch(u: Unit, line: u32, from: Ty, to: Ty) -> Error {
+    unit_error(u, line, .Type, "cannot convert ${type_text(u, from)} to ${type_text(u, to)}")
+}
+
+/// Converts the way HLSL does implicitly, or fails.
+priv fn cast(mut u: Unit, id: u32, to: Ty) -> u32 fails { Error } {
+    let e = node(u, id)
+    if e.ty == to { return id }
+    if e.ty is .Num { k: k1, n: n1 } && to is .Num { k: k2, n: n2 } {
+        if n1 > n2 {
+            let cut = swizzle(mut u, id, lanes_of(n2), n2, e.line)?
+            return cast(mut u, cut, to)?
+        }
+        if n1 < n2 {
+            if n1 != 1 { fail mismatch(u, e.line, e.ty, to) }
+            let one = cast(mut u, id, .Num { k: k2, n: 1 })?
+            let fixed = node(u, one).fixed
+            let args = add_list(mut u, [one])
+            return add_known(mut u, .Build { args, n: 1 }, to, e.line, .No, fixed)?
+        }
+        let known = known_as(e.known, k2)
+        if e.ex is .Int(v) && k1 != .Bool {
+            if k2 == .Float {
+                let text = intern(mut u.names, "$v.0")
+                return add_known(mut u, .Real(text), to, e.line, known, true)?
+            }
+            if k2 != .Bool { return add_known(mut u, .Int(wrap_int(v, k2)), to, e.line, known, true)? }
+        }
+        return add_known(mut u, .Cast(id), to, e.line, known, e.fixed && !(known is .No))?
+    }
+    if e.ty is .Mat { c: c1, r: r1 } && to is .Mat { c: c2, r: r2 } && c1 >= c2 && r1 >= r2 {
+        return add(mut u, .Cast(id), to, e.line)?
+    }
+    fail mismatch(u, e.line, e.ty, to)
+}
+
+/// Common kind and width of numbers: the widest kind, the narrowest vector.
+priv fn unify(tys: Vec<Ty>) -> Option<(Kind, u8)> {
+    let kind: Kind = .Bool
+    let width: u8 = 1
+    for t in tys {
+        let .Num { k, n } = t else { return .None }
+        if k > kind { kind = k }
+        if n > 1 && (width == 1 || n < width) { width = n }
+    }
+    .Some((kind, width))
+}
+
+priv fn at_least_int(k: Kind) -> Kind { if k == .Bool { .Int } else { k } }
+
+priv fn is_compare(op: P) -> bool { op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge }
+
+priv fn op_text(op: P) -> str {
+    for p in PUNCT { if p.1 == op { return p.0.clone() } }
+    "?"
+}
+
+priv fn binary(mut u: Unit, op: P, a: u32, b: u32, line: u32) -> u32 fails { Error } {
+    if op is .AndAnd | .OrOr | .XorXor {
+        let x = cast(mut u, a, BOOL)?
+        let y = cast(mut u, b, BOOL)?
+        return plain(mut u, if op == .XorXor { .Ne } else { op }, x, y, BOOL, line)?
+    }
+    let ta = type_of(u, a)
+    let tb = type_of(u, b)
+    let .Some((k, n)) = unify([ta, tb]) else { return matrix_op(mut u, op, a, b, line)? }
+    if op is .Eq | .Ne {
+        let full: Ty = .Num { k, n }
+        let x = cast(mut u, a, full)?
+        let y = cast(mut u, b, full)?
+        return plain(mut u, op, x, y, BOOL, line)?
+    }
+    let k = at_least_int(k)
+    if is_compare(op) {
+        let x = cast(mut u, a, .Num { k, n })?
+        let y = cast(mut u, b, .Num { k, n })?
+        return plain(mut u, op, x, y, .Num { k: .Bool, n }, line)?
+    }
+    if op is .Rem && k == .Float {
+        let x = cast(mut u, a, floats(n))?
+        let y = cast(mut u, b, floats(n))?
+        return native(mut u, "we::rem", [x, y], floats(n), line)?
+    }
+    if op is .Rem | .And | .Or | .Xor | .Shl | .Shr {
+        let full: Ty = .Num { k: if k == .Float { .Int } else { k }, n }
+        let x = cast(mut u, a, full)?
+        let y = cast(mut u, b, full)?
+        return plain(mut u, op, x, y, full, line)?
+    }
+    if !(op is .Add | .Sub | .Mul | .Div) { fail unit_error(u, line, .Syntax, "unexpected `${op_text(op)}`") }
+    // Metal takes scalar-vector mixes of floats; whole-number helpers want equal widths.
+    let wa: u8 = if k == .Float && ta is .Num { n: 1, .. } { 1 } else { n }
+    let wb: u8 = if k == .Float && tb is .Num { n: 1, .. } { 1 } else { n }
+    let x = cast(mut u, a, .Num { k, n: wa })?
+    let y = cast(mut u, b, .Num { k, n: wb })?
+    plain(mut u, op, x, y, .Num { k, n }, line)?
+}
+
+/// A binary node over operands that already have their final types.
+priv fn plain(mut u: Unit, op: P, x: u32, y: u32, ty: Ty, line: u32) -> u32 fails { Error } {
+    let a = node(u, x)
+    let b = node(u, y)
+    let known = fold_binary(op, a.known, b.known, ty)
+    let float = ty is .Num { k: .Float, .. } && op is .Add | .Sub | .Mul | .Div
+    let zero = b.known is .Real(v) && v == 0.0
+    let fixed = a.fixed && b.fixed && !(op is .Div && zero) && (float || !(known is .No))
+    add_known(mut u, .Binary { op, x, y }, ty, line, known, fixed)?
+}
+
+priv fn fold_binary(op: P, a: Known, b: Known, ty: Ty) -> Known {
+    let .Num { k, n: 1 } = ty else { return .No }
+    if a is .Real(x) && b is .Real(y) {
+        let hit = match op {
+            .Eq => x == y
+            .Ne => x != y
+            .Lt => x < y
+            .Le => x <= y
+            .Gt => x > y
+            .Ge => x >= y
+            _ => {
+                let v: f64 = match op { .Add => x + y, .Sub => x - y, .Mul => x * y, .Div => x / y, _ => return .No }
+                return if v.is_finite() && v.abs() < 3.4e38 { .Real(v) } else { .No }
+            }
+        }
+        return .Int(if hit { 1 } else { 0 })
+    }
+    if a is .Int(x) && b is .Int(y) {
+        let v: i64 = match op {
+            .Add => x + y
+            .Sub => x - y
+            .Mul => x.wrapping_mul(y)
+            .Div => { if y == 0 { return .No }; x / y }
+            .Rem => { if y == 0 { return .No }; x % y }
+            .And => x & y
+            .Or => x | y
+            .Xor => x ^ y
+            .Shl => { if y < 0 || y > 31 { return .No }; x << y }
+            .Shr => { if y < 0 || y > 31 { return .No }; x >> y }
+            .Eq => if x == y { 1 } else { 0 }
+            .Ne => if x != y { 1 } else { 0 }
+            .Lt => if x < y { 1 } else { 0 }
+            .Le => if x <= y { 1 } else { 0 }
+            .Gt => if x > y { 1 } else { 0 }
+            .Ge => if x >= y { 1 } else { 0 }
+            .AndAnd => x & y
+            .OrOr => x | y
+            _ => return .No
+        }
+        return .Int(if k == .Bool { v } else { wrap_int(v, k) })
+    }
+    .No
+}
+
+/// Operators with a matrix operand.
+priv fn matrix_op(mut u: Unit, op: P, a: u32, b: u32, line: u32) -> u32 fails { Error } {
+    let ta = type_of(u, a)
+    let tb = type_of(u, b)
+    if ta is .Mat { c, r } {
+        if tb is .Mat { c: c2, r: r2 } {
+            if op == .Mul && c == r2 { return add(mut u, .Binary { op, x: a, y: b }, .Mat { c: c2, r }, line)? }
+            if op is .Add | .Sub && ta == tb { return add(mut u, .Binary { op, x: a, y: b }, ta, line)? }
+        }
+        if tb is .Num { n, .. } {
+            if op == .Mul && n > 1 {
+                let v = cast(mut u, b, floats(c))?
+                return add(mut u, .Binary { op, x: a, y: v }, floats(r), line)?
+            }
+            if n == 1 {
+                let v = cast(mut u, b, FLOAT)?
+                if op == .Mul { return add(mut u, .Binary { op, x: a, y: v }, ta, line)? }
+                let f = match op { .Div => "we::mat_div", .Add => "we::mat_add", .Sub => "we::mat_sub", _ => "" }
+                if !f.is_empty() { return native(mut u, f, [a, v], ta, line)? }
+            }
+        }
+    }
+    if ta is .Num { n, .. } && tb is .Mat { r, c } {
+        if op == .Mul {
+            let v = cast(mut u, a, if n == 1 { FLOAT } else { floats(r) })?
+            return add(mut u, .Binary { op, x: v, y: b }, if n == 1 { tb } else { floats(c) }, line)?
+        }
+        if op == .Add && n == 1 {
+            let v = cast(mut u, a, FLOAT)?
+            return native(mut u, "we::mat_add", [b, v], tb, line)?
+        }
+    }
+    fail unit_error(u, line, .Type, "`${op_text(op)}` does not take ${type_text(u, ta)} and ${type_text(u, tb)}")
+}
+
+priv fn unary(mut u: Unit, op: P, x: u32, line: u32) -> u32 fails { Error } {
+    if op == .Add { return x }
+    if op == .Not {
+        let v = cast(mut u, x, BOOL)?
+        let known: Known = if node(u, v).known is .Int(i) { .Int(1 - i) } else { .No }
+        return add_known(mut u, .Unary { op, x: v }, BOOL, line, known, node(u, v).fixed)?
+    }
+    let ty = type_of(u, x)
+    if ty is .Mat { .. } && op == .Sub { return add(mut u, .Unary { op, x }, ty, line)? }
+    let .Num { k, n } = ty else { fail unit_error(u, line, .Type, "`${op_text(op)}` does not take ${type_text(u, ty)}") }
+    if op == .Flip && k == .Float { fail unit_error(u, line, .Type, "`~` does not take ${type_text(u, ty)}") }
+    let to: Ty = .Num { k: at_least_int(k), n }
+    let v = cast(mut u, x, to)?
+    let e = node(u, v)
+    let known: Known = match e.known {
+        .No => .No
+        .Real(r) => .Real(-r)
+        .Int(i) => .Int(wrap_int(if op == .Sub { -i } else { -1 - i }, at_least_int(k)))
+    }
+    add_known(mut u, .Unary { op, x: v }, to, line, known, e.fixed)?
+}
+
+priv fn conditional(mut u: Unit, cond: u32, yes: u32, no: u32, line: u32) -> u32 fails { Error } {
+    let t = cast(mut u, cond, BOOL)?
+    let a = yes
+    let b = no
+    if unify([type_of(u, a), type_of(u, b)]) is .Some((k, n)) {
+        a = cast(mut u, a, .Num { k, n })?
+        b = cast(mut u, b, .Num { k, n })?
+    }
+    let ty = type_of(u, a)
+    if type_of(u, b) != ty { fail mismatch(u, line, type_of(u, b), ty) }
+    if ty is .Sampler(_) { fail unit_error(u, line, .Unsupported, "a sampler cannot be chosen at run time") }
+    let known: Known = match node(u, t).known {
+        .Int(0) => node(u, b).known
+        .Int(_) => node(u, a).known
+        _ => .No
+    }
+    let fixed = node(u, t).fixed && node(u, a).fixed && node(u, b).fixed
+    add_known(mut u, .Cond { cond: t, yes: a, no: b }, ty, line, known, fixed)?
+}
+
+priv fn repeats_lane(lanes: u32, n: u8) -> bool {
+    let seen: u32 = 0
+    for i in 0..n.to_u32() {
+        let bit: u32 = 1 << ((lanes >> (i * 2)) & 3)
+        if seen & bit != 0 { return true }
+        seen |= bit
+    }
+    false
+}
+
+/// Checks that `id` can be written to, and records the write.
+priv fn check_writable(mut u: Unit, id: u32) fails { Error } {
+    let e = node(u, id)
+    match e.ex {
+        .Var(sym) => {
+            let s = sym.to_u64()
+            if u.syms[s].is_const || u.syms[s].place is .Uniform | .Texture | .Const {
+                fail unit_error(u, e.line, .Type, "cannot assign to `${name_text(u, u.syms[s].name)}`")
+            }
+            u.syms[s].writes += 1
+        }
+        .Swizzle { of, lanes } => {
+            let .Num { n, .. } = e.ty else { return }
+            if repeats_lane(lanes, n) { fail unit_error(u, e.line, .Type, "cannot assign twice to one component") }
+            check_writable(mut u, of)?
+        }
+        .Index { of, .. } => {
+            if node(u, of).ex is .Swizzle { .. } { fail unit_error(u, e.line, .Unsupported, "cannot assign to a chosen component of a swizzle") }
+            check_writable(mut u, of)?
+        }
+        .Field { of, .. } => check_writable(mut u, of)?
+        _ => fail unit_error(u, e.line, .Type, "cannot assign to this expression")
+    }
+}
+
+/// An equal place that is safe to evaluate twice; `before` collects what must run first.
+priv fn settle(mut u: Unit, id: u32, mut before: Vec<u32>) -> u32 fails { Error } {
+    let e = node(u, id)
+    match e.ex {
+        .Swizzle { of, lanes } => {
+            let base = settle(mut u, of, mut before)?
+            if base == of { id } else { add(mut u, .Swizzle { of: base, lanes }, e.ty, e.line)? }
+        }
+        .Field { of, member } => {
+            let base = settle(mut u, of, mut before)?
+            if base == of { id } else { add(mut u, .Field { of: base, member }, e.ty, e.line)? }
+        }
+        .Index { of, at } => {
+            let base = settle(mut u, of, mut before)?
+            let simple = node(u, at).ex is .Var(_) || !(node(u, at).known is .No)
+            if simple && base == of { return id }
+            let i = at
+            if !simple {
+                let temp = new_temp(mut u, INT)
+                i = var_node(mut u, temp, e.line)?
+                before.push(add(mut u, .Set { to: i, value: at }, INT, e.line)?)
+            }
+            add(mut u, .Index { of: base, at: i }, e.ty, e.line)?
+        }
+        _ => id
+    }
+}
+
+priv fn after(mut u: Unit, before: Vec<u32>, last: u32, line: u32) -> u32 fails { Error } {
+    let out = last
+    for k in 0..before.len() {
+        out = add(mut u, .Then { x: before[before.len() - 1 - k], y: out }, type_of(u, out), line)?
+    }
+    out
+}
+
+priv fn set(mut u: Unit, to: u32, value: u32, line: u32) -> u32 fails { Error } {
+    check_writable(mut u, to)?
+    let v = cast(mut u, value, type_of(u, to))?
+    add(mut u, .Set { to, value: v }, type_of(u, to), line)?
+}
+
+/// `to op= value`, computed at full precision and then converted back.
+priv fn set_with(mut u: Unit, op: P, to: u32, value: u32, line: u32) -> u32 fails { Error } {
+    let before: Vec<u32> = []
+    let place = settle(mut u, to, mut before)?
+    let v = binary(mut u, op, place, value, line)?
+    let done = set(mut u, place, v, line)?
+    after(mut u, before, done, line)?
+}
+
+priv fn step(mut u: Unit, op: P, x: u32, post: bool, line: u32) -> u32 fails { Error } {
+    let ty = type_of(u, x)
+    if !(ty is .Num { .. }) || ty is .Num { k: .Bool, .. } { fail unit_error(u, line, .Type, "`${op_text(op)}` does not take ${type_text(u, ty)}") }
+    check_writable(mut u, x)?
+    add(mut u, .Step { op, x, post }, ty, line)?
+}
+
+priv fn index(mut u: Unit, of: u32, raw: u32, line: u32) -> u32 fails { Error } {
+    let at = cast(mut u, raw, INT)?
+    let ty = type_of(u, of)
+    let len: i64 = match ty {
+        .Array(i) => u.arrays[i.to_u64()].len.to_i64()
+        .Mat { c, .. } => c.to_i64()
+        .Num { n: 1, .. } => {
+            // `spectrum[i / 4][i % 4]` reads a flat array of scalars as if it held vectors.
+            if node(u, of).ex is .Index { of: array, at: first } && type_of(u, array) is .Array(_) {
+                let four = int_node(mut u, 4, line)?
+                let row = binary(mut u, .Mul, first, four, line)?
+                let flat = binary(mut u, .Add, row, at, line)?
+                return index(mut u, array, flat, line)?
+            }
+            0
+        }
+        .Num { n, .. } => n.to_i64()
+        _ => 0
+    }
+    if len == 0 { fail unit_error(u, line, .Type, "${type_text(u, ty)} cannot be indexed") }
+    if node(u, at).known is .Int(i) {
+        if i < 0 || i >= len { fail unit_error(u, line, .Type, "index $i is outside ${type_text(u, ty)}") }
+        if ty is .Num { .. } { return swizzle(mut u, of, i.to_u32(), 1, line)? }
+    }
+    let elem: Ty = match ty {
+        .Array(i) => u.arrays[i.to_u64()].of
+        .Mat { r, .. } => floats(r)
+        .Num { k, .. } => .Num { k, n: 1 }
+        _ => ty
+    }
+    add(mut u, .Index { of, at }, elem, line)?
+}
+
+priv fn field(mut u: Unit, of: u32, name: u32, line: u32) -> u32 fails { Error } {
+    let ty = type_of(u, of)
+    if ty is .Struct(s) {
+        let members = u.structs[s.to_u64()].members.clone()
+        if members.find_index({ m => m.name == name }) is .Some(i) {
+            return add(mut u, .Field { of, member: i.to_u32() }, members[i].ty, line)?
+        }
+    }
+    let word = name_text(u, name).to_owned()
+    if ty is .Num { n: width, .. } && word.len() <= 4 {
+        let lanes: u32 = 0
+        let ok = for i in 0..word.len() {
+            let lane: u32 = match word.byte(i) {
+                'x' | 'r' | 's' => 0
+                'y' | 'g' | 't' => 1
+                'z' | 'b' | 'p' => 2
+                'w' | 'a' | 'q' => 3
+                _ => 4
+            }
+            if lane >= width.to_u32() { break false }
+            lanes |= lane << (i.to_u32() * 2)
+        } else { true }
+        if ok { return swizzle(mut u, of, lanes, word.len().to_u8(), line)? }
+    }
+    fail unit_error(u, line, .Type, "${type_text(u, ty)} has no `.$word`")
+}
+
+/// `ty(args)`
+priv fn construct(mut u: Unit, ty: Ty, args: Vec<u32>, line: u32) -> u32 fails { Error } {
+    let out: Vec<u32> = []
+    match ty {
+        .Num { k, n } => {
+            if args.len() == 1 && type_of(u, args[0]) is .Num { .. } { return cast(mut u, args[0], ty)? }
+            let room = n
+            for a in args {
+                let .Num { n: m, .. } = type_of(u, a) else { fail unit_error(u, line, .Type, "${type_text(u, ty)} cannot be built from ${type_text(u, type_of(u, a))}") }
+                if room == 0 { fail unit_error(u, line, .Type, "too many values for ${type_text(u, ty)}") }
+                let take = std.num.min(m, room)
+                room -= take
+                out.push(cast(mut u, a, .Num { k, n: take })?)
+            }
+            if room > 0 { fail unit_error(u, line, .Type, "too few values for ${type_text(u, ty)}") }
+        }
+        .Mat { c, r } => return build_matrix(mut u, ty, c, r, args, line)?
+        .Array(i) => {
+            let a = u.arrays[i.to_u64()]
+            if args.len() != a.len.to_u64() { fail unit_error(u, line, .Type, "${type_text(u, ty)} needs ${a.len} values, not ${args.len()}") }
+            for x in args { out.push(cast(mut u, x, a.of)?) }
+        }
+        .Struct(i) => {
+            let members = u.structs[i.to_u64()].members.clone()
+            if args.len() != members.len() { fail unit_error(u, line, .Type, "${type_text(u, ty)} needs ${members.len()} values, not ${args.len()}") }
+            for k in 0..args.len() { out.push(cast(mut u, args[k], members[k].ty)?) }
+        }
+        _ => fail unit_error(u, line, .Type, "${type_text(u, ty)} cannot be built")
+    }
+    build(mut u, ty, out, line)?
+}
+
+priv fn build(mut u: Unit, ty: Ty, args: Vec<u32>, line: u32) -> u32 fails { Error } {
+    let fixed = args.all { a => node(u, a).fixed }
+    let from = add_list(mut u, args)
+    add_known(mut u, .Build { args: from, n: args.len().to_u32() }, ty, line, .No, fixed)?
+}
+
+priv fn build_matrix(mut u: Unit, ty: Ty, c: u8, r: u8, args: Vec<u32>, line: u32) -> u32 fails { Error } {
+    if args.len() == 1 {
+        let from = type_of(u, args[0])
+        if from == ty { return args[0] }
+        if from is .Mat { .. } { return add(mut u, .Cast(args[0]), ty, line)? }
+        if from is .Num { n: 1, .. } {
+            let v = cast(mut u, args[0], FLOAT)?
+            return build(mut u, ty, [v], line)?
+        }
+    }
+    let out: Vec<u32> = []
+    let total: u64 = 0
+    let columns = true
+    let scalars = true
+    for a in args {
+        let .Num { n, .. } = type_of(u, a) else { fail unit_error(u, line, .Type, "${type_text(u, ty)} cannot be built from ${type_text(u, type_of(u, a))}") }
+        total += n.to_u64()
+        if n != r { columns = false }
+        if n != 1 { scalars = false }
+        out.push(cast(mut u, a, floats(n))?)
+    }
+    if total != c.to_u64() * r.to_u64() { fail unit_error(u, line, .Type, "${type_text(u, ty)} needs ${c.to_u64() * r.to_u64()} values, not $total") }
+    if columns || scalars { return build(mut u, ty, out, line)? }
+    native(mut u, "we::mat_from<$c, $r>", out, ty, line)?
+}
+
+/// How far an argument is from a parameter, or `.None` when it does not convert.
+priv fn cost(u: Unit, from: Ty, to: Ty) -> Option<u32> {
+    if from == to { return .Some(0) }
+    if from is .Num { k: k1, n: n1 } && to is .Num { k: k2, n: n2 } {
+        let kind: u32 = if k1 == k2 { 0 } else if k1 < k2 { 1 } else { 3 }
+        if n1 == n2 { return .Some(kind) }
+        if n1 == 1 { return .Some(kind + 4) }
+        if n1 > n2 { return .Some(kind + 8 + (n1 - n2).to_u32()) }
+        return .None
+    }
+    if from is .Mat { c: c1, r: r1 } && to is .Mat { c: c2, r: r2 } && c1 >= c2 && r1 >= r2 { return .Some(8) }
+    .None
+}
+
+/// The user function that fits best, and how well.
+priv fn best_overload(u: Unit, name: u32, args: Vec<u32>) -> Option<(u32, u32)> {
+    let best: Option<(u32, u32)> = .None
+    let at = u.meanings[name.to_u64()].func
+    while at is .Some(f) {
+        let i = f.to_u64()
+        at = u.funcs[i].next
+        if u.funcs[i].params.len() != args.len() { continue }
+        let total: u32 = 0
+        let fits = for k in 0..args.len() {
+            if cost(u, type_of(u, args[k]), u.funcs[i].params[k].ty) is .Some(c) { total += c } else { break false }
+        } else { true }
+        if !fits { continue }
+        if best is .Some((_, c)) && c <= total { continue }
+        best = .Some((f, total))
+    }
+    best
+}
+
+priv fn call(mut u: Unit, name: u32, args: Vec<u32>, line: u32) -> u32 fails { Error } {
+    let best = best_overload(u, name, args)
+    if best is .Some((f, 0)) { return call_user(mut u, f, args, line)? }
+    let word = name_text(u, name).to_owned()
+    if call_builtin(mut u, word, args, line)? is .Some(id) { return id }
+    if best is .Some((f, _)) { return call_user(mut u, f, args, line)? }
+    let list: str = ""
+    for a in args {
+        if !list.is_empty() { list.push(", ") }
+        list.push(type_text(u, type_of(u, a)))
+    }
+    fail unit_error(u, line, .Type, "no function `$word` takes ($list)")
+}
+
+/// Variable a place belongs to, if Metal can take a reference to it as it is.
+priv fn direct_root(u: Unit, id: u32) -> Option<u32> {
+    let e = node(u, id)
+    match e.ex {
+        .Var(sym) => if u.syms[sym.to_u64()].place is .Local | .Param | .OutParam | .CaseLocal { .Some(sym) } else { .None }
+        .Field { of, .. } => direct_root(u, of)
+        .Index { of, at } => {
+            if type_of(u, of) is .Num { .. } || node(u, at).effect { return .None }
+            direct_root(u, of)
+        }
+        _ => .None
+    }
+}
+
+/// `out` arguments are copied in and out, as GLSL says, unless a reference does the same.
+priv fn call_user(mut u: Unit, f: u32, args: Vec<u32>, line: u32) -> u32 fails { Error } {
+    let i = f.to_u64()
+    if u.current is .Some(c) {
+        if !u.funcs[c.to_u64()].calls.contains(f) { u.funcs[c.to_u64()].calls.push(f) }
+    } else if !u.calls.contains(f) {
+        u.calls.push(f)
+    }
+    let params = u.funcs[i].params.clone()
+    let ret = u.funcs[i].ret
+    let roots: Vec<u32> = []
+    let before: Vec<u32> = []
+    let back: Vec<u32> = []
+    let out: Vec<u32> = []
+    for k in 0..args.len() {
+        let p = params[k]
+        if !p.out { out.push(cast(mut u, args[k], p.ty)?); continue }
+        check_writable(mut u, args[k])?
+        if type_of(u, args[k]) == p.ty && direct_root(u, args[k]) is .Some(root) && !roots.contains(root) {
+            roots.push(root)
+            out.push(args[k])
+            continue
+        }
+        let place = settle(mut u, args[k], mut before)?
+        let temp = new_temp(mut u, p.ty)
+        let t = var_node(mut u, temp, line)?
+        let start = cast(mut u, place, p.ty)?
+        before.push(add(mut u, .Set { to: t, value: start }, p.ty, line)?)
+        let end = cast(mut u, t, type_of(u, place))?
+        back.push(add(mut u, .Set { to: place, value: end }, type_of(u, place), line)?)
+        out.push(t)
+    }
+    let from = add_list(mut u, out)
+    let done = add(mut u, .Call { f, args: from, n: out.len().to_u32() }, ret, line)?
+    if !back.is_empty() {
+        let result: Option<u32> = .None
+        if ret != .Void {
+            let r = new_temp(mut u, ret)
+            let v = var_node(mut u, r, line)?
+            done = add(mut u, .Set { to: v, value: done }, ret, line)?
+            result = .Some(v)
+        }
+        for b in back { done = add(mut u, .Then { x: done, y: b }, .Void, line)? }
+        if result is .Some(v) { done = add(mut u, .Then { x: done, y: v }, ret, line)? }
+    }
+    after(mut u, before, done, line)?
+}

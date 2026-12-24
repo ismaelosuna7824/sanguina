@@ -1,0 +1,65 @@
+/// Reducing decoded pictures, with the Catmull-Rom filter of frame-rust.
+namespace grafica
+
+/// Where a reduced pixel takes its color from: `count` source pixels from `first` on, whose weights
+/// start at `at`.
+@derive(Copy)
+priv struct Span { first: u64, count: u64, at: u64 }
+
+priv fn catmull_rom(x: f32) -> f32 {
+    let a = if x < 0.0 { -x } else { x }
+    if a < 1.0 { (1.5 * a - 2.5) * a * a + 1.0 } else if a < 2.0 { ((-0.5 * a + 2.5) * a - 4.0) * a + 2.0 } else { 0.0 }
+}
+
+priv fn spans(from: u32, to: u32, mut weights: Vec<f32>) -> Vec<Span> {
+    let ratio = from.to_f32() / to.to_f32()
+    let stretch = std.f32.max(ratio, 1.0)
+    let reach = 2.0 * stretch
+    let limit = from.to_u64()
+    let out: Vec<Span> = Vec.with_capacity(to.to_u64())
+    for i in 0..to {
+        let center = (i.to_f32() + 0.5) * ratio
+        let first = std.num.min(std.f32.floor(center - reach).to_u64(), limit - 1)
+        let end = std.num.clamp(std.f32.ceil(center + reach).to_u64(), first + 1, limit)
+        let at = weights.len()
+        let total: f32 = 0.0
+        for k in first..end {
+            let w = catmull_rom((k.to_f32() - (center - 0.5)) / stretch)
+            weights.push(w)
+            total += w
+        }
+        for k in at..weights.len() { weights[k] = weights[k] / total }
+        out.push(Span { first, count: end - first, at })
+    }
+    out
+}
+
+/// Reduces an RGBA8 picture. Every size is at least 1, and `rgba` holds the whole picture.
+priv fn shrink_picture(rgba: [u8], width: u32, height: u32, to_width: u32, to_height: u32) -> Vec<u8> {
+    let weights_x: Vec<f32> = []
+    let weights_y: Vec<f32> = []
+    let across = spans(width, to_width, mut weights_x)
+    let down = spans(height, to_height, mut weights_y)
+    let row = width.to_u64() * 4
+    let line: Vec<f32> = Vec.filled(row, 0.0)
+    let out = Vec.with_capacity_u8(to_width.to_u64() * to_height.to_u64() * 4)
+    for d in down {
+        std.slice.fill(mut line, 0.0)
+        for k in 0..d.count { add_scaled(mut line, rgba[(d.first + k) * row..(d.first + k + 1) * row], weights_y[d.at + k]) }
+        for a in across {
+            let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            for k in 0..a.count {
+                let w = weights_x[a.at + k]
+                let at = (a.first + k) * 4
+                for c in 0u64..4 { sum[c] += line[at + c] * w }
+            }
+            for c in 0u64..4 { out.push_byte(std.f32.round(sum[c]).to_u8()) }
+        }
+    }
+    out
+}
+
+priv fn add_scaled(mut line: [f32], from: [u8], w: f32) {
+    let n = std.num.min(line.len(), from.len())
+    for i in 0..n { line[i] += from[i].to_f32() * w }
+}

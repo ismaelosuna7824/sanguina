@@ -1,0 +1,14 @@
+{
+  "title": "Minimalist Glass Clock",
+  "type": "web",
+  "file": "index.html",
+  "preview": "preview.svg",
+  "tags": ["Relaxing", "Abstract"],
+  "general": {
+    "properties": {
+      "schemecolor": { "order": 0, "text": "Accent Glow Color", "type": "color", "value": "0.23 0.51 0.96" },
+      "use24h": { "order": 1, "text": "24-Hour Format", "type": "bool", "value": true },
+      "showseconds": { "order": 2, "text": "Show Seconds", "type": "bool", "value": false }
+    }
+  }
+}

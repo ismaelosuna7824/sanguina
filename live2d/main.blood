@@ -1,0 +1,80 @@
+/// The command line: draws a model to a PNG, without a window.
+namespace live2d
+
+priv const USAGE: str = "uso: live2d <modelo.model3.json|carpeta> --salida <imagen.png> [--tamano 1920x1080] [--tiempo 0]"
+
+/// A command line that was understood.
+@derive(Eq, Show)
+priv struct Command { path: str, out: str, width: u32 = 1920, height: u32 = 1080, seconds: f32 = 0.0 }
+
+/// Reads the arguments; `.None` is a usage error.
+priv fn parse_command(args: [str]) -> Option<Command> {
+    let c = Command { path: "", out: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if !arg.starts_with("--") {
+            if !c.path.is_empty() { return .None }
+            c.path = arg.clone()
+            i += 1
+            continue
+        }
+        if i + 1 == args.len() { return .None }
+        let value = args[i + 1]
+        match arg {
+            "--salida" => { c.out = value.clone() }
+            "--tamano" => {
+                let sides = value.split("x")
+                if sides.len() != 2 { return .None }
+                let w = std.num.parse_u64(sides[0]) catch { _ => return .None }
+                let h = std.num.parse_u64(sides[1]) catch { _ => return .None }
+                c.width = std.num.clamp(w, 64, 7680).to_u32()
+                c.height = std.num.clamp(h, 64, 4320).to_u32()
+            }
+            "--tiempo" => {
+                let t = std.num.parse_f64(value) catch { _ => return .None }
+                if !(t >= 0.0) || !t.is_finite() { return .None }
+                c.seconds = t.to_f32()
+            }
+            _ => return .None
+        }
+        i += 2
+    }
+    if c.path.is_empty() || c.out.is_empty() { return .None }
+    .Some(c)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(c) = parse_command(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { grafica.Metal } {
+        try { draw_file(c)?; 0 } catch {
+            Error.Graphics { cause } => { std.sys.Stdio.eprintln("live2d: $cause"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("live2d: no puedo escribir $path: $kind"); 1 }
+            e => { std.sys.Stdio.eprintln("live2d: $e"); 1 }
+        }
+    }
+}
+
+priv fn draw_file(c: Command) needs { grafica.Metal, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let settings = biblioteca.AppSettings.load_or_default(biblioteca.default_settings_path()) catch { _ => biblioteca.AppSettings {} }
+    let g = grafica.Gpu.open() catch { e => fail graphics(e) }
+    defer grafica.Gpu.close(move g)
+    let p = Player.open(mut g, c.path, c.width, c.height, Options { properties: settings.property_overrides_for_path(c.path) })?
+    if c.seconds > 0.0 {
+        let steps = std.num.clamp(std.f32.ceil(c.seconds * 60.0).to_u64(), 1, 600)
+        for _ in 0..steps { p.step(c.seconds / steps.to_f32()) }
+    }
+    let target = g.target(grafica.TargetDesc { width: c.width, height: c.height }) catch { e => fail graphics(e) }
+    let _ = p.draw(mut g, target, c.width, c.height)?
+    let pixels = g.read_rgba(target) catch { e => fail graphics(e) }
+    let png = image.png_encode(image.Image { w: c.width, h: c.height, pixels }) catch { e => fail Error.Texture { path: c.out.clone(), why: "$e" } }
+    let folder = std.path.parent(c.out) ?? ""
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.Fs.write(c.out, png)?
+    let r = p.report().to_owned()
+    p.close(mut g)
+    std.sys.Stdio.write_out("${r.path}: ${r.meshes} mallas, ${r.textures} texturas, ${r.idle_motions} movimientos de reposo, ${r.tap_motions} de toque, ${r.hit_areas} zonas, física: ${r.physics}\n${c.out}: ${c.width}x${c.height}\n")?
+}

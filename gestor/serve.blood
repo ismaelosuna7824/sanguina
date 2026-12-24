@@ -1,0 +1,177 @@
+/// What the page may load: the interface's own files, the pictures registered for the library and
+/// the files of the open picker. Every other address is answered with an error.
+namespace gestor
+
+priv const FOREVER: str = "public, max-age=31536000, immutable"
+priv const NO_STORE: str = "no-store"
+
+/// How to answer one request.
+@derive(Eq, Show)
+pub enum Reply {
+    /// Sends the file as it is.
+    File { path: str, mime: str, cache: str }
+    /// Sends a small JPEG of a picture or video, kept at `cached`.
+    Thumb { path: str, cached: str, cache: str }
+    Refused { status: u32 }
+}
+
+/// Files of the interface, by address.
+priv fn asset_mime(name: str) -> Option<str> {
+    match name {
+        "index.html" => .Some("text/html; charset=utf-8"),
+        "styles.css" | "picker.css" | "macos.css" => .Some("text/css; charset=utf-8"),
+        "app.js" | "previews.js" | "picker.js" | "youtube.js" | "music.js" | "macos.js" => .Some("application/javascript; charset=utf-8"),
+        "logo.png" => .Some("image/png"),
+        "fonts/anton.woff2" | "fonts/openmono-kinky-400.woff2" | "fonts/openmono-brand-700.woff2" | "fonts/openmono-cond-500.woff2" => .Some("font/woff2"),
+        _ => .None,
+    }
+}
+
+pub fn image_mime(path: str) -> str {
+    match extension(path) {
+        "gif" => "image/gif",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => SVG.clone(),
+        _ => "application/octet-stream",
+    }
+}
+
+priv const SVG: str = "image/svg+xml"
+priv const MAX_SVG_BYTES: u64 = 2_097_152
+
+/// The largest file of this type that is sent.
+pub fn max_bytes(mime: str) -> u64 { if mime == SVG { MAX_SVG_BYTES } else { MAX_MEDIA_BYTES } }
+
+/// The `Content-Security-Policy` of a file; empty for none of its own. An SVG is a document that can
+/// hold scripts, and it can come from anybody's wallpaper: it draws itself and nothing else.
+pub fn file_policy(mime: str) -> str { if mime == SVG { "default-src 'none'; style-src 'unsafe-inline'; sandbox" } else { "" } }
+
+priv fn video_mime(path: str) -> str {
+    match extension(path) {
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "wmv" => "video/x-ms-wmv",
+        _ => "video/mp4",
+    }
+}
+
+/// Answers from the files as they are now.
+pub struct Server {
+    /// The interface's folder.
+    pub assets: str,
+    /// Where small pictures are kept.
+    pub thumbs: str,
+    pub language: str = "en",
+    /// The picture or video behind each `preview/<key>`.
+    pub previews: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub picker: Picker = Picker {},
+}
+
+/// Answers the address `path` (without its leading `/`, still percent-encoded) and `query`.
+pub fn Server.route(s: Server, path: str, query: str) -> Reply needs { std.sys.Fs } {
+    let name = if path.is_empty() { "index.html" } else { path.clone() }
+    if asset_mime(name) is .Some(mime) {
+        return .File { path: std.path.join(s.assets, name), mime, cache: NO_STORE }
+    }
+    if name.starts_with("i18n/") {
+        // Only the current language, never a name from the address.
+        if name == "i18n/${s.language}.json" {
+            return .File { path: std.path.join(s.assets, name), mime: "application/json; charset=utf-8", cache: NO_STORE }
+        }
+        return .Refused { status: 404 }
+    }
+    if name.starts_with("preview/") { return s.preview(name["preview/".len()..].clone(), query) }
+    if name.starts_with("browse/") { return s.browsed(name["browse/".len()..].clone()) }
+    if name.starts_with("catalog/") {
+        for id in CATALOG_IDS {
+            if name == "catalog/$id/preview.svg" { return .File { path: std.path.join(s.assets, name), mime: SVG.clone(), cache: FOREVER } }
+        }
+    }
+    .Refused { status: 404 }
+}
+
+priv fn Server.preview(s: Server, encoded: str, query: str) -> Reply needs { std.sys.Fs } {
+    let key = std.text.from_utf8_lossy(percent_decode(encoded))
+    if key.is_empty() || key.contains("/") || key.contains("\\") || key.contains("..") { return .Refused { status: 400 } }
+    let .Some(path) = s.previews.get_cloned(key) else { return .Refused { status: 404 } }
+    let thumb = false
+    let cache = NO_STORE
+    for part in std.text.split_views(query, "&") {
+        if std.text.eq_ignore_ascii_case(part, "mode=thumb") { thumb = true }
+        if part.starts_with("v=") { cache = FOREVER }
+    }
+    // macOS makes no small pictures of SVG, and it needs none.
+    if extension(path) != "svg" && (thumb || is_video(path)) { return s.thumb(key, path, cache) }
+    if !is_file(path) || file_size(path) > max_bytes(image_mime(path)) { return .Refused { status: 404 } }
+    .File { mime: image_mime(path), path, cache }
+}
+
+/// Answers `<session>/<index>/<thumb|full|media>`.
+priv fn Server.browsed(s: Server, rest: str) -> Reply needs { std.sys.Fs } {
+    let parts = std.text.split_views(rest, "/")
+    if parts.len() != 3 { return .Refused { status: 404 } }
+    let session = parse_index(parts[0]) ?? 0
+    let .Some(index) = parse_index(parts[1]) else { return .Refused { status: 404 } }
+    let what = parts[2].to_owned()
+    if what != "thumb" && what != "full" && what != "media" { return .Refused { status: 404 } }
+    let .Some(path) = s.picker.resolve(session, index, what == "media") else { return .Refused { status: 404 } }
+    if what == "thumb" { return s.thumb("br_${hex16(fnv1a(biblioteca.normalize_wallpaper_key(path)))}", path, NO_STORE) }
+    if what == "full" {
+        if !is_image(path) { return .Refused { status: 404 } }
+        return .File { mime: image_mime(path), path, cache: NO_STORE }
+    }
+    if file_size(path) > MAX_MEDIA_BYTES { return .Refused { status: 404 } }
+    .File { mime: video_mime(path), path, cache: NO_STORE }
+}
+
+priv fn Server.thumb(s: Server, key: str, path: str, cache: str) -> Reply needs { std.sys.Fs } {
+    let .Some(stamp) = file_stamp(path) else { return .Refused { status: 404 } }
+    .Thumb { path: path.clone(), cached: std.path.join(s.thumbs, "${key}_$stamp.jpg"), cache: cache.clone() }
+}
+
+/// `<size>_<modified>`: changes when the file does, so that a kept picture is never stale.
+pub fn file_stamp(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some("${st.len}_${st.modified.ns / 1_000_000_000}")
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Digits only.
+priv fn parse_index(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 12 { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+pub fn percent_decode(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' && i + 2 < raw.len() && hex_digit(raw[i + 1]) is .Some(hi) && hex_digit(raw[i + 2]) is .Some(lo) {
+            out.push(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push(raw[i])
+            i += 1
+        }
+    }
+    out
+}

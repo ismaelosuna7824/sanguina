@@ -1,0 +1,201 @@
+/// Cover art of the playing track: its pixels, and the colors wallpapers take from it. Ported from
+/// frame-rust's `cover.rs`.
+namespace audio
+
+/// Longest side kept. Wallpapers show covers small, but some players send 3000 px.
+priv const MAX_SIDE: u32 = 512
+priv const HUES: u64 = 36
+/// Hues at least this many steps apart count as different colors (40 degrees).
+priv const DISTINCT_HUES: u64 = 4
+/// Contrast ratio that WCAG asks of normal text.
+priv const READABLE: f32 = 4.5
+
+/// Colors of a cover, as RGB from 0 to 1. The default, all black, stands for no cover.
+@derive(Copy, Show)
+pub struct CoverColors {
+    /// Most prominent color. Gray, black and white areas do not count.
+    pub primary: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Second prominent color, of another hue.
+    pub secondary: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Third prominent color, of a hue unlike the other two.
+    pub tertiary: [f32; 3] = [0.0, 0.0, 0.0]
+    /// For text over `primary`: `secondary` or `tertiary` if one contrasts enough with it,
+    /// otherwise `high_contrast`.
+    pub text: [f32; 3] = [0.0, 0.0, 0.0]
+    /// White if `primary` is very dark, black otherwise.
+    pub high_contrast: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+/// A decoded cover: rows of straight RGBA8 pixels, without padding.
+pub struct Cover {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub colors: CoverColors
+    /// Identifies the file this was decoded from.
+    priv source: u64
+}
+
+/// Decodes the image file (PNG, JPEG, WebP, BMP or GIF) a player gave as cover.
+pub fn Cover.decode(file: [u8]) -> Cover fails { image.Error } {
+    let caps = image.Caps.default()
+    let format = image.inspect(file, caps)?.format
+    if format is .Qoi | .Ppm { fail .Unsupported }
+    let full = image.decode(file, caps)?
+    let longest = std.num.max(full.w, full.h)
+    let small = if longest > MAX_SIDE {
+        image.resample(full, reduced(full.w, longest), reduced(full.h, longest), .Bilinear)?
+    } else { full }
+    let image.Image { w, h, pixels } = move small
+    Cover { width: w, height: h, colors: cover_colors(pixels), source: std.hash.xxh64(file, 0), rgba: move pixels }
+}
+
+priv fn reduced(side: u32, longest: u32) -> u32 {
+    std.num.max(std.f64.round(side.to_f64() * MAX_SIDE.to_f64() / longest.to_f64()).to_u32(), 1)
+}
+
+/// Wraps pixels that are already decoded; `.None` if they do not fill the size.
+pub fn Cover.from_rgba(width: u32, height: u32, move rgba: Vec<u8>) -> Option<Cover> {
+    if width == 0 || height == 0 || width > 65_535 || height > 65_535 { return .None }
+    if rgba.len() != width.to_u64() * height.to_u64() * 4 { return .None }
+    .Some(Cover { width, height, colors: cover_colors(rgba), source: std.hash.xxh64(rgba, 0), rgba: move rgba })
+}
+
+pub fn Cover.is_from(c: Cover, file: [u8]) -> bool { c.source == std.hash.xxh64(file, 0) }
+
+/// The largest centered part whose width is `aspect` times its height: width, height and pixels.
+pub fn Cover.cropped(c: Cover, aspect: f32) -> (u32, u32, Vec<u8>) {
+    let w = crop_side(c.height.to_f32() * aspect, c.width)
+    let h = crop_side(c.width.to_f32() / aspect, c.height)
+    if w == c.width && h == c.height { return (w, h, c.rgba.clone()) }
+    let row = c.width.to_u64() * 4
+    let left = ((c.width - w) / 2).to_u64() * 4
+    let top = ((c.height - h) / 2).to_u64()
+    let bytes = w.to_u64() * 4
+    let out = std.bytes.Bytes.with_capacity(bytes * h.to_u64())
+    for y in top..top + h.to_u64() {
+        let at = y * row + left
+        out.push_bytes(c.rgba[at..at + bytes])
+    }
+    (w, h, std.bytes.Bytes.into_vec(move out))
+}
+
+/// Out of range and undefined sizes stop at 1 or `max`.
+priv fn crop_side(ideal: f32, max: u32) -> u32 { std.num.clamp(std.f32.round(ideal).to_u32(), 1, max) }
+
+/// The vivid pixels of one hue: their weight and their weighted sum.
+@derive(Copy)
+priv struct Hue { weight: f32 = 0.0, r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0 }
+
+priv fn cover_colors(rgba: [u8]) -> CoverColors {
+    let hues: [Hue; 36] = [Hue {}; 36]
+    let sum: [f32; 3] = [0.0, 0.0, 0.0]
+    let count: f32 = 0.0
+    let at: u64 = 0
+    while at + 4 <= rgba.len() {
+        let r = rgba[at].to_f32() / 255.0
+        let g = rgba[at + 1].to_f32() / 255.0
+        let b = rgba[at + 2].to_f32() / 255.0
+        let visible = rgba[at + 3] >= 128
+        at += 4
+        if !visible { continue }
+        count += 1.0
+        sum[0] += r
+        sum[1] += g
+        sum[2] += b
+        let (hue, saturation, value) = hue_saturation_value(r, g, b)
+        if saturation < 0.25 || value < 0.2 { continue }
+        let weight = saturation * value
+        let bin = (hue * HUES.to_f32()).to_u64() % HUES
+        hues[bin].weight += weight
+        hues[bin].r += r * weight
+        hues[bin].g += g * weight
+        hues[bin].b += b * weight
+    }
+    if count == 0.0 { return CoverColors {} }
+
+    let floor = count * 0.01
+    let primary: [f32; 3] = [sum[0] / count, sum[1] / count, sum[2] / count]
+    let secondary: [f32; 3] = [0.0, 0.0, 0.0]
+    let tertiary: [f32; 3] = [0.0, 0.0, 0.0]
+    if next_color(hues, [], floor) is .Some(first) {
+        primary = first.color
+        if next_color(hues, [first.hue], floor) is .Some(second) {
+            secondary = second.color
+            tertiary = if next_color(hues, [first.hue, second.hue], floor) is .Some(third) { third.color } else { shade(primary, 0.5) }
+        } else {
+            secondary = shade(primary, 0.5)
+            tertiary = shade(primary, 0.8)
+        }
+    } else {
+        // A cover in black and white keeps its average.
+        secondary = shade(primary, 0.5)
+        tertiary = shade(primary, 0.8)
+    }
+
+    let white: [f32; 3] = [1.0, 1.0, 1.0]
+    let black: [f32; 3] = [0.0, 0.0, 0.0]
+    let high_contrast = if contrast(primary, white) > contrast(primary, black) { white } else { black }
+    let text = if contrast(primary, secondary) >= READABLE { secondary }
+        else if contrast(primary, tertiary) >= READABLE { tertiary }
+        else { high_contrast }
+    CoverColors { primary, secondary, tertiary, text, high_contrast }
+}
+
+@derive(Copy)
+priv struct Prominent { hue: u64, color: [f32; 3] }
+
+/// The heaviest hue, with its neighbors, away from the ones already taken.
+priv fn next_color(hues: [Hue], taken: [u64], floor: f32) -> Option<Prominent> {
+    let best: Option<Prominent> = .None
+    let heaviest = floor
+    for hue in 0..HUES {
+        let free = true
+        for other in taken {
+            let steps = if hue > other { hue - other } else { other - hue }
+            if std.num.min(steps, HUES - steps) < DISTINCT_HUES { free = false }
+        }
+        if !free { continue }
+        let total = Hue {}
+        for near in hue + HUES - 1..hue + HUES + 2 {
+            let part = hues[near % HUES]
+            total.weight += part.weight
+            total.r += part.r
+            total.g += part.g
+            total.b += part.b
+        }
+        // On a tie the later hue wins, as in the reference.
+        if total.weight > floor && total.weight >= heaviest {
+            heaviest = total.weight
+            best = .Some(Prominent { hue, color: [total.r / total.weight, total.g / total.weight, total.b / total.weight] })
+        }
+    }
+    best
+}
+
+/// Moves a dark color towards white and a light one towards black.
+priv fn shade(c: [f32; 3], amount: f32) -> [f32; 3] {
+    let goal: f32 = if luminance(c) < 0.2 { 1.0 } else { 0.0 }
+    [c[0] + (goal - c[0]) * amount, c[1] + (goal - c[1]) * amount, c[2] + (goal - c[2]) * amount]
+}
+
+/// All from 0 to 1; the hue can round up to 1.
+priv fn hue_saturation_value(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let top = std.f32.max(std.f32.max(r, g), b)
+    let range = top - std.f32.min(std.f32.min(r, g), b)
+    if range <= 0.0 { return (0.0, 0.0, top) }
+    let sixths = if top == r { (g - b) / range } else if top == g { (b - r) / range + 2.0 } else { (r - g) / range + 4.0 }
+    (std.f32.rem_euclid(sixths / 6.0, 1.0), range / top, top)
+}
+
+/// Relative luminance as defined by WCAG.
+priv fn luminance(c: [f32; 3]) -> f32 { 0.2126 * linear_light(c[0]) + 0.7152 * linear_light(c[1]) + 0.0722 * linear_light(c[2]) }
+
+priv fn linear_light(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+
+/// Contrast ratio between two colors, from 1 to 21.
+priv fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}

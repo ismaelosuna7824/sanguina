@@ -1,0 +1,266 @@
+/// The textures of a scene, each one loaded once, and the images that its effects draw.
+namespace escena
+
+struct Textures {
+    /// By every name that a material used, and by the path of the file.
+    by_name: std.BTreeMap<str, grafica.Texture> = std.BTreeMap.new()
+    /// Animated textures by path: their place in `sheet_list`, or nothing for a still one.
+    sheets: std.BTreeMap<str, Option<u64>> = std.BTreeMap.new()
+    sheet_list: Vec<grafica.SpriteSheet> = []
+    /// How large the layers show each animated texture.
+    shown: std.BTreeMap<str, Vec<grafica.ShownSize>> = std.BTreeMap.new()
+    videos: Vec<grafica.Video> = []
+    covers: Vec<CoverSlot> = []
+    /// What to free with the scene, besides sheets and videos.
+    owned: Vec<grafica.Texture> = []
+    white: grafica.Texture = grafica.Texture.NONE
+    /// Stands in for the texture of a particle.
+    glow: grafica.Texture = grafica.Texture.NONE
+    transparent: grafica.Texture = grafica.Texture.NONE
+    /// Longest side of a texture that is not compressed.
+    max_side: Option<u32> = .None
+    max_video_side: Option<u32> = .None
+}
+
+/// Texture slot of a material that shows album covers.
+@derive(Copy)
+priv struct CoverSlot {
+    /// Whether it shows the cover before the current one.
+    previous: bool
+    /// Shape of the layer, as width over height. Covers are cropped to it.
+    aspect: f32
+    /// What the slot shows while there is no cover.
+    placeholder: grafica.Texture
+    /// What it shows now. No other slot has the same texture: its passes are found by it.
+    shown: grafica.Texture
+}
+
+priv fn gpu_error(e: grafica.Error) -> Error { Error.Gpu { message: "$e" } }
+
+fn Textures.open(mut t: Textures, mut g: grafica.Gpu) needs { grafica.Metal } fails { Error } {
+    t.white = t.solid(mut g, [255, 255, 255, 255])?
+    t.transparent = t.solid(mut g, [0, 0, 0, 0])?
+    t.glow = g.soft_glow(64) catch { e => fail gpu_error(e) }
+    t.owned.push(t.glow)
+}
+
+fn Textures.close(mut t: Textures, mut g: grafica.Gpu) needs { grafica.Metal } {
+    for s in t.sheet_list { s.free(mut g) }
+    for v in t.videos { g.free_video(v) }
+    for c in t.covers { if c.shown != c.placeholder { g.free_texture(c.shown) } }
+    for x in t.owned { g.free_texture(x) }
+}
+
+fn Textures.solid(mut t: Textures, mut g: grafica.Gpu, rgba: [u8; 4]) -> grafica.Texture needs { grafica.Metal } fails { Error } {
+    let x = g.solid(rgba) catch { e => fail gpu_error(e) }
+    t.owned.push(x)
+    x
+}
+
+fn Textures.target(mut t: Textures, mut g: grafica.Gpu, move d: grafica.TargetDesc) -> grafica.Texture needs { grafica.Metal } fails { Error } {
+    let x = g.target(d) catch { e => fail gpu_error(e) }
+    t.owned.push(x)
+    x
+}
+
+/// Frees a target that nothing uses any more.
+fn Textures.drop_target(mut t: Textures, mut g: grafica.Gpu, x: grafica.Texture) needs { grafica.Metal } {
+    for i in 0..t.owned.len() {
+        if t.owned[i] == x {
+            let _ = t.owned.swap_remove(i) catch { std.NotFound => break }
+            break
+        }
+    }
+    g.free_texture(x)
+}
+
+/// The texture that a material calls `name`, or `.None` if it is missing or broken.
+fn Textures.find(mut t: Textures, mut g: grafica.Gpu, a: Assets, mut r: LoadReport, name: str) -> Option<grafica.Texture> needs { std.sys.Fs, grafica.Metal } {
+    if t.by_name.get_cloned(name) is .Some(known) { return .Some(known) }
+    let .Some(path) = a.find_texture(name) else {
+        if !name.starts_with("_rt_") && !name.starts_with("_alias_") { r.problem("texture `$name` not found") }
+        return .None
+    }
+    let key = grafica.texture_cache_key(path)
+    if t.by_name.get_cloned(key) is .Some(known) {
+        t.by_name.insert(name.clone(), known)
+        return .Some(known)
+    }
+    let .Some(place) = a.locate(path) else { return .None }
+    let read = try a.read_tex(place, .None)
+    match read {
+        .Ok(file) => t.add(mut g, mut r, name, key, file)
+        .Err(e) => {
+            r.problem("texture `$name`: $e")
+            .None
+        }
+    }
+}
+
+/// Gives a parsed texture to the GPU, under its path and the name that a material used.
+fn Textures.add(mut t: Textures, mut g: grafica.Gpu, mut r: LoadReport, name: str, key: str, file: formatos.TexFile) -> Option<grafica.Texture> needs { grafica.Metal } {
+    let x = grafica.Texture.NONE
+    if file.video_mp4_bytes() is .Some(mp4) {
+        let side = if t.max_video_side is .Some(_) { t.max_video_side } else { t.max_side }
+        let opened = try g.open_video(mp4, file.header.flags_raw, side)
+        match opened {
+            .Ok(video) => {
+                t.videos.push(video)
+                x = g.video_texture(video)
+            }
+            .Err(e) => {
+                r.problem("video texture `$name`: $e")
+                return .None
+            }
+        }
+        r.uncompressed_textures += 1
+    } else {
+        let loaded = try g.load_tex(file, 0, t.max_side)
+        match loaded {
+            .Ok(texture) => {
+                x = texture
+                t.owned.push(texture)
+            }
+            .Err(e) => {
+                r.problem("texture `$name`: $e")
+                return .None
+            }
+        }
+        if is_bc(g, x) { r.bc_textures += 1 } else { r.uncompressed_textures += 1 }
+    }
+    t.by_name.insert(key.clone(), x)
+    t.by_name.insert(name.clone(), x)
+    .Some(x)
+}
+
+priv fn is_bc(g: grafica.Gpu, t: grafica.Texture) -> bool { if g.info(t) is .Some(i) { i.is_bc } else { false } }
+
+fn Textures.find_or_white(mut t: Textures, mut g: grafica.Gpu, a: Assets, mut r: LoadReport, name: str) -> grafica.Texture needs { std.sys.Fs, grafica.Metal } {
+    t.find(mut g, a, mut r, name) ?? t.white
+}
+
+/// The animation of the texture `name`, loaded once for all the layers that show it. Returns its
+/// place in `sheet_list`.
+fn Textures.find_sheet(mut t: Textures, mut g: grafica.Gpu, a: Assets, mut r: LoadReport, name: str) -> Option<u64> needs { std.sys.Fs, grafica.Metal } {
+    let .Some(path) = a.find_texture(name) else { return .None }
+    let key = grafica.texture_cache_key(path)
+    if t.sheets.get_cloned(key) is .Some(known) { return known }
+    let .Some(place) = a.locate(path) else { return .None }
+    let read = try a.read_tex(place, .None)
+    let .Ok(file) = read else { return .None }
+    let shown = t.shown.get_cloned(key) ?? []
+    let found: Option<u64> = .None
+    if grafica.SpriteSheet.load(mut g, file, shown) is .Some(sheet) {
+        if !sheet.pages.is_empty() {
+            if is_bc(g, sheet.pages[0]) { r.bc_textures += 1 } else { r.uncompressed_textures += 1 }
+            found = .Some(t.sheet_list.len())
+        }
+        t.sheet_list.push(sheet)
+    }
+    t.sheets.insert(key, found)
+    found
+}
+
+/// Texture for a slot that shows an album cover: until there is one, `placeholder` or white.
+fn Textures.add_cover_slot(mut t: Textures, mut g: grafica.Gpu, a: Assets, previous: bool, placeholder: Option<str>, aspect: f32) -> grafica.Texture needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    let x = grafica.Texture.NONE
+    if placeholder is .Some(name) && a.find_texture(name) is .Some(path) && a.locate(path) is .Some(place) {
+        // Without the padding of the file, so that covers can take its place in the same quad.
+        let read = try a.read_tex(place, .None)
+        if read is .Ok(file) {
+            let decoded = try file.decode_rgba(0)
+            if decoded is .Ok(p) {
+                let loaded = try g.load_rgba_mipmapped(p.width, p.height, p.pixels, file.header.flags_raw)
+                if loaded is .Ok(texture) { x = texture }
+            }
+        }
+    }
+    if x.is_none() { x = g.solid([255, 255, 255, 255]) catch { e => fail gpu_error(e) } }
+    t.owned.push(x)
+    t.covers.push(CoverSlot { previous, aspect, placeholder: x, shown: x })
+    x
+}
+
+/// Whether the slot of a texture shows an album cover: false for the current one, and true for the
+/// one before. The last of `sources` that sets the slot decides.
+priv fn cover_in_slot(material: Option<std.json.Value>, layer: Option<std.json.Value>, slot: u64) -> Option<bool> {
+    if layer is .Some(list) && list.at_view(slot) is .Some(t) && !t.is_null() { return cover_named(t) }
+    if material is .Some(list) && list.at_view(slot) is .Some(t) && !t.is_null() { return cover_named(t) }
+    .None
+}
+
+priv fn cover_named(texture: std.json.Value) -> Option<bool> {
+    let .Some(name) = texture.get_view("name") else { return .None }
+    let .Some(word) = name.as_str_view() else { return .None }
+    if word == "$$mediaThumbnail" { return .Some(false) }
+    if word == "$$mediaPreviousThumbnail" { .Some(true) } else { .None }
+}
+
+// ---- images that effects draw ------------------------------------------------------------------
+
+/// Images that layers draw and use one after another. As a layer is finished before the next one
+/// starts, all of them can share the same ones.
+struct TargetPool {
+    shared: Vec<PooledTarget> = []
+    /// For the image of a layer with its color and opacity. No effect writes to these.
+    tinted: Vec<PooledTarget> = []
+    /// Images that keep their content between frames, which are never shared.
+    kept: Vec<grafica.Texture> = []
+    /// For the copies of those that their own passes read.
+    exact: Vec<PooledTarget> = []
+}
+
+@derive(Copy)
+priv struct PooledTarget { size: TargetSize, texture: grafica.Texture }
+
+/// The image number `slot` of a size.
+fn TargetPool.get(mut p: TargetPool, mut g: grafica.Gpu, mut t: Textures, size: TargetSize, slot: u64) -> grafica.Texture needs { grafica.Metal } fails { Error } {
+    let seen: u64 = 0
+    for x in p.shared {
+        if x.size != size { continue }
+        if seen == slot { return x.texture }
+        seen += 1
+    }
+    let last = grafica.Texture.NONE
+    while seen <= slot {
+        // The first two hold what the next effect reads, with its edges; the others are mostly blurred.
+        last = t.target(mut g, if seen >= 2 { compact_desc(size) } else { target_desc(size) })?
+        p.shared.push(PooledTarget { size, texture: last })
+        seen += 1
+    }
+    last
+}
+
+fn TargetPool.tinted_image(mut p: TargetPool, mut g: grafica.Gpu, mut t: Textures, size: TargetSize) -> grafica.Texture needs { grafica.Metal } fails { Error } {
+    for x in p.tinted { if x.size == size { return x.texture } }
+    let texture = t.target(mut g, target_desc(size))?
+    p.tinted.push(PooledTarget { size, texture })
+    texture
+}
+
+/// An image that keeps its content between frames. Without losses, which would add up.
+fn TargetPool.new_exact(mut p: TargetPool, mut g: grafica.Gpu, mut t: Textures, size: TargetSize) -> grafica.Texture needs { grafica.Metal } fails { Error } {
+    let texture = t.target(mut g, target_desc(size))?
+    p.kept.push(texture)
+    texture
+}
+
+fn TargetPool.exact_copy(mut p: TargetPool, mut g: grafica.Gpu, mut t: Textures, size: TargetSize) -> grafica.Texture needs { grafica.Metal } fails { Error } {
+    for x in p.exact { if x.size == size { return x.texture } }
+    let texture = t.target(mut g, target_desc(size))?
+    p.exact.push(PooledTarget { size, texture })
+    texture
+}
+
+priv fn target_desc(size: TargetSize) -> grafica.TargetDesc {
+    grafica.TargetDesc { width: size.drawn.0, height: size.drawn.1, shader_size: size.nominal }
+}
+
+/// Half of the memory, at the cost of losses at sharp edges: for what is blurred or bent before it is
+/// seen, and drawn anew in every frame.
+priv fn compact_desc(size: TargetSize) -> grafica.TargetDesc { grafica.TargetDesc { compact: true, ..target_desc(size) } }
+
+priv fn target_size(g: grafica.Gpu, t: grafica.Texture) -> TargetSize {
+    let .Some(i) = g.info(t) else { return TargetSize { drawn: (1, 1) } }
+    TargetSize { drawn: i.texture_size, nominal: i.shader_size }
+}

@@ -1,0 +1,251 @@
+/// What the media players say: the track, its source and state, and how their answers are read.
+/// Ported from frame-rust's `media_types.rs` and `macos/media.rs`.
+namespace audio
+
+/// Which players count.
+@derive(Copy, Eq, Show)
+pub enum SourceFilter { All, Spotify, AppleMusic }
+
+pub fn SourceFilter.parse(raw: str) -> SourceFilter {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "spotify" { return .Spotify }
+    if s == "apple_music" || s == "apple-music" || s == "applemusic" || s == "apple" || s == "itunes" { return .AppleMusic }
+    .All
+}
+
+pub fn SourceFilter.key(f: SourceFilter) -> str {
+    match f { .All => "all", .Spotify => "spotify", .AppleMusic => "apple_music" }
+}
+
+pub fn SourceFilter.label(f: SourceFilter) -> str {
+    match f { .All => "Any App", .Spotify => "Spotify", .AppleMusic => "Apple Music" }
+}
+
+pub fn SourceFilter.matches(f: SourceFilter, source: str) -> bool {
+    let low = std.text.ascii_lower_str(source)
+    match f {
+        .All => true
+        .Spotify => low.contains("spotify")
+        .AppleMusic => low.contains("applemusic") || low.contains("apple music") || low.contains("itunes")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlaybackState { Stopped, Playing, Paused }
+
+/// The number Wallpaper Engine's media events carry.
+pub fn PlaybackState.code(s: PlaybackState) -> u32 { match s { .Stopped => 0, .Playing => 1, .Paused => 2 } }
+
+/// One track as its player last described it.
+pub struct Track {
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub album_artist: str = ""
+    /// `AppleMusic`, `Spotify`, or the browser: `safari`, `chrome`, `brave`, `msedge`.
+    pub source: str = ""
+    pub state: PlaybackState = .Stopped
+    /// Seconds, when the player answered; `Players.position` moves it forward.
+    pub position: f64 = 0.0
+    /// Seconds; 0 when unknown.
+    pub duration: f64 = 0.0
+    /// The cover file as the player sent it; empty without one.
+    pub artwork: Vec<u8> = []
+    /// Grows whenever `artwork` changes.
+    pub artwork_rev: u64 = 0
+    /// `artwork`, decoded.
+    pub cover: Option<Cover> = .None
+}
+
+pub fn Track.same_track(a: Track, b: Track) -> bool {
+    a.title == b.title && a.artist == b.artist && a.album == b.album && a.source == b.source
+}
+
+/// Whether the track, its source, its state or its cover differs; the position does not count.
+pub fn Track.differs(a: Track, b: Track) -> bool {
+    !a.same_track(b) || a.album_artist != b.album_artist || a.state != b.state || a.artwork_rev != b.artwork_rev
+}
+
+pub fn Track.has_info(t: Track) -> bool { !t.title.trim().is_empty() || !t.artist.trim().is_empty() }
+
+/// The player's name for people.
+pub fn Track.source_name(t: Track) -> str {
+    let low = std.text.ascii_lower_str(t.source)
+    if low.is_empty() { "" }
+    else if low.contains("spotify") { "Spotify" }
+    else if low.contains("applemusic") || low.contains("apple music") { "Apple Music" }
+    else if low.contains("safari") { "Safari" }
+    else if low.contains("chrome") { "Chrome" }
+    else if low.contains("msedge") { "Edge" }
+    else if low.contains("brave") { "Brave" }
+    else { "Media" }
+}
+
+// ---- reading answers ---------------------------------------------------------------------------
+
+priv const MAX_TITLE_CHARS: u64 = 512
+/// Between the fields the scripts return (ASCII unit separator).
+priv const SEPARATOR: str = "\u{1f}"
+
+priv fn clip(text: str) -> str {
+    let chars: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && chars < MAX_TITLE_CHARS {
+        at += 1
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+        chars += 1
+    }
+    text[0..at].clone()
+}
+
+/// AppleScript writes numbers with the user's decimal separator.
+priv fn seconds(text: str) -> f64 {
+    let v = std.num.parse_f64(text.trim().replace(",", ".")) ?? 0.0
+    if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 }
+}
+
+/// Reads `state␟title␟artist␟album␟album artist␟duration␟position`.
+priv fn parse_player(output: str, source: str) -> Option<Track> {
+    let f = output.split(SEPARATOR)
+    if f.len() != 7 { return .None }
+    let state: PlaybackState = if f[0] == "playing" || f[0] == "fast forwarding" || f[0] == "rewinding" { .Playing }
+        else if f[0] == "paused" { .Paused }
+        else { return .None }
+    .Some(Track {
+        title: clip(f[1]), artist: clip(f[2]), album: clip(f[3]), album_artist: clip(f[4])
+        source: source.clone(), state, position: seconds(f[6]), duration: seconds(f[5])
+    })
+}
+
+/// A YouTube Music tab only tells the title; a titled tab is taken to be playing.
+priv fn parse_tab_title(output: str, source: str) -> Option<Track> {
+    let title = output.trim()
+    for suffix in ["| YouTube Music", "- YouTube Music"] {
+        if title.ends_with(suffix) {
+            title = title[0..title.len() - suffix.len()].trim()
+            break
+        }
+    }
+    if title.is_empty() || title == "YouTube Music" { return .None }
+    .Some(Track { title: clip(title), source: source.clone(), state: .Playing })
+}
+
+/// Decodes what `osascript` prints for raw data: `«data tdtaFFD8…»`.
+priv fn parse_raw_data(output: [u8]) -> Option<Vec<u8>> {
+    let head = std.bytes.of_str("«data ")
+    let tail = std.bytes.of_str("»")
+    let end = output.len()
+    while end > 0 && (output[end - 1] == '\n' || output[end - 1] == '\r' || output[end - 1] == ' ') { end -= 1 }
+    // The prefix is followed by a four-letter type.
+    let from = head.len() + 4
+    if end <= from + tail.len() { return .None }
+    end -= tail.len()
+    if !std.slice.eq(output[0..head.len()], head) || !std.slice.eq(output[end..end + tail.len()], tail) { return .None }
+    if (end - from) % 2 != 0 { return .None }
+    let out: Vec<u8> = Vec.with_capacity((end - from) / 2)
+    while from < end {
+        let high = std.enc.hex_nibble(output[from])?
+        let low = std.enc.hex_nibble(output[from + 1])?
+        out.push(high * 16 + low)
+        from += 2
+    }
+    .Some(move out)
+}
+
+// ---- asking ------------------------------------------------------------------------------------
+
+/// A player or browser: its process, its `Track.source` and the script that asks it. No outside
+/// data ever becomes part of a script.
+priv struct Source { process: str, id: str, script: str }
+
+priv const PLAYERS: u64 = 2
+priv const SOURCES: u64 = 6
+
+/// The players, then the browsers. Firefox has no tab scripting.
+priv fn source(i: u64) -> Source {
+    match i {
+        0 => Source { process: "Music", id: "AppleMusic", script: player_script("Music", "round du") }
+        1 => Source { process: "Spotify", id: "Spotify", script: player_script("Spotify", "round (du / 1000)") }
+        2 => Source { process: "Safari", id: "safari", script: tab_script("Safari", "name") }
+        3 => Source { process: "Google Chrome", id: "chrome", script: tab_script("Google Chrome", "title") }
+        4 => Source { process: "Brave Browser", id: "brave", script: tab_script("Brave Browser", "title") }
+        _ => Source { process: "Microsoft Edge", id: "msedge", script: tab_script("Microsoft Edge", "title") }
+    }
+}
+
+// The numbers are read first: inside `tell`, `round (duration of t)` sends `round` to the app,
+// which fails. Streams can also report `missing value`.
+priv fn player_script(app: str, seconds: str) -> str {
+    """
+    tell application "$app"
+        set d to character id 31
+        set s to player state as text
+        if s is "stopped" then return s
+        set t to current track
+        set du to duration of t
+        set p to player position
+        if du is missing value then set du to 0
+        if p is missing value then set p to 0
+        return s & d & (name of t) & d & (artist of t) & d & (album of t) & d & (album artist of t) & d & ($seconds) & d & p
+    end tell
+    """
+}
+
+/// One Apple Event per window: the browser filters the tabs itself.
+priv fn tab_script(app: str, title: str) -> str {
+    """
+    tell application "$app"
+        repeat with w in windows
+            set hits to $title of every tab of w whose URL starts with "https://music.youtube.com/"
+            if hits is not {} then return item 1 of hits
+        end repeat
+    end tell
+    return ""
+    """
+}
+
+priv const ARTWORK_SCRIPT: str = "tell application \"Music\" to get raw data of artwork 1 of current track"
+
+@derive(Copy, Eq, Show)
+pub enum TransportCommand { Previous, PlayPause, Next }
+
+/// What is sent to a player. Play/pause goes out as the target state, so a command that is sent
+/// twice or crosses a slow player does not undo itself.
+@derive(Copy, Eq, Show)
+priv enum Command { Previous, Next, Play, Pause, Toggle }
+
+/// The app that takes commands for a source; tabs cannot be controlled.
+priv fn controlled_app(source: str) -> Option<str> {
+    if source == "AppleMusic" { return .Some("Music") }
+    if source == "Spotify" { return .Some("Spotify") }
+    .None
+}
+
+/// Whether `Players.send` can control the source of a track.
+pub fn can_control(source: str) -> bool { controlled_app(source).is_some() }
+
+priv fn transport_script(app: str, c: Command) -> str {
+    let verb = match c { .Previous => "previous track", .Next => "next track", .Play => "play", .Pause => "pause", .Toggle => "playpause" }
+    "tell application \"$app\" to $verb"
+}
+
+/// The longest wait before a source that keeps failing is asked again.
+priv const MAX_BACKOFF: f64 = 60.0
+
+/// When a source is asked next. A failed answer (script error, timeout, denied permission or a
+/// stopped player) doubles the wait; an answer resets it.
+@derive(Copy, Eq, Show)
+priv struct Backoff { failures: u32 = 0, next: f64 = 0.0 }
+
+priv fn due(b: Backoff, now: f64) -> bool { now >= b.next }
+
+/// The next question comes after `interval`, or after `retry` doubled per failure in a row.
+priv fn record(mut b: Backoff, ok: bool, interval: f64, retry: f64, now: f64) {
+    if ok {
+        b.failures = 0
+        b.next = now + interval
+        return
+    }
+    b.failures = std.num.min(b.failures + 1, 16)
+    b.next = now + std.f64.min(retry * (1u64 << b.failures.to_u64()).to_f64(), MAX_BACKOFF)
+}

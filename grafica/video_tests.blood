@@ -1,0 +1,100 @@
+/// Video textures, with a file that AVFoundation writes for the test.
+namespace grafica
+
+/// Writes an H.264 video of 128x64 without sound: 30 frames in one second, the first ten red, then
+/// green, then blue.
+priv const WRITER: str = r#"
+#import <AVFoundation/AVFoundation.h>
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (argc < 2) return 2;
+        AVAssetWriter *w = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:@(argv[1])] fileType:AVFileTypeMPEG4 error:nil];
+        AVAssetWriterInput *in = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+            outputSettings:@{AVVideoCodecKey: AVVideoCodecTypeH264, AVVideoWidthKey: @128, AVVideoHeightKey: @64}];
+        AVAssetWriterInputPixelBufferAdaptor *a = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:in
+            sourcePixelBufferAttributes:@{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA), (id)kCVPixelBufferWidthKey: @128, (id)kCVPixelBufferHeightKey: @64}];
+        [w addInput:in];
+        [w startWriting];
+        [w startSessionAtSourceTime:kCMTimeZero];
+        for (int f = 0; f < 30; f++) {
+            while (!in.readyForMoreMediaData) usleep(1000);
+            CVPixelBufferRef p = NULL;
+            CVPixelBufferPoolCreatePixelBuffer(NULL, a.pixelBufferPool, &p);
+            CVPixelBufferLockBaseAddress(p, 0);
+            uint8_t *b = CVPixelBufferGetBaseAddress(p);
+            size_t row = CVPixelBufferGetBytesPerRow(p);
+            for (int y = 0; y < 64; y++) for (int x = 0; x < 128; x++) {
+                uint8_t *t = b + y * row + x * 4;
+                t[0] = f / 10 == 2 ? 255 : 0; t[1] = f / 10 == 1 ? 255 : 0; t[2] = f / 10 == 0 ? 255 : 0; t[3] = 255;
+            }
+            CVPixelBufferUnlockBaseAddress(p, 0);
+            [a appendPixelBuffer:p withPresentationTime:CMTimeMake(f, 30)];
+            CVPixelBufferRelease(p);
+        }
+        [in markAsFinished];
+        [w endSessionAtSourceTime:CMTimeMake(30, 30)];
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        [w finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        return w.status == AVAssetWriterStatusCompleted ? 0 : 1;
+    }
+}
+"#
+
+fn sample_video() -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let tmp = std.r#test.TempDir.with_prefix("grafica")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    std.sys.write_text("$dir/writer.m", WRITER)?
+    let build = std.sys.command("/usr/bin/clang")
+    build.args = ["-fobjc-arc", "-framework", "AVFoundation", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "Foundation", "$dir/writer.m", "-o", "$dir/writer"]
+    let _ = std.sys.Process.run(build)?
+    let run = std.sys.command("$dir/writer")
+    run.args = ["$dir/video.mp4"]
+    let _ = std.sys.Process.run(run)?
+    std.sys.Fs.read("$dir/video.mp4")?
+}
+
+fn left_behind() -> u64 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let found: u64 = 0
+    for e in std.sys.Fs.list(std.sys.Env.var("TMPDIR") ?? "/tmp")? { if e.name.starts_with("grafica-${std.os.current_pid()}-") { found += 1 } }
+    found
+}
+
+fn watch(mut g: Gpu, mp4: [u8]) needs { Metal, std.test.Asserts } fails { Error } {
+    let v = g.open_video(mp4, formatos.TEX_FLAG_CLAMP_UVS, .Some(64))?
+    let t = g.video_texture(v)
+    assert g.info(t) is .Some(i) && i.texture_size == (64, 32) && i.natural_size == (128, 64) && i.sampler == g.sampler(SamplerDesc.CLAMP)
+    assert g.video_seconds(v) > 0.95 && g.video_seconds(v) < 1.05
+    assert !g.video_has_started(v)
+    assert gap(g.read_rgba(t)?, Vec.zeroed_u8(64 * 32 * 4)) == 0
+    // In order, far ahead, back, and past the end.
+    for c in [(0.0f64, 0u64), (0.1, 0), (0.5, 1), (0.9, 2), (0.2, 0), (1.5, 1), (600.8, 2), (-0.5, 1)] {
+        g.request_video(v, c.0)
+        g.wait_videos()
+        assert g.video_has_started(v)
+        let out = shown(mut g, t, 0, 8, 8, 1.0)?
+        let p = pixel(out, 8, 4, 4)
+        for k in 0u64..3 { std.test.assert_eq("at ${c.0}, channel $k: ${p[k]}", if k == c.1 { p[k] > 200 } else { p[k] < 60 }, true) }
+    }
+    g.request_video(v, std.f64.NAN)
+    g.free_video(v)
+    assert g.info(t) is .None && g.video_texture(v).is_none()
+    assert (try g.open_video(b"\0\0\0\x18ftypmp42 and nothing else", 0, .None)).is_err()
+    assert (try g.open_video([], 0, .None)).is_err()
+    // Still open and working when everything closes.
+    let w = g.open_video(mp4, 0, .None)?
+    g.request_video(w, 0.7)
+}
+
+test "a video shows the frame of each moment, loops, and leaves no file" {
+    provide { Metal, std.sys.Host } {
+        let mp4 = sample_video()?
+        let files = left_behind()?
+        let g = Gpu.open()?
+        let done = try watch(mut g, mp4)
+        Gpu.close(move g)
+        assert done.is_ok()
+        assert left_behind()? <= files
+    }
+}

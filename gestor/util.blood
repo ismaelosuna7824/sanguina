@@ -1,0 +1,104 @@
+/// File questions that several parts ask. A path that cannot be read answers no.
+namespace gestor
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "gestor"
+
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(k) && k is .File }
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(k) && k is .Dir }
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { !(kind_at(path) is .None) }
+
+/// The real path, links followed; `.None` when nothing is there.
+priv fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !exists(path) { return .None }
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether `path` is `root` or lies in it. Both must be resolved already.
+priv fn is_within(path: str, root: str) -> bool {
+    path == root || (path.len() > root.len() && path.starts_with(root) && (root.ends_with("/") || path.byte(root.len()) == '/'))
+}
+
+/// The extension in lower case, `""` without one.
+pub fn extension(path: str) -> str {
+    if std.path.extension_view(path) is .Some(e) { std.text.ascii_lower_str(e.to_owned()) } else { "" }
+}
+
+pub fn file_name(path: str) -> str {
+    if std.path.file_name_view(path) is .Some(n) { n.to_owned() } else { "" }
+}
+
+/// The file name without its last extension.
+priv fn file_stem(path: str) -> str {
+    let name = file_name(path)
+    let ext = std.path.extension_view(path) ?? ""
+    if ext.is_empty() || name.len() <= ext.len() + 1 { return name }
+    name[..name.len() - ext.len() - 1].clone()
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let .Some(p) = std.path.parent_view(path) else { return .None }
+    if p.is_empty() { .None } else { .Some(p.to_owned()) }
+}
+
+/// The folder `levels` above `path`.
+priv fn ancestor(path: str, levels: u64) -> Option<str> {
+    let at = path.clone()
+    for _ in 0..levels {
+        let .Some(up) = parent_dir(at) else { return .None }
+        at = up
+    }
+    .Some(at)
+}
+
+pub fn is_video(path: str) -> bool {
+    let ext = extension(path)
+    for v in biblioteca.VIDEO_EXTENSIONS { if v == ext { return true } }
+    false
+}
+
+pub fn is_image(path: str) -> bool {
+    match extension(path) {
+        "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" => true,
+        _ => false,
+    }
+}
+
+priv fn trim(s: str) -> view str { std.text.trim_view(s) }
+
+/// The error's own words, without the type around them.
+priv fn io_text(e: std.sys.IoError) -> str { "$e" }
+
+/// 64-bit FNV-1a.
+@overflow(wrap)
+pub fn fnv1a(text: str) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for b in std.bytes.of_str(text) {
+        hash = (hash ^ b.to_u64()) * 0x0100_0000_01b3
+    }
+    hash
+}
+
+/// `n` as 16 hexadecimal digits.
+priv fn hex16(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16 {
+        let d = (n >> (60 - i * 4)) & 15
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// `text` with every `{name}` replaced, for each `(name, value)` of `args`.
+pub fn fill(text: str, args: [(str, str)]) -> str {
+    let out = text.clone()
+    for a in args { out = out.replace("{${a.0}}", a.1) }
+    out
+}

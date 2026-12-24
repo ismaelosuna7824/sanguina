@@ -1,0 +1,105 @@
+/// Sprite sheets, from the reference's tests.
+namespace grafica
+
+fn sprite(x: f32, y: f32, width: f32, height: f32) -> formatos.TexSpriteFrame {
+    formatos.TexSpriteFrame { image_id: 0, frame_time: 0.1, x, y, width, width_y: 0.0, height_x: 0.0, height }
+}
+
+fn cell(f: formatos.TexSpriteFrame, width: u32, height: u32) -> FrameCell fails { NotFound } {
+    let .Some(c) = cell_of(f, width, height, 0.5) else { fail NotFound {} }
+    c
+}
+
+fn repeated(texel: [u8; 4], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push_bytes(texel) }
+    out
+}
+
+test "a frame table without images is not a sheet" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let bytes = tex_bytes(0, 0, (4, 4), -1, one_mip(4, 4, Vec.filled(64, 255u8)), [sprite(0.0, 0.0, 4.0, 4.0)])
+        let tex = formatos.TexFile.from_bytes(bytes)?
+        assert SpriteSheet.load(mut g, tex, []).is_some()
+        tex.images.clear()
+        assert SpriteSheet.load(mut g, tex, []).is_none()
+        tex.spritesheet = .None
+        assert SpriteSheet.load(mut g, tex, []).is_none()
+    }
+}
+
+test "frames shrink without mixing with their neighbours" {
+    // Two frames of 5x4 side by side: opaque red, and green that is half transparent.
+    let red: [u8; 4] = [200, 0, 0, 255]
+    let green: [u8; 4] = [0, 100, 0, 128]
+    let page: Vec<u8> = []
+    for _ in 0..4 { page.push_bytes(repeated(red, 5)); page.push_bytes(repeated(green, 5)) }
+    let right = sprite(5.0, 0.0, 5.0, 4.0)
+    let cells = [cell(sprite(0.0, 0.0, 5.0, 4.0), 10, 4)?, cell(right, 10, 4)?]
+    assert cells[0].to == [0, 0, 3, 2]
+    assert cells[1].to == [3, 0, 5, 2]
+    let want: Vec<u8> = []
+    for _ in 0..2 { want.push_bytes(repeated(red, 3)); want.push_bytes(repeated(green, 2)) }
+    assert shrink_cells(page, 10, cells, 5, 2) == want
+    let moved = move_frame(cells[1], right)
+    assert moved.x == 3.0 && moved.y == 0.0 && moved.width == 2.0 && moved.height == 2.0
+}
+
+test "transparent texels do not darken the edges" {
+    // Half of each reduced texel is transparent black.
+    let page: Vec<u8> = []
+    for _ in 0..4 { page.push_bytes([240, 120, 60, 254, 0, 0, 0, 0]) }
+    assert shrink_cells(page, 4, [cell(sprite(0.0, 0.0, 4.0, 2.0), 4, 2)?], 2, 1) == repeated([240, 120, 60, 127], 2)
+}
+
+test "rotated frames keep their direction" {
+    let rotated = formatos.TexSpriteFrame { width: 0.0, width_y: -8.0, height_x: 4.0, height: 0.0, ..sprite(2.0, 8.0, 0.0, 0.0) }
+    let c = cell(rotated, 8, 8)?
+    assert c.from == [2, 0, 6, 8] && c.to == [1, 0, 3, 4]
+    let moved = move_frame(c, rotated)
+    assert moved.x == 1.0 && moved.y == 4.0 && moved.width_y == -4.0 && moved.height_x == 2.0
+    assert cell_of(sprite(6.0, 0.0, 4.0, 4.0), 8, 8, 0.5).is_none()
+    assert cell_of(sprite(std.f32.NAN, 0.0, 4.0, 4.0), 8, 8, 0.5).is_none()
+}
+
+test "sheets are reduced to what the largest layer shows" {
+    let size: [f32; 2] = [800.0, 600.0]
+    let small = ShownSize { scale: 0.2 }
+    let large = ShownSize { scale: 0.2, size: .Some([1600.0, 600.0]) }
+    assert needed_scale(size, []) is .None
+    assert needed_scale(size, [small]) == .Some(0.25)
+    assert needed_scale(size, [small, large]) == .Some(0.5)
+    assert needed_scale(size, [small, ShownSize { scale: 0.7 }]) is .None
+    assert needed_scale(size, [small, ShownSize { scale: std.f32.INFINITY }]) is .None
+}
+
+test "a sheet of two pages is reduced page by page" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let second = formatos.TexSpriteFrame { image_id: 1, frame_time: 0.0, ..sprite(8.0, 0.0, 8.0, 8.0) }
+        let pages: Vec<Vec<Mip>> = [
+            [Mip { width: 16, height: 8, bytes: repeated([250, 0, 0, 255], 128) }]
+            [Mip { width: 16, height: 8, bytes: repeated([0, 0, 250, 255], 128) }]
+        ]
+        let bytes = tex_bytes(0, 0, (16, 8), -1, pages, [sprite(0.0, 0.0, 8.0, 8.0), second])
+        let tex = formatos.TexFile.from_bytes(bytes)?
+        let .Some(whole) = SpriteSheet.load(mut g, tex, []) else { std.test.fail_msg("no sheet"); return }
+        assert whole.pages.len() == 2 && whole.page_sizes[1] == (16, 8) && whole.frame_size[0] == 8.0
+        assert std.f32.round(whole.total_duration * 1000.0) == 133.0
+        whole.free(mut g)
+        assert g.info(whole.pages[0]) is .None
+        let .Some(s) = SpriteSheet.load(mut g, tex, [ShownSize { scale: 0.4 }]) else { std.test.fail_msg("no sheet"); return }
+        assert s.page_sizes[0] == (4, 4) && s.page_sizes[1] == (8, 4)
+        assert s.frames[1].x == 4.0 && s.frames[1].width == 4.0
+        // Only the frame is kept: the rest of the page stays empty.
+        let out = g.read_rgba(s.pages[1])?
+        assert pixel(out, 8, 0, 0) == [0, 0, 0, 0] && pixel(out, 8, 5, 2) == [0, 0, 250, 255]
+        // A page that cannot be uploaded spoils the sheet.
+        let broken: Vec<Vec<Mip>> = [[Mip { width: 16, height: 8, bytes: repeated([1, 1, 1, 1], 128) }], []]
+        let bad = formatos.TexFile.from_bytes(tex_bytes(0, 0, (16, 8), -1, broken, [sprite(0.0, 0.0, 8.0, 8.0), second]))?
+        assert SpriteSheet.load(mut g, bad, []).is_none()
+    }
+}

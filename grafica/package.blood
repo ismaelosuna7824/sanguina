@@ -1,0 +1,19 @@
+/// `grafica`: the Metal layer of scenes: textures, targets, pipelines, frame submission and text.
+Package {
+    name: "grafica"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Process]
+    deps: [
+        Dep { name: "formatos" }
+    ]
+    ffi: Ffi {
+        symbols: ["grafica_*"]
+        macos: Link {
+            c_sources: ["gpu_mac.m", "video_mac.m", "font_mac.m"]
+            include_dirs: ["."]
+            c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
+            frameworks: ["AVFoundation", "CoreGraphics", "CoreMedia", "CoreText", "CoreVideo", "Foundation", "Metal", "QuartzCore"]
+        }
+    }
+}

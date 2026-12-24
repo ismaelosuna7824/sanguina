@@ -1,0 +1,356 @@
+/// The files of a scene: its `.pkg`, then its folder, then the `assets` folder of the user's own
+/// Wallpaper Engine. Names come from the wallpaper, so none of them may lead out of those places.
+namespace escena
+
+pub struct Assets {
+    priv pkg: Option<Package> = .None
+    /// Folder of the wallpaper.
+    priv dir: Option<str> = .None
+    /// `assets` of Wallpaper Engine.
+    priv stock: Option<str> = .None
+    priv overrides: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+}
+
+struct Package {
+    archive: formatos.PkgArchive
+    /// The first entry of each path, in lower case: Windows does not tell cases apart.
+    folded: std.BTreeMap<str, u64>
+}
+
+/// Where a file is.
+priv enum Place {
+    Packed { entry: u64 }
+    /// In the folder of the wallpaper.
+    Loose { path: str }
+    Stock { path: str }
+}
+
+/// Opens a folder with a scene, or a `.pkg`. `overrides` are the user's choices of its properties.
+pub fn Assets.open(path: str, stock: Option<str>, move overrides: std.BTreeMap<str, std.json.Value>) -> Assets needs { std.sys.Fs } fails { Error } {
+    if is_dir(path) {
+        let pkg: Option<Package> = .None
+        if find_package(path) is .Some(file) {
+            let bytes = try { biblioteca.read_inside_dir(path, file, biblioteca.MAX_PACKAGE_BYTES)? } catch {
+                std.sys.IoError { kind, .. } => fail Error.Asset { message: "open $file: $kind" }
+            }
+            pkg = .Some(Package.new(file, move bytes)?)
+        }
+        return Assets { pkg: move pkg, dir: .Some(path.clone()), stock: stock.clone(), overrides: move overrides }
+    }
+    let dir: Option<str> = if std.path.parent_view(path) is .Some(parent) { .Some(if parent.is_empty() { "." } else { parent.to_owned() }) } else { .None }
+    let pkg: Option<Package> = .None
+    if has_extension(path, "pkg") {
+        let bytes = try { biblioteca.read_file(path, biblioteca.MAX_PACKAGE_BYTES)? } catch {
+            std.sys.IoError { kind, .. } => fail Error.Asset { message: "open $path: $kind" }
+        }
+        pkg = .Some(Package.new(path, move bytes)?)
+    }
+    Assets { pkg: move pkg, dir: move dir, stock: stock.clone(), overrides: move overrides }
+}
+
+fn Package.new(name: str, move bytes: std.bytes.Bytes) -> Package fails { Error } {
+    let archive = try { formatos.PkgArchive.from_bytes(bytes.into_vec())? } catch {
+        e => fail Error.Asset { message: "open $name: $e" }
+    }
+    let folded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..archive.entries().len() {
+        let key = std.text.ascii_lower_str(archive.entries()[i].normalized_path.clone())
+        if !folded.contains(key) { folded.insert(move key, i) }
+    }
+    Package { archive: move archive, folded: move folded }
+}
+
+/// The properties of the wallpaper, with the user's choices.
+pub fn Assets.user_properties(a: Assets) -> std.BTreeMap<str, std.json.Value> needs { std.sys.Fs } {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    if a.project() is .Some(project) {
+        project.all_properties().for_each() { name, p =>
+            if !p.value.is_null() { out.insert(name.clone(), p.value.clone()) }
+        }
+    }
+    a.overrides.for_each() { name, value => out.insert(name.clone(), value.clone()) }
+    out
+}
+
+fn Assets.project(a: Assets) -> Option<biblioteca.WallpaperProject> needs { std.sys.Fs } {
+    let .Some(dir) = a.dir else { return .None }
+    load_project(dir)
+}
+
+priv fn load_project(dir: str) -> Option<biblioteca.WallpaperProject> needs { std.sys.Fs } {
+    (try biblioteca.WallpaperProject.load_from_dir(dir)).ok()
+}
+
+fn Assets.locate(a: Assets, name: str) -> Option<Place> needs { std.sys.Fs } {
+    let .Some(path) = safe_path(name) else { return .None }
+    if a.pkg is .Some(p) {
+        if p.archive.find(path) is .Some(entry) { return .Some(.Packed { entry }) }
+        if p.folded.get_view(std.text.ascii_lower_str(path.clone())) is .Some(entry) { return .Some(.Packed { entry: entry.to_owned() }) }
+    }
+    if a.dir is .Some(dir) {
+        let full = std.path.join(dir, path)
+        if is_file(full) && biblioteca.is_inside_dir(dir, full) { return .Some(.Loose { path: full }) }
+    }
+    if a.stock is .Some(dir) {
+        let full = std.path.join(dir, path)
+        if is_file(full) { return .Some(.Stock { path: full }) }
+    }
+    .None
+}
+
+pub fn Assets.contains(a: Assets, name: str) -> bool needs { std.sys.Fs } { a.locate(name) is .Some(_) }
+
+/// Reads a file outside of the archive.
+fn Assets.read_loose(a: Assets, place: Place) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    match place {
+        .Packed { .. } => .None
+        .Loose { path } => (try biblioteca.read_inside_dir(a.dir ?? "", path, biblioteca.MAX_ASSET_BYTES)).ok()
+        .Stock { path } => (try biblioteca.read_file(path, biblioteca.MAX_ASSET_BYTES)).ok()
+    }
+}
+
+pub fn Assets.read(a: Assets, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let .Some(place) = a.locate(name) else { return .None }
+    if place is .Packed { entry } && a.pkg is .Some(p) {
+        let .Some(data) = p.archive.entry_bytes(entry) else { return .None }
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        out.push_bytes(data)
+        return .Some(out)
+    }
+    a.read_loose(place)
+}
+
+/// Reads a text; bytes that are not UTF-8 become `U+FFFD`.
+pub fn Assets.read_text(a: Assets, name: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(place) = a.locate(name) else { return .None }
+    if place is .Packed { entry } && a.pkg is .Some(p) {
+        let .Some(data) = p.archive.entry_bytes(entry) else { return .None }
+        return .Some(text_of(data))
+    }
+    let .Some(data) = a.read_loose(place) else { return .None }
+    .Some(text_of(data))
+}
+
+priv fn text_of(data: [u8]) -> str {
+    let from: u64 = 0
+    while data.len() - from >= 3 && data[from] == 0xef && data[from + 1] == 0xbb && data[from + 2] == 0xbf { from += 3 }
+    std.text.from_utf8_lossy(data[from..])
+}
+
+/// Parses the texture at `place`, unpacking at most `max_unpacked` bytes if there is a limit.
+fn Assets.read_tex(a: Assets, place: Place, max_unpacked: Option<u64>) -> formatos.TexFile needs { std.sys.Fs } fails { Error } {
+    if place is .Packed { entry } && a.pkg is .Some(p) {
+        let .Some(data) = p.archive.entry_bytes(entry) else { fail Error.Asset { message: "missing texture" } }
+        return parse_tex(data, max_unpacked)?
+    }
+    let .Some(data) = a.read_loose(place) else { fail Error.Asset { message: "unreadable texture" } }
+    parse_tex(data, max_unpacked)?
+}
+
+priv fn parse_tex(data: [u8], max_unpacked: Option<u64>) -> formatos.TexFile fails { Error } {
+    try {
+        if max_unpacked is .Some(max) { formatos.TexFile.from_bytes_capped(data, max)? } else { formatos.TexFile.from_bytes(data)? }
+    } catch { e => fail Error.Texture { message: "$e" } }
+}
+
+/// The scene itself: the `file` of `project.json`, or `scene.json`, or else the only document that
+/// an archive has at its root.
+pub fn Assets.read_scene(a: Assets) -> Option<str> needs { std.sys.Fs } {
+    if a.project() is .Some(project) {
+        let file = trimmed(project.file)
+        if has_extension(file, "json") && a.read_text(file) is .Some(text) { return .Some(text) }
+    }
+    if a.read_text("scene.json") is .Some(text) { return .Some(text) }
+    let .Some(p) = a.pkg else { return .None }
+    for e in p.archive.entries() {
+        let path: view str = e.normalized_path
+        if path.contains("/") || !has_extension(path, "json") || std.text.eq_ignore_ascii_case(path, "project.json") { continue }
+        if a.read_text(path) is .Some(text) { return .Some(text) }
+    }
+    .None
+}
+
+/// A file that a shader includes: from `shaders`, the root, or the shaders of a stock effect.
+pub fn Assets.read_include(a: Assets, name: str) -> Option<str> needs { std.sys.Fs } {
+    let clean = slashed(trimmed(name).to_owned())
+    if a.read_text("shaders/$clean") is .Some(text) { return .Some(text) }
+    if a.read_text(clean) is .Some(text) { return .Some(text) }
+    let .Some(path) = safe_path(clean) else { return .None }
+    for folder in a.stock_effect_folders() {
+        if read_stock(std.path.join(folder, path)) is .Some(text) { return .Some(text) }
+    }
+    .None
+}
+
+/// `effects/<name>/shaders` of every stock effect, sorted.
+fn Assets.stock_effect_folders(a: Assets) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Some(stock) = a.stock else { return out }
+    let root = std.path.join(stock, "effects")
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => [] }
+    for e in entries { out.push(std.path.join(std.path.join(root, e.name), "shaders")) }
+    out.sort()
+    out
+}
+
+priv fn read_stock(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_file(path) { return .None }
+    let read = try biblioteca.read_file(path, biblioteca.MAX_ASSET_BYTES)
+    if move read is .Ok(data) { .Some(text_of(data)) } else { .None }
+}
+
+/// The two stages of a shader.
+pub struct ShaderText { pub vertex: str, pub fragment: str }
+
+/// A shader by its name in a material: `genericimage2`, `effects/shine_cast`...
+pub fn Assets.read_shader(a: Assets, name: str) -> Option<ShaderText> needs { std.sys.Fs } {
+    let clean = slashed(trimmed(name).to_owned())
+    let base = without_stage(clean)
+    for prefix in ["shaders/$base", base.to_owned(), "effects/$base"] {
+        if a.read_text("$prefix.vert") is .Some(vertex) && a.read_text("$prefix.frag") is .Some(fragment) {
+            return .Some(ShaderText { vertex, fragment })
+        }
+    }
+    let .Some(path) = safe_path(base) else { return .None }
+    for folder in a.stock_effect_folders() {
+        let file = std.path.join(folder, path)
+        if read_stock("$file.vert") is .Some(vertex) && read_stock("$file.frag") is .Some(fragment) {
+            return .Some(ShaderText { vertex, fragment })
+        }
+    }
+    .None
+}
+
+/// Whether the wallpaper brings its own version of a shader.
+pub fn Assets.has_own_shader(a: Assets, name: str) -> bool needs { std.sys.Fs } {
+    let clean = slashed(trimmed(name).to_owned())
+    let from: u64 = 0
+    while from < clean.len() && clean.byte(from) == '/' { from += 1 }
+    let base = without_stage(clean[from..])
+    if base.is_empty() { return false }
+    for prefix in ["shaders/$base", "shaders/effects/$base", base.to_owned()] {
+        if a.is_own("$prefix.vert") && a.is_own("$prefix.frag") { return true }
+    }
+    false
+}
+
+fn Assets.is_own(a: Assets, name: str) -> bool needs { std.sys.Fs } {
+    let .Some(place) = a.locate(name) else { return false }
+    !(place is .Stock { .. })
+}
+
+priv fn without_stage(name: str) -> view str {
+    if name.ends_with(".vert") || name.ends_with(".frag") { name[..name.len() - 5] } else { name[..] }
+}
+
+/// The material of an effect, which can be in the folder of the effect.
+pub fn Assets.read_effect_material(a: Assets, effect_file: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if a.read_text(name) is .Some(text) { return .Some(text) }
+    let .Some(effect) = safe_path(effect_file) else { return .None }
+    let .Some(dir) = std.path.parent_view(effect) else { return .None }
+    if dir.is_empty() { return .None }
+    a.read_text("$dir/$name")
+}
+
+/// The path of a texture by its name in a material: `bg` is `materials/bg.tex`.
+pub fn Assets.find_texture(a: Assets, name: str) -> Option<str> needs { std.sys.Fs } {
+    for path in texture_candidates(name) {
+        if a.contains(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// Where a texture can be, best first. Spaces at the ends of a name can be part of it.
+priv fn texture_candidates(name: str) -> Vec<str> {
+    let raw = slashed(without_line_ends(name).to_owned())
+    let short = trimmed(raw)
+    let out: Vec<str> = []
+    if short.is_empty() || short.starts_with("_rt_") || short.starts_with("_alias_") { return out }
+    push_texture_paths(raw, mut out)
+    if short != raw { push_texture_paths(short.to_owned(), mut out) }
+    out
+}
+
+priv fn push_texture_paths(name: str, mut out: Vec<str>) {
+    if has_extension(name, "tex") {
+        out.push(name.clone())
+        if !std.text.ascii_lower_str(name.clone()).starts_with("materials/") { out.push("materials/$name") }
+    } else {
+        out.push("materials/$name.tex")
+        out.push("$name.tex")
+        out.push(name.clone())
+    }
+}
+
+/// Finds the archive of a scene in its folder. Templates name it after the `file` of `project.json`.
+priv fn find_package(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if load_project(dir) is .Some(project) && safe_path(trimmed(project.file)) is .Some(file) {
+        if has_extension(file, "pkg") {
+            let own = std.path.join(dir, file)
+            if is_package(dir, own) { return .Some(own) }
+        }
+        let name: str = if std.path.file_name_view(file) is .Some(n) { n.to_owned() } else { file.clone() }
+        let stem = if std.path.extension_view(name) is .Some(ext) { name[..name.len() - ext.len() - 1].clone() } else { name.clone() }
+        let named = std.path.join(dir, "$stem.pkg")
+        if is_package(dir, named) { return .Some(named) }
+    }
+    let usual = std.path.join(dir, "scene.pkg")
+    if is_package(dir, usual) { return .Some(usual) }
+    let found: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if has_extension(e.name, "pkg") && is_package(dir, path) { found.push(path) }
+    }
+    if found.is_empty() { return .None }
+    found.sort()
+    .Some(found[0].clone())
+}
+
+priv fn is_package(dir: str, path: str) -> bool needs { std.sys.Fs } {
+    is_file(path) && biblioteca.is_inside_dir(dir, path)
+}
+
+/// `path` with forward slashes, or `.None` if it could lead out of the folder it is joined to.
+priv fn safe_path(path: str) -> Option<str> {
+    let clean = slashed(without_line_ends(path).to_owned())
+    let out = ""
+    for part in std.text.split_views(clean, "/") {
+        if part == "" || part == "." { continue }
+        if part == ".." || part.contains(":") || part.contains("\0") { return .None }
+        if !out.is_empty() { out.push("/") }
+        out.push(part)
+    }
+    if trimmed(out).is_empty() { .None } else { .Some(out) }
+}
+
+priv fn without_line_ends(s: str) -> view str {
+    let b: [u8] = s
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && is_line_end(b[from]) { from += 1 }
+    while to > from && is_line_end(b[to - 1]) { to -= 1 }
+    s[from..to]
+}
+
+priv fn is_line_end(c: u8) -> bool { c == '\r' || c == '\n' || c == '\t' }
+
+/// Whether `path` ends with a dot and `extension`, whatever its case.
+priv fn has_extension(path: str, extension: str) -> bool {
+    if path.len() <= extension.len() { return false }
+    let at = path.len() - extension.len()
+    path.is_char_boundary(at) && path.byte(at - 1) == '.' && std.text.eq_ignore_ascii_case(path[at..], extension)
+}
+
+/// `s` without spaces at its ends.
+priv fn trimmed(s: str) -> view str { s.trim_view() }
+
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_at(path) == .Some(std.sys.FileKind.File) }
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_at(path) == .Some(std.sys.FileKind.Dir) }
+
+priv fn slashed(path: str) -> str { path.replace("\\", "/") }

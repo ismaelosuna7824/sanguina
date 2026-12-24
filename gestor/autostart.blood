@@ -1,0 +1,65 @@
+/// Starting with the session: a `LaunchAgent` of the user, written only when they turn it on and
+/// removed when they turn it off.
+namespace gestor
+
+@derive(Eq, Show)
+pub struct AutostartError { pub why: str }
+
+/// The file below the user's home folder.
+pub fn launch_agent_path(home: str) -> str { "$home/Library/LaunchAgents/$APP_ID.plist" }
+
+/// The agent that starts `program` without a window.
+pub fn launch_agent(program: str) -> str {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>$APP_ID</string>
+        <key>ProgramArguments</key>
+        <array>
+            <string>${xml_text(program)}</string>
+            <string>--minimizado</string>
+        </array>
+        <key>RunAtLoad</key>
+        <true/>
+        <key>ProcessType</key>
+        <string>Interactive</string>
+    </dict>
+    </plist>
+
+    """
+}
+
+priv fn xml_text(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// The program that an agent starts.
+pub fn agent_program(plist: str) -> Option<str> {
+    let parts = std.text.split_views(plist, "<string>")
+    if parts.len() < 3 { return .None }
+    let rest = parts[2].to_owned()
+    let end = rest.find("</string>") catch { std.NotFound => return .None }
+    .Some(rest[..end].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+}
+
+/// Turns starting with the session on or off for the user whose home is `home`.
+pub fn set_autostart(home: str, program: str, on: bool) needs { std.sys.Fs } fails { AutostartError } {
+    let path = launch_agent_path(home)
+    try {
+        if on {
+            if parent_dir(path) is .Some(d) { std.sys.Fs.make_dir_all(d)? }
+            std.sys.write_text(path, launch_agent(program))?
+        } else if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+        }
+    } catch { e => fail AutostartError { why: "$e" } }
+}
+
+/// After the application moved, an agent that starts a program which is gone starts this one. An
+/// agent that works, or none, is left alone.
+pub fn repair_autostart(home: str, program: str) needs { std.sys.Fs } {
+    let path = launch_agent_path(home)
+    let plist = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    if agent_program(plist) is .Some(old) && !is_file(old) { let _ = try set_autostart(home, program, true) }
+}

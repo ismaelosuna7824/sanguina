@@ -1,0 +1,529 @@
+/// Opening a scene.
+namespace escena
+
+/// Attempts at a scene whose shaders Metal refuses. Each one leaves out the shaders that failed.
+priv const MAX_ATTEMPTS: u64 = 4
+
+/// What to open, and for what.
+pub struct OpenOptions {
+    /// Folder of the wallpaper, or its `.pkg`.
+    pub path: str
+    /// `assets` of the user's Wallpaper Engine.
+    pub assets: Option<str> = .None
+    /// The user's choices of the properties of the wallpaper.
+    pub properties: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    /// Size of the display in pixels, if it is known: images are not made larger than it needs.
+    pub viewport: Option<(u32, u32)> = .None
+    pub quality: Quality = Quality {}
+    /// Format of the target of the frames.
+    pub format: grafica.Format = .Bgra8
+}
+
+/// Loads a scene.
+pub fn Scene.open(mut g: grafica.Gpu, from: OpenOptions) -> Scene needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    Scene.open_assets(mut g, Assets.open(from.path, from.assets, from.properties.clone())?, from)?
+}
+
+fn Scene.open_assets(mut g: grafica.Gpu, move assets: Assets, from: OpenOptions) -> Scene needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let broken: std.BTreeSet<u64> = std.BTreeSet.new()
+    loop (n: u64 = 1) {
+        let s = Scene.open_once(mut g, assets, from.viewport, from.quality, from.format, broken)?
+        let failed = s.refused_shaders(mut g)
+        if failed.is_empty() || n >= MAX_ATTEMPTS {
+            if n == MAX_ATTEMPTS && !failed.is_empty() { s.report.problem("Metal does not compile ${failed.len()} shaders") }
+            break s
+        }
+        s.close(mut g)
+        for key in failed { let _ = broken.insert(key) }
+        continue(n + 1)
+    }
+}
+
+/// Opens the scene again in its own place, after the display or the user's choices changed. It goes on
+/// with what was playing and with its `sounds`. Returns where its clock goes on from `time`. If it
+/// fails, the scene stays as it was.
+pub fn Scene.reopen(mut s: Scene, mut g: grafica.Gpu, from: OpenOptions, sounds: [SoundState], time: f32) -> f32 needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let new = Scene.open(mut g, from)?
+    new.run.is_paused = s.run.is_paused
+    new.run.previous_cover = std.mem.take(mut s.run.previous_cover)
+    new.adopt_sounds(sounds)
+    let media = std.mem.take(mut s.run.media)
+    let cover = std.mem.take(mut s.run.cover)
+    let old = std.mem.replace(mut s, move new)
+    old.close(mut g)
+    if media is .Some(m) {
+        let before = std.mem.take(mut s.run.previous_cover)
+        s.set_media(mut g, m, cover)?
+        s.run.previous_cover = move before
+        s.show_covers(mut g)?
+    }
+    s.resume_time(time)
+}
+
+/// Waits for the pipelines and returns the shaders that did not compile.
+fn Scene.refused_shaders(mut s: Scene, mut g: grafica.Gpu) -> Vec<u64> needs { grafica.Metal } {
+    g.wait_pipelines()
+    let out: Vec<u64> = []
+    for l in s.images {
+        for p in l.passes { note_refused(mut g, p, mut out) }
+        for c in l.channels { note_refused(mut g, c.pass, mut out) }
+    }
+    for m in s.models { for p in m.parts { note_refused(mut g, p.pass, mut out) } }
+    for l in s.particles { for w in l.draws { for p in w.custom { note_refused(mut g, p, mut out) } } }
+    for t in s.templates {
+        for i in t.image { note_refused(mut g, i.pass, mut out) }
+        for l in t.particles { for w in l.draws { for p in w.custom { note_refused(mut g, p, mut out) } } }
+    }
+    out
+}
+
+priv fn note_refused(mut g: grafica.Gpu, p: Pass, mut out: Vec<u64>) needs { grafica.Metal } {
+    if g.pipeline_state(p.pipeline) is .Failed { .. } && !out.contains(p.shader_key) { out.push(p.shader_key) }
+}
+
+/// Frees what the scene has in the GPU and ends the process of its scripts.
+pub fn Scene.close(move s: Scene, mut g: grafica.Gpu) needs { grafica.Metal, guion.Js } {
+    s.textures.close(mut g)
+    for b in s.buffers { g.free_buffer(b) }
+    for p in s.pipelines { g.release_pipeline(p) }
+    let Scene { scripts, texts, fonts, .. } = move s
+    for t in move texts {
+        let TextLayer { text, .. } = move t
+        text.free(mut g)
+    }
+    for path in fonts.keys_cloned() { if fonts.get_cloned(path) is .Some(f) { g.free_font(f) } }
+    Vec.drain_with(move scripts) { move e => e.close() }
+}
+
+/// What the scene has, and what could not be loaded.
+pub fn Scene.report(s: Scene) -> view LoadReport { s.report }
+
+/// Takes the sound layers, for the player of the application.
+pub fn Scene.take_sounds(mut s: Scene) -> Vec<SoundSpec> { std.mem.take(mut s.sounds) }
+
+fn Scene.open_once(mut g: grafica.Gpu, a: Assets, viewport: Option<(u32, u32)>, quality: Quality, format: grafica.Format, broken: std.BTreeSet<u64>) -> Scene needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let .Some(text) = a.read_scene() else { fail Error.Asset { message: "scene.json not found" } }
+    let d = Doc.new(text, a.user_properties())?
+    d.canvas = canvas_of(d, a)
+    let camera = camera_of(d, a)
+    let canvas: [f32; 2] = [d.canvas.0.to_f32(), d.canvas.1.to_f32()]
+    let s = Scene {
+        format, quality, canvas
+        camera: CameraState { projection: camera.projection, path: camera.path.clone(), has_object: camera.object is .Some(_), view: camera.view, zoom: 1.0, visible_size: canvas }
+        stage: Stage3 { depth_size: (0, 0), image_size: (0, 0) }
+        scripts: Vec.new_linear<guion.Engine>()
+        run: FrameState { commands: grafica.Frame.new() }
+    }
+    let l = load_limits(viewport, quality, format, broken)
+    let filled = try s.fill(mut g, mut l, a, d, camera.object)
+    if filled is .Err(e) {
+        let why = e.clone()
+        s.close(mut g)
+        fail why
+    }
+    s
+}
+
+/// What the quality and the display allow.
+priv fn load_limits(viewport: Option<(u32, u32)>, q: Quality, format: grafica.Format, broken: std.BTreeSet<u64>) -> Load {
+    let k = std.num.clamp(q.render_scale_percent, 50, 100).to_f32() / 100.0
+    let scaled: Option<(u32, u32)> = if viewport is .Some(v) {
+        .Some((std.num.max(std.f32.round(v.0.to_f32() * k).to_u32(), 256), std.num.max(std.f32.round(v.1.to_f32() * k).to_u32(), 144)))
+    } else {
+        .None
+    }
+    let side = if scaled is .Some(v) { std.num.max(v.0, v.1) } else { std.f32.round(MAX_TARGET_SIDE.to_f32() * k).to_u32() }
+    Load {
+        viewport: scaled, max_target: std.num.clamp(side, 256, MAX_TARGET_SIDE), scene_format: format, broken: broken.clone()
+        particle_density: std.num.clamp(q.particle_density_percent, 25, 100).to_f32() / 100.0
+    }
+}
+
+/// Loads everything into an empty scene.
+fn Scene.fill(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, camera: Option<u64>) needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    s.report.canvas = d.canvas
+    let timelines = script_timelines(d.scene.objects)
+    s.has_script_timelines = !timelines.is_empty()
+    l.timelines = TimelineNumbers.new(timelines)
+    l.scripts_tint = any_script(d.scene.objects, { source => script_assigns(source, ".alpha") || script_assigns(source, ".color") })
+    let largest_zoom = s.load_zoom(mut l, d, camera)
+    s.limit_textures(l, largest_zoom)
+    s.load_environment(mut l, d)
+    s.textures.open(mut g)?
+    s.full_quad = s.vertex_buffer(mut g, quad_vertices(Bounds { x0: -1.0, x1: 1.0, y0: -1.0, y1: 1.0 }, [1.0, 1.0]))?
+    s.open_stage(mut g, mut l, a, d)?
+    s.note_shown_sizes(l, a, d, largest_zoom)
+    l.last_drawn = last_drawn(d)
+    if any_script(d.scene.objects, { _ => true }) && s.ensure_scripts(d) { s.scripts[0].set_camera(s.script_camera()) }
+
+    let named: u64 = 0
+    for i in 0..d.scene.objects.len() {
+        let order = named
+        if !d.scene.objects[i].name.is_empty() { named += 1 }
+        s.load_object(mut g, mut l, a, d, i, order)?
+    }
+    s.link_places(d)
+    // The first ones get the tiles of the shadow map.
+    s.run.values.lights.sort_by_key { x => if x.casts_shadow { 0u8 } else { 1u8 } }
+    s.load_templates(mut g, mut l, a, d)
+    s.compile_zoom(d, camera)
+    s.start_scripts(d, camera is .Some(_))
+    s.finish_stage(mut g, l)
+    s.drop_unused_targets(mut g, std.mem.replace(mut l.pool, TargetPool {}))
+    s.note_uses()
+    s.report.layers = s.nodes.len()
+}
+
+/// Loads one object.
+fn Scene.load_object(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, i: u64, order: u64) needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let kind = o.kind()
+    let is_source = d.sources.contains(i)
+    let is_visible = is_source || d.visible(i)
+    // Groups and layers of code draw nothing, but their scripts feed the others, and scripts can move
+    // and hide a whole group.
+    let draws_nothing = kind == .Other || is_empty_group(o, d.props)
+    let is_code = draws_nothing && (has_any_script(o) || d.scripts_reach_layers)
+    let is_drawable = kind is .ImageOrModel | .Text | .Model3D | .Particle
+    if !(is_source || d.starts_shown(i)) || is_code {
+        if draws_nothing || !is_drawable || !(d.scripts_reach_layers || d.can_be_shown(i)) {
+            if is_code || has_any_script(o) { s.add_controller(l, d, i, order, is_visible) } else { s.skip(d, i, "visible=false") }
+            return
+        }
+    }
+    match kind {
+        .Model3D => s.load_model(mut g, mut l, a, d, i, order, is_visible)?
+        .Particle => s.load_particles(mut g, mut l, a, d, i, order, is_visible)
+        .Text => s.load_text(mut g, mut l, a, d, i, order, is_visible)?
+        .Sound => {
+            if has_any_script(o) { s.add_controller(l, d, i, order, is_visible) }
+            s.load_sound(a, d, i)
+        }
+        .Light => {
+            if has_any_script(o) { s.add_controller(l, d, i, order, is_visible) }
+            s.load_light(o, d.props)
+        }
+        .Camera => {}
+        .ImageOrModel => s.load_image(mut g, mut l, a, d, i, order, is_visible)?
+        .Other => s.skip(d, i, "nothing to draw")
+    }
+}
+
+/// Notes in the report that an object is left out.
+fn Scene.skip(mut s: Scene, d: Doc, i: u64, why: str) { s.report.skipped_layers.push("[$i] ${d.scene.objects[i].name} ($why)") }
+
+fn Scene.vertex_buffer(mut s: Scene, mut g: grafica.Gpu, bytes: [u8]) -> grafica.Buffer needs { grafica.Metal } fails { Error } {
+    let b = g.vertex_buffer(bytes) catch { e => fail gpu_error(e) }
+    s.buffers.push(b)
+    b
+}
+
+fn Scene.mesh_buffers(mut s: Scene, mut g: grafica.Gpu, vertices: [u8], indices: [u16]) -> Mesh needs { grafica.Metal } fails { Error } {
+    let v = s.vertex_buffer(mut g, vertices)?
+    let i = g.index_buffer(indices) catch { e => fail gpu_error(e) }
+    s.buffers.push(i)
+    Mesh { vertices: v, indices: i, count: indices.len().to_u32() }
+}
+
+/// Adds the node of an object. Its scripts can have changed whether it starts visible.
+fn Scene.add_node(mut s: Scene, l: Load, d: Doc, i: u64, order: u64, kind: NodeKind, state: LayerState, move scripts: LayerScripts) {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let owner = if d.sources.get_view(i) is .Some(source) { source.layer.clone() } else { o.name.clone() }
+    s.nodes.push(Node {
+        name: o.name.clone(), object: i, order, kind, state, depth: parallax_depth(o), parent: o.parent, attachment: o.attachment.clone()
+        scripts: move scripts, tweens: layer_tweens(o, owner, l.timelines, state)
+    })
+}
+
+/// Adds the node of an object that draws nothing but has scripts or timelines.
+fn Scene.add_controller(mut s: Scene, l: Load, d: Doc, i: u64, order: u64, is_visible: bool) needs { guion.Js } {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let state = d.state_of(i, is_visible, if o.origin is .None && o.image is .Some(_) { d.default_origin(i) } else { [0.0; 3] })
+    if o.origin is .Some(_) && vec3_of(o.origin, d.props) is .None { state.origin = [0.0; 3] }
+    state.parent = IDENTITY
+    let scripts = s.compile_layer(d, i, mut state, "", [])
+    state.visible = is_visible
+    s.add_node(l, d, i, order, .Controller, state, move scripts)
+}
+
+// ---- the scene as a whole ----------------------------------------------------------------------
+
+/// Size of the scene. `"auto": true` scenes can leave it out: theirs is that of the largest image.
+priv fn canvas_of(d: Doc, a: Assets) -> (u32, u32) needs { std.sys.Fs } {
+    let .Some(p) = d.scene.general.orthogonalprojection else { return (1920, 1080) }
+    if p.width > 0 && p.height > 0 { return (p.width, p.height) }
+    let sizes: Vec<[f32; 2]> = []
+    for o in d.scene.objects { if o.image is .Some(_) && image_layer_size(o, a) is .Some(size) { sizes.push(size) } }
+    largest_size(sizes) ?? (1920, 1080)
+}
+
+priv fn largest_size(sizes: [[f32; 2]]) -> Option<(u32, u32)> {
+    let out: Option<(u32, u32)> = .None
+    let area: f32 = 0.0
+    for x in sizes {
+        if x[0] >= 1.0 && x[1] >= 1.0 && x[0] * x[1] >= area {
+            area = x[0] * x[1]
+            out = .Some((std.f32.round(x[0]).to_u32(), std.f32.round(x[1]).to_u32()))
+        }
+    }
+    out
+}
+
+/// Size of an image layer, from its files alone.
+priv fn image_layer_size(o: biblioteca.SceneObject, a: Assets) -> Option<[f32; 2]> needs { std.sys.Fs } {
+    if layer_size_field(o) is .Some(size) { return .Some(size) }
+    let (model, m) = model_and_material(o, a)
+    if model is .Some(x) && x.width is .Some(w) && x.height is .Some(h) { return .Some([w.to_f32(), h.to_f32()]) }
+    if m.textures.is_empty() { return .None }
+    let .Some(name) = m.textures[0] else { return .None }
+    let .Some(path) = a.find_texture(name) else { return .None }
+    let .Some(place) = a.locate(path) else { return .None }
+    let read = try a.read_tex(place, .None)
+    let .Ok(file) = read else { return .None }
+    if animates_texture(m.combos, std.BTreeMap.new()) && file.spritesheet is .Some(sheet) && !sheet.frames.is_empty() {
+        let f = sheet.frames[0]
+        return .Some([std.f32.max(std.f32.abs(f.width), std.f32.abs(f.width_y)), std.f32.max(std.f32.abs(f.height), std.f32.abs(f.height_x))])
+    }
+    .Some([file.header.image_width.to_f32(), file.header.image_height.to_f32()])
+}
+
+priv struct CameraSetup {
+    projection: Projection
+    path: Option<CameraPath>
+    view: View
+    /// The camera object that is active.
+    object: Option<u64>
+}
+
+/// Finds the camera of the scene.
+priv fn camera_of(d: Doc, a: Assets) -> CameraSetup needs { std.sys.Fs } {
+    let object: Option<u64> = .None
+    for i in 0..d.scene.objects.len() {
+        if d.scene.objects[i].camera is .Some(name) {
+            if name == "default" {
+                object = .Some(i)
+                break
+            }
+            if object is .None { object = .Some(i) }
+        }
+    }
+    if object is .Some(i) && !d.visible(i) { object = .None }
+
+    let names: Vec<str> = []
+    if object is .Some(i) && d.scene.objects[i].path is .Some(path) && !path.trim().is_empty() { names.push(path.clone()) }
+    for path in d.scene.camera.paths { if !path.trim().is_empty() && !names.contains(path) { names.push(path.clone()) } }
+    let files: Vec<biblioteca.CameraPathsFile> = []
+    for name in names {
+        let .Some(text) = a.read_text(name) else { continue }
+        let read = try biblioteca.CameraPathsFile.parse(text)
+        if move read is .Ok(file) { files.push(file) }
+    }
+    let path = CameraPath.new(files)
+
+    let general: view biblioteca.SceneGeneral = d.scene.general
+    if general.orthogonalprojection is .Some(_) {
+        return CameraSetup { projection: .Flat, path, view: View { eye: [0.0, 0.0, 1.0], center: [0.0; 3], up: [0.0, 1.0, 0.0] }, object }
+    }
+    let fov = general.fov ?? 50.0
+    let eye = point_of(d.scene.camera.eye) ?? [0.0, 0.0, 100.0]
+    let view = View { eye, center: point_of(d.scene.camera.center) ?? [0.0; 3], up: point_of(d.scene.camera.up) ?? [0.0, 1.0, 0.0] }
+    if object is .Some(i) {
+        let o: view biblioteca.SceneObject = d.scene.objects[i]
+        fov = o.fov ?? fov
+        view = camera_object_view(vec3_of(o.origin, d.props) ?? eye, vec3_of(o.angles, d.props) ?? [0.0; 3])
+    }
+    let projection = Projection.Perspective {
+        fov: std.f32.clamp(fov, 5.0, 160.0), near: std.f32.max(general.nearz ?? 0.01, 1e-4), far: general.farz ?? 10000.0
+    }
+    CameraSetup { projection, path, view, object }
+}
+
+priv fn point_of(s: Option<str>) -> Option<[f32; 3]> { if s is .Some(text) { biblioteca.parse_vec3_str(text) } else { .None } }
+
+/// The value that sets the zoom: that of the camera object, or that of the scene.
+priv fn zoom_value(d: Doc, camera: Option<u64>) -> Option<biblioteca.DynamicValue> {
+    if camera is .Some(i) && d.scene.objects[i].zoom is .Some(v) { return .Some(v.clone()) }
+    d.scene.general.zoom.clone()
+}
+
+/// Reads the zoom and the place of the camera, with their timelines. Returns the largest zoom that
+/// they reach.
+fn Scene.load_zoom(mut s: Scene, mut l: Load, d: Doc, camera: Option<u64>) -> f32 {
+    let value = zoom_value(d, camera)
+    let zoom = std.f32.max(f32_of(value, d.props) ?? 1.0, MIN_ZOOM)
+    s.camera.zoom = zoom
+    let origin: Option<biblioteca.DynamicValue> = if camera is .Some(i) { d.scene.objects[i].origin.clone() } else { .None }
+    let owner = if camera is .Some(i) { d.scene.objects[i].name.clone() } else { "" }
+    let start = vec3_of(origin, d.props) ?? [0.0; 3]
+    s.camera.offset = [start[0], start[1]]
+    let zoom_animation = owned_value(animation_in(value))
+    let origin_animation = owned_value(animation_in(origin))
+    let largest = zoom
+    l.resting_zoom = zoom
+    if zoom_animation is .Some(x) {
+        let leader: Option<std.json.Value> = if linked_property(x) == .Some("origin") { origin_animation.clone() } else { .None }
+        if bound_track(x, leader, l.timelines.find(owner, "zoom")) is .Some(track) {
+            largest = std.f32.max(track.track.largest_f32(zoom), zoom)
+            l.resting_zoom = track.track.resting_f32(zoom) ?? largest
+            s.camera.zoom_track.push(Tween { property: .Scale, track, base: [zoom, 0.0, 0.0] })
+        }
+    }
+    if origin_animation is .Some(x) {
+        let leader: Option<std.json.Value> = if linked_property(x) == .Some("zoom") { zoom_animation.clone() } else { .None }
+        if bound_track(x, leader, l.timelines.find(owner, "origin")) is .Some(track) {
+            s.camera.offset_track.push(Tween { property: .Origin, track, base: start })
+        }
+    }
+    l.zoom_moves = !s.camera.zoom_track.is_empty() || has_script(value)
+    largest
+}
+
+/// Compiles the script of the zoom.
+fn Scene.compile_zoom(mut s: Scene, d: Doc, camera: Option<u64>) needs { guion.Js } {
+    let value = zoom_value(d, camera)
+    let .Some(v) = held(value) else { return }
+    let .Some(source) = v.script_source() else { return }
+    let script = guion.Script {
+        label: "scene.zoom", source: source.to_owned(), properties: owned_value(v.script_properties()), initial: .Float(s.camera.zoom), layer: guion.Layer {}
+    }
+    if s.compile(d, move script) is .Some(c) { s.camera.zoom_script = .Some(c.script) }
+}
+
+/// Longest side of the textures that are not compressed. At full quality they are only reduced if
+/// they are huge: layers can be shown larger than they are.
+fn Scene.limit_textures(mut s: Scene, l: Load, largest_zoom: f32) {
+    let .Some(v) = l.viewport else { return }
+    let k = std.num.clamp(s.quality.render_scale_percent, 50, 100).to_f32() / 100.0
+    let side = std.num.max(v.0, v.1)
+    let video = std.num.max(side, std.f32.round(1920.0 * k).to_u32())
+    let still = if s.quality.render_scale_percent >= 100 { std.num.max(side, MAX_TARGET_SIDE) } else { video }
+    // Textures reduced to the size of the screen would be blurred by the zoom.
+    let zoomed = (still.to_f32() * std.f32.max(largest_zoom, 1.0)).to_u32()
+    s.textures.max_video_side = .Some(video)
+    s.textures.max_side = .Some(std.num.max(std.num.min(zoomed, MAX_TARGET_SIDE), still))
+}
+
+/// Reads the light, the fog and the parallax of the scene.
+fn Scene.load_environment(mut s: Scene, mut l: Load, d: Doc) {
+    let x: view biblioteca.SceneGeneral = d.scene.general
+    s.run.values.ambient = vec3_of(x.ambientcolor, d.props) ?? [0.5; 3]
+    s.run.values.skylight = vec3_of(x.skylightcolor, d.props) ?? [0.5; 3]
+    l.has_fog = x.fogdistance ?? false
+    s.run.values.fog_color = vec3_of(x.fogdistancecolor, d.props) ?? [0.0; 3]
+    let start = x.fogdistancestart ?? 0.0
+    let density = x.fogdistancestartdensity ?? 0.0
+    s.run.values.fog_params = [start, std.f32.max((x.fogdistanceend ?? 500.0) - start, 1e-3), density, (x.fogdistanceenddensity ?? 1.0) - density]
+    s.stage.clear_color = vec3_of(x.clearcolor, d.props) ?? [0.0; 3]
+    s.stage.clears = x.clearenabled ?? true
+    s.camera.parallax = guion.Parallax {
+        enabled: bool_of(x.cameraparallax, d.props) ?? false
+        amount: f32_of(x.cameraparallaxamount, d.props) ?? 0.5
+        delay: std.f32.clamp(f32_of(x.cameraparallaxdelay, d.props) ?? 0.1, 0.0, 2.0)
+        mouse_influence: f32_of(x.cameraparallaxmouseinfluence, d.props) ?? 0.5
+    }
+    l.particle_fov = std.f32.clamp(x.perspectiveoverridefov ?? (x.fov ?? 50.0), 10.0, 160.0)
+    if l.viewport is .Some(v) && s.camera.projection is .Flat {
+        let fill = std.f32.max(v.0.to_f32() / s.canvas[0], v.1.to_f32() / s.canvas[1])
+        // A centered scene is not reduced to fit, so its layers need at least their own size.
+        s.camera.pixels_per_unit = if s.quality.alignment == .Center { std.f32.max(fill, 1.0) } else { fill }
+    }
+}
+
+/// Notes how large the layers show each animated texture, which are the largest ones of many scenes.
+fn Scene.note_shown_sizes(mut s: Scene, l: Load, a: Assets, d: Doc, largest_zoom: f32) needs { std.sys.Fs } {
+    let can_grow = any_script(d.scene.objects, { source => script_assigns(source, ".scale") || source.contains("createLayer") })
+    let pixels = if can_grow { std.f32.INFINITY } else { s.camera.pixels_per_unit * largest_zoom }
+    for i in 0..d.scene.objects.len() {
+        if !(d.scripts_reach_layers || d.can_be_shown(i)) { continue }
+        let o: view biblioteca.SceneObject = d.scene.objects[i]
+        let path: Option<str> = if o.image is .Some(p) { .Some(p.clone()) } else if o.model is .Some(p) { .Some(p.clone()) } else { o.sprite.clone() }
+        let .Some(model) = read_model(a, path) else { continue }
+        let .Some(file) = model.material else { continue }
+        let .Some(m) = read_material(a, file) else { continue }
+        apply_instance(o, mut m)
+        if m.textures.is_empty() || !animates_texture(m.combos, d.props) { continue }
+        let .Some(name) = m.textures[0] else { continue }
+        let .Some(texture) = a.find_texture(name) else { continue }
+        let key = grafica.texture_cache_key(texture)
+        let all = s.textures.shown.remove(key) ?? []
+        all.push(shown_size(d, i, model, pixels))
+        s.textures.shown.insert(key, all)
+    }
+}
+
+/// Size on screen of a layer, given the pixels that a unit of the scene takes.
+priv fn shown_size(d: Doc, i: u64, model: biblioteca.ModelDefinition, pixels: f32) -> grafica.ShownSize {
+    let scale = pixels
+    let chain = d.parents(i)
+    chain.push(i)
+    for k in chain {
+        let value: view Option<biblioteca.DynamicValue> = d.scene.objects[k].scale
+        if is_driven(value) { scale = std.f32.INFINITY }
+        else if vec3_of(value, d.props) is .Some(v) { scale *= std.f32.max(std.f32.abs(v[0]), std.f32.abs(v[1])) }
+    }
+    let size: Option<[f32; 2]> = .None
+    if model.width is .Some(w) && model.height is .Some(h) { size = .Some([w.to_f32(), h.to_f32()]) }
+    if layer_size_field(d.scene.objects[i]) is .Some(own) && own[0] > 0.0 && own[1] > 0.0 { size = .Some(own) }
+    grafica.ShownSize { scale, size }
+}
+
+/// The last object that can be drawn.
+priv fn last_drawn(d: Doc) -> Option<u64> {
+    let count = d.scene.objects.len()
+    for k in 0..count {
+        let i = count - 1 - k
+        let is_drawable = d.scene.objects[i].kind() is .ImageOrModel | .Text | .Model3D | .Particle
+        if is_drawable && (d.scripts_reach_layers || d.can_be_shown(i)) { return .Some(i) }
+    }
+    .None
+}
+
+/// Links every object that has an id to its layer, for the transforms of its children.
+fn Scene.link_places(mut s: Scene, d: Doc) {
+    let node_of: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for n in 0..s.nodes.len() {
+        node_of.insert(s.nodes[n].object, n)
+        if s.nodes[n].parent is .Some(_) { s.has_parents = true }
+    }
+    for i in 0..d.scene.objects.len() {
+        let o: view biblioteca.SceneObject = d.scene.objects[i]
+        let .Some(id) = o.id else { continue }
+        s.place_of.insert(id, s.places.len())
+        s.places.push(Place3 {
+            parent: o.parent, attachment: o.attachment.clone(), node: node_of.get_cloned(i), depth: parallax_depth(o)
+            own: d.own_matrix(i), visible: d.visible(i)
+        })
+    }
+}
+
+/// Notes what the scene reacts to.
+fn Scene.note_uses(mut s: Scene) {
+    let u = Uses {}
+    let scripted = false
+    for l in s.images {
+        for p in l.passes {
+            add_uses(mut u, p.uses)
+            if !p.scripted.is_empty() { scripted = true }
+        }
+    }
+    for m in s.models {
+        for p in m.parts {
+            add_uses(mut u, p.pass.uses)
+            if !p.pass.scripted.is_empty() { scripted = true }
+        }
+    }
+    s.has_scripted_constants = scripted
+    for l in s.particles { if l.particles.uses_cursor() { u.pointer = true } }
+    if !s.scripts.is_empty() {
+        u.audio = u.audio || s.scripts[0].uses_audio()
+        u.media = s.scripts[0].uses_media()
+    }
+    u.media = u.media || !s.textures.covers.is_empty()
+    s.uses = u
+}
+
+priv fn add_uses(mut u: Uses, more: Uses) {
+    u.audio = u.audio || more.audio
+    u.buttons = u.buttons || more.buttons
+    u.pointer = u.pointer || more.pointer
+}

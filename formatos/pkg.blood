@@ -1,0 +1,175 @@
+/// `.pkg` archives (`PKGV####`): a table of paths followed by uncompressed payloads.
+namespace formatos
+
+priv const PKG_MAX_MAGIC_LEN: u64 = 32
+priv const PKG_MAX_PATH_LEN: u64 = 4096
+priv const PKG_MAX_ENTRIES: u32 = 250_000
+
+/// Number of the `PKGV####` magic, such as `20` for `PKGV0020`.
+@derive(Copy, Eq, Ord, Show)
+pub struct PkgVersion {
+    pub number: u32,
+}
+
+/// Parses `PKGV` and four digits other than `0000`.
+pub fn PkgVersion.from_magic(magic: str) -> Option<PkgVersion> {
+    let .Some(number) = magic_number(magic, "PKGV") else { return .None }
+    if number == 0 { return .None }
+    .Some(PkgVersion { number })
+}
+
+/// Number after `prefix` if `magic` is that prefix and exactly four digits.
+priv fn magic_number(magic: str, prefix: str) -> Option<u32> {
+    if magic.len() != prefix.len() + 4 || !magic.starts_with(prefix) { return .None }
+    let number: u32 = 0
+    for i in prefix.len()..magic.len() {
+        let c = magic.byte(i)
+        if c < '0' || c > '9' { return .None }
+        number = number * 10 + (c - '0').to_u32()
+    }
+    .Some(number)
+}
+
+/// One file packed in an archive.
+@derive(Eq, Show)
+pub struct PkgEntry {
+    /// Path as stored in the archive.
+    pub raw_path: str,
+    /// Path with forward slashes and no leading `./` or `/`, the key for lookups.
+    pub normalized_path: str,
+    /// Offset from the start of the payloads.
+    pub relative_offset: u32,
+    /// Offset in the archive.
+    pub absolute_offset: u64,
+    /// Payload size in bytes.
+    pub length: u64,
+}
+
+/// Relative path to extract the entry to. Rejects empty and rooted paths, `..` and drive letters.
+pub fn PkgEntry.safe_relative_path(e: PkgEntry) -> str fails { Error } {
+    // Lookups drop leading separators, but a rooted path never names a file in the output folder.
+    if e.raw_path.starts_with("/") || e.raw_path.starts_with("\\") {
+        fail .UnsafeEntryPath { path: e.raw_path.clone() }
+    }
+    safe_relative_path(e.normalized_path)?
+}
+
+/// Parsed archive that owns its bytes and lends views of the payloads.
+pub struct PkgArchive {
+    priv version: PkgVersion,
+    priv magic: str,
+    priv data_base_offset: u64,
+    priv entries: Vec<PkgEntry>,
+    /// Entry indices sorted by path and then by index. Paths are untrusted, so no unseeded hash map.
+    priv by_path: Vec<u64>,
+    priv bytes: Vec<u8>,
+}
+
+pub fn PkgArchive.from_bytes(move bytes: Vec<u8>) -> PkgArchive fails { Error } {
+    let total = bytes.len()
+    let r = std.bytes.Reader.new(bytes)
+    let magic = read_sized_str(mut r, PKG_MAX_MAGIC_LEN, "pkg_magic")?
+    let .Some(version) = PkgVersion.from_magic(magic) else {
+        fail .UnsupportedPkgVersion { found: move magic }
+    }
+    let count = read_u32(mut r, "pkg_entry_count")?
+    if count > PKG_MAX_ENTRIES {
+        fail out_of_bounds("pkg entry_count $count exceeds cap $PKG_MAX_ENTRIES")
+    }
+
+    let entries: Vec<PkgEntry> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count {
+        let raw_path = read_sized_str(mut r, PKG_MAX_PATH_LEN, "pkg_entry_path")?
+        let relative_offset = read_u32(mut r, "pkg_entry_offset")?
+        let length = read_u32(mut r, "pkg_entry_length")?.to_u64()
+        let normalized_path = normalize_virtual_path(raw_path)
+        entries.push(PkgEntry { raw_path: move raw_path, normalized_path: move normalized_path, relative_offset, absolute_offset: 0, length })
+    }
+
+    // The payloads start where the table ends.
+    let base = r.pos()
+    for e in mut entries {
+        let start = base + e.relative_offset.to_u64()
+        let end = start + e.length
+        if end > total {
+            fail out_of_bounds("entry `${e.raw_path}` range $start..$end exceeds archive size $total")
+        }
+        e.absolute_offset = start
+    }
+
+    let by_path: Vec<u64> = [i for i in 0..entries.len()]
+    by_path.sort_by { a, b =>
+        std.bytes.cmp(entries[a].normalized_path, entries[b].normalized_path).then(a.cmp(b))
+    }
+    PkgArchive { version, magic: move magic, data_base_offset: base, entries: move entries, by_path: move by_path, bytes: move bytes }
+}
+
+pub fn PkgArchive.version(a: PkgArchive) -> PkgVersion { a.version }
+
+/// Magic as stored, such as `PKGV0002`.
+pub fn PkgArchive.magic(a: PkgArchive) -> view str { a.magic }
+
+/// Offset of the first payload byte.
+pub fn PkgArchive.data_base_offset(a: PkgArchive) -> u64 { a.data_base_offset }
+
+/// Entries in archive order.
+pub fn PkgArchive.entries(a: PkgArchive) -> [PkgEntry] { a.entries.view_of() }
+
+/// Index in [[PkgArchive.entries]] of the file at `path`. The last one wins if several share it.
+pub fn PkgArchive.find(a: PkgArchive, path: str) -> Option<u64> {
+    let key = normalize_virtual_path(path)
+    let lo: u64 = 0
+    let hi = a.by_path.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(a.entries[a.by_path[mid]].normalized_path, key) is .Greater { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == 0 { return .None }
+    let last = a.by_path[lo - 1]
+    if a.entries[last].normalized_path == key { .Some(last) } else { .None }
+}
+
+/// Payload of the file at `path`, with slashes normalized. Borrows the archive.
+pub fn PkgArchive.get_view(a: PkgArchive, path: str) -> Option<[u8]> from { a } {
+    let .Some(index) = a.find(path) else { return .None }
+    a.entry_bytes(index)
+}
+
+/// Payload of entry `index`. Borrows the archive.
+pub fn PkgArchive.entry_bytes(a: PkgArchive, index: u64) -> Option<[u8]> {
+    if index >= a.entries.len() { return .None }
+    let start = a.entries[index].absolute_offset
+    .Some(a.bytes.view_range(start, start + a.entries[index].length))
+}
+
+/// Turns backslashes into slashes and drops leading `./` and then `/`.
+pub fn normalize_virtual_path(raw: str) -> str {
+    let path = raw.replace("\\", "/")
+    let at: u64 = 0
+    while path[at..].starts_with("./") { at += 2 }
+    while path[at..].starts_with("/") { at += 1 }
+    if at == 0 { return path }
+    path[at..].clone()
+}
+
+/// Checks a path with forward slashes and drops its empty and `.` segments.
+priv fn safe_relative_path(path: str) -> str fails { Error } {
+    let has_drive = path.len() >= 2 && path.byte(1) == ':' && is_letter(path.byte(0))
+    // A NUL would cut the path short in the calls of the operating system.
+    if has_drive || path.starts_with("/") || path.contains("\0") {
+        fail .UnsafeEntryPath { path: path.clone() }
+    }
+    let clean = ""
+    for part in std.text.split_views(path, "/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { fail .UnsafeEntryPath { path: path.clone() } }
+        if clean.len() > 0 { clean.push("/") }
+        clean.push(part)
+    }
+    if clean.len() == 0 { fail .UnsafeEntryPath { path: path.clone() } }
+    clean
+}
+
+priv fn is_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}

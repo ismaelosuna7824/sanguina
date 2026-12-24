@@ -1,0 +1,119 @@
+namespace fuentes.nasa
+
+priv const PER_PAGE: u64 = 24
+
+pub fn search(text: str, page: u64, installed: Set<str>) -> fuentes.Page needs { std.sys.Process } fails { fuentes.Error } {
+    let q = fuentes.text.url_encode(if text.is_empty() { "timelapse" } else { text })
+    let url = "https://images-api.nasa.gov/search?q=$q&media_type=video&page=$page&page_size=$PER_PAGE"
+    let doc = fuentes.fetch_json(url, "NASA API JSON response", || false)?
+    parse(doc.root(), page, installed)?
+}
+
+/// `id` is a NASA ID or the `nasa-` ID of our listings, whose lowercase form NASA's own search also
+/// accepts when nothing else was replaced in it.
+pub fn find_item(id: str) -> fuentes.Item needs { std.sys.Process } fails { fuentes.Error } {
+    let name = (fuentes.text.strip_prefix(id, "nasa-") ?? id).to_owned()
+    let url = "https://images-api.nasa.gov/search?nasa_id=${fuentes.text.url_encode(name)}&media_type=video"
+    let doc = fuentes.fetch_json(url, "NASA API JSON response", || false)?
+    let want = "nasa-${fuentes.text.slug(name)}"
+    let found = parse(doc.root(), 1, Set.new())?
+    for item in found.items {
+        if item.id == want { return item.clone() }
+    }
+    fail .Refused { why: "NASA has no video `$id`; pass its NASA ID or the item's JSON from the listing" }
+}
+
+pub fn parse(root: std.json.DocNode, page: u64, installed: Set<str>) -> fuentes.Page fails { fuentes.Error } {
+    let .Some(collection) = root.get("collection") else { fail .Malformed { why: "NASA API response missing `collection`" } }
+    let total_count: u64 = 0
+    if collection.get("metadata") is .Some(m) { total_count = fuentes.text.json_u64(m, "total_hits") ?? 0 }
+    // The API refuses pages past its first 10,000 results; 100 pages are plenty.
+    let total_pages = std.num.max((std.num.min(total_count, PER_PAGE * 100) + PER_PAGE - 1) / PER_PAGE, 1u64)
+    let items: Vec<fuentes.Item> = []
+    if collection.get("items") is .Some(entries) {
+        let it = entries.elems()
+        while it.next(entries) is .Some(entry) {
+            if move parse_item(entry, installed) is .Some(item) { items.push(item) }
+        }
+    }
+    fuentes.Page { source: "nasa", page, total_pages, total_count, items }
+}
+
+priv fn parse_item(entry: std.json.DocNode, installed: Set<str>) -> Option<fuentes.Item> {
+    let meta = entry.get("data")?.at(0)?
+    let nasa_id = fuentes.text.json_str(meta, "nasa_id")?
+    let title = fuentes.text.json_str(meta, "title") ?? nasa_id.clone()
+    let description = fuentes.text.strip_html(fuentes.text.json_str(meta, "description") ?? "")
+    let preview = ""
+    if entry.get("links") is .Some(links) { preview = preview_link(links) ?? "" }
+
+    let keywords: Vec<str> = []
+    let has_space = false
+    if meta.get("keywords") is .Some(words) {
+        let it = words.elems()
+        while keywords.len() < 4 {
+            let .Some(word) = it.next(words) else { break }
+            let tag = fuentes.text.trim(word.as_str() ?? "").to_owned()
+            if tag.is_empty() { continue }
+            has_space = has_space || std.text.eq_ignore_ascii_case(tag, "Space")
+            keywords.push(tag)
+        }
+    }
+    let tags: Vec<str> = if has_space { [] } else { ["Space"] }
+    tags.append_move(move keywords)
+
+    let id = "nasa-${fuentes.text.slug(nasa_id)}"
+    .Some(fuentes.Item {
+        installed: installed.contains(id)
+        id
+        source: "nasa"
+        title: fuentes.text.trim(title).to_owned()
+        description: fuentes.text.truncate(description, 260)
+        preview_url: secure(preview)
+        download_url: "https://images-api.nasa.gov/asset/${fuentes.text.url_encode(nasa_id)}"
+        source_url: "https://images.nasa.gov/details/${fuentes.text.url_encode(nasa_id)}"
+        author: "NASA (${fuentes.text.json_str(meta, "center") ?? "NASA"})"
+        license: "Public Domain (NASA)"
+        wallpaper_type: "Video"
+        resolution: .Some("HD MP4")
+        file_size_bytes: 0
+        tags
+    })
+}
+
+priv fn preview_link(links: std.json.DocNode) -> Option<str> {
+    let it = links.elems()
+    while it.next(links) is .Some(link) {
+        if (fuentes.text.json_str(link, "rel") ?? "") == "preview" { return fuentes.text.json_str(link, "href") }
+    }
+    fuentes.text.json_str(links.at(0)?, "href")
+}
+
+/// NASA lists its files with `http://` links and raw spaces.
+priv fn secure(url: str) -> str {
+    url.replace("http://", "https://").replace(" ", "%20")
+}
+
+/// Reads an asset manifest and picks its MP4.
+pub fn media_url(manifest_url: str, cancelled: || -> bool) -> str needs { std.sys.Process } fails { fuentes.Error } {
+    let doc = fuentes.fetch_json(manifest_url, "NASA asset manifest", cancelled)?
+    let .Some(url) = pick_mp4(doc.root()) else { fail .Malformed { why: "No MP4 video stream found in this NASA asset" } }
+    url
+}
+
+/// A balanced HD file first: `~medium`, then `~large`, `~orig`, `~small`, then any MP4.
+pub fn pick_mp4(root: std.json.DocNode) -> Option<str> {
+    let files = root.get("collection")?.get("items")?
+    let mp4s: Vec<str> = []
+    let it = files.elems()
+    while it.next(files) is .Some(file) {
+        let url = secure(fuentes.text.json_str(file, "href") ?? "")
+        if std.text.ascii_lower_str(url).ends_with(".mp4") { mp4s.push(url) }
+    }
+    for wanted in ["~medium.mp4", "~large.mp4", "~orig.mp4", "~small.mp4", ".mp4"] {
+        for url in mp4s {
+            if std.text.ascii_lower_str(url).ends_with(wanted) { return .Some(url.clone()) }
+        }
+    }
+    .None
+}

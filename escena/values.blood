@@ -1,0 +1,141 @@
+/// Values of the scene file, once the user's choices are applied.
+namespace escena
+
+priv fn bool_of(d: Option<biblioteca.DynamicValue>, props: std.BTreeMap<str, std.json.Value>) -> Option<bool> {
+    let .Some(value) = d else { return .None }
+    let .Some(v) = value.resolve_value(props) else { return .None }
+    match v {
+        .Bool { value: on } => .Some(on)
+        .Number { .. } => .Some((v.as_f64() ?? 0.0) != 0.0)
+        .Str { value: text } => {
+            let word = std.text.ascii_lower_str(text.trim())
+            if word == "true" || word == "1" { return .Some(true) }
+            if word == "false" || word == "0" { return .Some(false) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn f32_of(d: Option<biblioteca.DynamicValue>, props: std.BTreeMap<str, std.json.Value>) -> Option<f32> {
+    let .Some(value) = d else { return .None }
+    let .Some(v) = value.resolve_value(props) else { return .None }
+    match v {
+        .Number { .. } => .Some((v.as_f64() ?? 0.0).to_f32())
+        .Str { value: text } => parse_number(text.trim())
+        .Bool { value: on } => .Some(if on { 1.0 } else { 0.0 })
+        _ => .None
+    }
+}
+
+priv fn vec3_of(d: Option<biblioteca.DynamicValue>, props: std.BTreeMap<str, std.json.Value>) -> Option<[f32; 3]> {
+    let .Some(value) = d else { return .None }
+    let .Some(v) = value.resolve_value(props) else { return .None }
+    let .Some(text) = v.as_str_view() else { return .None }
+    biblioteca.parse_vec3_str(text)
+}
+
+/// The text of a layer: a string, or a number as it is written.
+priv fn text_value(d: Option<biblioteca.DynamicValue>, props: std.BTreeMap<str, std.json.Value>) -> str {
+    let .Some(value) = d else { return "" }
+    let .Some(v) = value.resolve_value(props) else { return "" }
+    if v.as_str() is .Some(text) { return text }
+    if v.is_number() { v.encode() } else { "" }
+}
+
+priv fn parse_number(s: str) -> Option<f32> { (try std.num.parse_f32(s)).ok() }
+
+/// `v` itself, or what it is bound to.
+priv fn resolved(v: std.json.Value, props: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    if !v.is_object() { return v.clone() }
+    let read = try biblioteca.DynamicValue.from_value(v.clone())
+    if read is .Ok(d) && d.resolve_value(props) is .Some(found) { return found }
+    v.clone()
+}
+
+/// The value of a shader switch. What is not a whole number counts as 0.
+priv fn combo_of(v: std.json.Value, props: std.BTreeMap<str, std.json.Value>) -> i64 { plain_combo(resolved(v, props)) }
+
+priv fn plain_combo(v: std.json.Value) -> i64 {
+    match v {
+        .Number { .. } => v.as_i64() ?? 0
+        .Bool { value: on } => if on { 1 } else { 0 }
+        .Str { value: text } => (try std.num.parse_i64(text.trim())).ok() ?? 0
+        _ => 0
+    }
+}
+
+/// Whether a switch is on in the material itself, whatever the case of its name.
+priv fn has_combo(combos: std.BTreeMap<str, std.json.Value>, name: str) -> bool {
+    let on = false
+    combos.for_each() { k, v => if std.text.eq_ignore_ascii_case(k, name) && plain_combo(v) != 0 { on = true } }
+    on
+}
+
+/// Whether a material asks for the animation of its texture. The texture can have a table of frames
+/// that is a leftover, so that alone does not start one.
+priv fn animates_texture(combos: std.BTreeMap<str, std.json.Value>, props: std.BTreeMap<str, std.json.Value>) -> bool {
+    let on = false
+    combos.for_each() { k, v =>
+        if std.text.eq_ignore_ascii_case(k, "SPRITESHEET") && combo_of(v, props) != 0 { on = true }
+    }
+    on
+}
+
+/// Up to four numbers. A single one fills all of them.
+priv fn vec4_of(v: std.json.Value) -> [f32; 4] {
+    match v {
+        .Number { .. } => splat((v.as_f64() ?? 0.0).to_f32())
+        .Bool { value: on } => splat(if on { 1.0 } else { 0.0 })
+        .Str { value: text } => {
+            let out: [f32; 4] = [0.0; 4]
+            let count: u64 = 0
+            let words = std.text.split_whitespace(text)
+            for i in 0..std.num.min(words.len(), 4) {
+                if parse_number(words[i]) is .Some(x) {
+                    out[count] = x
+                    count += 1
+                }
+            }
+            if count == 1 { splat(out[0]) } else { out }
+        }
+        .List { .. } => {
+            let out: [f32; 4] = [0.0; 4]
+            for i in 0u64..4 {
+                if v.at_view(i) is .Some(x) { out[i] = (x.as_f64() ?? 0.0).to_f32() }
+            }
+            out
+        }
+        _ => [0.0; 4]
+    }
+}
+
+priv fn splat(x: f32) -> [f32; 4] { [x, x, x, x] }
+
+/// The numbers of a text, split at spaces and commas. Other words are left out.
+priv fn numbers_in(text: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for word in std.text.split_whitespace(text.replace(",", " ")) {
+        if parse_number(word) is .Some(x) { out.push(x) }
+    }
+    out
+}
+
+/// The source of the script of a shader constant.
+priv fn constant_script(v: std.json.Value) -> Option<view str> {
+    let .Some(source) = v.get_view("script") else { return .None }
+    source.as_str_view()
+}
+
+priv fn str_view(s: Option<str>) -> Option<view str> {
+    match s {
+        .Some(text) => .Some(text)
+        .None => .None
+    }
+}
+
+priv fn is_word(s: Option<str>, word: str) -> bool {
+    if s is .Some(text) { std.text.eq_ignore_ascii_case(text, word) } else { false }
+}
+
+priv fn or_empty(s: Option<str>) -> str { if s is .Some(text) { text.clone() } else { "" } }

@@ -1,0 +1,151 @@
+/// Wallpaper Engine shaders (GLSL written with HLSL habits) to Metal Shading Language 3.
+///
+/// The caller reads the files and compiles the text. [[translate]] turns one vertex and one
+/// fragment shader into a single MSL library, plus the layout the renderer needs to feed it.
+namespace traductor
+
+/// Package name, for the workspace smoke check.
+pub const NAME: str = "traductor"
+
+/// Buffer index of the uniform block, in both stages.
+pub const UNIFORM_BUFFER: u32 = 0
+/// Vertex data shares the vertex stage's buffer table with the uniforms, so bind it here.
+pub const VERTEX_BUFFER: u32 = 30
+
+pub const VERTEX_ENTRY: str = "we_vertex"
+pub const FRAGMENT_ENTRY: str = "we_fragment"
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Vertex, Fragment }
+
+/// One shader file. `name` only labels errors.
+pub struct Source { pub name: str, pub text: str }
+
+/// A shader the translator refuses. `shader` is the source's name, or the include path when the
+/// fault is inside an include; `line` counts from 1 in that file.
+@derive(Eq, Show)
+pub struct Error {
+    pub shader: str
+    pub line: u32
+    pub kind: Error.Kind
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    MissingInclude
+    /// The text is not a shader.
+    Syntax
+    /// Names, types, arguments or constant values that do not fit together.
+    Type
+    /// Valid, but outside what the translator or Metal can express.
+    Unsupported
+    /// Past one of the size limits that keep hostile input cheap.
+    TooLarge
+}
+
+/// One uniform of a stage's `std140` block.
+@derive(Eq)
+pub struct Uniform {
+    pub name: str
+    /// GLSL spelling of the element type: `float`, `vec4`, `mat4x3`...
+    pub ty: str
+    /// Element count, or 0 when it is not an array.
+    pub array_len: u32
+    pub offset: u32
+    pub size: u32
+    /// Bytes between array elements (always a multiple of 16), or 0 when it is not an array.
+    pub stride: u32
+    /// `"material"` of the annotation: the key wallpapers set the value by.
+    pub material: Option<str>
+    /// `"default"` of the annotation: a number, or a string such as `"1 0.5 0"`.
+    pub default: Option<std.json.Value>
+}
+
+/// What a texture slot takes: `texture2d`, `texturecube` or `texture3d`.
+@derive(Copy, Eq, Show)
+pub enum Dimension { Flat, Cube, Volume }
+
+/// One texture of a stage. Its sampler has the same index.
+@derive(Eq, Show)
+pub struct Texture {
+    pub name: str
+    pub index: u32
+    pub dimension: Dimension
+    /// Path of the texture to bind when the wallpaper sets none.
+    pub default: Option<str>
+    /// Combo to turn on when the slot has a texture.
+    pub combo: Option<str>
+}
+
+/// One vertex input. The vertex descriptor's format must match `ty`: `uvec4` needs integers.
+@derive(Eq, Show)
+pub struct Attribute { pub name: str, pub ty: str, pub location: u32 }
+
+/// One value passed from the vertex to the fragment stage.
+@derive(Eq, Show)
+pub struct Varying { pub name: str, pub ty: str, pub array_len: u32, pub location: u32 }
+
+/// What the renderer must bind for one stage.
+pub struct StageInfo {
+    pub entry: str
+    pub uniforms: Vec<Uniform>
+    /// Size of the uniform block, or 0 when there are no uniforms.
+    pub uniform_size: u32
+    pub textures: Vec<Texture>
+    /// Empty in the fragment stage.
+    pub attributes: Vec<Attribute>
+    /// Declared by this stage and, in a fragment shader, also written by its vertex shader.
+    pub varyings: Vec<Varying>
+    /// Defaults of the `// [COMBO]` comments, before the caller's values.
+    pub combos: std.BTreeMap<str, i64>
+}
+
+/// A translated pair: one library with two entry points.
+pub struct Shader { pub msl: str, pub vertex: StageInfo, pub fragment: StageInfo }
+
+/// One stage translated alone.
+pub struct StageShader { pub msl: str, pub info: StageInfo }
+
+/// Translates a vertex and fragment pair.
+///
+/// `combos` override the shaders' own defaults. `resolve` gets the path written in each
+/// `#include`, which is untrusted, and answers the file's text or `.None`.
+pub fn translate(
+    vertex: Source,
+    fragment: Source,
+    combos: std.BTreeMap<str, i64>,
+    resolve: str -> Option<str> fails E,
+) -> Shader fails { E, Error } {
+    // Both stages must see the same combos, or a conditional varying exists on one side only.
+    let shared = combo_defaults(vertex.text.lines())
+    combo_defaults(fragment.text.lines()).for_each { k, v =>
+        if !shared.contains(k) { shared.insert(k.clone(), v) }
+    }
+    combos.for_each { k, v => shared.insert(k.clone(), v) }
+
+    let vs = compile(.Vertex, vertex, shared, resolve)?
+    let fs = compile(.Fragment, fragment, shared, resolve)?
+    let link = link_varyings(vs)?
+    let out = library_head(link)
+    put_stage(vs, mut out)
+    put_entry(vs, link, mut out)
+    put_stage(fs, mut out)
+    put_entry(fs, link, mut out)
+    Shader { msl: out.text.clone(), vertex: reflect(vs, link), fragment: reflect(fs, link) }
+}
+
+/// Translates one stage alone. A fragment shader then receives every varying it declares.
+pub fn translate_stage(
+    stage: Stage,
+    source: Source,
+    combos: std.BTreeMap<str, i64>,
+    resolve: str -> Option<str> fails E,
+) -> StageShader fails { E, Error } {
+    let unit = compile(stage, source, combos, resolve)?
+    let link = link_varyings(unit)?
+    let out = library_head(link)
+    put_stage(unit, mut out)
+    put_entry(unit, link, mut out)
+    StageShader { msl: out.text.clone(), info: reflect(unit, link) }
+}

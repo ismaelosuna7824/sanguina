@@ -1,0 +1,292 @@
+/// A checked shader stage: types, symbols and trees.
+namespace traductor
+
+@derive(Copy, Eq, Ord)
+priv enum Kind { Bool, Int, Uint, Float }
+
+@derive(Copy, Eq)
+priv enum Ty {
+    Void
+    /// Scalar when `n` is 1.
+    Num { k: Kind, n: u8 }
+    /// `matCxR`: `c` columns of `r` rows, as in GLSL and in Metal.
+    Mat { c: u8, r: u8 }
+    /// Index into `Unit.arrays`.
+    Array(u32)
+    /// Index into `Unit.structs`.
+    Struct(u32)
+    Sampler(Dimension)
+}
+
+priv const BOOL: Ty = .Num { k: .Bool, n: 1 }
+priv const INT: Ty = .Num { k: .Int, n: 1 }
+priv const UINT: Ty = .Num { k: .Uint, n: 1 }
+priv const FLOAT: Ty = .Num { k: .Float, n: 1 }
+
+priv fn floats(n: u8) -> Ty { .Num { k: .Float, n } }
+
+@derive(Copy, Eq)
+priv struct ArrayTy { of: Ty, len: u32, bytes: u64 }
+
+@derive(Copy)
+priv struct Member { name: u32, ty: Ty }
+
+priv struct StructTy { name: u32, members: Vec<Member>, bytes: u64 }
+
+/// Compile-time value of a scalar. Booleans are `Int` 0 or 1.
+@derive(Copy)
+priv enum Known { No, Int(i64), Real(f64) }
+
+/// Expression. Operands are indexes into `Unit.nodes`; conversions are already explicit.
+@derive(Copy)
+priv enum Ex {
+    Int(i64)
+    /// Name id of the literal's text.
+    Real(u32)
+    Bool(bool)
+    Var(u32)
+    /// Two bits per lane, first lane lowest.
+    Swizzle { of: u32, lanes: u32 }
+    Index { of: u32, at: u32 }
+    Field { of: u32, member: u32 }
+    Unary { op: P, x: u32 }
+    Binary { op: P, x: u32, y: u32 }
+    Cond { cond: u32, yes: u32, no: u32 }
+    Set { to: u32, value: u32 }
+    /// `++` or `--`.
+    Step { op: P, x: u32, post: bool }
+    /// Between number kinds of one size, or between matrix sizes.
+    Cast(u32)
+    /// Constructor. Arguments are a run of `Unit.lists`.
+    Build { args: u32, n: u32 }
+    Call { f: u32, args: u32, n: u32 }
+    /// Call of an MSL function, whose name is this name id.
+    Native { f: u32, args: u32, n: u32 }
+    /// `(x, y)`
+    Then { x: u32, y: u32 }
+}
+
+@derive(Copy)
+priv struct Node {
+    ex: Ex
+    ty: Ty
+    known: Known
+    /// Metal accepts it as the initializer of a program-scope constant.
+    fixed: bool
+    /// Evaluating it twice would differ from evaluating it once.
+    effect: bool
+    depth: u32
+    line: u32
+}
+
+/// Statement. `Unit.lists` holds the runs.
+@derive(Copy)
+priv enum St {
+    Do(u32)
+    Let { sym: u32, init: Option<u32> }
+    Block { body: u32, n: u32 }
+    If { cond: u32, yes: u32, no: Option<u32> }
+    /// Any loop. `guard` caps loops that are not known to end.
+    Loop { init: u32, n: u32, cond: Option<u32>, step: Option<u32>, body: u32, guard: bool }
+    DoWhile { cond: u32, body: u32 }
+    /// `vars` are the variables of the cases, declared before the switch.
+    Switch { on: u32, body: u32, n: u32, vars: u32, vars_n: u32 }
+    Case(i64)
+    Default
+    Return(Option<u32>)
+    Break
+    Continue
+    Discard
+}
+
+@derive(Copy, Eq)
+priv enum Place {
+    Local
+    Param
+    /// Passed by reference.
+    OutParam
+    /// Declared inside a `switch`, so its declaration comes first.
+    CaseLocal
+    Uniform
+    Texture
+    Attribute
+    Varying
+    /// `gl_Position` and the like.
+    Builtin
+    Global
+    /// Program-scope constant.
+    Const
+}
+
+@derive(Copy)
+priv struct Sym {
+    name: u32
+    ty: Ty
+    place: Place
+    /// Tells apart variables of one function that share a name.
+    copy: u32 = 0
+    is_const: bool = false
+    known: Known = .No
+    init: Option<u32> = .None
+    used: bool = false
+    writes: u32 = 0
+}
+
+@derive(Copy)
+priv struct Param { sym: u32, ty: Ty, out: bool }
+
+priv struct Func {
+    name: u32
+    ret: Ty
+    params: Vec<Param>
+    /// Block statement, once defined.
+    body: Option<u32> = .None
+    returns: bool = false
+    /// Part of the engine's own GLSL, which the shader may redefine.
+    prelude: bool = false
+    calls: Vec<u32> = []
+    /// Temporaries for `out` arguments that are not plain variables.
+    temps: Vec<u32> = []
+    line: u32
+    /// Next overload of the same name.
+    next: Option<u32> = .None
+}
+
+priv struct UniformDecl { sym: u32, material: Option<str>, default: Option<std.json.Value>, offset: u32 = 0, size: u32 = 0, stride: u32 = 0 }
+priv struct TextureDecl { sym: u32, default: Option<str>, combo: Option<str> }
+@derive(Copy)
+priv struct AttributeDecl { sym: u32, location: u32 }
+
+/// What a name stands for right now. Indexed by name id.
+@derive(Copy)
+priv struct Meaning { sym: Option<u32> = .None, func: Option<u32> = .None, ty: Option<Ty> = .None }
+
+priv struct Unit {
+    stage: Stage
+    text: Text
+    names: Names
+    toks: Vec<Tok>
+    at: u64 = 0
+    depth: u32 = 0
+    meanings: Vec<Meaning> = []
+    /// Name and shadowed symbol of every open declaration.
+    shadowed: Vec<(u32, Option<u32>)> = []
+    arrays: Vec<ArrayTy> = []
+    structs: Vec<StructTy> = []
+    nodes: Vec<Node> = []
+    stmts: Vec<St> = []
+    lists: Vec<u32> = []
+    syms: Vec<Sym> = []
+    funcs: Vec<Func> = []
+    /// Function being read, if any.
+    current: Option<u32> = .None
+    /// Temporaries and callees of the initializers of globals.
+    temps: Vec<u32> = []
+    calls: Vec<u32> = []
+    copies: u32 = 0
+    /// Variables of the innermost `switch` body, while directly in it.
+    case_vars: Option<Vec<u32>> = .None
+    uniforms: Vec<UniformDecl> = []
+    uniform_size: u32 = 0
+    textures: Vec<TextureDecl> = []
+    attributes: Vec<AttributeDecl> = []
+    varyings: Vec<u32> = []
+    /// Globals in order of declaration, which is the order their initializers run in.
+    globals: Vec<u32> = []
+    main: u32 = 0
+    /// Functions `main` reaches, callees first.
+    reached: Vec<u32> = []
+    combos: std.BTreeMap<str, i64>
+    alpha_mode: i64 = 0
+}
+
+priv fn node(u: Unit, id: u32) -> Node { u.nodes[id.to_u64()] }
+priv fn type_of(u: Unit, id: u32) -> Ty { u.nodes[id.to_u64()].ty }
+priv fn name_text(u: Unit, id: u32) -> view str { u.names.text[id.to_u64()] }
+
+priv fn unit_error(u: Unit, line: u32, kind: Error.Kind, message: str) -> Error {
+    line_error(u.text, line, kind, message)
+}
+
+priv fn kind_prefix(k: Kind) -> str {
+    match k { .Bool => "b", .Int => "i", .Uint => "u", .Float => "" }
+}
+
+/// GLSL spelling of a type.
+priv fn type_text(u: Unit, ty: Ty) -> str {
+    match ty {
+        .Void => "void"
+        .Num { k, n: 1 } => match k { .Bool => "bool", .Int => "int", .Uint => "uint", .Float => "float" }
+        .Num { k, n } => "${kind_prefix(k)}vec$n"
+        .Mat { c, r } if c == r => "mat$c"
+        .Mat { c, r } => "mat${c}x$r"
+        .Array(i) => {
+            let a = u.arrays[i.to_u64()]
+            "${type_text(u, a.of)}[${a.len}]"
+        }
+        .Struct(i) => name_text(u, u.structs[i.to_u64()].name).to_owned()
+        .Sampler(d) => match d { .Flat => "sampler2D", .Cube => "samplerCube", .Volume => "sampler3D" }
+    }
+}
+
+/// Built-in type names, GLSL and HLSL.
+priv fn builtin_type(name: str) -> Option<Ty> {
+    match name {
+        "void" => return .Some(.Void)
+        "bool" => return .Some(BOOL)
+        "int" => return .Some(INT)
+        "uint" => return .Some(UINT)
+        "float" | "half" | "double" => return .Some(FLOAT)
+        "sampler2D" | "sampler2DBackBuffer" | "sampler2DComparison" => return .Some(.Sampler(.Flat))
+        "samplerCube" => return .Some(.Sampler(.Cube))
+        "sampler3D" => return .Some(.Sampler(.Volume))
+        "float2x2" => return .Some(.Mat { c: 2, r: 2 })
+        "float3x3" => return .Some(.Mat { c: 3, r: 3 })
+        "float4x4" => return .Some(.Mat { c: 4, r: 4 })
+        _ => {}
+    }
+    if name.starts_with("mat") {
+        let d: view str = name[3..]
+        if d.len() == 1 && is_size(d.byte(0)) { return .Some(.Mat { c: d.byte(0) - '0', r: d.byte(0) - '0' }) }
+        if d.len() == 3 && d.byte(1) == 'x' && is_size(d.byte(0)) && is_size(d.byte(2)) {
+            return .Some(.Mat { c: d.byte(0) - '0', r: d.byte(2) - '0' })
+        }
+        return .None
+    }
+    if name.len() < 2 || !is_size(name.byte(name.len() - 1)) { return .None }
+    let n: u8 = name.byte(name.len() - 1) - '0'
+    match name[0..name.len() - 1].clone() {
+        "vec" | "float" | "half" => .Some(.Num { k: .Float, n })
+        "ivec" | "int" => .Some(.Num { k: .Int, n })
+        "uvec" | "uint" => .Some(.Num { k: .Uint, n })
+        "bvec" | "bool" => .Some(.Num { k: .Bool, n })
+        _ => .None
+    }
+}
+
+priv fn is_size(b: u8) -> bool { b >= '2' && b <= '4' }
+
+/// Largest value the translator accepts, so that nested arrays cannot explode.
+priv const MAX_TYPE_BYTES: u64 = 262_144
+
+priv fn type_bytes(u: Unit, ty: Ty) -> u64 {
+    match ty {
+        .Void | .Sampler(_) => 0
+        .Num { n, .. } => n.to_u64() * 4
+        .Mat { c, r } => c.to_u64() * (if r == 2 { 8 } else { 16 })
+        .Array(i) => u.arrays[i.to_u64()].bytes
+        .Struct(i) => u.structs[i.to_u64()].bytes
+    }
+}
+
+priv fn array_of(mut u: Unit, of: Ty, len: i64, line: u32) -> Ty fails { Error } {
+    if len < 1 { fail unit_error(u, line, .Type, "an array needs at least one element") }
+    if of is .Void | .Sampler(_) { fail unit_error(u, line, .Unsupported, "arrays of ${type_text(u, of)} are not supported") }
+    let bytes = type_bytes(u, of).to_i64().saturating_mul(len)
+    if bytes > MAX_TYPE_BYTES.to_i64() { fail unit_error(u, line, .TooLarge, "the array is larger than 256 KiB") }
+    let want = ArrayTy { of, len: len.to_u32(), bytes: bytes.to_u64() }
+    if u.arrays.find_index({ a => a == want }) is .Some(i) { return .Array(i.to_u32()) }
+    if u.arrays.len() >= 1024 { fail unit_error(u, line, .TooLarge, "too many array types") }
+    u.arrays.push(want)
+    .Array((u.arrays.len() - 1).to_u32())
+}

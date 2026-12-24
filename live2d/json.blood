@@ -1,0 +1,91 @@
+/// Fields of the JSON files of a model. A missing or wrong one is an error that names the file's format.
+namespace live2d
+
+/// The only version of `model3.json`, `motion3.json` and `physics3.json`.
+priv const JSON_VERSION: u64 = 3
+
+@cold
+priv fn wrong(format: str, why: str) -> Error { .Json { format: format.clone(), why: why.clone() } }
+
+priv fn parse_json(source: [u8], format: str) -> std.json.Doc fails { Error } {
+    let doc = std.json.Doc.parse_bytes(source) catch { e => fail wrong(format, e.format()) }
+    if !doc.root().is_object() { fail wrong(format, "it is not an object") }
+    doc
+}
+
+priv fn check_version(n: std.json.DocNode, format: str) fails { Error } {
+    let version = need_u32(n, "Version", format)?
+    if version != JSON_VERSION { fail Error.Version { format: format.clone(), version } }
+}
+
+/// `.None` if it is absent or null.
+priv fn optional(n: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { n } {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_null() { .None } else { .Some(v) }
+}
+
+priv fn need(n: std.json.DocNode, key: str, format: str) -> std.json.DocNode from { n } fails { Error } {
+    let .Some(v) = n.get(key) else { fail wrong(format, "missing field `$key`") }
+    v
+}
+
+priv fn need_object(n: std.json.DocNode, key: str, format: str) -> std.json.DocNode from { n } fails { Error } {
+    let v = need(n, key, format)?
+    if !v.is_object() { fail wrong(format, "`$key` is not an object") }
+    v
+}
+
+priv fn need_str(n: std.json.DocNode, key: str, format: str) -> str fails { Error } {
+    let .Some(s) = need(n, key, format)?.as_str() else { fail wrong(format, "`$key` is not a string") }
+    s
+}
+
+priv fn optional_str(n: std.json.DocNode, key: str, format: str) -> Option<str> fails { Error } {
+    if optional(n, key).is_none() { return .None }
+    .Some(need_str(n, key, format)?)
+}
+
+priv fn need_f32(n: std.json.DocNode, key: str, format: str) -> f32 fails { Error } {
+    let .Some(x) = need(n, key, format)?.as_f64() else { fail wrong(format, "`$key` is not a number") }
+    x.to_f32()
+}
+
+priv fn optional_f32(n: std.json.DocNode, key: str, format: str) -> Option<f32> fails { Error } {
+    if optional(n, key).is_none() { return .None }
+    .Some(need_f32(n, key, format)?)
+}
+
+/// `.None` also for a time that makes no sense.
+priv fn optional_seconds(n: std.json.DocNode, key: str, format: str) -> Option<f32> fails { Error } {
+    let .Some(x) = optional_f32(n, key, format)? else { return .None }
+    if x.is_finite() && x >= 0.0 { .Some(x) } else { .None }
+}
+
+priv fn need_u32(n: std.json.DocNode, key: str, format: str) -> u64 fails { Error } {
+    let .Some(x) = need(n, key, format)?.as_u64() else { fail wrong(format, "`$key` is not a whole number") }
+    if x > std.u32.MAX.to_u64() { fail wrong(format, "`$key` is too large") }
+    x
+}
+
+priv fn need_bool(n: std.json.DocNode, key: str, format: str) -> bool fails { Error } {
+    let .Some(b) = need(n, key, format)?.as_bool() else { fail wrong(format, "`$key` is not a boolean") }
+    b
+}
+
+/// The array at `key`; `.None` if it is absent or null.
+priv fn optional_list(n: std.json.DocNode, key: str, format: str) -> Option<std.json.DocNode> from { n } fails { Error } {
+    let .Some(v) = optional(n, key) else { return .None }
+    if !v.is_array() { fail wrong(format, "`$key` is not an array") }
+    .Some(v)
+}
+
+/// Strings of an array.
+priv fn strings(list: std.json.DocNode, key: str, format: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(v) {
+        let .Some(s) = v.as_str() else { fail wrong(format, "`$key` has something that is not a string") }
+        out.push(s)
+    }
+    out
+}

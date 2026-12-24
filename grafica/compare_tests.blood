@@ -1,0 +1,21 @@
+namespace grafica
+
+test "identical pictures" {
+    let a: Vec<u8> = []
+    for _ in 0..256 { a.push_bytes([40, 120, 200, 255]) }
+    let r = compare_rgba(16, 16, a, a)?
+    assert r.psnr_db == std.f64.INFINITY && r.p99 == 0 && r.max == 0
+    assert r.ssim > 0.999_999_999
+}
+
+test "small differences are bounded, and the picture of them is stronger" {
+    let a: Vec<u8> = []
+    for _ in 0..256 { a.push_bytes([100, 100, 100, 255]) }
+    let b = a.clone()
+    for i in 0u64..4 { b[i * 4] = 110 }
+    let r = compare_rgba(16, 16, a, b)?
+    assert r.psnr_db > 35.0 && r.psnr_db < 100.0 && r.ssim > 0.99 && r.max == 10 && r.p99 == 0
+    let d = difference_rgba(a, b)
+    assert d[0] == 40 && d[1] == 0 && d[3] == 255
+    assert (try compare_rgba(16, 15, a, b)).is_err() && (try compare_rgba(0, 0, [], [])).is_err()
+}

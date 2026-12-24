@@ -1,0 +1,96 @@
+/// Little-endian reads that name the field they fail on. All advance `r` only on success, except
+/// that strings are skipped before their UTF-8 is checked.
+namespace formatos
+
+@cold
+priv fn eof(r: std.bytes.Reader, context: str) -> Error {
+    .UnexpectedEof { context: context.clone(), offset: r.pos() }
+}
+
+@cold
+priv fn out_of_bounds(move context: str) -> Error {
+    .OutOfBounds { context: move context }
+}
+
+priv fn read_u8(mut r: std.bytes.Reader, context: str) -> u8 fails { Error } {
+    let .Some(x) = r.u8() else { fail eof(r, context) }
+    x
+}
+
+priv fn read_u16(mut r: std.bytes.Reader, context: str) -> u16 fails { Error } {
+    let .Some(x) = r.u16_le() else { fail eof(r, context) }
+    x
+}
+
+priv fn read_u32(mut r: std.bytes.Reader, context: str) -> u32 fails { Error } {
+    let .Some(x) = r.u32_le() else { fail eof(r, context) }
+    x
+}
+
+priv fn read_i32(mut r: std.bytes.Reader, context: str) -> i32 fails { Error } {
+    let .Some(x) = r.i32_le() else { fail eof(r, context) }
+    x
+}
+
+priv fn read_f32(mut r: std.bytes.Reader, context: str) -> f32 fails { Error } {
+    std.f32.from_bits(read_u32(mut r, context)?)
+}
+
+priv fn read_bytes(mut r: std.bytes.Reader, count: u64, context: str) -> [u8] from { r } fails { Error } {
+    if count > r.remaining() { fail eof(r, context) }
+    let start = r.pos()
+    let _ = r.skip(count)
+    r.view_of()[start..start + count]
+}
+
+priv fn skip_bytes(mut r: std.bytes.Reader, count: u64, context: str) fails { Error } {
+    let .Some(_) = r.skip(count) else { fail eof(r, context) }
+}
+
+priv fn seek_to(mut r: std.bytes.Reader, at: u64, context: str) fails { Error } {
+    let .Some(_) = r.seek(at) else { fail eof(r, context) }
+}
+
+/// Whether the next four bytes are `tag`.
+priv fn next_is(r: std.bytes.Reader, tag: [u8]) -> bool {
+    let all = r.view_of()
+    let at = r.pos()
+    r.remaining() >= tag.len() && std.bytes.eq(all[at..at + tag.len()], tag)
+}
+
+priv fn utf8(bytes: [u8], context: str) -> str fails { Error } {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 { context: context.clone() }
+    }
+}
+
+/// Reads a string of at most `max_len` bytes after its `u32` length.
+priv fn read_sized_str(mut r: std.bytes.Reader, max_len: u64, context: str) -> str fails { Error } {
+    let len = read_u32(mut r, context)?.to_u64()
+    if len > max_len { fail out_of_bounds("$context length $len exceeds cap $max_len") }
+    utf8(read_bytes(mut r, len, context)?, context)?
+}
+
+/// Reads a string of at most `max_len` bytes and the NUL that ends it.
+priv fn read_nul_str(mut r: std.bytes.Reader, max_len: u64, context: str) -> str fails { Error } {
+    let limit = std.num.min(r.remaining(), max_len + 1)
+    let start = r.pos()
+    let end = std.bytes.find_byte(r.view_of(), start, start + limit, 0)
+    if end == start + limit {
+        if r.remaining() > max_len {
+            fail out_of_bounds("$context missing NUL terminator within $max_len bytes")
+        }
+        fail eof(r, context)
+    }
+    seek_to(mut r, end + 1, context)?
+    utf8(r.view_of()[start..end], context)?
+}
+
+/// Reads and drops a NUL-terminated string, with the same checks as [[read_nul_str]].
+priv fn skip_nul_str(mut r: std.bytes.Reader, max_len: u64, context: str) fails { Error } {
+    let _ = read_nul_str(mut r, max_len, context)?
+}
+
+priv fn f32_at(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+}

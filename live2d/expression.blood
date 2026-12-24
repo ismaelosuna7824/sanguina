@@ -1,0 +1,129 @@
+/// `exp3.json`: faces that change some parameters until the next one.
+namespace live2d
+
+priv const EXP3: str = "exp3.json"
+/// Seconds to appear and to vanish, for a file that does not say.
+priv const DEFAULT_EXPRESSION_FADE: f32 = 1.0
+
+@derive(Copy, Eq, Show)
+priv enum ExpressionBlend { Add, Multiply, Overwrite }
+
+/// `parameter` is `.None` if the model does not have it.
+@derive(Copy, Eq, Show)
+priv struct ExpressionValue { parameter: Option<u64>, value: f32, blend: ExpressionBlend }
+
+priv struct Expression { fade_in: f32, fade_out: f32, values: Vec<ExpressionValue> }
+
+priv fn read_expression(source: [u8], parameters: std.BTreeMap<str, u64>) -> Expression fails { Error } {
+    let doc = parse_json(source, EXP3)?
+    let root = doc.root()
+    let _ = need_str(root, "Type", EXP3)?
+    let values: Vec<ExpressionValue> = []
+    if optional_list(root, "Parameters", EXP3)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(v) {
+            let blend: ExpressionBlend = match optional_str(v, "Blend", EXP3)? ?? "" { "Multiply" => .Multiply, "Overwrite" => .Overwrite, _ => .Add }
+            values.push(ExpressionValue { parameter: parameters.get_cloned(need_str(v, "Id", EXP3)?), value: need_f32(v, "Value", EXP3)?, blend })
+        }
+    }
+    Expression {
+        fade_in: std.f32.max(optional_f32(root, "FadeInTime", EXP3)? ?? DEFAULT_EXPRESSION_FADE, 0.0)
+        fade_out: std.f32.max(optional_f32(root, "FadeOutTime", EXP3)? ?? DEFAULT_EXPRESSION_FADE, 0.0), values: move values
+    }
+}
+
+/// An expression while it shows. The number says which of those of the model it is.
+@derive(Copy)
+priv struct Face { expression: u64, time: f32 = 0.0, stopped_at: Option<f32> = .None, finished: bool = false }
+
+/// A parameter that some face changes: `(overwrite + add) * multiply`.
+@derive(Copy)
+priv struct FaceValue { parameter: u64, add: f32 = 0.0, multiply: f32 = 1.0, overwrite: f32 }
+
+/// The expressions that show: the last one, and those before until it has appeared.
+priv struct FaceStack { faces: Vec<Face> = [], values: Vec<FaceValue> = [] }
+
+priv fn face_in(f: Face, e: Expression) -> f32 { if e.fade_in == 0.0 { 1.0 } else { ease(f.time / e.fade_in) } }
+
+priv fn face_out(f: Face, e: Expression) -> f32 {
+    let .Some(at) = f.stopped_at else { return 1.0 }
+    if e.fade_out == 0.0 { 0.0 } else { ease((at + e.fade_out - f.time) / e.fade_out) }
+}
+
+priv fn clear_faces(mut s: FaceStack, expressions: [Expression]) {
+    for f in mut s.faces {
+        if f.finished || f.stopped_at.is_some() { continue }
+        if expressions[f.expression].fade_out == 0.0 { f.finished = true } else { f.stopped_at = .Some(f.time) }
+    }
+}
+
+priv fn show_face(mut s: FaceStack, expressions: [Expression], expression: u64) {
+    clear_faces(mut s, expressions)
+    s.faces.push(Face { expression })
+}
+
+priv fn tick_faces(mut s: FaceStack, expressions: [Expression], seconds: f32) {
+    for f in mut s.faces {
+        if f.finished { continue }
+        f.time = f.time + std.f32.max(seconds, 0.0)
+        if f.stopped_at is .Some(at) && f.time >= at + expressions[f.expression].fade_out { f.finished = true }
+    }
+    let count = s.faces.len()
+    if count > 1 {
+        let last = s.faces[count - 1]
+        let e = expressions[last.expression]
+        if face_in(last, e) * face_out(last, e) >= 1.0 {
+            s.faces.clear()
+            s.faces.push(last)
+        }
+    } else {
+        s.faces.retain { f => !f.finished }
+    }
+}
+
+priv fn apply_faces(mut s: FaceStack, expressions: [Expression], mut m: Model) {
+    s.values.clear()
+    for f in s.faces {
+        for v in expressions[f.expression].values {
+            let .Some(p) = v.parameter else { continue }
+            if s.values.any({ known => known.parameter == p }) { continue }
+            s.values.push(FaceValue { parameter: p, overwrite: m.values[p] })
+        }
+    }
+    if s.values.is_empty() { return }
+    let whole: f32 = 0.0
+    for k in 0..s.faces.len() {
+        let f = s.faces[k]
+        let e = expressions[f.expression]
+        let weight = face_in(f, e) * face_out(f, e)
+        for v in mut s.values {
+            let next = face_value(e, v.parameter, m.values[v.parameter])
+            if k == 0 {
+                v.add = next.add
+                v.multiply = next.multiply
+                v.overwrite = next.overwrite
+            } else {
+                v.add = v.add * (1.0 - weight) + next.add * weight
+                v.multiply = v.multiply * (1.0 - weight) + next.multiply * weight
+                v.overwrite = v.overwrite * (1.0 - weight) + next.overwrite * weight
+            }
+        }
+        whole += face_in(f, e)
+    }
+    whole = std.f32.min(whole, 1.0)
+    for v in s.values {
+        let now = m.values[v.parameter]
+        set_value(mut m, v.parameter, fade_towards(now, (v.overwrite + v.add) * v.multiply, whole))
+    }
+}
+
+/// What an expression does to a parameter whose value is `now`: nothing if it does not name it.
+priv fn face_value(e: Expression, parameter: u64, now: f32) -> FaceValue {
+    let out = FaceValue { parameter, overwrite: now }
+    for v in e.values {
+        if v.parameter != .Some(parameter) { continue }
+        match v.blend { .Add => { out.add = v.value }, .Multiply => { out.multiply = v.value }, .Overwrite => { out.overwrite = v.value } }
+        return out
+    }
+    out
+}

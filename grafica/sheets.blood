@@ -1,0 +1,222 @@
+/// Animated textures: frames in one or more pages.
+///
+/// They are the largest textures of many scenes, often above 1 GB. A sheet much larger than what its
+/// layers show on screen is reduced before it is uploaded.
+namespace grafica
+
+/// Texels kept for each screen pixel, so that a reduced sheet stays sharp between pixels.
+priv const TEXELS_PER_PIXEL: f32 = 1.25
+/// Reducing to more than this part of the size would save too little.
+priv const MAX_REDUCED_SCALE: f32 = 0.8
+/// Keeps the color of fully transparent texels.
+priv const MIN_WEIGHT: f32 = 0.01
+
+/// The pages of an animated texture and its frames.
+pub struct SpriteSheet {
+    /// Rectangles in the pages, in texels.
+    pub frames: Vec<formatos.TexSpriteFrame>
+    /// Size of the first frame in the original texture.
+    pub frame_size: [f32; 2]
+    /// Seconds that all the frames last.
+    pub total_duration: f32
+    pub pages: Vec<Texture>
+    pub page_sizes: Vec<(u32, u32)>
+}
+
+/// How large a layer shows an animated texture.
+@derive(Copy)
+pub struct ShownSize {
+    /// Screen pixels per unit of the layer. Infinite if it can grow without limit.
+    pub scale: f32
+    /// Size of the layer in its own units, if it is not that of a frame.
+    pub size: Option<[f32; 2]> = .None
+}
+
+/// A frame in the original page and in the reduced one, as left, top, right and bottom.
+@derive(Copy, Eq, Show)
+priv struct FrameCell { from: [u32; 4], to: [u32; 4] }
+
+/// Seconds that a frame is shown.
+pub fn frame_duration(f: formatos.TexSpriteFrame) -> f32 { if f.frame_time > 0.0001 { f.frame_time } else { 1.0 / 30.0 } }
+
+/// Uploads the sheet of a texture, if it has one that can be read. `shown` are the layers that use it.
+pub fn SpriteSheet.load(mut g: Gpu, tex: formatos.TexFile, shown: [ShownSize]) -> Option<SpriteSheet> needs { Metal } {
+    let .Some(sheet) = tex.spritesheet else { return .None }
+    if sheet.frames.len() == 0 { return .None }
+    let first = sheet.frames[0]
+    let frame_size = [frame_side(first.width, first.width_y), frame_side(first.height, first.height_x)]
+    let last_page: u64 = 0
+    for f in sheet.frames { last_page = std.num.max(last_page, f.image_id.to_u64()) }
+    let count = std.num.min(last_page + 1, tex.images.len())
+    // Every user reads the first page.
+    if count == 0 { return .None }
+    let out = SpriteSheet { frames: sheet.frames.clone(), frame_size, total_duration: 0.0, pages: [], page_sizes: [] }
+    for f in sheet.frames { out.total_duration += frame_duration(f) }
+    let scale = needed_scale(frame_size, shown)
+    for page in 0..count {
+        let made: Option<Texture> = .None
+        if scale is .Some(s) { made = reduced_page(mut g, tex, page, s, sheet.frames, mut out.frames) }
+        if made.is_none() { made = (try g.load_tex(tex, page, .None)).ok() }
+        let .Some(t) = made else {
+            out.free(mut g)
+            return .None
+        }
+        out.pages.push(t)
+        let .Some(info) = g.info(t) else { continue }
+        // The slices of a 3D texture are not pages.
+        if info.depth > 1 {
+            out.free(mut g)
+            return .None
+        }
+        out.page_sizes.push(info.texture_size)
+    }
+    .Some(out)
+}
+
+pub fn SpriteSheet.free(s: SpriteSheet, mut g: Gpu) needs { Metal } { for t in s.pages { g.free_texture(t) } }
+
+priv fn frame_side(a: f32, b: f32) -> f32 { std.f32.max(std.f32.max(std.f32.max(a, -a), std.f32.max(b, -b)), 1.0) }
+
+/// Part of its size that a sheet needs, or `None` to keep it whole.
+priv fn needed_scale(frame_size: [f32; 2], shown: [ShownSize]) -> Option<f32> {
+    let pixels: f32 = 0.0
+    for s in shown {
+        let stretch: f32 = if s.size is .Some(size) { std.f32.max(size[0] / frame_size[0], size[1] / frame_size[1]) } else { 1.0 }
+        pixels = std.f32.max(pixels, s.scale * stretch)
+    }
+    let scale = pixels * TEXELS_PER_PIXEL
+    if scale > 0.0 && scale <= MAX_REDUCED_SCALE { .Some(scale) } else { .None }
+}
+
+/// Uploads a page at `scale` and moves its frames there. Compressed pages are left alone.
+priv fn reduced_page(mut g: Gpu, tex: formatos.TexFile, page: u64, scale: f32, original: [formatos.TexSpriteFrame], mut frames: [formatos.TexSpriteFrame]) -> Option<Texture> needs { Metal } {
+    if tex.images[page].mipmaps.len() == 0 { return .None }
+    let mip = tex.images[page].mipmaps[0]
+    let is_raw = tex.free_image_format < 0
+    if mip.depth != 1 || (is_raw && tex.header.format != .Rgba8888) { return .None }
+    let decoded: Vec<u8> = []
+    if !is_raw {
+        let .Ok(picture) = try tex.decode_rgba(page) else { return .None }
+        // Frames and the mipmap header count the same texels, unless the file is broken.
+        if picture.width != mip.width || picture.height != mip.height { return .None }
+        decoded = move picture.pixels
+    }
+    let pixels: [u8] = if is_raw { mip.data } else { decoded }
+    if pixels.len() / 4 < mip.width.to_u64() * mip.height.to_u64() { return .None }
+    let cells: Vec<FrameCell> = []
+    let width: u32 = 0
+    let height: u32 = 0
+    for f in original {
+        if f.image_id.to_u64() != page { continue }
+        let .Some(cell) = cell_of(f, mip.width, mip.height, scale) else { return .None }
+        width = std.num.max(width, cell.to[2])
+        height = std.num.max(height, cell.to[3])
+        cells.push(cell)
+    }
+    if cells.len() == 0 { return .None }
+    let small = shrink_cells(pixels, mip.width.to_u64(), cells, width.to_u64(), height.to_u64())
+    let .Ok(t) = try g.load_rgba(width, height, small, tex.header.flags_raw) else { return .None }
+    let n: u64 = 0
+    for i in 0..original.len() {
+        if original[i].image_id.to_u64() != page { continue }
+        frames[i] = move_frame(cells[n], original[i])
+        n += 1
+    }
+    .Some(t)
+}
+
+/// Ends of a frame along an axis, whole texels inside of the page. Frames can be stored rotated, so
+/// their sides go in any direction.
+priv fn cell_ends(start: f32, a: f32, b: f32, limit: u32) -> Option<(u32, u32)> {
+    let low = std.f32.round(start + std.f32.min(std.f32.min(0.0, a), std.f32.min(b, a + b)))
+    let high = std.f32.round(start + std.f32.max(std.f32.max(0.0, a), std.f32.max(b, a + b)))
+    if low >= 0.0 && low < high && high <= limit.to_f32() { .Some((low.to_u32(), high.to_u32())) } else { .None }
+}
+
+/// `None` if the frame is empty or leaves the page.
+priv fn cell_of(f: formatos.TexSpriteFrame, width: u32, height: u32, scale: f32) -> Option<FrameCell> {
+    let .Some((left, right)) = cell_ends(f.x, f.width, f.height_x, width) else { return .None }
+    let .Some((top, bottom)) = cell_ends(f.y, f.width_y, f.height, height) else { return .None }
+    // Neighbours share their edges, also after rounding.
+    let x = reduced_edge(left, scale)
+    let y = reduced_edge(top, scale)
+    .Some(FrameCell {
+        from: [left, top, right, bottom]
+        to: [x, y, std.num.max(reduced_edge(right, scale), x + 1), std.num.max(reduced_edge(bottom, scale), y + 1)]
+    })
+}
+
+priv fn reduced_edge(v: u32, scale: f32) -> u32 { std.f32.round(v.to_f32() * scale).to_u32() }
+
+/// Original texels per reduced texel, across and down.
+priv fn cell_ratio(c: FrameCell) -> (f32, f32) {
+    ((c.from[2] - c.from[0]).to_f32() / (c.to[2] - c.to[0]).to_f32(), (c.from[3] - c.from[1]).to_f32() / (c.to[3] - c.to[1]).to_f32())
+}
+
+/// The frame where it is in the reduced page.
+priv fn move_frame(c: FrameCell, f: formatos.TexSpriteFrame) -> formatos.TexSpriteFrame {
+    let (x, y) = cell_ratio(c)
+    formatos.TexSpriteFrame {
+        x: c.to[0].to_f32() + (f.x - c.from[0].to_f32()) / x, y: c.to[1].to_f32() + (f.y - c.from[1].to_f32()) / y
+        width: f.width / x, height_x: f.height_x / x, width_y: f.width_y / y, height: f.height / y
+        ..f
+    }
+}
+
+/// Reduces every frame on its own, so that none takes color from its neighbours.
+priv fn shrink_cells(page: [u8], page_width: u64, cells: [FrameCell], width: u64, height: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(width * height * 4)
+    for c in cells {
+        let (ratio_x, ratio_y) = cell_ratio(c)
+        let across = (c.from[2] - c.from[0]).to_u64()
+        let sums: Vec<f32> = Vec.filled(across * 4, 0.0)
+        let down = (c.from[3] - c.from[1]).to_u64()
+        for y in 0..(c.to[3] - c.to[1]) {
+            std.slice.fill(mut sums, 0.0)
+            let start = y.to_f32() * ratio_y
+            let (first, last) = covered(start, start + ratio_y, down)
+            for row in first..last {
+                let at = ((c.from[1].to_u64() + row) * page_width + c.from[0].to_u64()) * 4
+                add_row(mut sums, page[at..at + across * 4], part_of(row, start, start + ratio_y))
+            }
+            let to = ((c.to[1] + y).to_u64() * width + c.to[0].to_u64()) * 4
+            for x in 0..(c.to[2] - c.to[0]) {
+                let left = x.to_f32() * ratio_x
+                let total: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                let (from, end) = covered(left, left + ratio_x, across)
+                for k in from..end {
+                    let w = part_of(k, left, left + ratio_x)
+                    for n in 0u64..4 { total[n] += sums[k * 4 + n] * w }
+                }
+                let i = to + x.to_u64() * 4
+                for n in 0u64..3 { out[i + n] = std.f32.round(total[n] / total[3]).to_u8() }
+                out[i + 3] = std.f32.round(total[3] / (ratio_x * ratio_y) - MIN_WEIGHT).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// Adds a row of texels, with their colors weighted by alpha.
+priv fn add_row(mut sums: [f32], row: [u8], weight: f32) {
+    let at: u64 = 0
+    let n = std.num.min(sums.len(), row.len())
+    while at + 4 <= n {
+        let alpha = (row[at + 3].to_f32() + MIN_WEIGHT) * weight
+        sums[at] += row[at].to_f32() * alpha
+        sums[at + 1] += row[at + 1].to_f32() * alpha
+        sums[at + 2] += row[at + 2].to_f32() * alpha
+        sums[at + 3] += alpha
+        at += 4
+    }
+}
+
+/// The texels that `start..end` touches, below `limit`.
+priv fn covered(start: f32, end: f32, limit: u64) -> (u64, u64) {
+    (std.num.min(start.to_u64(), limit - 1), std.num.min(std.f32.ceil(end).to_u64(), limit))
+}
+
+/// How much of texel `i` is inside.
+priv fn part_of(i: u64, start: f32, end: f32) -> f32 {
+    std.f32.max(std.f32.min(end, i.to_f32() + 1.0) - std.f32.max(start, i.to_f32()), 0.000001)
+}

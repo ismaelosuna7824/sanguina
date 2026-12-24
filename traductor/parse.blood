@@ -1,0 +1,1111 @@
+/// Reads tokens into a checked `Unit`.
+namespace traductor
+
+/// Deepest nesting of blocks and parentheses, which bounds the parser's recursion.
+priv const MAX_NESTING: u32 = 200
+/// Uniform block size every Metal device takes.
+priv const MAX_UNIFORM_BYTES: u64 = 65_536
+priv const MAX_TEXTURES: u64 = 16
+
+priv fn compile(
+    stage: Stage,
+    source: Source,
+    combos: std.BTreeMap<str, i64>,
+    resolve: str -> Option<str> fails E,
+) -> Unit fails { E, Error } {
+    let expanded = expand_source(source, resolve)?
+    parse_unit(stage, move expanded, combos)?
+}
+
+priv fn mentions(t: Text, word: str) -> bool { t.lines.any { l => l.contains(word) } }
+
+priv fn parse_unit(stage: Stage, move expanded: Text, combos: std.BTreeMap<str, i64>) -> Unit fails { Error } {
+    let defaults = combo_defaults(expanded.lines)
+    let values = defaults.clone()
+    combos.for_each { k, v => values.insert(k.clone(), v) }
+    let seen = values.clone()
+    seen.insert("GLSL", values.get_cloned("GLSL") ?? 1)
+    seen.insert("HLSL", values.get_cloned("HLSL") ?? 0)
+    seen.insert("HIGHPRECISION", values.get_cloned("HIGHPRECISION") ?? 1)
+    let macro_values = seen.clone()
+    let text = active_text(move expanded, mut seen)?
+
+    // Constants the engine would inject. Conditions still see them as unset.
+    for slot in 0..16u64 {
+        let key = "TEX${slot}FORMAT"
+        if !macro_values.contains(key) { macro_values.insert(key, 0) }
+    }
+    if !macro_values.contains("INSTANCECOUNT") { macro_values.insert("INSTANCECOUNT", 13) }
+    if !macro_values.contains("BLENDROWCOUNT") { macro_values.insert("BLENDROWCOUNT", 1) }
+
+    let names = Names { ids: std.BTreeMap.new() }
+    let macros = Macros {}
+    macro_values.for_each { k, v => define(mut macros, intern(mut names, k), .Some(number_macro(mut names, v))) }
+    // A loop hint for Direct3D, written in front of `for`.
+    define(mut macros, intern(mut names, "HINT_LOOP"), .Some(Macro { params: .None, body: [] }))
+    // How the engine spells a sampler parameter and its argument, for APIs that split samplers.
+    let param = intern(mut names, "sampler")
+    let named = Tok { t: .Name(param), line: 0 }
+    let kind = Tok { t: .Name(intern(mut names, "sampler2D")), line: 0 }
+    define(mut macros, intern(mut names, "DECLARE_SAMPLER2D_PARAMETER"), .Some(Macro { params: .Some([param]), body: [kind, named] }))
+    define(mut macros, intern(mut names, "MAKE_SAMPLER2D_ARGUMENT"), .Some(Macro { params: .Some([param]), body: [named] }))
+
+    let u = Unit { stage, text: Text { files: ["engine"] }, names: Names { ids: std.BTreeMap.new() }, toks: [], combos: defaults }
+    u.alpha_mode = values.get_cloned("FRAME_ALPHA_OUTPUT_MODE") ?? 0
+    let prelude = Text { files: ["engine"] }
+    if mentions(text, "rotateVec2") { include_text(mut prelude, ROTATE_VEC2)? }
+    if stage == .Fragment && mentions(text, "clip") { include_text(mut prelude, CLIP)? }
+    let engine = tokenize(prelude, mut names, mut macros)?
+    let own = tokenize(text, mut names, mut macros)?
+    u.names = move names
+    declare_builtins(mut u)
+
+    u.text = move prelude
+    u.toks = move engine
+    parse_tokens(mut u)?
+    for f in mut u.funcs { f.prelude = true }
+    u.text = move text
+    u.toks = uniforms_first(own, u.names)
+    parse_tokens(mut u)?
+    find_reached(mut u)?
+    lay_out_uniforms(mut u)?
+    u
+}
+
+/// Moves uniforms to the front: functions of an include use textures the shader declares after it.
+/// One whose size is a name stays, since that constant must come first.
+priv fn uniforms_first(toks: Vec<Tok>, names: Names) -> Vec<Tok> {
+    let first: Vec<Tok> = Vec.with_capacity(toks.len())
+    let rest: Vec<Tok> = []
+    let depth: u64 = 0
+    let i: u64 = 0
+    let fresh = true
+    while i < toks.len() {
+        let end = i + 1
+        if fresh && toks[i].t is .Name(n) && names.text[n.to_u64()] == "uniform" {
+            let named_size = false
+            while end < toks.len() && toks[end - 1].t != .P(.Semi) && !(toks[end].t is .P(.OpenBrace) && toks[end - 1].t is .Name(_)) {
+                if toks[end].t is .Name(_) && toks[end - 1].t == .P(.OpenBracket) { named_size = true }
+                end += 1
+            }
+            if !named_size && toks[end - 1].t == .P(.Semi) {
+                first.append_copy(toks.slice(i, end))
+                i = end
+                continue
+            }
+        }
+        for k in i..end {
+            match toks[k].t {
+                .P(.OpenBrace) => depth += 1
+                .P(.CloseBrace) => depth = depth.saturating_sub(1)
+                _ => {}
+            }
+            rest.push(toks[k])
+        }
+        fresh = depth == 0 && toks[end - 1].t is .P(.Semi) | .P(.CloseBrace)
+        i = end
+    }
+    first.append_copy(rest)
+    first
+}
+
+priv fn number_macro(mut names: Names, v: i64) -> Macro {
+    let body: Vec<Tok> = []
+    if v < 0 { body.push(Tok { t: .P(.Sub), line: 0 }) }
+    body.push(Tok { t: .Num(intern(mut names, "${v.unsigned_abs()}")), line: 0 })
+    Macro { params: .None, body }
+}
+
+priv fn parse_tokens(mut u: Unit) fails { Error } {
+    u.at = 0
+    while u.at < u.toks.len() { parse_top(mut u)? }
+}
+
+// ---- tokens and names
+
+priv fn peek(u: Unit) -> Tk { peek_at(u, 0) }
+priv fn peek_at(u: Unit, k: u64) -> Tk { if u.at + k < u.toks.len() { u.toks[u.at + k].t } else { .End } }
+
+priv fn here(u: Unit) -> u32 {
+    if u.at < u.toks.len() { u.toks[u.at].line } else if u.toks.is_empty() { 0 } else { u.toks[u.toks.len() - 1].line }
+}
+
+priv fn is_p(u: Unit, p: P) -> bool { peek(u) == .P(p) }
+priv fn eat(mut u: Unit, p: P) -> bool {
+    let hit = is_p(u, p)
+    if hit { u.at += 1 }
+    hit
+}
+
+priv fn token_text(u: Unit, t: Tk) -> str {
+    match t {
+        .Name(n) | .Num(n) => "`${name_text(u, n)}`"
+        .P(p) => "`${op_text(p)}`"
+        .End => "the end of the shader"
+    }
+}
+
+priv fn expect(mut u: Unit, p: P) fails { Error } {
+    if !eat(mut u, p) { fail unit_error(u, here(u), .Syntax, "expected `${op_text(p)}`, found ${token_text(u, peek(u))}") }
+}
+
+priv fn expect_name(mut u: Unit) -> u32 fails { Error } {
+    let .Name(n) = peek(u) else { fail unit_error(u, here(u), .Syntax, "expected a name, found ${token_text(u, peek(u))}") }
+    u.at += 1
+    n
+}
+
+priv fn is_word_at(u: Unit, k: u64, word: str) -> bool { peek_at(u, k) is .Name(n) && name_text(u, n) == word }
+priv fn eat_word(mut u: Unit, word: str) -> bool {
+    let hit = is_word_at(u, 0, word)
+    if hit { u.at += 1 }
+    hit
+}
+
+priv fn enter(mut u: Unit) fails { Error } {
+    if u.depth >= MAX_NESTING { fail unit_error(u, here(u), .TooLarge, "the shader nests too deeply") }
+    u.depth += 1
+}
+
+priv fn meaning(mut u: Unit, name: u32) -> Meaning {
+    // Built-in types are filled in the first time a name is looked up.
+    while u.meanings.len() <= name.to_u64() {
+        let word = u.names.text[u.meanings.len()].clone()
+        u.meanings.push(Meaning { ty: builtin_type(word) })
+    }
+    u.meanings[name.to_u64()]
+}
+
+priv fn type_at(mut u: Unit, k: u64) -> Option<Ty> {
+    if peek_at(u, k) is .Name(n) { meaning(mut u, n).ty } else { .None }
+}
+
+priv fn declare(mut u: Unit, move s: Sym) -> u32 {
+    let name = s.name
+    let old = meaning(mut u, name).sym
+    let inside = s.place is .Local | .Param | .OutParam | .CaseLocal
+    if old is .Some(o) && inside && u.syms[o.to_u64()].place is .Local | .Param | .OutParam | .CaseLocal | .Const {
+        u.copies += 1
+        s.copy = u.copies
+    }
+    let id = u.syms.len().to_u32()
+    u.syms.push(move s)
+    u.shadowed.push((name, old))
+    u.meanings[name.to_u64()].sym = .Some(id)
+    id
+}
+
+priv fn close_scope(mut u: Unit, mark: u64) {
+    while u.shadowed.len() > mark {
+        let last = u.shadowed[u.shadowed.len() - 1]
+        u.meanings[last.0.to_u64()].sym = last.1
+        u.shadowed.truncate(u.shadowed.len() - 1)
+    }
+}
+
+priv fn declare_builtins(mut u: Unit) {
+    let all: Vec<(str, Ty)> = if u.stage == .Vertex {
+        [("gl_Position", floats(4)), ("gl_PointSize", FLOAT), ("gl_VertexID", INT), ("gl_VertexIndex", INT),
+            ("gl_InstanceID", INT), ("gl_InstanceIndex", INT)]
+    } else {
+        [("gl_FragColor", floats(4)), ("gl_FragDepth", FLOAT), ("gl_FragCoord", floats(4)), ("gl_PointCoord", floats(2)),
+            ("gl_FrontFacing", BOOL)]
+    }
+    for b in all {
+        let name = intern(mut u.names, b.0)
+        let _ = declare(mut u, Sym { name, ty: b.1, place: .Builtin })
+    }
+}
+
+// ---- declarations
+
+@derive(Copy)
+priv struct Quals { is_const: bool = false, out: bool = false, place: Option<Place> = .None, any: bool = false }
+
+/// Reads qualifiers. A word such as `smooth` only counts as one in front of another name.
+priv fn qualifiers(mut u: Unit) -> Quals fails { Error } {
+    let q = Quals {}
+    loop {
+        let .Name(n) = peek(u) else { return q }
+        let word = name_text(u, n).to_owned()
+        if word == "layout" && peek_at(u, 1) == .P(.OpenParen) {
+            u.at += 1
+            skip_parens(mut u)?
+            continue
+        }
+        if !(peek_at(u, 1) is .Name(_)) { return q }
+        match word {
+            "const" => q.is_const = true
+            "out" | "inout" => q.out = true
+            "uniform" => q.place = .Some(.Uniform)
+            "attribute" => q.place = .Some(.Attribute)
+            "varying" => q.place = .Some(.Varying)
+            "static" | "precise" | "highp" | "mediump" | "lowp" | "in" | "flat" | "smooth" | "noperspective"
+                | "centroid" | "invariant" => {}
+            _ => return q
+        }
+        q.any = true
+        u.at += 1
+    }
+}
+
+priv fn skip_parens(mut u: Unit) fails { Error } {
+    let depth: u64 = 0
+    loop {
+        match peek(u) {
+            .P(.OpenParen) => depth += 1
+            .P(.CloseParen) => depth -= 1
+            .End => fail unit_error(u, here(u), .Syntax, "missing `)`")
+            _ => {}
+        }
+        u.at += 1
+        if depth == 0 { return }
+    }
+}
+
+priv fn read_type(mut u: Unit) -> Ty fails { Error } {
+    let line = here(u)
+    let n = expect_name(mut u)?
+    meaning(mut u, n).ty ?? fail unit_error(u, line, .Type, "unknown type `${name_text(u, n)}`")
+}
+
+/// Reads `[n]` suffixes. Only the outermost size may be missing, and is then `.Some(elem)`.
+priv fn array_suffix(mut u: Unit, base: Ty) -> (Ty, Option<Ty>) fails { Error } {
+    let sizes: Vec<Option<i64>> = []
+    let line = here(u)
+    while eat(mut u, .OpenBracket) {
+        if eat(mut u, .CloseBracket) { sizes.push(.None); continue }
+        let e = parse_ternary(mut u)?
+        let size = cast(mut u, e, INT)?
+        let .Int(n) = node(u, size).known else { fail unit_error(u, line, .Type, "the size of an array must be a constant") }
+        sizes.push(.Some(n))
+        expect(mut u, .CloseBracket)?
+    }
+    let ty = base
+    for k in 0..sizes.len() {
+        let i = sizes.len() - 1 - k
+        if sizes[i] is .Some(n) { ty = array_of(mut u, ty, n, line)? } else {
+            if i > 0 { fail unit_error(u, line, .Type, "only the first size of an array can be left out") }
+            return (ty, .Some(ty))
+        }
+    }
+    (ty, .None)
+}
+
+/// Reads array sizes that cannot be left out.
+priv fn sized_type(mut u: Unit, base: Ty) -> Ty fails { Error } {
+    let line = here(u)
+    let (ty, open) = array_suffix(mut u, base)?
+    if open.is_some() { fail unit_error(u, line, .Type, "the array needs a size") }
+    ty
+}
+
+priv fn parse_top(mut u: Unit) fails { Error } {
+    if eat(mut u, .Semi) { return }
+    let line = here(u)
+    if eat_word(mut u, "precision") {
+        while !eat(mut u, .Semi) {
+            if peek(u) is .End { fail unit_error(u, line, .Syntax, "missing `;`") }
+            u.at += 1
+        }
+        return
+    }
+    if is_word_at(u, 0, "struct") { return parse_struct(mut u)? }
+    let q = qualifiers(mut u)?
+    if peek_at(u, 1) == .P(.OpenBrace) && q.place is .Some(.Uniform) {
+        fail unit_error(u, line, .Unsupported, "uniform blocks are not supported; declare each uniform")
+    }
+    let base = read_type(mut u)?
+    if q.place.is_none() && peek_at(u, 1) == .P(.OpenParen) { return parse_function(mut u, base, line)? }
+    loop {
+        let name = expect_name(mut u)?
+        if q.place is .Some(place) {
+            parse_interface(mut u, place, base, name)?
+        } else {
+            parse_variable(mut u, base, name, q, .Global)?
+        }
+        if !eat(mut u, .Comma) { break }
+    }
+    expect(mut u, .Semi)?
+}
+
+priv fn parse_struct(mut u: Unit) fails { Error } {
+    let line = here(u)
+    u.at += 1
+    let name = expect_name(mut u)?
+    if meaning(mut u, name).ty.is_some() { fail unit_error(u, line, .Type, "the type `${name_text(u, name)}` is declared twice") }
+    expect(mut u, .OpenBrace)?
+    let members: Vec<Member> = []
+    let bytes: u64 = 0
+    while !eat(mut u, .CloseBrace) {
+        let _ = qualifiers(mut u)?
+        let base = read_type(mut u)?
+        loop {
+            let at = here(u)
+            let field = expect_name(mut u)?
+            let ty = sized_type(mut u, base)?
+            if ty is .Void | .Sampler(_) { fail unit_error(u, at, .Unsupported, "${type_text(u, ty)} cannot be a struct member") }
+            if members.any({ m => m.name == field }) { fail unit_error(u, at, .Type, "the member `${name_text(u, field)}` is declared twice") }
+            // Padding makes a member take up to four times its size.
+            bytes += std.num.max(type_bytes(u, ty), 16)
+            if bytes > MAX_TYPE_BYTES { fail unit_error(u, at, .TooLarge, "the struct is larger than 256 KiB") }
+            members.push(Member { name: field, ty })
+            if !eat(mut u, .Comma) { break }
+        }
+        expect(mut u, .Semi)?
+    }
+    expect(mut u, .Semi)?
+    if members.is_empty() { fail unit_error(u, line, .Type, "the struct has no members") }
+    let id = u.structs.len().to_u32()
+    u.structs.push(StructTy { name, members, bytes })
+    u.meanings[name.to_u64()].ty = .Some(.Struct(id))
+}
+
+/// A `uniform`, `attribute` or `varying`, after its type and name.
+priv fn parse_interface(mut u: Unit, place: Place, base: Ty, name: u32) fails { Error } {
+    let line = here(u)
+    // The engine lets through a stray swizzle: `varying vec4 v_Size.xy;`.
+    if place == .Varying && eat(mut u, .Dot) { let _ = expect_name(mut u)? }
+    let ty = sized_type(mut u, base)?
+    if ty == .Void { fail unit_error(u, line, .Type, "a variable cannot be void") }
+    if place == .Uniform && eat(mut u, .Set) {
+        // Wallpapers take uniform defaults from the annotation, never from here.
+        let depth: u64 = 0
+        while !(depth == 0 && (is_p(u, .Semi) || is_p(u, .Comma))) {
+            match peek(u) {
+                .P(.OpenParen) | .P(.OpenBrace) => depth += 1
+                .P(.CloseParen) | .P(.CloseBrace) => depth = depth.saturating_sub(1)
+                .End => fail unit_error(u, line, .Syntax, "missing `;`")
+                _ => {}
+            }
+            u.at += 1
+        }
+    }
+    let note = if place == .Uniform { annotation(u.text.lines[line.to_u64()]) } else { Option<std.json.Value>.None }
+    let word = name_text(u, name).to_owned()
+    if meaning(mut u, name).sym is .Some(old) {
+        // Shaders repeat what their includes declare.
+        let s = old.to_u64()
+        let was = u.syms[s].place
+        let same = was == place || (place == .Uniform && was == .Texture)
+        if !same || u.syms[s].ty != ty { fail unit_error(u, line, .Type, "`$word` is declared twice") }
+        for d in mut u.uniforms { if d.sym == old { if d.material.is_none() { d.material = json_text(note, "material") }; if d.default.is_none() { d.default = json_value(note, "default") } } }
+        for d in mut u.textures { if d.sym == old { if d.default.is_none() { d.default = json_text(note, "default") }; if d.combo.is_none() { d.combo = json_text(note, "combo") } } }
+        return
+    }
+    if ty is .Sampler(_) {
+        if place != .Uniform { fail unit_error(u, line, .Type, "a sampler must be a uniform") }
+        if u.textures.len() >= MAX_TEXTURES { fail unit_error(u, line, .TooLarge, "a stage has at most $MAX_TEXTURES textures") }
+        let sym = declare(mut u, Sym { name, ty, place: .Texture })
+        u.textures.push(TextureDecl { sym, default: json_text(note, "default"), combo: json_text(note, "combo") })
+        return
+    }
+    if place == .Uniform {
+        let sym = declare(mut u, Sym { name, ty, place })
+        u.uniforms.push(UniformDecl { sym, material: json_text(note, "material"), default: json_value(note, "default") })
+        return
+    }
+    if place == .Attribute {
+        if u.stage == .Fragment { fail unit_error(u, line, .Type, "a fragment shader has no attributes") }
+        if !(ty is .Num { .. }) || ty is .Num { k: .Bool, .. } { fail unit_error(u, line, .Unsupported, "${type_text(u, ty)} attributes are not supported") }
+        let sym = declare(mut u, Sym { name, ty, place })
+        let location = attribute_location(word) ?? {
+            let extra: u32 = 10
+            for a in u.attributes { if a.location >= extra { extra = a.location + 1 } }
+            extra
+        }
+        // Metal numbers attributes from 0 to 30.
+        if location > 30 { fail unit_error(u, line, .TooLarge, "too many attributes") }
+        u.attributes.push(AttributeDecl { sym, location })
+        return
+    }
+    let sym = declare(mut u, Sym { name, ty, place })
+    u.varyings.push(sym)
+}
+
+priv fn json_value(v: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let .Some(object) = v else { return .None }
+    let .Some(field) = object.get_view(key) else { return .None }
+    .Some(field.to_owned())
+}
+
+/// Fixed places of the engine's vertex data.
+priv fn attribute_location(name: str) -> Option<u32> {
+    match name {
+        "a_Position" => .Some(0)
+        "a_TexCoord" => .Some(1)
+        "a_Normal" => .Some(2)
+        "a_BlendIndices" => .Some(3)
+        "a_BlendWeights" => .Some(4)
+        "a_TexCoordVec4" => .Some(5)
+        "a_Tangent4" => .Some(6)
+        "a_Color" => .Some(7)
+        "a_TexCoordC2" => .Some(8)
+        "a_TexCoordVec4C1" => .Some(9)
+        _ => .None
+    }
+}
+
+/// A local or global variable, after its type and name. Returns its symbol.
+priv fn parse_variable(mut u: Unit, base: Ty, name: u32, q: Quals, place: Place) -> u32 fails { Error } {
+    let line = here(u)
+    let (ty, open) = array_suffix(mut u, base)?
+    let init: Option<u32> = .None
+    if eat(mut u, .Set) {
+        let e = if is_p(u, .OpenBrace) { parse_init_list(mut u, ty, open)? } else { parse_assignment(mut u)? }
+        if open is .Some(elem) {
+            let .Array(i) = type_of(u, e) else { fail unit_error(u, line, .Type, "an array cannot be ${type_text(u, type_of(u, e))}") }
+            if u.arrays[i.to_u64()].of != elem { fail mismatch(u, line, type_of(u, e), elem) }
+            ty = type_of(u, e)
+        }
+        // `uint x = i % n` wraps in whole numbers: a negative `i` must not leave the range.
+        if ty == UINT && node(u, e).ex is .Binary { op: .Rem, x, y } {
+            let a = cast(mut u, x, UINT)?
+            let b = cast(mut u, y, UINT)?
+            e = binary(mut u, .Rem, a, b, line)?
+        }
+        init = .Some(cast(mut u, e, ty)?)
+    } else if open.is_some() {
+        fail unit_error(u, line, .Type, "the array needs a size")
+    }
+    if ty is .Void | .Sampler(_) { fail unit_error(u, line, .Type, "a variable cannot be ${type_text(u, ty)}") }
+    let s = Sym { name, ty, place, init, is_const: q.is_const }
+    if q.is_const && init is .Some(e) {
+        s.known = node(u, e).known
+        if place == .Global && node(u, e).fixed { s.place = .Const }
+    }
+    if place == .Global {
+        if meaning(mut u, name).sym.is_some() { fail unit_error(u, line, .Type, "`${name_text(u, name)}` is declared twice") }
+        let id = declare(mut u, s)
+        u.globals.push(id)
+        return id
+    }
+    declare(mut u, s)
+}
+
+/// `{ a, b, { c } }`. `open` is the element type when the size was left out.
+priv fn parse_init_list(mut u: Unit, ty: Ty, open: Option<Ty>) -> u32 fails { Error } {
+    let line = here(u)
+    enter(mut u)?
+    expect(mut u, .OpenBrace)?
+    let items: Vec<u32> = []
+    while !eat(mut u, .CloseBrace) {
+        if is_p(u, .OpenBrace) {
+            let inner: Ty = if open is .Some(elem) { elem } else { match ty {
+                .Array(i) => u.arrays[i.to_u64()].of
+                .Struct(i) if items.len() < u.structs[i.to_u64()].members.len() => u.structs[i.to_u64()].members[items.len()].ty
+                .Mat { r, .. } => floats(r)
+                _ => fail unit_error(u, line, .Type, "too many braces for ${type_text(u, ty)}")
+            } }
+            items.push(parse_init_list(mut u, inner, .None)?)
+        } else {
+            items.push(parse_assignment(mut u)?)
+        }
+        if !eat(mut u, .Comma) && !is_p(u, .CloseBrace) { expect(mut u, .CloseBrace)? }
+    }
+    u.depth -= 1
+    let full = ty
+    if open is .Some(elem) { full = array_of(mut u, elem, items.len().to_i64(), line)? }
+    construct(mut u, full, items, line)?
+}
+
+priv fn parse_function(mut u: Unit, ret: Ty, line: u32) fails { Error } {
+    let name = expect_name(mut u)?
+    let word = name_text(u, name).to_owned()
+    expect(mut u, .OpenParen)?
+    if ret is .Sampler(_) { fail unit_error(u, line, .Type, "a function cannot return a sampler") }
+    let mark = u.shadowed.len()
+    let id = u.funcs.len().to_u32()
+    u.current = .Some(id)
+    u.copies = 0
+    let params: Vec<Param> = []
+    if is_word_at(u, 0, "void") && peek_at(u, 1) == .P(.CloseParen) { u.at += 1 }
+    while !eat(mut u, .CloseParen) {
+        let q = qualifiers(mut u)?
+        let at = here(u)
+        let base = read_type(mut u)?
+        let base = sized_type(mut u, base)?
+        let pname = if peek(u) is .Name(_) { expect_name(mut u)? } else { intern(mut u.names, "unused${params.len()}") }
+        let ty = sized_type(mut u, base)?
+        if ty == .Void { fail unit_error(u, at, .Type, "a parameter cannot be void") }
+        if q.out && ty is .Sampler(_) { fail unit_error(u, at, .Type, "a sampler cannot be an `out` parameter") }
+        let place: Place = if q.out { .OutParam } else { .Param }
+        let sym = declare(mut u, Sym { name: pname, ty, place, is_const: q.is_const })
+        params.push(Param { sym, ty, out: q.out })
+        if !eat(mut u, .Comma) && !is_p(u, .CloseParen) { expect(mut u, .CloseParen)? }
+    }
+    let f = Func { name, ret, params, line }
+
+    // A definition fills in its prototype, or replaces the engine's version.
+    let target = id
+    let overloads: u32 = 0
+    let last: Option<u32> = .None
+    let at = meaning(mut u, name).func
+    while at is .Some(o) {
+        overloads += 1
+        let same = u.funcs[o.to_u64()].params.len() == f.params.len()
+        if same { for k in 0..f.params.len() { if u.funcs[o.to_u64()].params[k].ty != f.params[k].ty { same = false } } }
+        if same { target = o }
+        last = at
+        at = u.funcs[o.to_u64()].next
+    }
+    if overloads >= 64 { fail unit_error(u, line, .TooLarge, "`$word` has too many overloads") }
+    if target != id {
+        let old = u.funcs[target.to_u64()].clone()
+        let clash = !old.prelude && (old.ret != ret || (old.body.is_some() && !is_p(u, .Semi)))
+        for k in 0..f.params.len() { if !old.prelude && old.params[k].out != f.params[k].out { clash = true } }
+        if clash { fail unit_error(u, line, .Type, "the function `$word` is declared twice") }
+        if !is_p(u, .Semi) || old.prelude {
+            f.next = old.next
+            u.funcs[target.to_u64()] = move f
+        }
+        u.current = .Some(target)
+    } else {
+        u.funcs.push(move f)
+        if last is .Some(l) { u.funcs[l.to_u64()].next = .Some(id) } else { u.meanings[name.to_u64()].func = .Some(id) }
+    }
+    if !eat(mut u, .Semi) {
+        let body = parse_block(mut u)?
+        u.funcs[target.to_u64()].body = .Some(body)
+    }
+    u.current = .None
+    close_scope(mut u, mark)
+}
+
+// ---- statements
+
+priv fn add_st(mut u: Unit, s: St) -> u32 {
+    u.stmts.push(s)
+    (u.stmts.len() - 1).to_u32()
+}
+
+priv fn parse_block(mut u: Unit) -> u32 fails { Error } {
+    let line = here(u)
+    expect(mut u, .OpenBrace)?
+    let mark = u.shadowed.len()
+    let outer = std.mem.replace(mut u.case_vars, .None)
+    let body: Vec<u32> = []
+    while !eat(mut u, .CloseBrace) {
+        if peek(u) is .End { fail unit_error(u, line, .Syntax, "a block has no closing `}`") }
+        parse_statement(mut u, mut body)?
+    }
+    u.case_vars = move outer
+    close_scope(mut u, mark)
+    let from = add_list(mut u, body)
+    add_st(mut u, .Block { body: from, n: body.len().to_u32() })
+}
+
+/// The body of an `if` or a loop, with a scope of its own.
+priv fn parse_nested(mut u: Unit) -> u32 fails { Error } {
+    if is_p(u, .OpenBrace) { return parse_block(mut u)? }
+    let mark = u.shadowed.len()
+    let outer = std.mem.replace(mut u.case_vars, .None)
+    let body: Vec<u32> = []
+    parse_statement(mut u, mut body)?
+    u.case_vars = move outer
+    close_scope(mut u, mark)
+    let from = add_list(mut u, body)
+    add_st(mut u, .Block { body: from, n: body.len().to_u32() })
+}
+
+priv fn parse_condition(mut u: Unit) -> u32 fails { Error } {
+    expect(mut u, .OpenParen)?
+    let e = parse_expression(mut u)?
+    expect(mut u, .CloseParen)?
+    cast(mut u, e, BOOL)?
+}
+
+priv fn at_declaration(mut u: Unit) -> bool {
+    if is_word_at(u, 0, "const") { return true }
+    if type_at(mut u, 0).is_some() {
+        if peek_at(u, 1) is .Name(_) { return true }
+        // `float[4] name`, not the constructor `float[4](...)`.
+        if peek_at(u, 1) != .P(.OpenBracket) { return false }
+        let k: u64 = 2
+        while !(peek_at(u, k) is .End | .P(.CloseBracket)) { k += 1 }
+        return peek_at(u, k + 1) is .Name(_)
+    }
+    // Any qualifier in front of a type.
+    let k: u64 = 0
+    while peek_at(u, k) is .Name(n) && name_text(u, n) is "static" | "precise" | "highp" | "mediump" | "lowp" | "invariant" | "flat" { k += 1 }
+    k > 0 && (is_word_at(u, k, "const") || type_at(mut u, k).is_some())
+}
+
+priv fn parse_locals(mut u: Unit, mut out: Vec<u32>) fails { Error } {
+    let q = qualifiers(mut u)?
+    if q.place.is_some() || q.out { fail unit_error(u, here(u), .Syntax, "a local variable cannot be `uniform`, `varying` or `out`") }
+    let base = read_type(mut u)?
+    if is_p(u, .OpenBracket) { base = sized_type(mut u, base)? }
+    loop {
+        let name = expect_name(mut u)?
+        let place: Place = if u.case_vars.is_some() { .CaseLocal } else { .Local }
+        let sym = parse_variable(mut u, base, name, q, place)?
+        if u.case_vars is .Some(vars) {
+            let more = vars.clone()
+            more.push(sym)
+            u.case_vars = .Some(more)
+        }
+        let init = u.syms[sym.to_u64()].init
+        out.push(add_st(mut u, .Let { sym, init }))
+        if !eat(mut u, .Comma) { return }
+    }
+}
+
+priv fn parse_statement(mut u: Unit, mut out: Vec<u32>) fails { Error } {
+    enter(mut u)?
+    parse_statement_in(mut u, mut out)?
+    u.depth -= 1
+}
+
+priv fn parse_statement_in(mut u: Unit, mut out: Vec<u32>) fails { Error } {
+    if is_p(u, .OpenBrace) { out.push(parse_block(mut u)?); return }
+    if eat(mut u, .Semi) { return }
+    let line = here(u)
+    let word = if peek(u) is .Name(n) && !(peek_at(u, 1) is .P(.Set) | .P(.Dot)) { name_text(u, n).to_owned() } else { "" }
+    match word {
+        "if" => {
+            u.at += 1
+            let cond = parse_condition(mut u)?
+            let yes = parse_nested(mut u)?
+            let no: Option<u32> = if eat_word(mut u, "else") { .Some(parse_nested(mut u)?) } else { .None }
+            out.push(add_st(mut u, .If { cond, yes, no }))
+        }
+        "for" => { u.at += 1; out.push(parse_for(mut u)?) }
+        "while" => {
+            u.at += 1
+            let cond = parse_condition(mut u)?
+            let body = parse_nested(mut u)?
+            out.push(add_st(mut u, .Loop { init: 0, n: 0, cond: .Some(cond), step: .None, body, guard: true }))
+        }
+        "do" => {
+            u.at += 1
+            let body = parse_nested(mut u)?
+            if !eat_word(mut u, "while") { fail unit_error(u, here(u), .Syntax, "expected `while` after the body of `do`") }
+            let cond = parse_condition(mut u)?
+            expect(mut u, .Semi)?
+            out.push(add_st(mut u, .DoWhile { cond, body }))
+        }
+        "switch" => { u.at += 1; out.push(parse_switch(mut u)?) }
+        "case" | "default" => {
+            if u.case_vars.is_none() { fail unit_error(u, line, .Syntax, "`$word` outside a switch") }
+            u.at += 1
+            if word == "default" { out.push(add_st(mut u, .Default)) } else {
+                let e = parse_ternary(mut u)?
+                let v = cast(mut u, e, INT)?
+                let .Int(k) = node(u, v).known else { fail unit_error(u, line, .Type, "a case needs a constant") }
+                out.push(add_st(mut u, .Case(k)))
+            }
+            expect(mut u, .Colon)?
+        }
+        "return" => {
+            u.at += 1
+            let .Some(f) = u.current else { fail unit_error(u, line, .Syntax, "`return` outside a function") }
+            let ret = u.funcs[f.to_u64()].ret
+            if eat(mut u, .Semi) {
+                if ret != .Void { fail unit_error(u, line, .Type, "the function must return ${type_text(u, ret)}") }
+                out.push(add_st(mut u, .Return(.None)))
+                return
+            }
+            let e = parse_expression(mut u)?
+            expect(mut u, .Semi)?
+            if ret == .Void && type_of(u, e) != .Void { fail unit_error(u, line, .Type, "a void function cannot return a value") }
+            let v = cast(mut u, e, ret)?
+            out.push(add_st(mut u, .Return(.Some(v))))
+        }
+        "break" => { u.at += 1; expect(mut u, .Semi)?; out.push(add_st(mut u, .Break)) }
+        "continue" => { u.at += 1; expect(mut u, .Semi)?; out.push(add_st(mut u, .Continue)) }
+        "discard" => {
+            if u.stage == .Vertex { fail unit_error(u, line, .Type, "`discard` only works in a fragment shader") }
+            u.at += 1
+            expect(mut u, .Semi)?
+            out.push(add_st(mut u, .Discard))
+        }
+        _ => {
+            if at_declaration(mut u) {
+                parse_locals(mut u, mut out)?
+            } else {
+                let e = parse_expression(mut u)?
+                out.push(add_st(mut u, .Do(e)))
+            }
+            expect(mut u, .Semi)?
+        }
+    }
+}
+
+priv fn parse_for(mut u: Unit) -> u32 fails { Error } {
+    expect(mut u, .OpenParen)?
+    let mark = u.shadowed.len()
+    let outer = std.mem.replace(mut u.case_vars, .None)
+    let init: Vec<u32> = []
+    if !is_p(u, .Semi) {
+        if at_declaration(mut u) { parse_locals(mut u, mut init)? } else {
+            let e = parse_expression(mut u)?
+            init.push(add_st(mut u, .Do(e)))
+        }
+    }
+    expect(mut u, .Semi)?
+    let cond: Option<u32> = .None
+    if !is_p(u, .Semi) {
+        let e = parse_expression(mut u)?
+        e = whole_limit(mut u, init, e)?
+        cond = .Some(cast(mut u, e, BOOL)?)
+    }
+    expect(mut u, .Semi)?
+    let step: Option<u32> = .None
+    if !is_p(u, .CloseParen) { step = .Some(parse_expression(mut u)?) }
+    expect(mut u, .CloseParen)?
+    let body = parse_nested(mut u)?
+    let guard = !counts_up_or_down(u, init, cond, step)
+    u.case_vars = move outer
+    close_scope(mut u, mark)
+    let from = add_list(mut u, init)
+    add_st(mut u, .Loop { init: from, n: init.len().to_u32(), cond, step, body, guard })
+}
+
+/// `i < g_Limit` in a loop over whole numbers compares with the limit's whole part, as the
+/// reference does: such uniforms hold integers in floats.
+priv fn whole_limit(mut u: Unit, init: Vec<u32>, e: u32) -> u32 fails { Error } {
+    if init.len() != 1 { return e }
+    let .Let { sym, .. } = u.stmts[init[0].to_u64()] else { return e }
+    let n = node(u, e)
+    let .Binary { op, x, y } = n.ex else { return e }
+    if u.syms[sym.to_u64()].ty != INT || !(op is .Lt | .Le | .Gt | .Ge) || type_of(u, y) != FLOAT { return e }
+    let .Cast(i) = node(u, x).ex else { return e }
+    let same = node(u, i).ex is .Var(v) && v == sym
+    let uniform = node(u, y).ex is .Var(v) && u.syms[v.to_u64()].place == .Uniform
+    if !same || !uniform { return e }
+    let limit = cast(mut u, y, INT)?
+    binary(mut u, op, i, limit, n.line)?
+}
+
+/// Whether a `for` surely ends: a whole number of its own that only the step changes,
+/// towards the limit.
+priv fn counts_up_or_down(u: Unit, init: Vec<u32>, cond: Option<u32>, step: Option<u32>) -> bool {
+    let .Some(t) = cond else { return false }
+    let .Some(s) = step else { return false }
+    let .Binary { op, x, .. } = node(u, t).ex else { return false }
+    let .Var(sym) = node(u, x).ex else { return false }
+    let own = init.any { i => u.stmts[i.to_u64()] is .Let { sym: declared, .. } && declared == sym }
+    let v = sym.to_u64()
+    if !own || !(u.syms[v].ty == INT || u.syms[v].ty == UINT) || u.syms[v].writes != 1 { return false }
+    let up: Option<bool> = match node(u, s).ex {
+        .Step { op: dir, x: on, .. } if node(u, on).ex is .Var(w) && w == sym => .Some(dir == .Inc)
+        .Set { to, value } if node(u, to).ex is .Var(w) && w == sym => {
+            let .Binary { op: by, x: from, y: amount } = node(u, value).ex else { return false }
+            let same = node(u, from).ex is .Var(f) && f == sym
+            let .Int(n) = node(u, amount).known else { return false }
+            if !same || n <= 0 || !(by is .Add | .Sub) { return false }
+            .Some(by == .Add)
+        }
+        _ => .None
+    }
+    let .Some(up) = up else { return false }
+    if up { op is .Lt | .Le } else { op is .Gt | .Ge && u.syms[v].ty == INT }
+}
+
+priv fn parse_switch(mut u: Unit) -> u32 fails { Error } {
+    expect(mut u, .OpenParen)?
+    let e = parse_expression(mut u)?
+    let on = cast(mut u, e, INT)?
+    expect(mut u, .CloseParen)?
+    let line = here(u)
+    expect(mut u, .OpenBrace)?
+    let mark = u.shadowed.len()
+    let outer = std.mem.replace(mut u.case_vars, .Some([]))
+    let body: Vec<u32> = []
+    while !eat(mut u, .CloseBrace) {
+        if peek(u) is .End { fail unit_error(u, line, .Syntax, "a block has no closing `}`") }
+        if body.is_empty() && !is_word_at(u, 0, "case") && !is_word_at(u, 0, "default") { fail unit_error(u, here(u), .Syntax, "a switch must start with a case") }
+        parse_statement(mut u, mut body)?
+    }
+    let vars = std.mem.replace(mut u.case_vars, move outer) ?? []
+    close_scope(mut u, mark)
+    let from = add_list(mut u, body)
+    let first = add_list(mut u, vars)
+    add_st(mut u, .Switch { on, body: from, n: body.len().to_u32(), vars: first, vars_n: vars.len().to_u32() })
+}
+
+// ---- expressions
+
+priv fn parse_expression(mut u: Unit) -> u32 fails { Error } {
+    let e = parse_assignment(mut u)?
+    while is_p(u, .Comma) {
+        let line = here(u)
+        u.at += 1
+        let r = parse_assignment(mut u)?
+        e = add(mut u, .Then { x: e, y: r }, type_of(u, r), line)?
+    }
+    e
+}
+
+priv fn parse_assignment(mut u: Unit) -> u32 fails { Error } {
+    enter(mut u)?
+    let e = parse_ternary(mut u)?
+    let line = here(u)
+    if peek(u) is .P(p) {
+        let op: Option<P> = match p {
+            .AddSet => .Some(.Add)
+            .SubSet => .Some(.Sub)
+            .MulSet => .Some(.Mul)
+            .DivSet => .Some(.Div)
+            .RemSet => .Some(.Rem)
+            .AndSet => .Some(.And)
+            .OrSet => .Some(.Or)
+            .XorSet => .Some(.Xor)
+            .ShlSet => .Some(.Shl)
+            .ShrSet => .Some(.Shr)
+            _ => .None
+        }
+        if op is .Some(op) {
+            u.at += 1
+            let r = parse_assignment(mut u)?
+            e = set_with(mut u, op, e, r, line)?
+        } else if p == .Set {
+            u.at += 1
+            let r = parse_assignment(mut u)?
+            e = set(mut u, e, r, line)?
+        }
+    }
+    u.depth -= 1
+    e
+}
+
+priv fn parse_ternary(mut u: Unit) -> u32 fails { Error } {
+    let c = parse_binary(mut u, 0)?
+    let line = here(u)
+    if !eat(mut u, .Question) { return c }
+    let a = parse_assignment(mut u)?
+    expect(mut u, .Colon)?
+    let b = parse_assignment(mut u)?
+    conditional(mut u, c, a, b, line)?
+}
+
+priv fn precedence(p: P) -> u32 {
+    match p {
+        .OrOr => 1
+        .XorXor => 2
+        .AndAnd => 3
+        .Or => 4
+        .Xor => 5
+        .And => 6
+        .Eq | .Ne => 7
+        .Lt | .Gt | .Le | .Ge => 8
+        .Shl | .Shr => 9
+        .Add | .Sub => 10
+        .Mul | .Div | .Rem => 11
+        _ => 0
+    }
+}
+
+priv fn parse_binary(mut u: Unit, min: u32) -> u32 fails { Error } {
+    let e = parse_unary(mut u)?
+    while peek(u) is .P(op) {
+        let level = precedence(op)
+        if level <= min { break }
+        let line = here(u)
+        u.at += 1
+        let r = parse_binary(mut u, level)?
+        e = binary(mut u, op, e, r, line)?
+    }
+    e
+}
+
+priv fn parse_unary(mut u: Unit) -> u32 fails { Error } {
+    let line = here(u)
+    if peek(u) is .P(op) && op is .Add | .Sub | .Not | .Flip | .Inc | .Dec {
+        u.at += 1
+        enter(mut u)?
+        let x = parse_unary(mut u)?
+        u.depth -= 1
+        return if op is .Inc | .Dec { step(mut u, op, x, false, line)? } else { unary(mut u, op, x, line)? }
+    }
+    let e = parse_primary(mut u)?
+    loop {
+        let line = here(u)
+        if eat(mut u, .OpenBracket) {
+            let i = parse_expression(mut u)?
+            expect(mut u, .CloseBracket)?
+            e = index(mut u, e, i, line)?
+        } else if eat(mut u, .Dot) {
+            let name = expect_name(mut u)?
+            if name_text(u, name) == "length" && is_p(u, .OpenParen) && type_of(u, e) is .Array(a) {
+                u.at += 1
+                expect(mut u, .CloseParen)?
+                e = int_node(mut u, u.arrays[a.to_u64()].len.to_i64(), line)?
+            } else {
+                e = field(mut u, e, name, line)?
+            }
+        } else if is_p(u, .Inc) || is_p(u, .Dec) {
+            let op: P = if is_p(u, .Inc) { .Inc } else { .Dec }
+            u.at += 1
+            e = step(mut u, op, e, true, line)?
+        } else {
+            return e
+        }
+    }
+}
+
+priv fn parse_arguments(mut u: Unit) -> Vec<u32> fails { Error } {
+    expect(mut u, .OpenParen)?
+    let args: Vec<u32> = []
+    if is_word_at(u, 0, "void") { u.at += 1 }
+    while !eat(mut u, .CloseParen) {
+        args.push(parse_assignment(mut u)?)
+        if !eat(mut u, .Comma) { expect(mut u, .CloseParen)?; break }
+    }
+    args
+}
+
+priv fn parse_number(mut u: Unit, id: u32, line: u32) -> u32 fails { Error } {
+    let s = name_text(u, id).to_owned()
+    if is_float_text(s) {
+        let v = std.num.parse_f64(s) ?? fail unit_error(u, line, .Syntax, "`$s` is not a number")
+        if v > 3.4e38 { fail unit_error(u, line, .Type, "`$s` does not fit in a float") }
+        return add_known(mut u, .Real(id), FLOAT, line, .Real(v), true)?
+    }
+    let unsigned = s.ends_with("u")
+    let digits: view str = if unsigned { s[0..s.len() - 1] } else { s[..] }
+    let v: Option<u64> = if digits.starts_with("0x") || digits.starts_with("0X") {
+        (try std.num.parse_u64_radix(digits[2..], 16)).ok()
+    } else if digits.len() > 1 && digits.starts_with("0") {
+        (try std.num.parse_u64_radix(digits, 8)).ok()
+    } else {
+        (try std.num.parse_u64(digits)).ok()
+    }
+    let .Some(n) = v else { fail unit_error(u, line, .Syntax, "`$s` is not a number") }
+    if n > 0xffff_ffff { fail unit_error(u, line, .Type, "`$s` does not fit in 32 bits") }
+    // Too big for `int`, but still a valid bit pattern.
+    let ty = if unsigned || n > 0x7fff_ffff { UINT } else { INT }
+    add_known(mut u, .Int(n.to_i64()), ty, line, .Int(n.to_i64()), true)?
+}
+
+priv fn parse_primary(mut u: Unit) -> u32 fails { Error } {
+    let line = here(u)
+    let t = peek(u)
+    match t {
+        .Num(id) => { u.at += 1; parse_number(mut u, id, line)? }
+        .P(.OpenParen) => {
+            u.at += 1
+            // C cast: `(vec3)value`.
+            if peek_at(u, 1) == .P(.CloseParen) && type_at(mut u, 0) is .Some(ty) {
+                u.at += 2
+                enter(mut u)?
+                let x = parse_unary(mut u)?
+                u.depth -= 1
+                return construct(mut u, ty, [x], line)?
+            }
+            let e = parse_expression(mut u)?
+            expect(mut u, .CloseParen)?
+            e
+        }
+        .Name(id) => {
+            u.at += 1
+            let what = meaning(mut u, id)
+            if is_p(u, .OpenParen) {
+                if what.ty is .Some(ty) {
+                    let args = parse_arguments(mut u)?
+                    return construct(mut u, ty, args, line)?
+                }
+                let args = parse_arguments(mut u)?
+                return call(mut u, id, args, line)?
+            }
+            if what.sym is .Some(sym) { return var_node(mut u, sym, line)? }
+            if what.ty is .Some(base) && is_p(u, .OpenBracket) {
+                let (ty, open) = array_suffix(mut u, base)?
+                let args = parse_arguments(mut u)?
+                if open is .Some(elem) { ty = array_of(mut u, elem, args.len().to_i64(), line)? }
+                return construct(mut u, ty, args, line)?
+            }
+            let word = name_text(u, id).to_owned()
+            if word == "true" || word == "false" {
+                let v = word == "true"
+                return add_known(mut u, .Bool(v), BOOL, line, .Int(if v { 1 } else { 0 }), true)?
+            }
+            fail unit_error(u, line, .Type, "`$word` is not declared")
+        }
+        _ => fail unit_error(u, line, .Syntax, "unexpected ${token_text(u, t)}")
+    }
+}
+
+// ---- after parsing
+
+/// Lists the functions `main` needs, callees first, and rejects recursion.
+priv fn find_reached(mut u: Unit) fails { Error } {
+    let word = intern(mut u.names, "main")
+    let last: u32 = if u.text.lines.is_empty() { 0 } else { (u.text.lines.len() - 1).to_u32() }
+    let .Some(main) = meaning(mut u, word).func else { fail unit_error(u, last, .Type, "the shader has no `main`") }
+    let f = u.funcs[main.to_u64()].clone()
+    if f.ret != .Void || !f.params.is_empty() || f.next.is_some() { fail unit_error(u, f.line, .Type, "`main` must be `void main()`") }
+    u.main = main
+    let state: Vec<u8> = Vec.filled(u.funcs.len(), 0)
+    // Function and the next callee to look at.
+    let stack: Vec<(u32, u64)> = []
+    let roots = u.calls.clone()
+    roots.push(main)
+    for root in roots {
+        if state[root.to_u64()] != 0 { continue }
+        state[root.to_u64()] = 1
+        stack.push((root, 0))
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let (f, k) = stack[top]
+            let i = f.to_u64()
+            if u.funcs[i].body.is_none() { fail unit_error(u, u.funcs[i].line, .Type, "the function `${name_text(u, u.funcs[i].name)}` has no body") }
+            if k == u.funcs[i].calls.len() {
+                state[i] = 2
+                u.reached.push(f)
+                stack.truncate(top)
+                continue
+            }
+            stack[top].1 = k + 1
+            let callee = u.funcs[i].calls[k]
+            if state[callee.to_u64()] == 1 { fail unit_error(u, u.funcs[i].line, .Unsupported, "the function `${name_text(u, u.funcs[i].name)}` calls itself") }
+            if state[callee.to_u64()] == 0 {
+                state[callee.to_u64()] = 1
+                stack.push((callee, 0))
+            }
+        }
+    }
+}
+
+priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// Alignment and size under `std140`.
+priv fn std140(u: Unit, ty: Ty) -> (u64, u64) {
+    match ty {
+        .Num { n, .. } => (if n == 1 { 4 } else if n == 2 { 8 } else { 16 }, n.to_u64() * 4)
+        .Mat { c, .. } => (16, c.to_u64() * 16)
+        .Array(i) => {
+            let a = u.arrays[i.to_u64()]
+            let (_, size) = std140(u, a.of)
+            (16, round_up(size, 16) * a.len.to_u64())
+        }
+        _ => (16, 0)
+    }
+}
+
+priv fn lay_out_uniforms(mut u: Unit) fails { Error } {
+    let end: u64 = 0
+    let widest: u64 = 1
+    for k in 0..u.uniforms.len() {
+        let s = u.syms[u.uniforms[k].sym.to_u64()]
+        let elem = s.ty
+        if s.ty is .Array(i) { elem = u.arrays[i.to_u64()].of }
+        let plain_type = match elem {
+            .Num { k: kind, n } => kind != .Bool || (n == 1 && elem == s.ty)
+            .Mat { r, .. } => r > 2 || elem == s.ty
+            _ => false
+        }
+        let last = (std.num.max(u.text.lines.len(), 1) - 1).to_u32()
+        if !plain_type { fail unit_error(u, last, .Unsupported, "the uniform `${name_text(u, s.name)}` is ${type_text(u, s.ty)}, which is not supported") }
+        let (align, size) = std140(u, s.ty)
+        let at = round_up(end, align)
+        widest = std.num.max(widest, align)
+        end = at + size
+        if end > MAX_UNIFORM_BYTES { fail unit_error(u, last, .TooLarge, "the uniforms take more than 64 KiB") }
+        u.uniforms[k].offset = at.to_u32()
+        u.uniforms[k].size = size.to_u32()
+        if s.ty is .Array(i) { u.uniforms[k].stride = (size / u.arrays[i.to_u64()].len.to_u64()).to_u32() }
+    }
+    u.uniform_size = round_up(end, widest).to_u32()
+}

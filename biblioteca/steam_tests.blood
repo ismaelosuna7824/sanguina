@@ -1,0 +1,121 @@
+namespace biblioteca
+
+test "reads a modern libraryfolders.vdf" {
+    let sample = r#"
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Program Files (x86)\\Steam"
+		"apps"
+		{
+			"431960"		"123456789"
+		}
+	}
+	"1"
+	{
+		"path"		"D:\\Games\\SteamLibrary"
+		"apps"
+		{
+		}
+	}
+}
+"#
+    let libraries = parse_steam_library_paths(sample)
+    assert libraries == ["C:\\Program Files (x86)\\Steam", "D:\\Games\\SteamLibrary"]
+    let we = WallpaperEnginePaths.from_library_root(libraries[0])
+    assert we.workshop_dir.ends_with("workshop/content/431960")
+    assert we.assets_dir.ends_with("wallpaper_engine/assets")
+}
+
+test "damaged vdf lines are left out" {
+    for line in ["", "\"", "\"path\"", "\"path\" \"\"", "\"path", "\"other\" \"/x\"", "\"path\" /x"] {
+        assert parse_steam_library_paths(line).is_empty()
+    }
+    assert parse_steam_library_paths("\"PATH\" \"/a \\\"b\\\" \\\\c\\d") == ["/a \"b\" \\c\\d"]
+}
+
+test "finds the engine and its workshop in different libraries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("steam")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let steam = "$root/Steam"
+        let we = WallpaperEnginePaths.from_library_root("$root/Library")
+        let ws = WallpaperEnginePaths.from_library_root("$root/Other")
+        assert find_wallpaper_engine([steam.clone()]) is .None
+        std.sys.Fs.make_dir_all(we.assets_dir)?
+        std.sys.Fs.make_dir_all(ws.workshop_dir)?
+        put("$steam/steamapps/libraryfolders.vdf", "\"libraryfolders\"\n{\n\"path\" \"$root/Library\"\n\"path\" \"$root/Other\"\n}")?
+        let .Some(found) = find_wallpaper_engine(["$root/none", steam]) else { fail std.NotFound {} }
+        assert found.assets_dir == we.assets_dir
+        assert found.workshop_dir == ws.workshop_dir
+    }
+}
+
+test "looks in our own steam library first" {
+    provide { std.sys.Env.Test } {
+        assert steam_roots().is_empty()
+        std.sys.Env.Test.set("HOME", "/Users/me")
+        let own = "/Users/me/Library/Application Support/sanguina/steam"
+        let client = "/Users/me/Library/Application Support/Steam"
+        assert steam_roots() == [own.clone(), client.clone()]
+        std.sys.Env.Test.set("STEAM_PATH", "/Volumes/Games/Steam")
+        assert steam_roots() == ["/Volumes/Games/Steam", own, client.clone()]
+        std.sys.Env.Test.set("STEAM_PATH", client)
+        assert steam_roots_in(.Some("/tmp/steam")) == [client, "/tmp/steam"]
+    }
+}
+
+test "the assets folder comes from the user, the environment or steam" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        for dir in ["/chosen", "/env", "/steam/steamapps/common/wallpaper_engine/assets"] { std.sys.Fs.make_dir_all(dir)? }
+        assert resolve_we_assets_dir(.None, ["/steam"]) == .Some("/steam/steamapps/common/wallpaper_engine/assets")
+        std.sys.Env.Test.set("FRAME_WE_ASSETS", "/env")
+        assert resolve_we_assets_dir(.Some("/gone"), ["/steam"]) == .Some("/env")
+        assert resolve_we_assets_dir(.Some("/chosen"), ["/steam"]) == .Some("/chosen")
+        std.sys.Env.Test.unset("FRAME_WE_ASSETS")
+        assert resolve_we_assets_dir(.None, []) is .None
+    }
+}
+
+test "our files live under application support" {
+    provide { std.sys.Env.Test } {
+        assert default_settings_path() == "sanguina-settings.json"
+        std.sys.Env.Test.set("HOME", "relative")
+        assert DataPaths.for_user() is .None
+        std.sys.Env.Test.set("HOME", "/Users/me")
+        assert default_settings_path() == "/Users/me/Library/Application Support/sanguina/settings.json"
+        assert logs() == .Some("/Users/me/Library/Logs")
+        assert caches() == .Some("/Users/me/Library/Caches")
+        let .Some(d) = DataPaths.for_user() else { fail std.NotFound {} }
+        assert d.downloads() == "/Users/me/Library/Application Support/sanguina/downloads"
+        assert d.music() == "/Users/me/Library/Application Support/sanguina/music"
+        assert DataPaths.new("/tmp/x").steam() == "/tmp/x/steam"
+    }
+}
+
+test "recognizes the music wallpaper" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("music")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = DataPaths.new(tmp.path())
+        assert !is_music_wallpaper_dir(data.music())
+        let dir = ensure_music_wallpaper_dir(data)?
+        assert dir == data.music()
+        let manifest = "$dir/$MUSIC_MANIFEST_FILE"
+        assert is_music_wallpaper_dir(dir)
+        assert is_music_wallpaper_dir(manifest)
+        assert !is_music_wallpaper_dir("$dir/project.json")
+        let project = WallpaperProject.load_from_dir(dir)?
+        assert project.wallpaper_type() is .Music
+        assert project.general.supportsmultimedia
+
+        put(manifest, "{\"tracks\":[\"a.mp3\"]}")?
+        assert !is_music_wallpaper_dir(dir)
+        assert !is_music_wallpaper_dir(manifest)
+        // What is there is kept.
+        let _ = ensure_music_wallpaper_dir(data)?
+        assert !is_music_wallpaper_dir(dir)
+    }
+}

@@ -1,0 +1,613 @@
+/// Particle systems: how they are put together, and the data that draws them.
+namespace simulacion
+
+/// Most systems that one object may create, children included.
+pub const MAX_SYSTEMS: u32 = 64
+/// Deepest child of a child.
+priv const MAX_DEPTH: u32 = 4
+/// Bytes per instance that [[ParticleSystem.write_instances]] writes.
+pub const INSTANCE_BYTES: u64 = 64
+/// Bytes per vertex that [[ParticleSystem.write_vertices]] writes.
+pub const VERTEX_BYTES: u64 = 68
+/// Bytes that [[ParticleSystem.write_uniforms]] writes.
+pub const UNIFORM_BYTES: u64 = 160
+
+/// What the scene says about a particle object.
+@derive(Copy)
+pub struct ParticleOptions {
+    pub color: [f32; 3] = [1.0, 1.0, 1.0],
+    pub brightness: f32 = 1.0,
+    pub alpha: f32 = 1.0,
+    /// Height of the canvas.
+    pub ortho_height: f32 = 1080.0,
+    /// Degrees.
+    pub fov: f32 = 50.0,
+    /// Quality: how many of the particles there are, from 0.25 to 1.
+    pub density: f32 = 1.0,
+    pub seed: u64 = 1,
+    /// Whether there is a copy of the canvas for the materials that refract it.
+    pub refraction: bool = true,
+}
+
+/// Channels of a texture as it was uploaded.
+@derive(Copy, Eq, Show)
+pub enum Channels {
+    Rgba,
+    /// Alpha only.
+    R8,
+    /// Luminance and alpha.
+    Rg8,
+}
+
+/// How a normal map stores X and Y.
+@derive(Copy, Eq, Show)
+pub enum NormalMap {
+    None,
+    /// In red and green.
+    Rg,
+    /// In alpha and green, with a mask in red.
+    Rgba,
+}
+
+/// The texture of a system.
+pub struct ParticleTexture {
+    /// Size of the image, without padding.
+    pub width: u32 = 1,
+    pub height: u32 = 1,
+    /// Size of the image by the one of the texture.
+    pub uv_scale: [f32; 2] = [1.0, 1.0],
+    pub channels: Channels = .Rgba,
+    /// `u0 v0 u1 v1` of each frame of a sheet.
+    pub frames: Vec<[f32; 4]> = [],
+    /// Height by width of the first frame.
+    pub frame_aspect: Option<f32> = .None,
+    /// Whether it could not be read, and a dense glow takes its place.
+    pub missing: bool = false,
+}
+
+/// Takes the frames of an animated texture.
+pub fn ParticleTexture.set_sheet(mut t: ParticleTexture, file: formatos.TexFile) {
+    t.frames.clear()
+    t.frame_aspect = .None
+    let .Some(sheet) = file.spritesheet else { return }
+    let width = std.num.max(file.header.texture_width, 1).to_f32()
+    let height = std.num.max(file.header.texture_height, 1).to_f32()
+    for f in sheet.frames {
+        // A frame that is stored turned has its sides in the other pair.
+        let w = std.f32.max(f.width.abs(), f.width_y.abs())
+        let h = std.f32.max(f.height.abs(), f.height_x.abs())
+        if t.frame_aspect.is_none() { t.frame_aspect = .Some(limit(std.f32.max(h, 1.0) / std.f32.max(w, 1.0), 0.1, 10.0)) }
+        let u = limit(f.x / width, 0.0, 1.0)
+        let v = limit(f.y / height, 0.0, 1.0)
+        t.frames.push([u, v, std.f32.min(u + limit(w / width, 1e-4, 1.0), 1.0), std.f32.min(v + limit(h / height, 1e-4, 1.0), 1.0)])
+    }
+}
+
+/// A `particles/*.json` and what it is drawn with.
+pub struct Preset {
+    pub definition: biblioteca.ParticleDefinition,
+    /// First pass of `definition.material`.
+    pub pass: biblioteca.MaterialPass = biblioteca.MaterialPass {},
+    pub texture: ParticleTexture = ParticleTexture {},
+    /// Second texture of a pass that [[refracts]].
+    pub normals: NormalMap = .None,
+}
+
+/// A system that is still to be read.
+priv struct Pending {
+    path: str,
+    parent: Option<u64>,
+    depth: u32,
+    seed: u64,
+    /// `maxcount` of the parent for this child.
+    cap: Option<u32>,
+    place: [f32; 16],
+}
+
+/// Puts the systems of an object together: ask [[ParticleLoader.next]] for a path, read it, and
+/// [[ParticleLoader.add]] it, until there are no more.
+pub struct ParticleLoader {
+    priv options: ParticleOptions,
+    priv instance: biblioteca.ParticleInstanceOverride,
+    /// `count` without the quality.
+    priv instance_count: f32,
+    priv instance_override: Option<std.json.Value>,
+    /// The next one is the last.
+    priv pending: Vec<Pending>,
+    priv current: Option<Pending>,
+    priv budget: u32,
+    priv systems: Vec<ParticleSystem>,
+}
+
+/// `path` and `instance_override` are the `particle` and `instanceoverride` of the scene object.
+pub fn ParticleLoader.new(
+    path: str,
+    options: ParticleOptions,
+    instance_override: Option<std.json.Value>,
+    user_props: std.BTreeMap<str, std.json.Value>,
+) -> ParticleLoader {
+    let instance = biblioteca.ParticleInstanceOverride.from_json(instance_override, user_props)
+    let instance_count = instance.count
+    let density = limit(options.density, 0.25, 1.0)
+    instance.count *= density
+    instance.rate *= density
+    ParticleLoader {
+        options,
+        instance,
+        instance_count,
+        instance_override: instance_override.clone(),
+        pending: [Pending { path: path.clone(), parent: .None, depth: 0, seed: options.seed, cap: .None, place: IDENTITY }],
+        current: .None,
+        budget: MAX_SYSTEMS,
+        systems: [],
+    }
+}
+
+/// Path of the next `particles/*.json`. One that is not added is left out, with its children.
+pub fn ParticleLoader.next(mut l: ParticleLoader) -> Option<str> {
+    l.current = .None
+    while !l.pending.is_empty() {
+        let next = try { l.pending.pop()? } catch { NotFound { .. } => return .None }
+        if next.depth > MAX_DEPTH || l.budget == 0 { continue }
+        l.budget -= 1
+        let path = next.path.clone()
+        l.current = .Some(move next)
+        return .Some(path)
+    }
+    .None
+}
+
+/// Adds the system that [[ParticleLoader.next]] asked for, already running for a while, and returns
+/// its index in [[Particles]]`.systems`. `.None` if it emits nothing.
+pub fn ParticleLoader.add(
+    mut l: ParticleLoader,
+    move preset: Preset,
+    user_props: std.BTreeMap<str, std.json.Value>,
+) -> Option<u64> {
+    let .Some(current) = std.mem.replace(mut l.current, .None) else { return .None }
+    if preset.definition.emitter.is_empty() { return .None }
+    let index = l.systems.len()
+
+    // The stack gives them back in the order of the file.
+    if preset.definition.children is .Some(children) {
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            let child = children[i]
+            let is_static = if child.child_type is .Some(t) { t.is_empty() || std.text.eq_ignore_ascii_case(t, "static") } else { true }
+            if child.name.is_empty() || !is_static { continue }
+            let place = BoneTrs {
+                pos: vec3_or(child.origin, [0.0, 0.0, 0.0]),
+                rot: vec3_or(child.angles, [0.0, 0.0, 0.0]),
+                scale: vec3_or(child.scale, [1.0, 1.0, 1.0]),
+            }
+            l.pending.push(Pending {
+                path: child.name.clone(),
+                parent: .Some(index),
+                depth: current.depth + 1,
+                seed: child_seed(current.seed, i),
+                cap: child.maxcount,
+                place: place.to_matrix(),
+            })
+        }
+    }
+
+    let color = l.options.color
+    let palette: [Option<[f32; 3]>; 2] = [.None, .None]
+    preset.pass.usershadervalues.for_each { property, key =>
+        let chosen: Option<str> = if user_props.get_view(property) is .Some(v) { v.as_str() } else { .None }
+        if biblioteca.parse_vec3_str(chosen ?? "") is .Some(rgb) {
+            if std.text.eq_ignore_ascii_case(key, "tint") || std.text.eq_ignore_ascii_case(key, "color") {
+                color = [color[0] * rgb[0], color[1] * rgb[1], color[2] * rgb[2]]
+            } else if std.text.eq_ignore_ascii_case(key, "color1") {
+                palette[0] = .Some(rgb)
+            } else if std.text.eq_ignore_ascii_case(key, "color2") {
+                palette[1] = .Some(rgb)
+            }
+        }
+    }
+    let has_refraction = l.options.refraction && refracts(preset.pass)
+    let recipe = l.recipe(preset, current.cap, palette, has_refraction)
+    let swarm = new_swarm(recipe, current.seed)
+    let warmup = warmup_of(recipe, preset.definition.starttime ?? 0.0)
+    if warmup > 0.0 { advance(mut swarm, recipe, warmup, .None) } else { step(mut swarm, recipe, 0.0, .None) }
+
+    l.systems.push(ParticleSystem {
+        parent: current.parent,
+        place: current.place,
+        color,
+        brightness: l.options.brightness,
+        alpha: l.options.alpha,
+        custom_shader: false,
+        model: IDENTITY,
+        max_count: recipe.max_count,
+        refracts: has_refraction,
+        recipe: move recipe,
+        swarm: move swarm,
+    })
+    .Some(index)
+}
+
+/// `.None` if the first system was not added.
+pub fn ParticleLoader.finish(move l: ParticleLoader) -> Option<Particles> {
+    let ParticleLoader { systems, .. } = move l
+    if systems.is_empty() { .None } else { .Some(Particles { systems: move systems }) }
+}
+
+@overflow(wrap)
+priv fn child_seed(seed: u64, index: u64) -> u64 { seed * 6364136223846793005 + (index + 1) * 1442695040888963407 }
+
+priv fn vec3_or(text: Option<str>, otherwise: [f32; 3]) -> [f32; 3] {
+    let .Some(s) = text else { return otherwise }
+    biblioteca.parse_vec3_str(s) ?? otherwise
+}
+
+/// Seconds to simulate before the first frame, so that it already has its particles.
+priv fn warmup_of(recipe: Recipe, start: f32) -> f32 {
+    if !(recipe.emitters.any { e => e.rate > 0.0 }) { return limit(start, 0.0, 60.0) }
+    limit(std.f32.max(start, limit(recipe.average_lifetime, 0.5, 4.0)), 0.5, 60.0)
+}
+
+priv fn ParticleLoader.recipe(
+    l: ParticleLoader,
+    preset: Preset,
+    cap: Option<u32>,
+    palette: [Option<[f32; 3]>; 2],
+    has_refraction: bool,
+) -> Recipe {
+    let d = preset.definition
+    let emitters: Vec<Emitter> = []
+    for e in d.emitter { emitters.push(read_emitter(e)) }
+    let initializers: Vec<Initializer> = []
+    for e in d.initializer { if read_initializer(e) is .Some(x) { initializers.push(x) } }
+    let operators: Vec<Operator> = []
+    for e in d.operator { if read_operator(e) is .Some(x) { operators.push(x) } }
+    let points: Vec<ControlPoint> = []
+    for p in d.controlpoint { points.push(ControlPoint { id: p.id, locked: p.flags & 1 != 0, offset: vec3_or(p.offset, [0.0, 0.0, 0.0]) }) }
+
+    let most = std.num.clamp(d.maxcount ?? 128, 1, 4096)
+    if cap is .Some(n) { most = std.num.min(most, std.num.clamp(n, 1, 4096)) }
+    let average: f32 = 3.0
+    let timed = d.initializer.find_index { e => e.name == "lifetimerandom" }
+    if timed is .Some(i) {
+        let s = read_spread(d.initializer[i], 1.0, 1.0, .None)
+        average = 0.5 * (s.lo + s.hi)
+    }
+
+    let texture = preset.texture
+    let aspect = texture.frame_aspect ?? limit(texture.height.to_f32() / std.num.max(texture.width, 1).to_f32(), 0.1, 10.0)
+    let has_perspective = (d.flags ?? 0) & 4 != 0
+    let half_fov = limit(l.options.fov, 10.0, 160.0) * 0.5 * (std.f32.PI / 180.0)
+    let camera_z = std.f32.max(std.f32.max(l.options.ortho_height, 64.0) / (2.0 * half_fov.tan()), 120.0)
+    let blends_colors = has_combo(preset.pass, "USERCOLORBLEND", true) || (palette[0].is_some() && palette[1].is_some())
+    let white: [f32; 3] = [1.0; 3]
+    // The glow is much denser than the fog that usually goes missing.
+    let is_additive = if preset.pass.blending is .Some(b) { std.text.eq_ignore_ascii_case(b, "additive") } else { false }
+    let fallback: f32 = if !texture.missing { 1.0 } else if is_additive { 0.12 } else { 0.25 }
+
+    Recipe {
+        emitters: move emitters,
+        initializers: move initializers,
+        operators: move operators,
+        points: move points,
+        angles: read_point_angles(l.instance_override),
+        renderer: read_renderer(d.renderer),
+        max_count: effective_max_count(most.to_f32(), l.instance_count, l.instance.count),
+        count: std.f32.max(l.instance.count, 0.01),
+        rate: l.instance.rate,
+        lifetime: l.instance.lifetime,
+        size: l.instance.size,
+        speed: l.instance.speed,
+        alpha: l.instance.alpha * fallback,
+        average_lifetime: std.f32.max(average, 0.05) * std.f32.max(l.instance.lifetime, 0.05),
+        color: l.instance.color_override,
+        palette: if blends_colors { .Some([palette[0] ?? white, palette[1] ?? white]) } else { .None },
+        camera_z: if has_perspective { .Some(camera_z) } else { .None },
+        sequence: std.f32.max(d.sequencemultiplier ?? 1.0, 0.01),
+        random_frame: std.text.eq_ignore_ascii_case(d.animationmode ?? "", "randomframe"),
+        frames: texture.frames.clone(),
+        whole: [0.0, 0.0, texture.uv_scale[0], texture.uv_scale[1]],
+        aspect,
+        params: [
+            match texture.channels { .Rgba => 0.0, .R8 => 1.0, .Rg8 => 2.0 },
+            if !has_refraction { 0.0 } else { match preset.normals { .None => 0.0, .Rg => 1.0, .Rgba => 2.0 } },
+            limit(refraction_amount(preset.pass), -1.0, 1.0),
+            limit(constant_like(preset.pass, "overbright", 1.0), 0.0, 5.0),
+        ],
+    }
+}
+
+priv fn refraction_amount(pass: biblioteca.MaterialPass) -> f32 {
+    let found: Option<f32> = .None
+    let seen = false
+    pass.constantshadervalues.for_each { key, v =>
+        let name = std.text.ascii_lower_str(key)
+        if !seen && (name.contains("refract_amount") || name == "refractamount") {
+            seen = true
+            found = loose_f32(v)
+        }
+    }
+    found ?? 0.05
+}
+
+/// The particle systems of an object: the one it names, and its children after their parents. That
+/// is also the order to draw them in.
+pub struct Particles {
+    pub systems: Vec<ParticleSystem>,
+}
+
+/// Moves every system to `seconds`, the time of the scene. `model` is the transform of the object,
+/// and `cursor` a point of the scene, or `.None` while it is somewhere else.
+pub fn Particles.update(mut p: Particles, seconds: f32, model: [f32; 16], cursor: Option<[f32; 3]>) {
+    for i in 0..p.systems.len() {
+        let parent = if p.systems[i].parent is .Some(j) { p.systems[j].model } else { model }
+        let placed = if p.systems[i].parent.is_some() { multiply(parent, p.systems[i].place) } else { parent }
+        p.systems[i].model = placed
+        p.systems[i].update(seconds, cursor)
+    }
+}
+
+/// Whether the cursor moves any of the particles, or a shader of their own may read it.
+pub fn Particles.uses_cursor(p: Particles) -> bool {
+    p.systems.any { s => s.custom_shader || follows_cursor(s.recipe) }
+}
+
+/// Whether any system needs a copy of what is drawn below.
+pub fn Particles.needs_scene_capture(p: Particles) -> bool { p.systems.any { s => s.refracts } }
+
+/// The same systems from their start, as scripts create them. The object is at the origin.
+pub fn Particles.spawn(p: Particles, seconds: f32, seed: u64) -> Particles {
+    let systems: Vec<ParticleSystem> = Vec.with_capacity(p.systems.len())
+    let seeds: Vec<u64> = Vec.with_capacity(p.systems.len())
+    let children: Vec<u64> = Vec.filled(p.systems.len(), 0)
+    for s in p.systems {
+        let own = seed
+        if s.parent is .Some(j) {
+            children[j] = children[j] + 1
+            own = seeds[j].wrapping_add(children[j])
+        }
+        seeds.push(own)
+        let recipe = s.recipe.clone()
+        let swarm = new_swarm(recipe, own)
+        swarm.updated = .Some(seconds)
+        step(mut swarm, recipe, 0.0, .None)
+        systems.push(ParticleSystem {
+            parent: s.parent,
+            place: s.place,
+            color: s.color,
+            brightness: s.brightness,
+            alpha: s.alpha,
+            custom_shader: s.custom_shader,
+            model: IDENTITY,
+            max_count: s.max_count,
+            refracts: s.refracts,
+            recipe: move recipe,
+            swarm: move swarm,
+        })
+    }
+    Particles { systems: move systems }
+}
+
+/// One particle system. Its particles are in its own space.
+pub struct ParticleSystem {
+    /// Index of the system it is a child of.
+    pub parent: Option<u64>,
+    /// Transform from the parent.
+    priv place: [f32; 16],
+    pub color: [f32; 3],
+    pub brightness: f32,
+    pub alpha: f32,
+    /// Whether the material has a shader of its own. Set by the renderer.
+    pub custom_shader: bool,
+    /// Transform in the scene since the last [[Particles.update]].
+    pub model: [f32; 16],
+    /// Most particles there can be, up to [[MAX_PARTICLES]].
+    pub max_count: u64,
+    /// Whether it bends what is below.
+    pub refracts: bool,
+    priv recipe: Recipe,
+    priv swarm: Swarm,
+}
+
+priv fn ParticleSystem.update(mut s: ParticleSystem, seconds: f32, cursor: Option<[f32; 3]>) {
+    let elapsed: f32 = 0.0
+    if s.swarm.updated is .Some(last) {
+        if seconds >= last { elapsed = std.f32.min(seconds - last, 0.25) }
+    } else {
+        elapsed = limit(seconds, 0.0, 10.0)
+    }
+    s.swarm.updated = .Some(seconds)
+    if !(elapsed > 0.0) { return }
+    let local: Option<[f32; 3]> = .None
+    if cursor is .Some(c) && follows_cursor(s.recipe) {
+        let m = invert(s.model)
+        let at: [f32; 3] = [0.0; 3]
+        for i in 0u64..3 { at[i] = m[i] * c[0] + m[4 + i] * c[1] + m[8 + i] * c[2] + m[12 + i] }
+        local = .Some(at)
+    }
+    advance(mut s.swarm, s.recipe, elapsed, local)
+}
+
+/// Particles alive now.
+pub fn ParticleSystem.live(s: ParticleSystem) -> u64 { s.swarm.particles.len() }
+
+/// Whether the texture has frames (`SPRITESHEET`).
+pub fn ParticleSystem.has_sheet(s: ParticleSystem) -> bool { !s.recipe.frames.is_empty() }
+
+/// Whether particles stretch as they move (`THICKFORMAT`, `TRAILRENDERER`).
+pub fn ParticleSystem.is_trail(s: ParticleSystem) -> bool {
+    match s.recipe.renderer {
+        .SpriteTrail { .. } | .RopeTrail { .. } => true,
+        .Sprite | .Rope => false,
+    }
+}
+
+/// `g_RenderVar0`: how long the trails are by speed, their longest and their shortest.
+pub fn ParticleSystem.render_var0(s: ParticleSystem) -> [f32; 4] {
+    match s.recipe.renderer {
+        .SpriteTrail { length, min, max } => [length, max, min, 0.0],
+        .RopeTrail { length, min, max } => [length, max, min, 0.0],
+        .Sprite | .Rope => [0.0, 1.0, 0.0, 0.0],
+    }
+}
+
+/// `g_RenderVar1`: one frame of sheet, and height by width of the texture.
+pub fn ParticleSystem.render_var1(s: ParticleSystem) -> [f32; 4] { [1.0, 1.0, 1.0, s.recipe.aspect] }
+
+/// Writes the uniforms of the stock shaders: `model`, `vp`, tint and parameters. Writes nothing and
+/// returns 0 if `out` is shorter than [[UNIFORM_BYTES]].
+pub fn ParticleSystem.write_uniforms(s: ParticleSystem, vp: [f32; 16], mut out: [u8]) -> u64 {
+    if out.len() < UNIFORM_BYTES { return 0 }
+    let b = s.brightness
+    put_mat4(mut out, 0, s.model)
+    put_mat4(mut out, 64, vp)
+    put_vec4(mut out, 128, [s.color[0] * b, s.color[1] * b, s.color[2] * b, s.alpha * s.recipe.alpha])
+    put_vec4(mut out, 144, s.recipe.params)
+    UNIFORM_BYTES
+}
+
+/// Writes six vertices for each visible particle, for a shader of the material, and returns how
+/// many. Particles that do not fit in `out` are left out.
+pub fn ParticleSystem.write_vertices(s: ParticleSystem, mut out: [u8]) -> u32 {
+    let corners: [[f32; 2]; 6] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [1.0, 0.0]]
+    let room = out.len() / (6 * VERTEX_BYTES)
+    let count: u64 = 0
+    for p in s.swarm.particles {
+        if count >= room { break }
+        if p.alpha <= 0.001 || p.size <= 1e-5 { continue }
+        let age = limit(p.age / std.f32.max(p.lifetime, 1e-4), 0.0, 1.0)
+        let b = s.brightness
+        let color = [p.color[0] * s.color[0] * b, p.color[1] * s.color[1] * b, p.color[2] * s.color[2] * b, p.alpha * (s.alpha * s.recipe.alpha)]
+        for corner in 0u64..6 {
+            let at = (count * 6 + corner) * VERTEX_BYTES
+            for i in 0u64..3 { put(mut out, at + i * 4, p.pos[i]) }
+            put_vec4(mut out, at + 12, [corners[corner][0], corners[corner][1], p.rot, p.size * 0.5])
+            put_vec4(mut out, at + 28, color)
+            put(mut out, at + 44, 0.0)
+            put(mut out, at + 48, 0.0)
+            put_vec4(mut out, at + 52, [p.vel[0], p.vel[1], p.vel[2], age])
+        }
+        count += 1
+    }
+    (count * 6).to_u32()
+}
+
+/// Writes an instance for each visible particle, or for each stretch of a rope, for the stock
+/// shaders, and returns how many. Those that do not fit in `out` are left out.
+pub fn ParticleSystem.write_instances(s: ParticleSystem, mut out: [u8]) -> u32 {
+    let room = out.len() / INSTANCE_BYTES
+    match s.recipe.renderer {
+        .Rope => write_rope(s.recipe, s.swarm.particles, room, mut out),
+        .Sprite | .SpriteTrail { .. } | .RopeTrail { .. } => write_quads(s.recipe, s.swarm.particles, room, mut out),
+    }
+}
+
+@inline
+priv fn put_instance(mut out: [u8], index: u64, place: [f32; 4], axis: [f32; 4], color: [f32; 4], uv: [f32; 4]) {
+    let at = index * INSTANCE_BYTES
+    put_vec4(mut out, at, place)
+    put_vec4(mut out, at + 16, axis)
+    put_vec4(mut out, at + 32, color)
+    put_vec4(mut out, at + 48, uv)
+}
+
+/// The colour of a particle; with the two of the user, red says how much there is of each.
+priv fn tinted(r: Recipe, rgb: [f32; 3], alpha: f32) -> [f32; 4] {
+    let .Some(p) = r.palette else { return [rgb[0], rgb[1], rgb[2], alpha] }
+    let t = limit(rgb[0], 0.0, 1.0)
+    [p[0][0] + (p[1][0] - p[0][0]) * t, p[0][1] + (p[1][1] - p[0][1]) * t, p[0][2] + (p[1][2] - p[0][2]) * t, alpha * 0.5]
+}
+
+priv fn write_rope(r: Recipe, particles: [Particle], room: u64, mut out: [u8]) -> u32 {
+    if particles.len() < 2 { return 0 }
+    let uv = if r.frames.is_empty() { r.whole } else { r.frames[0] }
+    let stretches = (particles.len() - 1).to_f32()
+    let count: u64 = 0
+    for i in 0..particles.len() - 1 {
+        if count >= room { break }
+        let a = particles[i]
+        let b = particles[i + 1]
+        let alpha = (a.alpha + b.alpha) * 0.5
+        let w0 = std.f32.max(a.size * 1.4, 1e-3)
+        let w1 = std.f32.max(b.size * 1.4, 0.0)
+        if alpha <= 0.001 || (w0 <= 1e-3 && w1 <= 1e-3) { continue }
+        let dx = b.pos[0] - a.pos[0]
+        let dy = b.pos[1] - a.pos[1]
+        let length = (dx * dx + dy * dy).sqrt()
+        if length <= 1e-3 { continue }
+        let rgb: [f32; 3] = [0.0; 3]
+        let middle: [f32; 3] = [0.0; 3]
+        for k in 0u64..3 {
+            rgb[k] = (a.color[k] + b.color[k]) * 0.5
+            middle[k] = (a.pos[k] + b.pos[k]) * 0.5
+        }
+        // The texture goes once along the whole rope.
+        let v0 = uv[1] + (uv[3] - uv[1]) * (i.to_f32() / stretches)
+        let v1 = uv[1] + (uv[3] - uv[1]) * ((i + 1).to_f32() / stretches)
+        put_instance(
+            mut out,
+            count,
+            [middle[0], middle[1], middle[2], 2.0 + limit(w1 / w0, 0.0, 8.0)],
+            [dx / length, dy / length, w0, length * 1.04],
+            tinted(r, rgb, alpha),
+            [uv[0], v0, uv[2], v1],
+        )
+        count += 1
+    }
+    count.to_u32()
+}
+
+priv fn write_quads(r: Recipe, particles: [Particle], room: u64, mut out: [u8]) -> u32 {
+    let frames = r.frames.len()
+    let count: u64 = 0
+    for p in particles {
+        if count >= room { break }
+        if p.alpha <= 0.001 || p.size <= 1e-5 { continue }
+        let half = p.size * 0.5
+        let axis: [f32; 2] = [0.0, 1.0]
+        let width = half
+        let height = half * r.aspect
+        let kind: f32 = 0.0
+        let raw = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt()
+        let speed = raw * std.f32.max(r.speed, 0.0)
+        match r.renderer {
+            .Sprite | .Rope => {
+                let (sin, cos) = std.f32.sin_cos(p.rot)
+                axis = [sin, cos]
+            }
+            .SpriteTrail { length, min, max } => {
+                if raw > 1e-3 { axis = [p.vel[0] / raw, p.vel[1] / raw] }
+                height = half * std.f32.max(std.f32.min(speed * length, max), std.f32.max(min, 1.0)) * r.aspect
+                kind = 1.0
+            }
+            .RopeTrail { length, min, max } => {
+                if raw > 1e-3 { axis = [p.vel[0] / raw, p.vel[1] / raw] }
+                width = p.size
+                height = std.f32.max(limit(0.5 * speed * length, min, max), p.size)
+                kind = 1.0
+            }
+        }
+        let alpha = p.alpha
+        let place = [p.pos[0], p.pos[1], p.pos[2], kind]
+        if r.camera_z is .Some(camera_z) {
+            // What gets close to the camera fades, and what is behind it is not drawn.
+            let depth = camera_z - p.pos[2]
+            let near = std.f32.max(camera_z * 0.08, 24.0)
+            if depth <= near { continue }
+            alpha *= limit((depth - near) / std.f32.max(near * 2.75 - near, 1.0), 0.0, 1.0)
+            let scale = limit(camera_z / depth, 0.25, 10.0)
+            width *= scale
+            height *= scale
+            place = [p.pos[0] * scale, p.pos[1] * scale, 0.0, kind]
+        }
+        let uv = r.whole
+        if frames > 0 {
+            let i = p.frame
+            if !r.random_frame { i = (p.age / std.f32.max(p.lifetime, 1e-4) * r.sequence * frames.to_f32()).to_u64() }
+            uv = r.frames[i % frames]
+        }
+        put_instance(mut out, count, place, [axis[0], axis[1], width, height], tinted(r, p.color, alpha), uv)
+        count += 1
+    }
+    count.to_u32()
+}

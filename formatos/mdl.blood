@@ -1,0 +1,719 @@
+/// `.mdl` models and puppets: an `MDLV` section with the meshes, and optional `MDLS` (skeleton),
+/// `MDAT` (attachments), `MDLA` (animations) and `MDMP` (morph targets) sections.
+namespace formatos
+
+priv const MDL_MAX_MAGIC: u64 = 16
+priv const MDL_MAX_PATH_LEN: u64 = 4096
+priv const MDL_MAX_JSON_LEN: u64 = 65_536
+priv const MDL_MAX_SUBMESHES: u32 = 256
+priv const MDL_MAX_BONES: u32 = 1024
+priv const MDL_MAX_ATTACHMENTS: u16 = 512
+priv const MDL_MAX_ANIMATIONS: u32 = 1024
+priv const MDL_MAX_VERTEX_BYTES: u64 = 67_108_864
+priv const MDL_MAX_INDEX_BYTES: u64 = 16_777_216
+priv const MDL_MAX_TRACK_BYTES: u64 = 16_777_216
+priv const MDL_KEYFRAME_BYTES: u64 = 36
+
+/// Position as three floats.
+pub const MDL_VFLAG_POSITION: u32 = 0x0000_0001
+/// Position and a fourth float that names an entry of the morph targets.
+pub const MDL_VFLAG_POSITION4: u32 = 0x0001_0000
+pub const MDL_VFLAG_NORMAL: u32 = 0x0000_0002
+pub const MDL_VFLAG_TANGENT4: u32 = 0x0000_0004
+pub const MDL_VFLAG_TEXCOORD: u32 = 0x0000_0008
+/// Two pairs of texture coordinates.
+pub const MDL_VFLAG_TEXCOORD_VEC4: u32 = 0x0000_0020
+/// Four `u32` bone indices.
+pub const MDL_VFLAG_BLEND_INDICES: u32 = 0x0080_0000
+pub const MDL_VFLAG_BLEND_WEIGHTS: u32 = 0x0100_0000
+priv const MDL_KNOWN_VERTEX_FLAGS: u32 = 0x0181_002f
+
+@derive(Copy, Eq, Show)
+pub struct MdlVertex {
+    pub position: [f32; 3],
+    /// `[0, 0, 1]` if the mesh has no normals.
+    pub normal: [f32; 3],
+    /// `[1, 0, 0, 1]` if the mesh has no tangents.
+    pub tangent: [f32; 4],
+    pub tex_coord: [f32; 2],
+    /// Second pair of texture coordinates.
+    pub tex_coord_extra: [f32; 2],
+    pub blend_indices: [u32; 4],
+    /// `[1, 0, 0, 0]` if the mesh has no weights.
+    pub blend_weights: [f32; 4],
+}
+
+/// Vertex that morph targets move, and its entry in [[MdlMorphTarget]]`.offsets`.
+@derive(Copy, Eq, Show)
+pub struct MdlMorphSlot {
+    pub vertex: u32,
+    pub slot: u32,
+}
+
+pub struct MdlSubmesh {
+    /// Virtual path of the material JSON.
+    pub material_path: str,
+    /// 0 for a mesh to draw, 2 for the overlay of a channel map.
+    pub submesh_kind: u32,
+    /// Bounds, often all zero in puppets.
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+    /// `MDL_VFLAG_*` bits of the vertices.
+    pub vertex_flags: u32,
+    pub vertices: Vec<MdlVertex>,
+    /// Triangle list.
+    pub indices: Vec<u16>,
+    pub morph_slots: Vec<MdlMorphSlot>,
+}
+
+/// Whether bones move the vertices.
+pub fn MdlSubmesh.is_skinned(m: MdlSubmesh) -> bool {
+    m.vertex_flags & MDL_VFLAG_BLEND_INDICES != 0 && m.vertex_flags & MDL_VFLAG_BLEND_WEIGHTS != 0
+}
+
+pub struct MdlBone {
+    /// Often empty.
+    pub name: str,
+    pub flags: u32,
+    /// Index of the parent, or -1. Not checked against the number of bones.
+    pub parent: i32,
+    /// Column-major transform from the parent in the bind pose.
+    pub bind_local_matrix: [f32; 16],
+    /// Physics settings.
+    pub constraints_json: str,
+}
+
+pub struct MdlSkeleton {
+    /// Such as 2 for `MDLS0002`.
+    pub mdls_version: u32,
+    pub bones: Vec<MdlBone>,
+    /// Column-major transform of each bone at rest. Puppets keep their parts apart in the texture,
+    /// and this pose is the one that puts them together.
+    pub default_local_poses: Option<Vec<[f32; 16]>>,
+    pub controllers: Vec<MdlController>,
+}
+
+/// What an [[MdlController]] decides about its limb.
+@derive(Copy, Eq, Show)
+pub enum MdlControllerKind {
+    /// Where the last bone of the limb stays.
+    Target,
+    /// Towards which side the limb bends.
+    Orientation,
+}
+
+/// Controller of a limb that is moved with inverse kinematics.
+@derive(Eq, Show)
+pub struct MdlController {
+    /// Last bone of the limb. Not checked against the number of bones.
+    pub bone: u32,
+    pub kind: MdlControllerKind,
+    /// Column-major transform in model space while the bones are in their bind pose.
+    pub bind_matrix: [f32; 16],
+}
+
+@derive(Copy, Eq, Show)
+pub enum MdlAnimationMode {
+    Loop,
+    /// Forwards and then backwards.
+    Mirror,
+    /// Once, holding the last frame.
+    Single,
+}
+
+/// Anything unknown is a loop.
+pub fn MdlAnimationMode.from_name(name: str) -> MdlAnimationMode {
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "mirror") { return .Mirror }
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "single") { return .Single }
+    .Loop
+}
+
+@derive(Copy, Eq, Show)
+pub struct MdlBoneKeyframe {
+    pub position: [f32; 3],
+    /// Euler angles in radians.
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
+}
+
+pub struct MdlAnimation {
+    /// ID that scenes use to name the clip.
+    pub id: u32,
+    pub name: str,
+    pub mode: MdlAnimationMode,
+    pub fps: f32,
+    /// Intervals between frames: tracks usually have one keyframe more.
+    pub frame_count: u32,
+    /// Keyframes by bone.
+    pub bone_tracks: Vec<Vec<MdlBoneKeyframe>>,
+    /// Bones that the clip leaves to the other clips. Their tracks hold the pose at rest.
+    pub excluded_bones: Vec<bool>,
+    /// One for each of [[MdlSkeleton]]`.controllers`, in model space.
+    pub controller_tracks: Vec<MdlControllerTrack>,
+    /// Other values over time, such as the weights of a channel map.
+    pub extra_tracks: Vec<Vec<f32>>,
+    /// Opacity by bone, if the clip has it.
+    pub bone_alpha_tracks: Vec<Vec<f32>>,
+    pub morph_tracks: Vec<MdlMorphTrack>,
+}
+
+pub struct MdlControllerTrack {
+    /// Whether the clip leaves the controller at rest, which is then what the keyframes hold.
+    pub excluded: bool,
+    pub keyframes: Vec<MdlBoneKeyframe>,
+}
+
+/// Weight of one morph target over a clip.
+pub struct MdlMorphTrack {
+    /// [[MdlMorphs]]`.hash` of the set of targets.
+    pub hash: u32,
+    /// Index into [[MdlMorphs]]`.targets`. Not checked.
+    pub target: u16,
+    pub weights: Vec<f32>,
+}
+
+/// Shape that a puppet can blend into, such as closed eyelids.
+pub struct MdlMorphTarget {
+    pub name: str,
+    /// Offsets in model units, by [[MdlMorphSlot]]`.slot`.
+    pub offsets: Vec<[f32; 3]>,
+}
+
+pub struct MdlMorphs {
+    /// Number that clips use to name this set.
+    pub hash: u32,
+    pub targets: Vec<MdlMorphTarget>,
+}
+
+/// Named point of a bone that other objects of a scene can follow.
+pub struct MdlAttachment {
+    /// Not checked against the number of bones.
+    pub bone_index: u16,
+    pub name: str,
+    /// Column-major transform from the bone.
+    pub local_matrix: [f32; 16],
+}
+
+/// Parsed `.mdl` file.
+pub struct MdlFile {
+    /// Such as 23 for `MDLV0023`.
+    pub mdlv_version: u32,
+    pub model_flags: u32,
+    pub submeshes: Vec<MdlSubmesh>,
+    pub skeleton: Option<MdlSkeleton>,
+    pub attachments: Vec<MdlAttachment>,
+    pub animations: Vec<MdlAnimation>,
+    pub morphs: Option<MdlMorphs>,
+}
+
+/// First submesh to draw, or the first one of any kind.
+pub fn MdlFile.primary_submesh(m: MdlFile) -> Option<view MdlSubmesh> {
+    for i in 0..m.submeshes.len() {
+        if m.submeshes[i].submesh_kind == 0 { return m.submeshes.get_view(i) }
+    }
+    m.submeshes.get_view(0)
+}
+
+pub fn MdlFile.from_bytes(bytes: [u8]) -> MdlFile fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let mdlv_version = read_mdl_magic(mut r, "MDLV")?
+    let model_flags = read_u32(mut r, "MDLV model_flags")?
+    let material_count = std.num.max(read_u32(mut r, "MDLV material_count")?, 1)
+    if material_count > MDL_MAX_SUBMESHES {
+        fail out_of_bounds("MDLV material_count $material_count exceeds cap $MDL_MAX_SUBMESHES")
+    }
+    let submesh_count = read_u32(mut r, "MDLV submesh_count")?
+    if submesh_count > MDL_MAX_SUBMESHES {
+        fail out_of_bounds("MDLV submesh_count $submesh_count exceeds cap $MDL_MAX_SUBMESHES")
+    }
+    let submeshes: Vec<MdlSubmesh> = Vec.with_capacity(submesh_count.to_u64())
+    for i in 0..submesh_count {
+        // What follows the last submesh is skipped by looking for the next section.
+        if i > 0 { skip_submesh_trailer(mut r, mdlv_version)? }
+        submeshes.push(parse_submesh(mut r, mdlv_version, model_flags, material_count)?)
+    }
+
+    let skeleton: Option<MdlSkeleton> = .None
+    let attachments: Vec<MdlAttachment> = []
+    let animations: Vec<MdlAnimation> = []
+    let morphs: Option<MdlMorphs> = .None
+    while r.remaining() >= 9 {
+        let start = r.pos()
+        if next_is(r, b"MDLS") {
+            skeleton = .Some(parse_mdls_section(mut r)?)
+        } else if next_is(r, b"MDAT") {
+            attachments = parse_mdat_section(mut r)?
+        } else if next_is(r, b"MDLA") {
+            let controllers = if skeleton is .Some(s) { s.controllers.len() } else { 0 }
+            // A clip that cannot be read must not cost the ones before it.
+            let _ = try parse_mdla_section(mut r, controllers, mut animations)
+        } else if next_is(r, b"MDMP") {
+            morphs = (try parse_mdmp_section(mut r)).ok()
+        }
+        // An unknown section, or a tag without the rest of its magic.
+        if r.pos() == start {
+            let .Some(at) = find_next_mdl_section(bytes, start) else { break }
+            seek_to(mut r, at, "next MDL section")?
+        }
+    }
+    MdlFile {
+        mdlv_version,
+        model_flags,
+        submeshes: move submeshes,
+        skeleton: move skeleton,
+        attachments: move attachments,
+        animations: move animations,
+        morphs: move morphs,
+    }
+}
+
+/// Reads the magic of a section and returns its version.
+priv fn read_mdl_magic(mut r: std.bytes.Reader, expected: str) -> u32 fails { Error } {
+    let magic = read_nul_str(mut r, MDL_MAX_MAGIC, expected)?
+    let .Some(version) = magic_number(magic, expected) else {
+        fail .UnsupportedMdlMagic { expected: expected.clone(), found: move magic }
+    }
+    version
+}
+
+/// Offset from `from` of the next complete section magic, such as `MDLS0002` and its NUL.
+priv fn find_next_mdl_section(bytes: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while true {
+        at = std.bytes.find(bytes, at, bytes.len(), b"MD")
+        if bytes.len() - at < 9 { return .None }
+        if is_mdl_section(bytes[at..at + 9]) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn is_mdl_section(magic: [u8]) -> bool {
+    let tag = magic[..4]
+    if !(tag.eq(b"MDLS") || tag.eq(b"MDAT") || tag.eq(b"MDLA") || tag.eq(b"MDMP")) { return false }
+    for i in 4u64..8 {
+        if magic[i] < '0' || magic[i] > '9' { return false }
+    }
+    magic[8] == 0
+}
+
+priv fn read_vec3(mut r: std.bytes.Reader, context: str) -> [f32; 3] fails { Error } {
+    let b = read_bytes(mut r, 12, context)?
+    vec3_at(b, 0)
+}
+
+priv fn read_mat4(mut r: std.bytes.Reader, context: str) -> [f32; 16] fails { Error } {
+    let b = read_bytes(mut r, 64, context)?
+    let m: [f32; 16] = [0.0; 16]
+    for i in 0u64..16 { m[i] = f32_at(b, i * 4) }
+    m
+}
+
+priv fn vec2_at(b: [u8], at: u64) -> [f32; 2] { [f32_at(b, at), f32_at(b, at + 4)] }
+
+priv fn vec3_at(b: [u8], at: u64) -> [f32; 3] { [f32_at(b, at), f32_at(b, at + 4), f32_at(b, at + 8)] }
+
+priv fn vec4_at(b: [u8], at: u64) -> [f32; 4] {
+    [f32_at(b, at), f32_at(b, at + 4), f32_at(b, at + 8), f32_at(b, at + 12)]
+}
+
+priv fn parse_submesh(mut r: std.bytes.Reader, version: u32, model_flags: u32, material_count: u32) -> MdlSubmesh fails { Error } {
+    let material_path = read_nul_str(mut r, MDL_MAX_PATH_LEN, "MDLV submesh material_path")?
+    for _ in 1..material_count {
+        skip_nul_str(mut r, MDL_MAX_PATH_LEN, "MDLV submesh alt_material_path")?
+    }
+    let submesh_kind = read_u32(mut r, "MDLV submesh_kind")?
+    if submesh_kind == 2 { skip_bytes(mut r, 4, "MDLV submesh blend_channel_count")? }
+
+    let aabb_min: [f32; 3] = [0.0; 3]
+    let aabb_max: [f32; 3] = [0.0; 3]
+    let flags = model_flags
+    if version >= 17 {
+        aabb_min = read_vec3(mut r, "MDLV aabb_min")?
+        aabb_max = read_vec3(mut r, "MDLV aabb_max")?
+        flags = read_u32(mut r, "MDLV vertex_flags")?
+    } else {
+        // MDLV0016 repeats the flags here. MDLV0004 to MDLV0014 go straight to the byte length,
+        // which is far smaller than any value of the flags.
+        let ahead = r
+        if ahead.u32_le() == .Some(model_flags) { skip_bytes(mut r, 4, "MDLV0016 vertex_flags")? }
+    }
+    let unknown_bits = flags & ~MDL_KNOWN_VERTEX_FLAGS
+    if unknown_bits != 0 { fail .UnsupportedMdlVertexFlags { flags, unknown_bits } }
+    let stride = vertex_stride(flags)
+    if stride == 0 { fail out_of_bounds("MDLV submesh `$material_path` has zero-byte vertex stride") }
+
+    let vertex_len = read_u32(mut r, "MDLV vertex_bytes_len")?.to_u64()
+    if vertex_len > MDL_MAX_VERTEX_BYTES {
+        fail out_of_bounds("MDLV vertex_bytes_len $vertex_len exceeds cap $MDL_MAX_VERTEX_BYTES")
+    }
+    if vertex_len % stride != 0 {
+        fail out_of_bounds("MDLV vertex_bytes_len $vertex_len is not a multiple of stride $stride")
+    }
+    let vertex_data = read_bytes(mut r, vertex_len, "MDLV vertex_data")?
+    let vertices = unpack_vertices(vertex_data, flags, stride)
+    let morph_slots = unpack_morph_slots(vertex_data, flags, stride)
+
+    let index_len = read_u32(mut r, "MDLV index_bytes_len")?.to_u64()
+    if index_len > MDL_MAX_INDEX_BYTES || index_len % 2 != 0 {
+        fail out_of_bounds("MDLV index_bytes_len $index_len invalid")
+    }
+    let index_data = read_bytes(mut r, index_len, "MDLV index_data")?
+    let indices: Vec<u16> = Vec.with_capacity(index_len / 2)
+    for i in 0..index_len / 2 { indices.push(std.bytes.load_u16_le(index_data, i * 2)) }
+
+    MdlSubmesh {
+        material_path: move material_path,
+        submesh_kind,
+        aabb_min,
+        aabb_max,
+        vertex_flags: flags,
+        vertices: move vertices,
+        indices: move indices,
+        morph_slots: move morph_slots,
+    }
+}
+
+priv fn vertex_stride(flags: u32) -> u64 {
+    let stride: u64 = 0
+    if flags & MDL_VFLAG_POSITION != 0 { stride += 12 }
+    if flags & MDL_VFLAG_POSITION4 != 0 { stride += 16 }
+    if flags & MDL_VFLAG_NORMAL != 0 { stride += 12 }
+    if flags & MDL_VFLAG_TANGENT4 != 0 { stride += 16 }
+    if flags & MDL_VFLAG_BLEND_INDICES != 0 { stride += 16 }
+    if flags & MDL_VFLAG_BLEND_WEIGHTS != 0 { stride += 16 }
+    if flags & MDL_VFLAG_TEXCOORD != 0 { stride += 8 }
+    if flags & MDL_VFLAG_TEXCOORD_VEC4 != 0 { stride += 16 }
+    stride
+}
+
+/// Skips what `MDLV0021` and newer store between two submeshes: an optional second position per
+/// vertex and an optional list of the parts of the mesh.
+priv fn skip_submesh_trailer(mut r: std.bytes.Reader, version: u32) fails { Error } {
+    if version < 21 { return }
+    if read_u8(mut r, "MDLV has_second_positions")? != 0 {
+        skip_bytes(mut r, 4, "MDLV second_positions unk")?
+        let len = read_u32(mut r, "MDLV second_positions byte_len")?.to_u64()
+        skip_bytes(mut r, len, "MDLV second_positions")?
+    }
+    if read_u8(mut r, "MDLV has_parts")? != 0 {
+        let len = read_u32(mut r, "MDLV parts byte_len")?.to_u64()
+        skip_bytes(mut r, len, "MDLV parts")?
+    }
+    if version >= 23 { skip_bytes(mut r, 4, "MDLV0023 submesh trailer")? }
+}
+
+/// Vertices whose 4th position component names an entry of the morph targets, counted from 1.
+priv fn unpack_morph_slots(data: [u8], flags: u32, stride: u64) -> Vec<MdlMorphSlot> {
+    let out: Vec<MdlMorphSlot> = []
+    if flags & MDL_VFLAG_POSITION4 == 0 { return out }
+    for i in 0..data.len() / stride {
+        let slot = f32_at(data, i * stride + 12)
+        if slot >= 1.0 && std.f32.is_finite(slot) && std.f32.trunc(slot) == slot {
+            out.push(MdlMorphSlot { vertex: i.to_u32(), slot: std.f32.to_u32_sat(slot) - 1 })
+        }
+    }
+    out
+}
+
+/// `data` holds whole vertices of `stride` bytes, the sum of the sizes of the attributes in `flags`.
+priv fn unpack_vertices(data: [u8], flags: u32, stride: u64) -> Vec<MdlVertex> {
+    let count = data.len() / stride
+    let out: Vec<MdlVertex> = Vec.with_capacity(count)
+    let at: u64 = 0
+    for _ in 0..count {
+        let v = MdlVertex {
+            position: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            tex_coord: [0.0; 2],
+            tex_coord_extra: [0.0; 2],
+            blend_indices: [0; 4],
+            blend_weights: [1.0, 0.0, 0.0, 0.0],
+        }
+        if flags & MDL_VFLAG_POSITION != 0 {
+            v.position = vec3_at(data, at)
+            at += 12
+        } else if flags & MDL_VFLAG_POSITION4 != 0 {
+            v.position = vec3_at(data, at)
+            at += 16
+        }
+        if flags & MDL_VFLAG_NORMAL != 0 {
+            v.normal = vec3_at(data, at)
+            at += 12
+        }
+        if flags & MDL_VFLAG_TANGENT4 != 0 {
+            v.tangent = vec4_at(data, at)
+            at += 16
+        }
+        if flags & MDL_VFLAG_BLEND_INDICES != 0 {
+            for i in 0u64..4 { v.blend_indices[i] = std.bytes.load_u32_le(data, at + i * 4) }
+            at += 16
+        }
+        if flags & MDL_VFLAG_BLEND_WEIGHTS != 0 {
+            v.blend_weights = vec4_at(data, at)
+            at += 16
+        }
+        if flags & MDL_VFLAG_TEXCOORD != 0 {
+            v.tex_coord = vec2_at(data, at)
+            at += 8
+        }
+        if flags & MDL_VFLAG_TEXCOORD_VEC4 != 0 {
+            v.tex_coord = vec2_at(data, at)
+            v.tex_coord_extra = vec2_at(data, at + 8)
+            at += 16
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn parse_mdls_section(mut r: std.bytes.Reader) -> MdlSkeleton fails { Error } {
+    let mdls_version = read_mdl_magic(mut r, "MDLS")?
+    let section_end = read_u32(mut r, "MDLS section_end_offset")?.to_u64()
+    let bone_count = read_u32(mut r, "MDLS bone_count")?
+    if bone_count > MDL_MAX_BONES {
+        fail out_of_bounds("MDLS bone_count $bone_count exceeds cap $MDL_MAX_BONES")
+    }
+    let bones: Vec<MdlBone> = Vec.with_capacity(bone_count.to_u64())
+    for _ in 0..bone_count {
+        let name = read_nul_str(mut r, MDL_MAX_PATH_LEN, "MDLS bone name")?
+        let flags = read_u32(mut r, "MDLS bone flags")?
+        let parent = read_i32(mut r, "MDLS bone parent")?
+        let matrix_len = read_u32(mut r, "MDLS bone matrix_byte_size")?
+        if matrix_len != 64 {
+            fail out_of_bounds("MDLS bone `$name` matrix_byte_size $matrix_len != 64")
+        }
+        let bind_local_matrix = read_mat4(mut r, "MDLS bone bind_local_matrix")?
+        let constraints_json = read_nul_str(mut r, MDL_MAX_JSON_LEN, "MDLS bone constraints_json")?
+        bones.push(MdlBone { name: move name, flags, parent, bind_local_matrix, constraints_json: move constraints_json })
+    }
+
+    let tail = if section_end < r.pos() + 3 {
+        MdlsTail { controllers: [], poses: .None }
+    } else {
+        // What cannot be read there must not cost the skeleton.
+        parse_mdls_tail(mut r, bone_count.to_u64(), section_end) catch {
+            _ => MdlsTail { controllers: [], poses: .None }
+        }
+    }
+    // Skips the physics after the poses.
+    if section_end >= r.pos() { seek_to(mut r, section_end, "MDLS section_end_offset")? }
+    let MdlsTail { controllers, poses } = move tail
+    MdlSkeleton { mdls_version, bones: move bones, default_local_poses: move poses, controllers: move controllers }
+}
+
+priv struct MdlsTail {
+    controllers: Vec<MdlController>,
+    poses: Option<Vec<[f32; 16]>>,
+}
+
+/// Parses what follows the bones: a `u16` count of controllers, each with a name, a bone, a kind
+/// and a matrix, and then a flag byte and the matrices of the pose at rest.
+priv fn parse_mdls_tail(mut r: std.bytes.Reader, bone_count: u64, section_end: u64) -> MdlsTail fails { Error } {
+    let controllers: Vec<MdlController> = []
+    for _ in 0..read_u16(mut r, "MDLS controller_count")? {
+        skip_nul_str(mut r, MDL_MAX_PATH_LEN, "MDLS controller name")?
+        controllers.push(MdlController {
+            bone: read_u32(mut r, "MDLS controller bone")?,
+            kind: if read_u32(mut r, "MDLS controller kind")? == 0 { .Target } else { .Orientation },
+            bind_matrix: read_mat4(mut r, "MDLS controller bind_matrix")?,
+        })
+    }
+    let has_poses = read_u8(mut r, "MDLS tail has_default_pose")? != 0
+    if !has_poses || bone_count == 0 || section_end < r.pos() + bone_count * 64 {
+        return MdlsTail { controllers: move controllers, poses: .None }
+    }
+    let poses: Vec<[f32; 16]> = Vec.with_capacity(bone_count)
+    for _ in 0..bone_count { poses.push(read_mat4(mut r, "MDLS default_local_pose")?) }
+    MdlsTail { controllers: move controllers, poses: .Some(move poses) }
+}
+
+priv fn parse_mdat_section(mut r: std.bytes.Reader) -> Vec<MdlAttachment> fails { Error } {
+    let _ = read_mdl_magic(mut r, "MDAT")?
+    let section_end = read_u32(mut r, "MDAT section_end_offset")?.to_u64()
+    let count = read_u16(mut r, "MDAT attachment_count")?
+    if count > MDL_MAX_ATTACHMENTS {
+        fail out_of_bounds("MDAT attachment_count $count exceeds cap $MDL_MAX_ATTACHMENTS")
+    }
+    let out: Vec<MdlAttachment> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count {
+        out.push(MdlAttachment {
+            bone_index: read_u16(mut r, "MDAT attachment bone_index")?,
+            name: read_nul_str(mut r, MDL_MAX_PATH_LEN, "MDAT attachment name")?,
+            local_matrix: read_mat4(mut r, "MDAT attachment local_matrix")?,
+        })
+    }
+    if section_end >= r.pos() { seek_to(mut r, section_end, "MDAT section_end_offset")? }
+    out
+}
+
+/// Reads the flag that leaves a bone or a controller to the other clips, and its keyframes.
+priv fn read_bone_track(mut r: std.bytes.Reader, clip: str) -> MdlControllerTrack fails { Error } {
+    let excluded = read_u32(mut r, "MDLA bone_track excluded")? != 0
+    let data = read_track_bytes(mut r, clip, "bone_track", MDL_KEYFRAME_BYTES)?
+    let count = data.len() / MDL_KEYFRAME_BYTES
+    let keyframes: Vec<MdlBoneKeyframe> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * MDL_KEYFRAME_BYTES
+        keyframes.push(MdlBoneKeyframe {
+            position: vec3_at(data, at),
+            rotation: vec3_at(data, at + 12),
+            scale: vec3_at(data, at + 24),
+        })
+    }
+    MdlControllerTrack { excluded, keyframes: move keyframes }
+}
+
+/// Reads a `u32` length and that many bytes, which must be whole values of `size` bytes.
+priv fn read_track_bytes(mut r: std.bytes.Reader, clip: str, what: str, size: u64) -> [u8] from { r } fails { Error } {
+    let len = read_u32(mut r, "MDLA track byte_len")?.to_u64()
+    if len > MDL_MAX_TRACK_BYTES || len % size != 0 {
+        fail out_of_bounds("MDLA anim `$clip` $what byte_len $len invalid (cap $MDL_MAX_TRACK_BYTES, multiple of $size)")
+    }
+    read_bytes(mut r, len, "MDLA track values")?
+}
+
+/// The floats in `data`, without the bytes that do not make a whole one.
+priv fn floats(data: [u8]) -> Vec<f32> {
+    let count = data.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count { out.push(f32_at(data, i * 4)) }
+    out
+}
+
+/// Reads an unknown `u32` and a track of floats.
+priv fn read_scalar_track(mut r: std.bytes.Reader, clip: str, what: str) -> Vec<f32> fails { Error } {
+    skip_bytes(mut r, 4, "MDLA scalar track unk")?
+    floats(read_track_bytes(mut r, clip, what, 4)?)
+}
+
+/// Adds the clips to `animations`, also those before a damaged one. Every clip has a track for each
+/// of the `controller_count` controllers of the skeleton after the ones of the bones.
+priv fn parse_mdla_section(mut r: std.bytes.Reader, controller_count: u64, mut animations: Vec<MdlAnimation>) fails { Error } {
+    let version = read_mdl_magic(mut r, "MDLA")?
+    let section_end = read_u32(mut r, "MDLA section_end_offset")?.to_u64()
+    let count = read_u32(mut r, "MDLA animation_count")?
+    if count > MDL_MAX_ANIMATIONS {
+        fail out_of_bounds("MDLA animation_count $count exceeds cap $MDL_MAX_ANIMATIONS")
+    }
+    for _ in 0..count { animations.push(parse_clip(mut r, version, section_end, controller_count)?) }
+    if section_end >= r.pos() { seek_to(mut r, section_end, "MDLA section_end_offset")? }
+}
+
+priv fn parse_clip(mut r: std.bytes.Reader, version: u32, section_end: u64, controller_count: u64) -> MdlAnimation fails { Error } {
+    let id = read_u32(mut r, "MDLA anim id")?
+    skip_bytes(mut r, 4, "MDLA anim unk0")?
+    let name = read_nul_str(mut r, MDL_MAX_PATH_LEN, "MDLA anim name")?
+    let mode = MdlAnimationMode.from_name(read_nul_str(mut r, MDL_MAX_MAGIC, "MDLA anim mode")?)
+    let fps = read_f32(mut r, "MDLA anim fps")?
+    let frame_count = read_u32(mut r, "MDLA anim frame_count")?
+    skip_bytes(mut r, 4, "MDLA anim unk1")?
+
+    let bone_count = read_u32(mut r, "MDLA anim bone_track_count")?
+    if bone_count > MDL_MAX_BONES {
+        fail out_of_bounds("MDLA anim `$name` bone_track_count $bone_count exceeds cap $MDL_MAX_BONES")
+    }
+    let bone_tracks: Vec<Vec<MdlBoneKeyframe>> = Vec.with_capacity(bone_count.to_u64())
+    let excluded_bones: Vec<bool> = Vec.with_capacity(bone_count.to_u64())
+    for _ in 0..bone_count {
+        let MdlControllerTrack { excluded, keyframes } = read_bone_track(mut r, name)?
+        bone_tracks.push(move keyframes)
+        excluded_bones.push(excluded)
+    }
+    let controller_tracks: Vec<MdlControllerTrack> = []
+    for _ in 0..controller_count { controller_tracks.push(read_bone_track(mut r, name)?) }
+
+    let extra_count = read_u32(mut r, "MDLA anim extra_track_count")?
+    if extra_count > MDL_MAX_BONES {
+        fail out_of_bounds("MDLA anim `$name` extra_track_count $extra_count exceeds cap $MDL_MAX_BONES")
+    }
+    let extra_tracks: Vec<Vec<f32>> = Vec.with_capacity(extra_count.to_u64())
+    for _ in 0..extra_count { extra_tracks.push(read_scalar_track(mut r, name, "extra_track")?) }
+
+    let bone_alpha_tracks: Vec<Vec<f32>> = []
+    let morph_tracks: Vec<MdlMorphTrack> = []
+    if version >= 6 {
+        if section_end > r.pos() && read_u8(mut r, "MDLA0006 has_alpha")? != 0 {
+            for _ in 0..bone_count { bone_alpha_tracks.push(read_scalar_track(mut r, name, "bone_alpha")?) }
+        }
+        if section_end > r.pos() && read_u8(mut r, "MDLA0006 has_morph")? != 0 {
+            read_morph_tracks(mut r, name, mut morph_tracks)?
+        }
+        if section_end >= r.pos() + 25 {
+            skip_bytes(mut r, 24, "MDLA0006 clip reserved")?
+            if read_u8(mut r, "MDLA0006 has_extra_bone_block")? != 0 {
+                for _ in 0..bone_count {
+                    skip_bytes(mut r, 4, "MDLA0006 extra_bone unk")?
+                    let _ = read_track_bytes(mut r, name, "extra_bone", 1)?
+                }
+            }
+        }
+        if section_end >= r.pos() + 4 { skip_bytes(mut r, 4, "MDLA0006 clip tail")? }
+    } else {
+        // Older versions end every clip with a trailer of fixed size.
+        let trailer: u64 = match version { 3 => 5, 4 => 6, 5 => 30, _ => 0 }
+        if section_end >= r.pos() + trailer { skip_bytes(mut r, trailer, "MDLA clip trailer")? }
+    }
+    MdlAnimation {
+        id,
+        name: move name,
+        mode,
+        fps,
+        frame_count,
+        bone_tracks: move bone_tracks,
+        excluded_bones: move excluded_bones,
+        controller_tracks: move controller_tracks,
+        extra_tracks: move extra_tracks,
+        bone_alpha_tracks: move bone_alpha_tracks,
+        morph_tracks: move morph_tracks,
+    }
+}
+
+/// Reads the sets of morph targets of a clip, with one track per target that the clip moves.
+priv fn read_morph_tracks(mut r: std.bytes.Reader, clip: str, mut out: Vec<MdlMorphTrack>) fails { Error } {
+    let sets = read_u32(mut r, "MDLA0006 morph_count")?
+    if sets > MDL_MAX_BONES {
+        fail out_of_bounds("MDLA0006 anim `$clip` morph_count $sets exceeds cap $MDL_MAX_BONES")
+    }
+    for _ in 0..sets {
+        let hash = read_u32(mut r, "MDLA0006 morph hash")?
+        for _ in 0..read_u16(mut r, "MDLA0006 morph target_count")? {
+            let target = read_u16(mut r, "MDLA0006 morph target")?
+            let weights = floats(read_track_bytes(mut r, clip, "morph", 1)?)
+            out.push(MdlMorphTrack { hash, target, weights: move weights })
+        }
+    }
+}
+
+/// Parses the morph targets: per target its name, `xyz` offsets as `i16` fractions of a scale in
+/// model units, and one opacity per vertex.
+priv fn parse_mdmp_section(mut r: std.bytes.Reader) -> MdlMorphs fails { Error } {
+    skip_bytes(mut r, 9, "MDMP tag")?
+    skip_bytes(mut r, 4, "MDMP section_end")?
+    let target_count = read_u16(mut r, "MDMP target_count")?
+    let hash = read_u32(mut r, "MDMP hash")?
+    let scale = read_u32(mut r, "MDMP scale")?.to_f32() / 32767.0
+    let targets: Vec<MdlMorphTarget> = []
+    for _ in 0..target_count {
+        skip_bytes(mut r, 8, "MDMP target id")?
+        let name = read_nul_str(mut r, 1024, "MDMP target name")?
+        let len = read_u32(mut r, "MDMP offsets byte_len")?.to_u64()
+        if len > MDL_MAX_TRACK_BYTES || len % 6 != 0 {
+            fail out_of_bounds("MDMP target `$name` offsets byte_len $len invalid")
+        }
+        let data = read_bytes(mut r, len, "MDMP offsets")?
+        let offsets: Vec<[f32; 3]> = Vec.with_capacity(len / 6)
+        for i in 0..len / 6 {
+            offsets.push([
+                std.bytes.load_i16_le(data, i * 6).to_f32() * scale,
+                std.bytes.load_i16_le(data, i * 6 + 2).to_f32() * scale,
+                std.bytes.load_i16_le(data, i * 6 + 4).to_f32() * scale,
+            ])
+        }
+        let opacity_len = read_u32(mut r, "MDMP opacity byte_len")?.to_u64()
+        skip_bytes(mut r, opacity_len, "MDMP opacity")?
+        targets.push(MdlMorphTarget { name: move name, offsets: move offsets })
+    }
+    MdlMorphs { hash, targets: move targets }
+}

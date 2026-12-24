@@ -1,0 +1,191 @@
+/// Turns a path (a file or a wallpaper folder) into something to play.
+namespace fondo
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Shader, Image, Video, Page, PageVideo, Scene, Model, Music }
+
+/// `root` and `entry` are set for pages; `path` for everything else.
+pub struct Source {
+    pub kind: Kind
+    pub path: str = ""
+    pub root: str = ""
+    pub entry: str = ""
+    /// What `project.json` says, if there is one.
+    pub project: Option<biblioteca.WallpaperProject> = .None
+    /// Values by key: what a preset sets for the wallpaper that it belongs to.
+    pub preset: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+}
+
+/// Containers that neither AVFoundation nor WebKit opens on macOS 27.
+priv const CLOSED_FORMATS: [str; 10] = [".avi", ".wmv", ".asf", ".ogv", ".ogg", ".flv", ".mpg", ".mpeg", ".vob", ".rmvb"]
+
+priv fn one_of(s: str, options: [str]) -> bool {
+    for o in options { if o == s { return true } }
+    false
+}
+
+priv fn has_extension(path: str, exts: [str]) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    for e in exts { if low.ends_with(e) { return true } }
+    false
+}
+
+/// The folder and the name of a file path.
+pub fn split_path(path: str) -> (str, str) {
+    if !path.contains("/") { return (".", path.clone()) }
+    let at = path.rfind("/") ?? 0
+    let dir: str = if at == 0 { "/" } else { path[0..at].clone() }
+    (dir, path[at + 1..path.len()].clone())
+}
+
+pub fn source_of_file(path: str) -> Source fails { Failure } {
+    let page = split_path(path)
+    if has_extension(path, [".wgsl"]) { return Source { kind: .Shader, path: path.clone() } }
+    if has_extension(path, [".mp4", ".mov", ".m4v"]) { return Source { kind: .Video, path: path.clone() } }
+    if has_extension(path, [".model3.json"]) { return Source { kind: .Model, path: path.clone() } }
+    if has_extension(path, [".pkg"]) { return Source { kind: .Scene, path: path.clone() } }
+    if has_extension(path, [".html", ".htm"]) { return Source { kind: .Page, root: page.0, entry: page.1 } }
+    // WebKit plays VP8, VP9 and AV1 in either container; other codecs in `.mkv` fail later.
+    if has_extension(path, [".webm", ".mkv"]) { return Source { kind: .PageVideo, root: page.0, entry: page.1 } }
+    if has_extension(path, CLOSED_FORMATS) { fail failure(.UnsupportedVideo, page.1) }
+    Source { kind: .Image, path: path.clone() }
+}
+
+/// Property values as pages expect them: authors write `"true"` and `"150"` for bools and sliders.
+priv fn page_value(kind: str, v: std.json.Value) -> str {
+    let k = std.text.ascii_lower_str(kind.trim())
+    let text = std.text.ascii_lower_str((v.as_str() ?? "").trim())
+    if k == "bool" {
+        if v.is_null() { return "false" }
+        if v.is_number() { return if (v.as_f64() ?? 0.0) != 0.0 { "true" } else { "false" } }
+        if v.is_str() {
+            if one_of(text, ["true", "1", "yes", "on"]) { return "true" }
+            if one_of(text, ["false", "0", "no", "off", ""]) { return "false" }
+        }
+    } else if k == "slider" {
+        if v.is_null() { return "0" }
+        if v.is_str() {
+            let n = std.num.parse_f64(text) catch { std.Malformed { .. } => return v.encode() }
+            return std.json.Value.from_f64(n).encode()
+        }
+    } else if v.is_null() && one_of(k, ["file", "directory", "textinput", "color", "combo"]) {
+        // Never null: pages test these for an empty string.
+        return "\"\""
+    }
+    v.encode()
+}
+
+/// The properties of a page, each as JSON, with the choices in the place of the project's values.
+/// Headings (`text`) are not properties, and a choice for something else is ignored.
+pub fn page_properties(p: biblioteca.WallpaperProject, chosen: std.BTreeMap<str, std.json.Value>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    p.all_properties().for_each { key, prop =>
+        let kind = prop.property_type.clone()
+        if std.text.ascii_lower_str(kind.trim()) != "text" {
+            let value = if chosen.get_view(key) is .Some(v) { page_value(kind, v) } else { page_value(kind, prop.value) }
+            out.push((key.clone(), "{\"value\":$value,\"type\":${std.json.encode(kind)}}"))
+        }
+    }
+    out
+}
+
+/// The object that `applyUserProperties` receives, with what differs from `old`.
+pub fn properties_object(all: [(str, str)], old: [(str, str)]) -> str {
+    let out = "{"
+    for (key, value) in all {
+        let is_same = false
+        for (k, v) in old { if k == key && v == value { is_same = true } }
+        if is_same { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("${std.json.encode(key.clone())}:$value")
+    }
+    out.push("}")
+    out
+}
+
+/// The user's choices on top of those of the preset.
+pub fn Source.choices(s: Source, user: std.BTreeMap<str, std.json.Value>) -> std.BTreeMap<str, std.json.Value> {
+    let out = s.preset.clone()
+    user.for_each { key, value => out.insert(key.clone(), value.clone()) }
+    out
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// Finds what to play at `path`. `steam` are the Steam folders where the wallpaper of a preset may be.
+pub fn open_source(path: str, steam: [str]) -> Source needs { std.sys.Fs } fails { Failure } {
+    if !exists(path) { fail failure(.MissingFile, path) }
+    if biblioteca.is_music_wallpaper_dir(path) { return Source { kind: .Music, path: path.clone() } }
+    if !is_folder(path) { return source_of_file(path)? }
+    let named = std.path.join(path, "project.json")
+    if exists(named) { let _ = biblioteca.WallpaperProject.load_from_dir(path) catch { _ => fail failure(.BadProject, named) } }
+    let .Some(p) = biblioteca.WallpaperProject.load_or_infer_from_dir(path) else { fail failure(.MissingEntry, path) }
+    if preset_hint(p, path) is .Some(hint) {
+        let .Some(target) = find_preset_target(path, hint, steam) else { fail failure(.MissingPresetTarget, hint) }
+        let q = biblioteca.WallpaperProject.load_or_infer_from_dir(target) ?? fail failure(.MissingEntry, target)
+        let out = open_project(target, q)?
+        out.preset = p.preset_overrides()
+        return out
+    }
+    open_project(path, p)?
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn open_project(path: str, p: biblioteca.WallpaperProject) -> Source needs { std.sys.Fs } fails { Failure } {
+    let kind = p.wallpaper_type()
+    if kind.unsupported_reason() is .Some(_) { fail failure(.WindowsApplication, "") }
+    if kind == .Scene { return Source { kind: .Scene, path: path.clone(), project: .Some(p.clone()) } }
+    if kind == .Live2D { return Source { kind: .Model, path: path.clone(), project: .Some(p.clone()) } }
+    let entry = p.resolve_entry_path(path) catch { _ => fail failure(.MissingEntry, p.file) }
+    if !exists(entry) { fail failure(.MissingEntry, p.file) }
+    match kind {
+        .Web => return Source { kind: .Page, root: path.clone(), entry: p.file.trim().clone(), project: .Some(p.clone()) }
+        .Preset | .Music => fail failure(.UnsupportedType, kind.label())
+        // `GIF` and `Image` are types of other programs.
+        _ => {}
+    }
+    source_of_file(entry)?
+}
+
+/// What a preset says about its wallpaper; `.None` for a wallpaper with a file of its own.
+priv fn preset_hint(p: biblioteca.WallpaperProject, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let is_preset = p.wallpaper_type() == .Preset
+    let own = try { exists(p.resolve_entry_path(dir)?) } catch { _ => false }
+    if own && !is_preset { return .None }
+    if p.preset_target() is .Some(t) { return .Some(t.to_owned()) }
+    if is_preset && !p.file.trim().is_empty() { .Some(p.file.trim().clone()) } else { .None }
+}
+
+/// The folder of the wallpaper that a preset names by its Workshop id, its folder, or a file in it.
+/// Another preset does not count.
+priv fn find_preset_target(preset: str, hint: str, steam: [str]) -> Option<str> needs { std.sys.Fs } {
+    let places: Vec<str> = []
+    if std.path.is_abs(hint) {
+        places.push(hint.clone())
+        if std.path.parent_view(hint) is .Some(up) { places.push(up.to_owned()) }
+    }
+    let name = hint.replace("\\", "/")
+    let parts: Vec<str> = [x.clone() for x in name.split("/") if !x.is_empty() && x != "." && x != ".."]
+    let names: Vec<str> = []
+    if !parts.is_empty() { names.push(parts[parts.len() - 1].clone()) }
+    if parts.len() > 1 { names.push(parts[parts.len() - 2].clone()) }
+    let roots: Vec<str> = []
+    if std.path.parent_view(std.path.normalize(preset)) is .Some(up) { roots.push(up.to_owned()) }
+    if biblioteca.find_wallpaper_engine(steam) is .Some(we) {
+        roots.push(we.workshop_dir.clone())
+        roots.push(std.path.join(we.install_dir, "projects/defaultprojects"))
+        roots.push(std.path.join(we.install_dir, "projects/myprojects"))
+    }
+    // Our own downloads work without Wallpaper Engine.
+    for s in steam { roots.push(biblioteca.WallpaperEnginePaths.from_library_root(s).workshop_dir.clone()) }
+    for n in names { for r in roots { places.push(std.path.join(r, n)) } }
+    for place in places {
+        if place == preset || !is_folder(place) { continue }
+        let .Some(p) = biblioteca.WallpaperProject.load_or_infer_from_dir(place) else { continue }
+        if p.wallpaper_type() != .Preset && preset_hint(p, place) is .None { return .Some(place.clone()) }
+    }
+    .None
+}

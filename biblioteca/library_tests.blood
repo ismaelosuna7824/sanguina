@@ -1,0 +1,191 @@
+namespace biblioteca
+
+priv fn scan_folder(root: str) -> LibraryScanResult needs { std.sys.Fs } {
+    scan_wallpaper_library_in(.None, [], [root.clone()], .None)
+}
+
+priv fn titles(r: LibraryScanResult) -> Vec<str> { [e.title.clone() for e in r.entries] }
+
+test "scans a folder and finds by id or title" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("library")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        put("$root/100001/project.json", r#"{"title":"Rainy Tokyo","type":"scene","file":"scene.json","preview":"preview.jpg","workshopid":"100001"}"#)?
+        put("$root/100001/preview.jpg", "fakejpg")?
+        put("$root/100002/project.json", r#"{"title":"Cyber Loop","type":"video","file":"loop.mp4"}"#)?
+
+        let r = scan_folder(root)
+        assert r.entries.len() == 2
+        assert r.warnings.is_empty()
+        assert r.scanned_roots == [root.clone()]
+        let .Some(by_id) = r.find_by_id_or_title("100001") else { fail std.NotFound {} }
+        assert by_id.title == "Rainy Tokyo"
+        assert by_id.wallpaper_type is .Scene
+        assert by_id.preview_path == .Some("$root/100001/preview.jpg")
+        let .Some(by_title) = r.find_by_id_or_title(" CYBER ") else { fail std.NotFound {} }
+        assert by_title.id == "100002"
+        assert by_title.wallpaper_type is .Video
+        assert r.find_by_id_or_title("") is .None
+        assert r.find_by_id_or_title("nothing") is .None
+    }
+}
+
+test "lists one wallpaper of each type" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("each-type")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cases: Vec<(str, str, WallpaperType)> = [
+            ("application", "app.exe", .Application), ("live2d", "cat.model3.json", .Live2D), ("music", "music.json", .Music),
+            ("preset", "", .Preset), ("scene", "scene.pkg", .Scene), ("video", "clip.mp4", .Video), ("web", "index.html", .Web),
+        ]
+        for c in cases {
+            // Any spelling of the type counts, and an id may be a number.
+            let spelled = std.text.ascii_upper_str(c.0)
+            put("$root/${c.0}/project.json", "{\"title\": \"A ${c.0}\", \"type\": \"$spelled\", \"file\": \"${c.1}\", \"preview\": \"art/p.png\", \"tags\": [\"Tag ${c.0}\", \"Rain\"], \"workshopid\": 7${c.0.len()}}")?
+            put("$root/${c.0}/art/p.png", "x")?
+            if !c.1.is_empty() { put("$root/${c.0}/${c.1}", "x")? }
+        }
+        let r = scan_folder(root)
+        assert r.warnings.is_empty()
+        assert r.entries.len() == cases.len()
+        for i in 0..cases.len() {
+            let e = r.entries[i]
+            let dir = "$root/${cases[i].0}"
+            assert e.title == "A ${cases[i].0}"
+            assert e.wallpaper_type == cases[i].2
+            assert e.dir == dir
+            assert e.id == "7${cases[i].0.len()}"
+            assert e.project.tags == ["Tag ${cases[i].0}", "Rain"]
+            assert e.preview_path == .Some("$dir/art/p.png")
+            let main: Option<str> = if cases[i].1.is_empty() { .None } else { .Some("$dir/${cases[i].1}") }
+            assert e.entry_file == main
+            assert (e.wallpaper_type.unsupported_reason() is .Some(_)) == (cases[i].0 == "application")
+        }
+    }
+}
+
+test "scans the projects of an installation once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("we-projects")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        put("$root/projects/defaultprojects/preset_one/project.json", r#"{"title":"Default Preset","type":"scene","file":"scene.json"}"#)?
+        put("$root/projects/myprojects/local_custom/project.json", r#"{"title":"My Local Scene","type":"scene","file":"scene.json"}"#)?
+        // The second root holds the same projects.
+        let r = scan_wallpaper_library_in(.None, [], ["$root/projects/myprojects"], .Some("$root/assets"))
+        assert titles(r) == ["Default Preset", "My Local Scene"]
+        assert r.entries[0].source is .WeDefaultProject
+        assert r.entries[1].source is .WeMyProject
+        assert r.entries[1].source.label() == "My Project"
+    }
+}
+
+test "a custom folder may hold lone media and one level of folders" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("media")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        put("$root/neon_city.mp4", "fakemp4")?
+        put("$root/preview.jpg", "skipme")?
+        put("$root/sunset.png", "fakepng")?
+        put("$root/loop.GIF", "fakegif")?
+        put("$root/readme.txt", "no")?
+        put("$root/Anime/rain.webm", "fakewebm")?
+        put("$root/Anime/Deep/lost.webm", "too deep")?
+        put("$root/Only/preview.mp4", "alone")?
+        put("$root/SceneProject/project.json", r#"{"title":"Nested Scene","type":"scene","file":"scene.json"}"#)?
+
+        assert !is_single_wallpaper_project_dir(root)
+        assert !is_single_wallpaper_project_dir("$root/none")
+        assert is_single_wallpaper_project_dir("$root/SceneProject")
+        assert is_supported_media_wallpaper_file("$root/loop.GIF")
+        assert !is_supported_media_wallpaper_file("$root/readme.txt")
+
+        let r = scan_folder(root)
+        assert titles(r) == ["loop", "neon_city", "Nested Scene", "preview", "rain", "sunset"]
+        assert r.entries[0].wallpaper_type == .Other { raw: "GIF" }
+        assert r.entries[0].preview_path == .Some("$root/loop.GIF")
+        assert r.entries[1].wallpaper_type is .Video
+        assert r.entries[1].preview_path is .None
+        assert r.entries[1].entry_file == .Some("$root/neon_city.mp4")
+        assert r.entries[5].wallpaper_type.label() == "Image"
+    }
+}
+
+test "preview paths must stay in the wallpaper folder" {
+    for bad in ["", "/etc/a.jpg", "../a.jpg", "sub/../../a.jpg", "\\\\server\\share\\x.jpg", "//server/share/x.jpg", "C:\\x.jpg", "c:x.jpg", "\\x.jpg"] {
+        assert !is_inside_relative(bad)
+    }
+    for good in ["preview.jpg", "./preview.jpg", "art/a..b.png"] { assert is_inside_relative(good) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/wallpaper"
+        std.sys.Fs.make_dir_all(dir)?
+        put("$root/outside.jpg", "x")?
+        assert resolve_preview_path(dir, .Some("$root/outside.jpg")) is .None
+        assert resolve_preview_path(dir, .Some("../outside.jpg")) is .None
+        std.sys.Fs.symlink("$root/outside.jpg", "$dir/link.jpg")?
+        assert resolve_preview_path(dir, .Some("link.jpg")) is .None
+        put("$dir/preview.gif", "x")?
+        assert resolve_preview_path(dir, .Some("link.jpg")) == .Some("$dir/preview.gif")
+    }
+}
+
+test "broken and unsafe wallpapers do not stop the scan" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("unsafe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let root = "$base/root"
+        put("$base/secret.mp4", "x")?
+        put("$base/other.json", r#"{"title":"Stolen","file":"a.mp4"}"#)?
+        put("$root/broken/project.json", "{ nope")?
+        put("$root/climbs/project.json", r#"{"title":"Climbs","type":"video","file":"../../secret.mp4"}"#)?
+        put("$root/links/project.json", r#"{"title":" ","type":"video","file":"clip.mp4","workshopid":" "}"#)?
+        std.sys.Fs.symlink("$base/secret.mp4", "$root/links/clip.mp4")?
+        std.sys.Fs.make_dir_all("$root/stolen")?
+        std.sys.Fs.symlink("$base/other.json", "$root/stolen/project.json")?
+        std.sys.Fs.symlink("$root/climbs", "$root/twice")?
+        // Named to come last: the first path to a folder is the one that is listed.
+        std.sys.Fs.symlink(root, "$root/zloop")?
+        std.sys.Fs.symlink("$base/none", "$root/dangling")?
+
+        let r = scan_folder(root)
+        // A blank title falls back to the id, and a blank id to the folder's name.
+        assert titles(r) == ["Climbs", "links"]
+        assert r.entries[0].entry_file is .None
+        assert r.entries[1].entry_file is .None
+        assert r.warnings.len() == 2
+        assert r.warnings[0].starts_with("skipped `$root/broken`: cannot parse")
+        assert r.warnings[1].starts_with("skipped `$root/stolen`: cannot read")
+    }
+}
+
+test "scans our data root and the steam folders" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("data-root")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = DataPaths.new("${tmp.path()}/data")
+        let own = WallpaperEnginePaths.from_library_root(data.steam())
+        let client = WallpaperEnginePaths.from_library_root("${tmp.path()}/Steam")
+        put("${own.workshop_dir}/11/project.json", r#"{"title":"Ours","file":"a.mp4"}"#)?
+        put("${data.downloads()}/clip.mp4", "x")?
+        put("${data.catalog()}/free/project.json", r#"{"title":"Free","file":"a.mp4"}"#)?
+        put("${client.workshop_dir}/22/project.json", r#"{"title":"Theirs","file":"a.mp4"}"#)?
+        // Without Wallpaper Engine's files, the Steam client's items are not looked for.
+        let before = scan_wallpaper_library_in(.Some(data.clone()), [data.steam(), client.library_root.clone()], [], .None)
+        assert titles(before) == ["Ours", "clip", "Free"]
+        std.sys.Fs.make_dir_all(client.assets_dir)?
+        let after = scan_wallpaper_library_in(.Some(data.clone()), [data.steam(), client.library_root.clone()], [], .None)
+        assert titles(after) == ["Ours", "Theirs", "clip", "Free"]
+        assert after.entries[0].id == "11"
+        assert after.entries[0].source is .SteamWorkshop
+        let chosen = scan_wallpaper_library_in(.None, [], [], .Some(client.assets_dir))
+        assert titles(chosen) == ["Theirs"]
+        assert scan_wallpaper_library_in(.None, [], [], .None).entries.is_empty()
+    }
+}

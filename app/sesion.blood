@@ -1,0 +1,178 @@
+/// What every kind of wallpaper shares while it plays: the settings, the displays, the manager, the
+/// clock, the sound and the desktop icons.
+namespace fondo
+
+/// Animation time that stops while nothing is drawn, so it resumes where it was.
+@derive(Copy)
+pub struct Reloj { pub t: f64 = 0.0, pub last: f64 = 0.0, pub running: bool = false }
+
+/// Advances to host time `now`, at `rate`; only an interval that starts and ends running counts.
+pub fn Reloj.advance(mut r: Reloj, now: f64, running: bool, rate: f64) {
+    if r.running && running { r.t += (now - r.last) * rate }
+    r.last = now
+    r.running = running
+}
+
+/// While the icons are covered the idle time is read this often, so that they come back at once.
+priv const COVERED_POLL: f64 = 0.2
+/// How often other apps are listened to.
+priv const LISTEN_POLL: f64 = 0.25
+
+/// Seconds of pause after which the memory of a wallpaper may go.
+priv const FREE_AFTER: f64 = 2.0
+
+/// Whether the wallpaper covers the desktop icons after `idle` seconds without input.
+pub fn covers_icons(minutes: f64, idle: f64) -> bool { minutes > 0.0 && idle >= minutes * 60.0 }
+
+pub struct Session {
+    pub now: Settings
+    /// The settings of the arguments.
+    priv base: Settings
+    pub w: Watch = Watch.new()
+    pub s: FondoState = FondoState { now: 0.0, flags: 8, displays: 0 }
+    pub clock: Reloj = Reloj {}
+    pub sound: Sound = Sound {}
+    pub hover: Hover = Hover {}
+    priv link: Link = Link {}
+    /// Nothing moves and nothing sounds, so nobody needs to know whether it is covered. The loops say so.
+    pub rests: bool = false
+    priv was_resting: bool = false
+    /// The wallpaper follows the cursor. The loops say so; events are only asked for while it runs.
+    pub follows_cursor: bool = false
+    priv is_tracking: bool = false
+    priv covers: bool = false
+    /// Since when nothing runs and nothing has to be drawn.
+    priv idle_since: Option<f64> = .None
+    /// Seconds until the idle time can matter.
+    priv icons_in: f64 = 0.0
+    /// The manager knows that the wallpaper is on screen.
+    priv is_announced: bool = false
+}
+
+/// Starts from the arguments, and from the manager's first settings if there is one.
+pub fn Session.start(base: Settings) -> Session needs { Host, std.sys.Stdio } {
+    let x = Session { now: base.clone(), base: base.clone() }
+    x.link.greet(base, mut x.now)
+    x
+}
+
+pub fn Session.is_over(x: Session) -> bool { (x.s.flags & S_QUIT) != 0 || x.link.has_ended }
+
+pub fn Session.ticked(x: Session) -> bool { (x.s.flags & S_TICK) != 0 }
+
+/// One line for the terminal.
+pub fn Session.note(x: Session, n: Note, parts: [str]) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fondo: ${n.say(x.now.language, parts)}")
+}
+
+/// Tells why the wallpaper ends.
+pub fn Session.report(x: Session, f: Failure) needs { std.sys.Stdio } {
+    x.link.tell(f.event())
+    std.sys.Stdio.eprintln("fondo: ${f.say(x.now.language)}")
+}
+
+/// The last change needs a new process.
+pub fn Session.refuse(x: Session) needs { std.sys.Stdio } { x.link.tell("{\"evento\":\"no_aplicado\"}") }
+
+/// Opens the connection to the desktop. No window exists yet.
+pub fn Session.open(x: Session) needs { Host } fails { Failure } {
+    check(Host.init(), "")?
+    Host.target(x.now.display)
+}
+
+/// Reads the displays for the first time; everything counts as changed.
+pub fn Session.first(mut x: Session) -> Changes needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
+} {
+    x.s = FondoState { now: Host.clock(), flags: S_DISPLAYS | S_TICK, displays: 0 }
+    let _ = x.settle(Changes {})
+    Changes.all()
+}
+
+/// Only a notification can make a difference.
+fn Session.is_asleep(x: Session) -> bool { x.rests && x.now.music.is_empty() && x.w.is_settled() }
+
+/// Waits for the next thing to do, at most `wait` seconds, and returns what changed.
+pub fn Session.turn(mut x: Session, wait: f64) -> Changes needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
+} {
+    let most = if x.is_asleep() { wait } else { std.f64.min(wait, x.w.poll()) }
+    if !x.is_announced || !x.w.all_shown() { most = std.f64.min(most, FIRST_FRAME_POLL) }
+    if x.now.hide_icons > 0.0 || x.covers { most = std.f64.min(most, x.icons_in) }
+    if x.now.free_on_pause && x.idle_since is .Some(at) && x.s.now - at < FREE_AFTER { most = std.f64.min(most, FREE_AFTER) }
+    if x.sound.is_listening() { most = std.f64.min(most, LISTEN_POLL) }
+    Host.wait(most, mut x.s)
+    let old: Option<Settings> = .None
+    if (x.s.flags & S_INPUT) != 0 {
+        let before = x.now.clone()
+        x.link.read(0.0, x.base, mut x.now)
+        old = .Some(before)
+    }
+    let c = if old is .Some(before) { x.now.changes(before) } else { Changes {} }
+    if c.target {
+        Host.target(x.now.display)
+        x.s.flags |= S_DISPLAYS
+    }
+    if c.fps { Host.fps(x.now.fps) }
+    x.settle(c)
+}
+
+/// Brings the displays, the sound, the icons and the clock up to the current moment.
+fn Session.settle(mut x: Session, so_far: Changes) -> Changes needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
+} {
+    let c = so_far
+    let rests = x.is_asleep()
+    c.displays = (x.s.flags & S_DISPLAYS) != 0
+    c.paused = x.w.update(x.s, x.now.policy(), c.policy || x.was_resting != rests, rests, x.now.language)
+    x.was_resting = rests
+    x.w.reveal(x.s.now)
+    if !x.is_announced && x.w.all_shown() {
+        x.is_announced = true
+        x.link.tell("{\"evento\":\"listo\"}")
+    }
+    let running = x.w.running()
+    if running || x.w.any_due() || !x.w.all_shown() { x.idle_since = .None }
+    else if x.idle_since is .None { x.idle_since = .Some(x.s.now) }
+    c.sound = x.sound.step(x.now, running, x.w.is_muted, x.s.now)
+    if c.sound {
+        if x.sound.level > 0.0 { x.note(.Sound, [std.text.show(x.sound.level)]) } else { x.note(.Muted, []) }
+    }
+    if x.now.hide_icons > 0.0 || x.covers {
+        let idle = Host.idle()
+        let covers = covers_icons(x.now.hide_icons, idle)
+        x.icons_in = if covers { COVERED_POLL } else { std.f64.max(x.now.hide_icons * 60.0 - idle, COVERED_POLL) }
+        if covers != x.covers { Host.cover_icons(int(covers)) }
+        x.covers = covers
+    }
+    // A press that is held keeps its release coming.
+    let tracks = x.follows_cursor && (running || x.hover.held)
+    if tracks != x.is_tracking { Host.track_mouse(int(tracks)) }
+    x.is_tracking = tracks
+    x.clock.advance(x.s.now, running, x.now.rate)
+    c
+}
+
+/// The wallpaper has been paused for long enough to give back its memory, and the user wants that.
+pub fn Session.may_free(x: Session) -> bool {
+    x.now.free_on_pause && x.idle_since is .Some(at) && x.s.now - at >= FREE_AFTER
+}
+
+/// Waits, with the wallpaper out of memory and its last picture on screen, until a display needs a
+/// frame. The next player starts from scratch, so everything counts as changed.
+pub fn Session.sleep(mut x: Session) -> Changes needs {
+    Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
+} {
+    x.follows_cursor = false
+    x.rests = false
+    Host.still(1)
+    Host.trim_layers()
+    while !x.is_over() {
+        if x.turn(std.f64.INFINITY).is_visible() { x.w.redraw() }
+        if x.w.any_due() { break }
+    }
+    Host.still(0)
+    Changes.all()
+}
+
+pub fn Session.close(mut x: Session) needs { audio.Taps, audio.Tools, audio.Voices } { x.sound.close() }

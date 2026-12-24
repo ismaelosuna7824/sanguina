@@ -1,0 +1,195 @@
+namespace audio
+
+priv fn sound(name: str, mode: SoundMode, start_silent: bool) -> SoundSpec {
+    SoundSpec { name: name.clone(), tracks: [[1]], mode, start_silent }
+}
+
+priv fn started(specs: [SoundSpec]) -> SoundPlayer needs { Voices } { SoundPlayer.start(specs, 1.0, false, 7, 0.0) }
+
+priv fn playing(p: SoundPlayer) -> Vec<str> needs { Voices } {
+    let out: Vec<str> = []
+    for s in p.layer_states() { if s.playing { out.push(s.name.clone()) } }
+    out
+}
+
+test "modes are read as Wallpaper Engine writes them" {
+    assert SoundMode.parse("Random ") == .Random
+    assert SoundMode.parse("single") == .Single
+    assert SoundMode.parse("loop") == .Loop
+    assert SoundMode.parse("") == .Loop
+}
+
+test "a layer starts, changes volume, pauses and stops" {
+    provide { FakeVoices } {
+        let quiet = SoundSpec { volume: 0.5, ..sound("ambient", .Loop, false) }
+        let p = SoundPlayer.start([quiet, sound("jump", .Single, true)], 0.0, true, 1, 0.0)
+        assert VoicesControl.live() == [1]
+        assert VoicesControl.paused(1)
+        assert VoicesControl.repeats(1)
+        assert VoicesControl.volume(1) == 0.0
+        p.set_master_volume(0.5)
+        assert VoicesControl.volume(1) == 0.25
+        p.set_master_volume(std.f32.NAN)
+        assert VoicesControl.volume(1) == 0.0
+        p.set_master_volume(9.0)
+        assert VoicesControl.volume(1) == 0.5
+        p.set_paused(false, 1.0)
+        assert !VoicesControl.paused(1)
+        p.play("jump")
+        assert VoicesControl.live() == [1, 2]
+        p.set_paused(true, 2.0)
+        assert VoicesControl.paused(1) && VoicesControl.paused(2)
+        p.stop()
+        assert p.layer_count() == 0
+        assert VoicesControl.live().is_empty()
+        assert VoicesControl.unloaded() == 2
+    }
+}
+
+test "tracks that do not decode are named, and a layer without tracks is left out" {
+    provide { FakeVoices } {
+        let half = SoundSpec { name: "half", tracks: [[255], [3]] }
+        let broken = SoundSpec { name: "broken", tracks: [[], [255, 1]] }
+        let p = started([half, broken, SoundSpec { name: "none", tracks: [] }])
+        assert p.layer_count() == 1
+        assert playing(p) == ["half"]
+        let r = p.rejected()
+        assert r.len() == 3
+        assert r[0] == RejectedTrack { layer: "half", track: 0, code: 1954115647 }
+        assert r[2].layer == "broken" && r[2].track == 1
+        p.play("broken")
+        p.stop_layer("nobody")
+        assert VoicesControl.history() == [3]
+    }
+}
+
+test "scripts choose which music layer sounds" {
+    provide { FakeVoices } {
+        let p = started([sound("day", .Loop, true), sound("night", .Loop, true)])
+        assert playing(p).is_empty()
+        // Scripts often call `play()` every frame: one voice all the same.
+        p.play("day")
+        p.play("day")
+        assert playing(p) == ["day"]
+        assert VoicesControl.live() == [1]
+
+        p.stop_layer("day")
+        p.play("night")
+        assert playing(p) == ["night"]
+        assert VoicesControl.live() == [2]
+
+        p.pause_layer("night")
+        assert playing(p).is_empty()
+        p.set_paused(true, 1.0)
+        p.set_paused(false, 2.0)
+        // A script's pause outlives the wallpaper's.
+        assert VoicesControl.paused(2)
+        p.play("night")
+        assert playing(p) == ["night"]
+        assert !VoicesControl.paused(2)
+        assert VoicesControl.live() == [2]
+
+        p.set_layer_volume("night", 0.25)
+        assert VoicesControl.volume(2) == 0.25
+    }
+}
+
+test "a single track that ends is reported and can be played again" {
+    provide { FakeVoices } {
+        let p = started([sound("song", .Single, true)])
+        p.play("song")
+        assert p.playing_changes().is_empty()
+        VoicesControl.play_for(0.5)
+        assert p.playing_changes() == [LayerState { name: "song", playing: false, volume: 1.0 }]
+        assert p.playing_changes().is_empty()
+        p.play("song")
+        assert playing(p) == ["song"]
+        assert VoicesControl.live() == [2]
+    }
+}
+
+test "effects overlap only while they can be heard" {
+    provide { FakeVoices } {
+        let p = started([sound("click", .Single, true)])
+        for _i in 0u64..10 { p.play("click") }
+        assert VoicesControl.live().len() == MAX_VOICES
+        p.stop_layer("click")
+        p.set_master_volume(0.0)
+        for _i in 0u64..10 { p.play("click") }
+        assert VoicesControl.live().len() == 1
+    }
+}
+
+test "a waiting random layer survives play" {
+    provide { FakeVoices } {
+        let p = started([SoundSpec { min_delay: 60.0, max_delay: 60.0, ..sound("birds", .Random, false) }])
+        VoicesControl.play_for(0.5)
+        p.play("birds")
+        assert VoicesControl.live().len() == 1
+        assert playing(p) == ["birds"]
+        assert p.playing_changes().is_empty()
+    }
+}
+
+test "random layers wait between plays and use every track" {
+    let c = new_cycle(3, 13.0, 40.0, 7)
+    let played: [u64; 3] = [0, 0, 0]
+    let elapsed: f32 = 0.0
+    let last: f32 = 0.0
+    while played[0] + played[1] + played[2] < 60 {
+        elapsed += 0.1
+        if advance(mut c, 0.1) is .Some(track) {
+            played[track] += 1
+            assert elapsed - last >= 12.9
+            assert elapsed - last <= 40.3
+            last = elapsed
+        }
+    }
+    for n in played { assert n > 5 }
+}
+
+test "time spent paused is not counted against the next track" {
+    provide { FakeVoices } {
+        let p = started([SoundSpec { min_delay: 10.0, max_delay: 10.0, ..sound("birds", .Random, false) }])
+        VoicesControl.play_for(0.5)
+        p.tick(1.0)
+        p.tick(5.0)
+        p.set_paused(true, 5.0)
+        p.tick(30.0)
+        p.set_paused(false, 60.0)
+        p.tick(65.0)
+        assert VoicesControl.live() == [1]
+        p.tick(66.5)
+        assert VoicesControl.live() == [2]
+        assert !VoicesControl.repeats(2)
+    }
+}
+
+test "looping layers with several tracks never pause" {
+    provide { FakeVoices } {
+        let p = started([SoundSpec { name: "radio", tracks: [[1], [2]] }])
+        assert !VoicesControl.repeats(1)
+        for i in 0u64..50 {
+            VoicesControl.play_for(0.2)
+            p.tick(i.to_f64())
+            assert VoicesControl.live().len() == 1
+        }
+        let heard = VoicesControl.history()
+        assert heard.len() == 51
+        assert heard.contains(1) && heard.contains(2)
+    }
+}
+
+test "without an output a loop is tried again every five seconds" {
+    provide { FakeVoices } {
+        VoicesControl.set_no_output(true)
+        let p = started([sound("rain", .Loop, false)])
+        for i in 0u64..100 { p.tick(i.to_f64() * 0.1) }
+        assert VoicesControl.history().len() == 2
+        VoicesControl.set_no_output(false)
+        p.tick(15.0)
+        p.tick(60.0)
+        assert VoicesControl.history().len() == 3
+        assert VoicesControl.live().len() == 1
+    }
+}

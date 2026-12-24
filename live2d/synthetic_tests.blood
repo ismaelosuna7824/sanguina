@@ -1,0 +1,604 @@
+/// Models made for the tests, as nobody may ship those of Live2D: a writer of `.moc3` files, and a
+/// generator of whole models with some of everything, the same for the same seed.
+namespace live2d
+
+/// Writes a `.moc3` section by section.
+priv struct MocWriter { version: u8, big: bool, counts: Vec<u32>, sections: Vec<(u64, Vec<u8>)>, canvas: [f32; 5] }
+
+fn moc_writer(version: u8, big: bool) -> MocWriter {
+    MocWriter { version, big, counts: Vec.filled(COUNTS, 0), sections: [], canvas: [512.0, 512.0, 768.0, 1024.0, 1536.0] }
+}
+
+fn push_u32(mut out: Vec<u8>, x: u32, big: bool) { if big { out.push_u32_be(x) } else { out.push_u32_le(x) } }
+
+fn put_ints(mut w: MocWriter, slot: u64, xs: [i32]) {
+    let out: Vec<u8> = []
+    for x in xs { push_u32(mut out, x.to_u32(), w.big) }
+    w.sections.push((slot, move out))
+}
+
+fn put_floats(mut w: MocWriter, slot: u64, xs: [f32]) {
+    let out: Vec<u8> = []
+    for x in xs { push_u32(mut out, x.to_bits(), w.big) }
+    w.sections.push((slot, move out))
+}
+
+fn put_shorts(mut w: MocWriter, slot: u64, xs: [u16]) {
+    let out: Vec<u8> = []
+    for x in xs { if w.big { out.push_u16_be(x) } else { out.push_u16_le(x) } }
+    w.sections.push((slot, move out))
+}
+
+fn put_octets(mut w: MocWriter, slot: u64, xs: [u8]) { w.sections.push((slot, xs.to_vec())) }
+
+fn put_ids(mut w: MocWriter, slot: u64, names: [str]) {
+    let out: Vec<u8> = []
+    for n in names {
+        out.push_str(n)
+        out.resize_u8(out.len() + ID_BYTES - n.len(), 0)
+    }
+    w.sections.push((slot, move out))
+}
+
+/// The whole file. A section without bytes is one that is not there.
+fn moc_bytes(w: MocWriter) -> Vec<u8> {
+    let slots = if w.version == 6 { SLOTS + EXTRA_SLOTS } else { SLOTS }
+    let offsets: Vec<u32> = Vec.filled(slots, 0)
+    let body: Vec<u8> = []
+    let start = HEADER_BYTES + slots * 4
+    offsets[0] = start.to_u32()
+    for n in w.counts { push_u32(mut body, n, w.big) }
+    offsets[1] = (start + body.len()).to_u32()
+    for x in w.canvas { push_u32(mut body, x.to_bits(), w.big) }
+    body.resize_u8(body.len() + CANVAS_BYTES - 20, 0)
+    for s in w.sections {
+        if s.1.is_empty() { continue }
+        offsets[s.0] = (start + body.len()).to_u32()
+        body.push_bytes(s.1)
+        body.resize_u8((body.len() + 3) / 4 * 4, 0)
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(b"MOC3")
+    out.push_bytes([w.version, if w.big { 1 } else { 0 }])
+    out.resize_u8(HEADER_BYTES, 0)
+    for at in offsets { push_u32(mut out, at, w.big) }
+    out.push_bytes(body)
+    out
+}
+
+// ---- random numbers ------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+fn roll(mut d: Dice) -> u64 {
+    d.state = d.state + 0x9e37_79b9_7f4a_7c15
+    let z = (d.state ^ (d.state >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+fn below(mut d: Dice, n: u64) -> u64 { roll(mut d) % n }
+/// In thousandths, so that it is the same when it goes through text.
+fn between(mut d: Dice, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * (below(mut d, 1001).to_f32() / 1000.0) }
+
+// ---- models --------------------------------------------------------------------------------------
+
+const PARAMETER_NAMES: [str; 12] = [
+    "ParamAngleX", "ParamAngleY", "PARAM_ANGLE_Z", "ParamBodyAngleX", "ParamEyeBallX", "ParamEyeLOpen", "ParamEyeROpen", "ParamBreath"
+    "ParamHair", "ParamTurn", "ParamShape", "ParamLimit"
+]
+const P_TURN: u64 = 9
+const P_SHAPE: u64 = 10
+const P_LIMIT: u64 = 11
+const PARAMETER_MIN: [f32; 12] = [-30.0, -30.0, -30.0, -10.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]
+const PARAMETER_MAX: [f32; 12] = [30.0, 30.0, 30.0, 10.0, 1.0, 1.0, 1.0, 1.0, 1.0, 360.0, 1.0, 1.0]
+const PARAMETER_DEFAULT: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5]
+
+/// Runs of numbers that sections are made of.
+fn columns(n: u64) -> Vec<Vec<i32>> { [[] for _ in 0..n] }
+fn float_columns(n: u64) -> Vec<Vec<f32>> { [[] for _ in 0..n] }
+fn push_row(mut to: Vec<Vec<i32>>, row: [i32]) { for i in 0..row.len() { to[i].push(row[i]) } }
+fn push_float_row(mut to: Vec<Vec<f32>>, row: [f32]) { for i in 0..row.len() { to[i].push(row[i]) } }
+fn put_columns(mut w: MocWriter, slot: u64, from: Vec<Vec<i32>>) { for i in 0..from.len() { put_ints(mut w, slot + i, from[i]) } }
+fn put_float_columns(mut w: MocWriter, slot: u64, from: Vec<Vec<f32>>) { for i in 0..from.len() { put_floats(mut w, slot + i, from[i]) } }
+
+/// Where something may be, in the space of what it is in: the model, a grid (now and then outside of
+/// it), or around a joint. `u` and `v` go from 0 to 1.
+fn spot(space: u64, u: f32, v: f32) -> [f32; 2] {
+    match space {
+        0 => [u * 1.6 - 0.8, v * 2.4 - 1.2]
+        1 => [u * 1.5 - 0.25, v * 1.5 - 0.25]
+        _ => [u * 0.8 - 0.4, v * 0.8 - 0.4]
+    }
+}
+
+/// Adds the points of a shaken grid, and returns where they start.
+fn push_grid(mut to: Vec<f32>, mut d: Dice, space: u64, rows: u64, cols: u64, corner: [f32; 2], size: f32, shake: f32) -> i32 {
+    let from = to.len().to_i32()
+    for r in 0..=rows {
+        for c in 0..=cols {
+            let at = spot(space, corner[0] + c.to_f32() / cols.to_f32() * size, corner[1] + r.to_f32() / rows.to_f32() * size)
+            to.push(at[0] + between(mut d, -shake, shake))
+            to.push(at[1] + between(mut d, -shake, shake))
+        }
+    }
+    from
+}
+
+/// Adds `count` changes to nothing: what blend shapes add.
+fn push_changes(mut to: Vec<f32>, mut d: Dice, count: u64) -> i32 {
+    let from = to.len().to_i32()
+    for _ in 0..count { to.push(between(mut d, -0.1, 0.1)) }
+    from
+}
+
+/// The forms of the objects, and their colors.
+fn push_colors(mut multiply: Vec<Vec<f32>>, mut screen: Vec<Vec<f32>>, mut d: Dice, count: u64) -> i32 {
+    let from = multiply[0].len().to_i32()
+    for _ in 0..count {
+        push_float_row(mut multiply, [between(mut d, 0.4, 1.0), between(mut d, 0.4, 1.0), between(mut d, 0.4, 1.0)])
+        push_float_row(mut screen, [between(mut d, 0.0, 0.4), between(mut d, 0.0, 0.4), between(mut d, 0.0, 0.4)])
+    }
+    from
+}
+
+/// A model of `mesh_count` meshes with some of everything that its version has. `detail` multiplies
+/// the cells of the meshes.
+fn random_moc(seed: u64, version: u8, big: bool, mesh_count: u64, detail: u64) -> Vec<u8> {
+    let d = Dice { state: seed * 7919 + 17 }
+    let w = moc_writer(version, big)
+    let has_colors = version >= 4
+    let parameters = PARAMETER_NAMES.len()
+
+    // Parameters. The first three have two bindings, and those of the shapes none.
+    let binding_begins: Vec<i32> = []
+    let key_spans = columns(2)
+    let keys: Vec<f32> = []
+    for p in 0..parameters {
+        binding_begins.push(key_spans[0].len().to_i32())
+        if p >= P_SHAPE { continue }
+        for _ in 0u64..(if p < 3 { 2 } else { 1 }) {
+            let n = 2 + below(mut d, 3)
+            // Now and then the keys end before the range does, and what they move disappears.
+            let edge: f32 = if below(mut d, 6) == 0 { 0.8 } else { 1.0 }
+            push_row(mut key_spans, [keys.len().to_i32(), n.to_i32()])
+            for k in 0..n {
+                let x = PARAMETER_MIN[p] + (PARAMETER_MAX[p] - PARAMETER_MIN[p]) * (k.to_f32() / (n - 1).to_f32())
+                keys.push(if k + 1 == n { x * edge } else { x })
+            }
+        }
+    }
+    let bindings = key_spans[0].len()
+    let forms_of: Vec<u64> = [1]
+    let band_spans = columns(2)
+    push_row(mut band_spans, [0, 0])
+    let items: Vec<i32> = []
+    for _ in 0u64..12 {
+        let axes = 1 + below(mut d, 3)
+        push_row(mut band_spans, [items.len().to_i32(), axes.to_i32()])
+        let forms: u64 = 1
+        let first = below(mut d, bindings)
+        for k in 0..axes {
+            let b = (first + k * 5) % bindings
+            items.push(b.to_i32())
+            forms = forms * key_spans[1][b].to_u64()
+        }
+        forms_of.push(forms)
+    }
+
+    // Parts.
+    let part_parents: [i32; 7] = [-1, 0, 0, 0, 5, 0, 4]
+    let part_count = part_parents.len()
+    let part_forms = columns(3)
+    let part_orders: Vec<f32> = []
+    for i in 0..part_count {
+        let band = below(mut d, 13)
+        let forms = if i == 5 { 0 } else { forms_of[band] }
+        push_row(mut part_forms, [band.to_i32(), part_orders.len().to_i32(), forms.to_i32()])
+        for _ in 0..forms { part_orders.push(between(mut d, 300.0, 700.0)) }
+    }
+
+    // Deformers. The parent of each comes before it, but their numbers in the file are mixed.
+    let count: u64 = 9
+    let deformers: Vec<[i32; 3]> = Vec.filled(count, [0, 0, 0])
+    let spaces: Vec<u64> = []
+    let numbers: Vec<u64> = [(i * 4 + 3) % count for i in 0..count]
+    let positions: Vec<f32> = []
+    let multiply = float_columns(3)
+    let screen = float_columns(3)
+    let warps = columns(6)
+    let warp_colors: Vec<i32> = []
+    let warp_opacities: Vec<f32> = []
+    let warp_positions: Vec<i32> = []
+    let rotations = columns(3)
+    let rotation_colors: Vec<i32> = []
+    let rotation_angles: Vec<f32> = []
+    let rotation_forms = float_columns(5)
+    let flips = columns(2)
+    for i in 0..count {
+        let parent: Option<u64> = if i < 2 { .None } else { .Some(below(mut d, i)) }
+        let space: u64 = if parent is .Some(p) { spaces[p] } else { 0 }
+        let band = below(mut d, 13)
+        let forms = forms_of[band]
+        let color: i32 = if has_colors && below(mut d, 2) == 0 { push_colors(mut multiply, mut screen, mut d, forms) } else { -1 }
+        let is_warp = i % 3 != 2
+        spaces.push(if is_warp { 1 } else { 2 })
+        deformers[numbers[i]] = [
+            if parent is .Some(p) { numbers[p].to_i32() } else { -1 }, if is_warp { 0 } else { 1 }
+            if is_warp { warps[0].len().to_i32() } else { rotations[0].len().to_i32() }
+        ]
+        if is_warp {
+            let rows = 1 + below(mut d, 4)
+            let cols = 1 + below(mut d, 4)
+            push_row(mut warps, [band.to_i32(), warp_opacities.len().to_i32(), forms.to_i32(), ((rows + 1) * (cols + 1)).to_i32(), rows.to_i32(), cols.to_i32()])
+            warp_colors.push(color)
+            for _ in 0..forms {
+                warp_opacities.push(between(mut d, 0.7, 1.0))
+                warp_positions.push(push_grid(mut positions, mut d, space, rows, cols, [0.0, 0.0], 1.0, 0.08))
+            }
+        } else {
+            push_row(mut rotations, [band.to_i32(), rotation_forms[0].len().to_i32(), forms.to_i32()])
+            rotation_angles.push(between(mut d, -20.0, 20.0))
+            rotation_colors.push(color)
+            for _ in 0..forms {
+                let at = spot(space, between(mut d, 0.3, 0.7), between(mut d, 0.3, 0.7))
+                push_float_row(mut rotation_forms, [between(mut d, 0.7, 1.0), between(mut d, -40.0, 40.0), at[0], at[1], between(mut d, 0.6, 1.3)])
+                push_row(mut flips, [if below(mut d, 9) == 0 { 1 } else { 0 }, if below(mut d, 9) == 0 { 1 } else { 0 }])
+            }
+        }
+    }
+
+    // Meshes.
+    let meshes = columns(7)
+    let mesh_parents = columns(2)
+    let mesh_colors: Vec<i32> = []
+    let mesh_forms = float_columns(2)
+    let mesh_positions: Vec<i32> = []
+    let mesh_sizes: Vec<u64> = []
+    let mesh_bands = columns(3)
+    let flags: Vec<u8> = []
+    let uvs: Vec<f32> = []
+    let indices: Vec<u16> = []
+    let masks: Vec<i32> = []
+    for i in 0..mesh_count {
+        let parent: Option<u64> = if below(mut d, 4) == 0 { .None } else { .Some(below(mut d, count)) }
+        let space: u64 = if parent is .Some(p) { spaces[p] } else { 0 }
+        let band = below(mut d, 13)
+        let forms = forms_of[band]
+        let rows = (1 + below(mut d, 3)) * detail
+        let cols = (1 + below(mut d, 3)) * detail
+        let size = (rows + 1) * (cols + 1)
+        let mask_count: u64 = if mesh_count > 4 && below(mut d, 3) == 0 { 1 + below(mut d, 2) } else { 0 }
+        push_row(mut meshes, [below(mut d, 2).to_i32(), 0, size.to_i32(), uvs.len().to_i32(), indices.len().to_i32(), (rows * cols * 6).to_i32(), masks.len().to_i32()])
+        // Few different sets, so that some meshes share theirs.
+        let mask = below(mut d, 3)
+        for k in 0..mask_count { masks.push(((mask + k) % mesh_count).to_i32()) }
+        meshes[1][i] = mask_count.to_i32()
+        let blend: u8 = match below(mut d, 5) { 0 => FLAG_ADDITIVE, 1 => FLAG_MULTIPLICATIVE, _ => 0 }
+        flags.push(blend | (if below(mut d, 3) == 0 { FLAG_INVERTED } else { 0 }) | 4)
+        push_row(mut mesh_parents, [if below(mut d, 9) == 0 { -1 } else { below(mut d, part_count).to_i32() }, if parent is .Some(p) { numbers[p].to_i32() } else { -1 }])
+        push_row(mut mesh_bands, [band.to_i32(), mesh_positions.len().to_i32(), forms.to_i32()])
+        mesh_colors.push(if has_colors && below(mut d, 2) == 0 { push_colors(mut multiply, mut screen, mut d, forms) } else { -1 })
+        mesh_sizes.push(size)
+        let corner: [f32; 2] = [between(mut d, 0.0, 0.6), between(mut d, 0.0, 0.6)]
+        // A mesh far outside of its grid, once in a while.
+        if below(mut d, 12) == 0 { corner = [between(mut d, -3.0, 3.0), between(mut d, -3.0, 3.0)] }
+        let extent = between(mut d, 0.3, 0.9)
+        for _ in 0..forms {
+            push_float_row(mut mesh_forms, [between(mut d, 0.5, 1.0), between(mut d, 200.0, 800.0)])
+            mesh_positions.push(push_grid(mut positions, mut d, space, rows, cols, corner, extent, 0.04))
+        }
+        for r in 0..=rows { for c in 0..=cols { uvs.push(c.to_f32() / cols.to_f32()); uvs.push(r.to_f32() / rows.to_f32()) } }
+        for r in 0..rows { for c in 0..cols {
+            let a = (r * (cols + 1) + c).to_u16()
+            let b = a + (cols + 1).to_u16()
+            for k in [a, a + 1, b, a + 1, b + 1, b] { indices.push(k) }
+        } }
+    }
+
+    // Glue between neighbours.
+    let glues = columns(7)
+    let glue_weights: Vec<f32> = []
+    let glue_vertices: Vec<u16> = []
+    let glue_intensities: Vec<f32> = []
+    for i in 0..std.num.min(mesh_count / 3, 6) {
+        let band = below(mut d, 13)
+        let a = i * 2
+        push_row(mut glues, [band.to_i32(), glue_intensities.len().to_i32(), forms_of[band].to_i32(), a.to_i32(), (a + 1).to_i32(), glue_weights.len().to_i32(), 6])
+        for _ in 0..forms_of[band] { glue_intensities.push(between(mut d, 0.0, 1.0)) }
+        for k in 0u64..3 {
+            glue_weights.push(between(mut d, 0.0, 1.0))
+            glue_weights.push(between(mut d, 0.0, 1.0))
+            glue_vertices.push((k % mesh_sizes[a]).to_u16())
+            glue_vertices.push(((k + 1) % mesh_sizes[a + 1]).to_u16())
+        }
+    }
+
+    // Blend shapes: two bindings of the same parameter, limited by another one.
+    if version >= 4 {
+        let first = keys.len().to_i32()
+        for k in [0.0f32, 0.4, 1.0, 0.0, 1.0] { keys.push(k) }
+        let types: Vec<i32> = Vec.filled(parameters, 0)
+        types[P_SHAPE] = 1
+        put_ints(mut w, 114, types)
+        put_ints(mut w, 115, [0 for _ in 0..parameters])
+        types[P_SHAPE] = 2
+        put_ints(mut w, 116, types)
+        put_ints(mut w, 117, [first, first + 3])
+        put_ints(mut w, 118, [3, 2])
+        put_ints(mut w, 119, [0, 0])
+        w.counts[N_SHAPE_BINDINGS] = 2
+        put_ints(mut w, 131, [0, 1])
+        put_ints(mut w, 132, [P_LIMIT.to_i32(), -1])
+        put_ints(mut w, 133, [0, 0])
+        put_ints(mut w, 134, [3, 0])
+        put_floats(mut w, 135, [0.0, 0.5, 1.0])
+        put_floats(mut w, 136, [0.0, 1.0, 0.4])
+        w.counts[N_CONSTRAINT_ITEMS] = 2
+        w.counts[N_CONSTRAINTS] = 2
+        w.counts[N_CONSTRAINT_VALUES] = 3
+        // Binding, first form, forms, first limit and limits.
+        let shapes = columns(5)
+        push_row(mut shapes, [0, warp_positions.len().to_i32(), 3, 0, 2])
+        push_row(mut shapes, [1, mesh_positions.len().to_i32(), 2, 1, 1])
+        push_row(mut shapes, [0, (mesh_positions.len() + 2).to_i32(), 3, 0, 1])
+        for _ in 0u64..3 {
+            warp_opacities.push(1.0)
+            warp_positions.push(push_changes(mut positions, mut d, warps[3][0].to_u64() * 2))
+        }
+        put_ints(mut w, 125, [0])
+        put_ints(mut w, 126, [0])
+        put_ints(mut w, 127, [1])
+        w.counts[N_SHAPE_WARPS] = 1
+        for k in 0u64..5 {
+            push_float_row(mut mesh_forms, [0.0, 0.0])
+            mesh_positions.push(push_changes(mut positions, mut d, mesh_sizes[if k < 2 { 0u64 } else { 1 }] * 2))
+        }
+        put_ints(mut w, 128, [0, 1])
+        put_ints(mut w, 129, [1, 2])
+        put_ints(mut w, 130, [1, 1])
+        w.counts[N_SHAPE_MESHES] = 2
+        if version >= 5 {
+            push_row(mut shapes, [1, rotation_forms[0].len().to_i32(), 2, 0, 0])
+            for _ in 0u64..2 {
+                push_float_row(mut rotation_forms, [0.0, between(mut d, -20.0, 20.0), 0.1, -0.1, between(mut d, -0.2, 0.2)])
+                push_row(mut flips, [0, 0])
+            }
+            put_ints(mut w, 146, [1])
+            put_ints(mut w, 147, [3])
+            put_ints(mut w, 148, [1])
+            w.counts[N_SHAPE_ROTATIONS] = 1
+        }
+        if version == 6 {
+            push_row(mut shapes, [1, part_orders.len().to_i32(), 2, 0, 1])
+            put_ints(mut w, 164, [0])
+            put_ints(mut w, 165, [4])
+            put_ints(mut w, 166, [1])
+            w.counts[N_SHAPE_OFFSCREENS] = 1
+        }
+        put_columns(mut w, 120, shapes)
+        w.counts[N_SHAPE_KEYFORMS] = shapes[0].len().to_u32()
+    }
+
+    // Parts 1, 5 and 4 are drawn aside, the last one inside of the other.
+    let owners: [i32; 3] = [1, 5, 4]
+    if version == 6 {
+        put_ints(mut w, 149, [-1, 0, -1, -1, 2, 1, -1])
+        put_ints(mut w, 153, [(i % 18).to_i32() for i in 0..mesh_count])
+        put_ints(mut w, 155, owners)
+        put_octets(mut w, 156, [0, 8, 0])
+        put_ints(mut w, 157, [0, 0x0101, 0x0410])
+        put_ints(mut w, 158, [0, 0, 0])
+        put_ints(mut w, 159, [0, std.num.min(masks.len(), 1).to_i32(), 0])
+        put_ints(mut w, 160, [(part_orders.len() - 1 - i).to_i32() for i in 0..part_orders.len()])
+        let forms = part_orders.len() + 2
+        put_floats(mut w, 161, [between(mut d, 0.3, 1.0) for _ in 0..forms])
+        put_ints(mut w, 162, [if i % 2 == 0 || multiply[0].is_empty() { -1 } else { (i % multiply[0].len()).to_i32() } for i in 0..forms])
+        put_ints(mut w, 163, [if i % 3 == 0 || screen[0].is_empty() { -1 } else { (i % screen[0].len()).to_i32() } for i in 0..forms])
+        w.counts[N_OFFSCREENS] = 3
+        w.counts[N_OFFSCREEN_KEYFORMS] = forms.to_u32()
+    }
+
+    // Draw order: part 1 has a third of the meshes and part 2, which has another third.
+    if seed % 4 != 3 {
+        let shares: Vec<Vec<i32>> = columns(3)
+        for i in 0..mesh_count { shares[i % 3].push(i.to_i32()) }
+        let aside: i32 = if version == 6 { 1 } else { 0 }
+        let totals: [i32; 3] = [mesh_count.to_i32() + aside * 3, (shares[1].len() + shares[2].len()).to_i32(), shares[2].len().to_i32()]
+        let objects = columns(3)
+        let groups = columns(5)
+        for g in 0u64..3 {
+            let from = objects[0].len().to_i32()
+            for i in shares[g] { push_row(mut objects, [0, i, -1]) }
+            if g < 2 { push_row(mut objects, [1, g.to_i32() + 1, g.to_i32() + 1]) }
+            // The others that are aside have nothing else in them.
+            if g == 0 { for p in [5i32, 4] { push_row(mut objects, [1, p, 0]) } }
+            push_row(mut groups, [from, objects[0].len().to_i32() - from, totals[g], 800, 250])
+        }
+        put_columns(mut w, 81, groups)
+        put_columns(mut w, 86, objects)
+        w.counts[N_GROUPS] = 3
+        w.counts[N_GROUP_OBJECTS] = objects[0].len().to_u32()
+    }
+
+    put_ids(mut w, 3, ["Part$i" for i in 0..part_count])
+    put_columns(mut w, 4, part_forms)
+    put_ints(mut w, 9, part_parents)
+    put_ints(mut w, 16, [x[0] for x in deformers])
+    put_ints(mut w, 17, [x[1] for x in deformers])
+    put_ints(mut w, 18, [x[2] for x in deformers])
+    put_columns(mut w, 19, warps)
+    put_columns(mut w, 25, rotations)
+    put_floats(mut w, 28, rotation_angles)
+    put_ids(mut w, 33, ["Mesh$i" for i in 0..mesh_count])
+    put_columns(mut w, 34, mesh_bands)
+    put_columns(mut w, 39, mesh_parents)
+    put_ints(mut w, 41, meshes[0])
+    put_octets(mut w, 42, flags)
+    for k in 0u64..4 { put_ints(mut w, 43 + k, meshes[k + 2]) }
+    put_ints(mut w, 47, meshes[6])
+    put_ints(mut w, 48, meshes[1])
+    put_ids(mut w, 50, PARAMETER_NAMES)
+    put_floats(mut w, 51, PARAMETER_MAX)
+    put_floats(mut w, 52, PARAMETER_MIN)
+    put_floats(mut w, 53, PARAMETER_DEFAULT)
+    put_ints(mut w, 54, [if i == P_TURN { 1 } else { 0 } for i in 0..parameters])
+    put_ints(mut w, 56, binding_begins)
+    put_floats(mut w, 58, part_orders)
+    // The parts and the warps share this section in the reference.
+    let opacities = warp_opacities.clone()
+    while opacities.len() < part_orders.len() { opacities.push(1.0) }
+    put_floats(mut w, 59, opacities)
+    put_ints(mut w, 60, warp_positions)
+    put_float_columns(mut w, 61, rotation_forms)
+    put_columns(mut w, 66, flips)
+    put_float_columns(mut w, 68, mesh_forms)
+    put_ints(mut w, 70, mesh_positions)
+    put_floats(mut w, 71, positions)
+    put_ints(mut w, 72, items)
+    put_columns(mut w, 73, band_spans)
+    put_columns(mut w, 75, key_spans)
+    put_floats(mut w, 77, keys)
+    put_floats(mut w, 78, uvs)
+    put_shorts(mut w, 79, indices)
+    put_ints(mut w, 80, masks)
+    put_columns(mut w, 91, glues)
+    put_floats(mut w, 98, glue_weights)
+    put_shorts(mut w, 99, glue_vertices)
+    put_floats(mut w, 100, glue_intensities)
+    if has_colors {
+        put_ints(mut w, 105, warp_colors)
+        put_ints(mut w, 106, rotation_colors)
+        put_ints(mut w, 107, mesh_colors)
+        put_float_columns(mut w, 108, multiply)
+        put_float_columns(mut w, 111, screen)
+        w.counts[N_MULTIPLY] = multiply[0].len().to_u32()
+        w.counts[N_SCREEN] = screen[0].len().to_u32()
+    }
+    let counts: [(u64, u64); 23] = [
+        (N_PARTS, part_count), (N_DEFORMERS, count), (N_WARPS, warp_colors.len()), (N_ROTATIONS, rotation_colors.len()), (N_MESHES, mesh_count)
+        (N_PARAMETERS, parameters), (N_PART_KEYFORMS, part_orders.len()), (N_WARP_KEYFORMS, warp_positions.len()), (N_ROTATION_KEYFORMS, rotation_forms[0].len())
+        (N_MESH_KEYFORMS, mesh_positions.len()), (N_POSITIONS, positions.len()), (N_BAND_ITEMS, items.len()), (N_BANDS, forms_of.len()), (N_BINDINGS, bindings)
+        (N_KEYS, keys.len()), (N_UVS, uvs.len()), (N_INDICES, indices.len()), (N_MASKS, masks.len()), (N_GLUES, glues[0].len())
+        (N_GLUE_INFO, glue_weights.len()), (N_GLUE_KEYFORMS, glue_intensities.len()), (N_PARTS, part_count), (N_MESHES, mesh_count)
+    ]
+    for c in counts { w.counts[c.0] = c.1.to_u32() }
+    moc_bytes(w)
+}
+
+// ---- the other files -------------------------------------------------------------------------------
+
+/// A curve of every kind of segment, between `lo` and `hi`.
+fn random_curve(mut d: Dice, target: str, id: str, lo: f32, hi: f32, seconds: f32, extra: str) -> str {
+    let out = "{\"Target\":\"$target\",\"Id\":\"$id\",$extra\"Segments\":[0,${between(mut d, lo, hi)}"
+    let time: f32 = 0.0
+    let step = seconds / 4.0
+    for k in 0u64..4 {
+        let next = time + step
+        let end = between(mut d, lo, hi)
+        match (k + below(mut d, 4)) % 4 {
+            0 => out.push(",0,$next,$end")
+            1 => out.push(",1,${time + step * between(mut d, 0.0, 0.9)},${between(mut d, lo, hi)},${time + step * between(mut d, 0.1, 1.0)},${between(mut d, lo, hi)},$next,$end")
+            2 => out.push(",2,$next,$end")
+            _ => out.push(",3,$next,$end")
+        }
+        time = next
+    }
+    out.push("]}")
+    out
+}
+
+fn random_motion(seed: u64, seconds: f32) -> str {
+    let d = Dice { state: seed }
+    let curves: Vec<str> = [
+        random_curve(mut d, "Parameter", "ParamAngleX", -30.0, 30.0, seconds, ""), random_curve(mut d, "Parameter", "ParamTurn", 0.0, 500.0, seconds, "")
+        random_curve(mut d, "Parameter", "ParamAngleY", -40.0, 40.0, seconds, "\"FadeInTime\":0.3,\"FadeOutTime\":-1,")
+        random_curve(mut d, "Parameter", "ParamShape", 0.0, 1.0, seconds, ""), random_curve(mut d, "Parameter", "ParamLimit", 0.0, 1.0, seconds, "")
+        random_curve(mut d, "Parameter", "Nobody", 0.0, 1.0, seconds, ""), random_curve(mut d, "PartOpacity", "Part2", 0.0, 1.0, seconds, "")
+        random_curve(mut d, "PartOpacity", "Part3", 0.0, 1.0, seconds, ""), random_curve(mut d, "PartOpacity", "Part6", 0.2, 1.0, seconds, "")
+        random_curve(mut d, "Model", "Opacity", 0.5, 1.0, seconds, "")
+    ]
+    if seed % 2 == 0 { curves.push(random_curve(mut d, "Model", "EyeBlink", 0.0, 1.0, seconds, "")) }
+    if seed % 3 == 0 { curves.push(random_curve(mut d, "Parameter", "ParamEyeLOpen", 0.0, 1.0, seconds, "")) }
+    "{\"Version\":3,\"Meta\":{\"Duration\":$seconds,\"Fps\":30,\"Loop\":true,\"AreBeziersRestricted\":${seed % 2 == 1}},\"Curves\":[${std.text.join(curves, ",")}]}"
+}
+
+fn physics_input(id: str, kind: str, weight: u64, reflect: bool) -> str {
+    "{\"Source\":{\"Target\":\"Parameter\",\"Id\":\"$id\"},\"Weight\":$weight,\"Type\":\"$kind\",\"Reflect\":$reflect}"
+}
+
+fn physics_output(id: str, vertex: u64, kind: str, scale: f32, weight: u64, reflect: bool) -> str {
+    "{\"Destination\":{\"Target\":\"Parameter\",\"Id\":\"$id\"},\"VertexIndex\":$vertex,\"Scale\":$scale,\"Weight\":$weight,\"Type\":\"$kind\",\"Reflect\":$reflect}"
+}
+
+const PHYSICS_META: str = "\"PhysicsSettingCount\":2,\"TotalInputCount\":3,\"TotalOutputCount\":4,\"VertexCount\":5,\"EffectiveForces\":{\"Gravity\":{\"X\":0,\"Y\":-1},\"Wind\":{\"X\":0,\"Y\":0}}"
+
+/// Two strands. The second one takes what the first one moves.
+fn random_physics(seed: u64) -> str {
+    let d = Dice { state: seed + 99 }
+    let settings: Vec<str> = []
+    for k in 0u64..2 {
+        let vertices: Vec<str> = []
+        for i in 0..2 + k {
+            vertices.push("{\"Mobility\":${between(mut d, 0.7, 1.0)},\"Delay\":${between(mut d, 0.5, 1.0)},\"Acceleration\":${between(mut d, 0.8, 1.6)},\"Radius\":${if i == 0 { 0.0f32 } else { between(mut d, 3.0, 12.0) }},\"Position\":{\"X\":0,\"Y\":$i}}")
+        }
+        let inputs: Vec<str> = if k == 0 {
+            [physics_input("ParamAngleX", "X", 60, false), physics_input("PARAM_ANGLE_Z", "Angle", 40, true), physics_input("ParamAngleY", "Y", 30, false)]
+        } else { [physics_input("ParamHair", "X", 80, true), physics_input("Nobody", "Angle", 20, false)] }
+        let outputs: Vec<str> = if k == 0 { [physics_output("ParamHair", 1, "Angle", 1.6, 100, false)] } else {
+            [physics_output("ParamBodyAngleX", 2, "Angle", 9.0, 70, true), physics_output("ParamEyeBallX", 1, "X", 0.2, 50, false), physics_output("ParamLimit", 9, "Y", 1.0, 100, false)]
+        }
+        settings.push("{\"Id\":\"S$k\",\"Input\":[${std.text.join(inputs, ",")}],\"Output\":[${std.text.join(outputs, ",")}],\"Vertices\":[${std.text.join(vertices, ",")}],\"Normalization\":{\"Position\":{\"Minimum\":-10,\"Default\":0,\"Maximum\":10},\"Angle\":{\"Minimum\":-10,\"Default\":1,\"Maximum\":10}}}")
+    }
+    let fps = if seed % 2 == 0 { "\"Fps\":60," } else { "" }
+    "{\"Version\":3,\"Meta\":{$fps$PHYSICS_META},\"PhysicsSettings\":[${std.text.join(settings, ",")}]}"
+}
+
+const POSE_JSON: str = "{\"Type\":\"Live2D Pose\",\"FadeInTime\":0.4,\"Groups\":[[{\"Id\":\"Part1\"},{\"Id\":\"Part2\",\"Link\":[\"Part6\"]},{\"Id\":\"Part3\",\"Link\":[]}],[{\"Id\":\"Nobody\"},{\"Id\":\"Part4\"}]]}"
+const EXPRESSION_JSON: str = "{\"Type\":\"Live2D Expression\",\"FadeInTime\":0.5,\"Parameters\":[{\"Id\":\"ParamAngleX\",\"Value\":12},{\"Id\":\"ParamEyeROpen\",\"Value\":0.3,\"Blend\":\"Multiply\"},{\"Id\":\"ParamShape\",\"Value\":0.7,\"Blend\":\"Overwrite\"},{\"Id\":\"Nobody\",\"Value\":1}]}"
+const SECOND_EXPRESSION_JSON: str = "{\"Type\":\"Live2D Expression\",\"Parameters\":[{\"Id\":\"ParamAngleX\",\"Value\":-9,\"Blend\":\"Add\"},{\"Id\":\"ParamAngleY\",\"Value\":5,\"Blend\":\"Overwrite\"}]}"
+const MODEL_JSON: str = r#"{"Version":3,"FileReferences":{"Moc":"doll.moc3","Textures":["textures/0.png","textures/1.png"],"Physics":"doll.physics3.json","Pose":"doll.pose3.json",
+"Expressions":[{"Name":"smile","File":"smile.exp3.json"},{"Name":"sad","File":"sad.exp3.json"}],
+"Motions":{"Idle":[{"File":"motions/idle0.motion3.json","FadeInTime":0.3},{"File":"motions/idle1.motion3.json"}],"TapBody":[{"File":"motions/tap.motion3.json","FadeOutTime":0.1}],"Flick":[{"File":"motions/flick.motion3.json"},{"File":"motions/missing.motion3.json"}]}},
+"Groups":[{"Target":"Parameter","Name":"EyeBlink","Ids":["ParamEyeLOpen","ParamEyeROpen"]},{"Target":"Parameter","Name":"LipSync","Ids":[]}],
+"HitAreas":[{"Id":"Mesh0","Name":"Body"},{"Id":"Nobody","Name":"Head"}]}"#
+
+/// A picture whose colors, edges and transparency tell where each part of it goes.
+fn doll_texture(number: u64) -> Vec<u8> fails { image.Error } {
+    let side: u64 = 64
+    let pixels: Vec<u8> = []
+    for y in 0..side {
+        for x in 0..side {
+            let dx = x.to_f32() - 31.5
+            let dy = y.to_f32() - 31.5
+            let r = (dx * dx + dy * dy).sqrt()
+            let alpha = limit((40.0 - r) * 24.0, 0.0, 255.0).to_u8()
+            let check: u8 = if (x / 8 + y / 8) % 2 == 0 { 255 } else { 120 }
+            pixels.push_bytes(if number == 0 { [(x * 4).to_u8(), check, (y * 4).to_u8(), alpha] } else { [check, (y * 4).to_u8(), (255 - x * 4).to_u8(), alpha] })
+        }
+    }
+    image.png_encode(image.Image { w: side.to_u32(), h: side.to_u32(), pixels: move pixels })?
+}
+
+/// A whole model: names and contents of its files.
+fn random_model(seed: u64, version: u8, big: bool, mesh_count: u64, detail: u64) -> Vec<(str, Vec<u8>)> fails { image.Error } {
+    let text = [
+        ("doll.model3.json", MODEL_JSON.clone()), ("doll.physics3.json", random_physics(seed)), ("doll.pose3.json", POSE_JSON.clone())
+        ("smile.exp3.json", EXPRESSION_JSON.clone()), ("sad.exp3.json", SECOND_EXPRESSION_JSON.clone())
+        ("motions/idle0.motion3.json", random_motion(seed * 4, 2.0)), ("motions/idle1.motion3.json", random_motion(seed * 4 + 1, 3.5))
+        ("motions/tap.motion3.json", random_motion(seed * 4 + 2, 1.0)), ("motions/flick.motion3.json", random_motion(seed * 4 + 3, 0.6))
+    ]
+    let out: Vec<(str, Vec<u8>)> = [("doll.moc3", random_moc(seed, version, big, mesh_count, detail)), ("textures/0.png", doll_texture(0)?), ("textures/1.png", doll_texture(1)?)]
+    for t in text { out.push((t.0.clone(), std.bytes.of_str(t.1))) }
+    out
+}
+
+/// Writes the files of a model under `folder`, and returns its `model3.json`.
+fn write_model(folder: str, files: Vec<(str, Vec<u8>)>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(folder, "motions"))?
+    std.sys.Fs.make_dir_all(std.path.join(folder, "textures"))?
+    for f in files { std.sys.Fs.write(std.path.join(folder, f.0), f.1)? }
+    std.path.join(folder, "doll.model3.json")
+}

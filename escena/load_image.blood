@@ -1,0 +1,489 @@
+/// Loading image layers: flat ones, solid colors, compositions of the scene below, and puppets.
+namespace escena
+
+/// Textures of a flat material by slot, and the animation of the first one.
+priv struct BaseTextures {
+    textures: Vec<grafica.Texture>
+    pages: Vec<grafica.Texture> = []
+    /// Place in [[Textures]]`.sheet_list`.
+    sheet: Option<u64> = .None
+}
+
+/// A puppet mesh, as it is in its file.
+priv struct LoadedPuppet { mesh: formatos.MdlSubmesh, channels: Vec<formatos.MdlSubmesh>, rig: Option<u64> }
+
+/// An image layer while it is built.
+priv struct ImageBuild {
+    object: u64
+    label: str
+    state: LayerState
+    model: Option<biblioteca.ModelDefinition>
+    material: biblioteca.MaterialPass
+    base: BaseTextures
+    /// Takes its image from the scene, and covers all of it.
+    is_compose: bool
+    covers: bool
+    /// Whether other layers sample its image, which is all it is for.
+    is_source: bool
+    size: [f32; 2]
+    /// Size of its images, before and after fitting them to the screen.
+    nominal: (u32, u32)
+    target: TargetSize
+    passes: Vec<Pass> = []
+    effects: Vec<SwitchedEffect> = []
+    capture_into: grafica.Texture = grafica.Texture.NONE
+    clear_first: grafica.Texture = grafica.Texture.NONE
+    /// The finished image of the layer, if something else has to draw it.
+    output: Option<grafica.Texture> = .None
+    /// Image that the channels of the puppet are drawn over.
+    channels_into: Option<grafica.Texture> = .None
+}
+
+/// Changes a material as the `instance` of a layer says.
+priv fn apply_instance(o: biblioteca.SceneObject, mut m: biblioteca.MaterialPass) {
+    let .Some(instance) = o.instance else { return }
+    if instance.get_view("textures") is .Some(list) && list.is_array() {
+        for i in 0..std.num.min(list.len(), MAX_SLOTS) {
+            while m.textures.len() <= i { m.textures.push(.None) }
+            if list.at_view(i) is .Some(v) && v.as_str_view() is .Some(name) && !name.is_empty() { m.textures[i] = .Some(name.to_owned()) }
+        }
+    }
+    copy_fields(instance, "combos", mut m.combos)
+    copy_fields(instance, "constantshadervalues", mut m.constantshadervalues)
+}
+
+priv fn copy_fields(from: std.json.Value, name: str, mut to: std.BTreeMap<str, std.json.Value>) {
+    let .Some(object) = from.get_view(name) else { return }
+    let .Object { keys, .. } = object else { return }
+    for i in 0..keys.len() {
+        let key: view str = keys[i]
+        if object.get_view(key) is .Some(v) { to.insert(key.to_owned(), v.to_owned()) }
+    }
+}
+
+/// Loads the textures of a flat material. Turns on `SPRITESHEET` if the first one is animated.
+fn Scene.base_textures(mut s: Scene, mut g: grafica.Gpu, a: Assets, props: std.BTreeMap<str, std.json.Value>, mut m: biblioteca.MaterialPass, can_animate: bool) -> BaseTextures needs { std.sys.Fs, grafica.Metal } {
+    let out = BaseTextures { textures: [] }
+    for i in 0..m.textures.len() {
+        let name: Option<str> = m.textures[i].clone()
+        if i == 0 && can_animate && name is .Some(first) && animates_texture(m.combos, props) && s.textures.find_sheet(mut g, a, mut s.report, first) is .Some(k) {
+            out.pages = s.textures.sheet_list[k].pages.clone()
+            out.textures.push(out.pages[0])
+            out.sheet = .Some(k)
+            m.combos.insert("SPRITESHEET", std.json.Value.from_i64(1))
+            continue
+        }
+        out.textures.push(if name is .Some(x) { s.textures.find_or_white(mut g, a, mut s.report, x) } else { s.textures.white })
+    }
+    if out.textures.is_empty() { out.textures.push(s.textures.white) }
+    out
+}
+
+/// [[Scene.base_textures]] of a layer, whose slots can also show album covers.
+fn Scene.layer_textures(mut s: Scene, mut g: grafica.Gpu, a: Assets, d: Doc, o: biblioteca.SceneObject, mut m: biblioteca.MaterialPass, is_compose: bool) -> BaseTextures needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    let own = user_textures(m.unknown_fields)
+    let layer: Option<std.json.Value> = if o.instance is .Some(x) && x.get_view("usertextures") is .Some(list) && list.is_array() { .Some(list.to_owned()) } else { .None }
+    while m.textures.len() < std.num.max(list_len(own), list_len(layer)) { m.textures.push(.None) }
+    let covers: Vec<Option<bool>> = [cover_in_slot(own, layer, i) for i in 0..m.textures.len()]
+    let wanted = m.textures.clone()
+    // Covers are loaded apart: their files stand in for them.
+    for i in 0..covers.len() { if covers[i] is .Some(_) { m.textures[i] = .None } }
+    let out = s.base_textures(mut g, a, d.props, mut m, !is_compose)
+    for i in 0..covers.len() {
+        if covers[i] is .Some(previous) { out.textures[i] = s.textures.add_cover_slot(mut g, a, previous, wanted[i].clone(), 1.0)? }
+    }
+    m.textures = move wanted
+    if is_shape(o) && m.textures.is_empty() { out.textures[0] = s.textures.transparent }
+    out
+}
+
+/// Whether a layer is a shape that only its effects draw.
+priv fn is_shape(o: biblioteca.SceneObject) -> bool { is_word(o.shape, "quad") && o.image is .None && o.sprite is .None && o.solid != .Some(true) }
+
+/// Size of the quad of a layer.
+fn Scene.quad_size(s: Scene, g: grafica.Gpu, o: biblioteca.SceneObject, model: Option<biblioteca.ModelDefinition>, base: BaseTextures, covers: bool) -> [f32; 2] {
+    if covers || (base.sheet is .None && o.fullscreen == .Some(true)) { return s.canvas }
+    if layer_size_field(o) is .Some(size) && size[0] > 0.0 && size[1] > 0.0 { return size }
+    if base.sheet is .None {
+        if o.sprite is .Some(_) { return [1.0, 1.0] }
+        // Shapes have no size: the stock light shafts line up if theirs is as tall as the scene.
+        if is_word(o.shape, "quad") && o.image is .None { return [s.canvas[1], s.canvas[1]] }
+    }
+    if model is .Some(m) && m.width is .Some(w) && m.height is .Some(h) && w > 0.0 && h > 0.0 { return [w.to_f32(), h.to_f32()] }
+    if base.sheet is .Some(k) { return s.textures.sheet_list[k].frame_size }
+    if g.info(base.textures[0]) is .Some(i) { [i.natural_size.0.to_f32(), i.natural_size.1.to_f32()] } else { [1.0, 1.0] }
+}
+
+fn Scene.load_image(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, i: u64, order: u64, is_visible: bool) needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let is_source = d.sources.contains(i)
+    let (model, material) = model_and_material(o, a)
+    let reads_scene = if !material.textures.is_empty() && material.textures[0] is .Some(name) { name.starts_with("_rt_") || name.starts_with("_alias_") } else { false }
+    let composes = is_compose(o) || reads_scene
+    let covers = composes && covers_scene(o, d.canvas)
+    let with_effects = has_used_effects(o, d.props)
+    // A custom shader can draw the scene by itself.
+    if !with_effects && (is_empty_group(o, d.props) || (composes && is_plain_shader(material.shader))) {
+        s.skip(d, i, "empty composition layer with no active effects")
+        return
+    }
+    apply_instance(o, mut material)
+    let first_cover = s.textures.covers.len()
+    let base = s.layer_textures(mut g, a, d, o, mut material, composes)?
+    let size = s.quad_size(g, o, model, base, covers)
+    for k in first_cover..s.textures.covers.len() { s.textures.covers[k].aspect = size[0] / std.f32.max(size[1], 1.0) }
+    let puppet: Option<LoadedPuppet> = if composes || is_source { .None } else { s.load_puppet(mut g, a, d, o, model) }
+
+    let nominal = if covers && !s.stage.image.is_none() { s.stage.image_size }
+        else if covers { capped(d.canvas, l.max_target) }
+        // The parts of a puppet are packed in its image, and need all its detail.
+        else { capped((at_least_one(size[0]), at_least_one(size[1])), if puppet is .Some(_) { MAX_TARGET_SIDE } else { l.max_target }) }
+    let state = d.state_of(i, is_visible, d.default_origin(i))
+    let fitted: Option<FittedSize> = if composes || is_source { .None } else { s.fitted_size(l, state, nominal, size, puppet) }
+    let b = ImageBuild {
+        object: i, label: o.name.clone(), state, model: move model, material: move material, base: move base, is_compose: composes, covers, is_source
+        size, nominal, target: if fitted is .Some(f) { f.size() } else { TargetSize.of(nominal) }
+    }
+    let blend = s.layer_blend_shader(mut l, a, d, o, puppet is .Some(_) || is_source)
+    if with_effects {
+        s.build_image_effects(mut g, mut l, a, d, o, mut b, puppet, blend is .Some(_))?
+        if composes && b.passes.is_empty() {
+            s.skip(d, i, "composition layer had no compilable effect passes")
+            return
+        }
+    }
+    if blend is .Some(shader) { s.build_layer_blend(mut g, mut l, a, d, mut b, shader)? }
+
+    let composite: Option<ImageCopy> = .None
+    if is_source {
+        if b.output is .None {
+            if composes { return }
+            s.push_base_pass(mut g, mut l, a, d, mut b)?
+        }
+        let output = b.output ?? grafica.Texture.NONE
+        let shared = s.textures.target(mut g, target_desc(TargetSize.of(target_size(g, output).drawn)))?
+        if d.sources.get_view(i) is .Some(source) { s.textures.by_name.insert(source.key.clone(), shared) }
+        composite = .Some(ImageCopy { from: output, to: shared })
+    }
+
+    let mesh: Option<Mesh> = .None
+    let channels: Vec<ChannelMesh> = []
+    let morph: Vec<MorphMesh> = []
+    let rig: Option<u64> = .None
+    if puppet is .Some(p) {
+        if !p.channels.is_empty() && b.channels_into is .None {
+            // Nothing drew the image yet, and the channels go over it.
+            let later = std.mem.take(mut b.passes)
+            s.push_base_pass(mut g, mut l, a, d, mut b)?
+            b.passes.append_move(move later)
+            b.channels_into = b.output
+        }
+        let built = try s.build_puppet_pass(mut g, mut l, a, d, o, b, p.rig)
+        match move built {
+            .Ok(pass) => b.passes.push(pass)
+            .Err(e) => {
+                s.skip(d, i, "puppet: $e")
+                return
+            }
+        }
+        let uv: [f32; 2] = if b.output is .Some(_) { [1.0, 1.0] } else if g.info(b.base.textures[0]) is .Some(t) { t.uv_scale } else { [1.0, 1.0] }
+        let bytes = mesh_vertices(p.mesh, uv)
+        mesh = .Some(s.mesh_buffers(mut g, bytes, mesh_indices(p.mesh))?)
+        rig = p.rig
+        if !p.mesh.morph_slots.is_empty() && rig is .Some(_) {
+            morph.push(MorphMesh { slots: p.mesh.morph_slots.clone(), rest: [v.position for v in p.mesh.vertices], vertices: bytes })
+        }
+        if b.channels_into is .Some(into) {
+            for c in p.channels {
+                let made = try s.build_channel(mut g, mut l, a, d, b, c, into)
+                match move made {
+                    .Ok(x) => { if move x is .Some(channel) { channels.push(channel) } }
+                    .Err(e) => s.report.problem("${o.name}: painted channel `${c.material_path}`: $e")
+                }
+            }
+        }
+        s.report.puppets += 1
+    } else if b.passes.is_empty() {
+        let built = try s.build_scene_pass(mut g, mut l, a, d, o, b)
+        match move built {
+            .Ok(pass) => b.passes.push(pass)
+            .Err(e) => {
+                s.skip(d, i, "image: $e")
+                return
+            }
+        }
+    }
+    s.finish_image(mut g, l, d, i, order, is_visible, move b, fitted, composite, mesh, rig, move morph, move channels)?
+}
+
+/// Whether a material without effects only shows its texture.
+priv fn is_plain_shader(name: Option<str>) -> bool {
+    let .Some(shader) = name else { return true }
+    if shader.is_empty() { return true }
+    for plain in ["genericimage", "genericimage2", "genericimage3", "genericimage4", "passthrough", "solidlayer"] {
+        if std.text.eq_ignore_ascii_case(shader, plain) { return true }
+    }
+    false
+}
+
+/// Reads the mesh of a puppet. A broken one leaves the flat image.
+fn Scene.load_puppet(mut s: Scene, mut g: grafica.Gpu, a: Assets, d: Doc, o: biblioteca.SceneObject, model: Option<biblioteca.ModelDefinition>) -> Option<LoadedPuppet> needs { std.sys.Fs, grafica.Metal } {
+    let path: str = if model is .Some(m) && m.puppet is .Some(p) { p.clone() } else { "" }
+    if path.is_empty() { return .None }
+    let .Some(data) = a.read(path) else {
+        s.report.problem("${o.name}: puppet `$path` not found")
+        return .None
+    }
+    let read = try formatos.MdlFile.from_bytes(data)
+    if read is .Err(e) { s.report.problem("${o.name}: puppet `$path`: $e") }
+    let .Ok(mdl) = move read else { return .None }
+    let main: u64 = 0
+    for k in 0..mdl.submeshes.len() {
+        if mdl.submeshes[k].submesh_kind == 0 {
+            main = k
+            break
+        }
+    }
+    if main >= mdl.submeshes.len() || mesh_indices(mdl.submeshes[main]).is_empty() { return .None }
+    let rig = s.add_rig(mut mdl, o, d.props, false)
+    if rig is .Some(r) { s.rigs[r].clamp_bones(mut mdl.submeshes[main]) }
+    let mesh = mdl.submeshes[main].clone()
+    let channels = [mdl.submeshes[k].clone() for k in 1..std.num.max(mdl.submeshes.len(), 1) if !mesh_indices(mdl.submeshes[k]).is_empty()]
+    .Some(LoadedPuppet { mesh, channels, rig })
+}
+
+/// The size of the images of a layer, if it changes with its size on screen. Only for puppets, which
+/// stretch parts of their image, and for scenes that zoom.
+fn Scene.fitted_size(s: Scene, l: Load, state: LayerState, nominal: (u32, u32), size: [f32; 2], puppet: Option<LoadedPuppet>) -> Option<FittedSize> {
+    let .Some(v) = l.viewport else { return .None }
+    if s.camera.projection is .Perspective { .. } { return .None }
+    if puppet is .None && !l.zoom_moves { return .None }
+    let side = std.num.max(nominal.0, nominal.1)
+    let unit = s.camera.pixels_per_unit * unit_length(state.parent, state.scale)
+    // While the zoom enlarges a layer, only a part of it is on the screen.
+    let while_zoomed = std.num.min(std.num.max(v.0, v.1) * 2, MAX_TARGET_SIDE)
+    let wide = std.f32.max(size[0], size[1])
+    let pixels: f32 = 0.0
+    let limits: (u32, u32) = (0, 0)
+    if puppet is .Some(p) {
+        pixels = wide * mesh_stretch(p.mesh, size) * EFFECT_DETAIL
+        let largest = std.num.max(while_zoomed, (pixels * unit * l.resting_zoom).to_u32())
+        limits = (std.num.min(side, 64), std.num.min(side, largest))
+    } else {
+        pixels = side.to_f32() / (unit * l.resting_zoom)
+        limits = (side, std.num.max(std.num.min(wide.to_u32(), while_zoomed), side))
+    }
+    if limits.0 >= limits.1 { return .None }
+    .Some(FittedSize.new(pixels, nominal, limits, unit * s.camera.zoom))
+}
+
+/// The shader for a `colorBlendMode` that the GPU does not have. Without the stock header, the layer
+/// keeps its closest blend state. So do puppets and the images for other layers.
+fn Scene.layer_blend_shader(mut s: Scene, mut l: Load, a: Assets, d: Doc, o: biblioteca.SceneObject, is_other: bool) -> Option<traductor.Shader> needs { std.sys.Fs } {
+    if is_other || s.stage.image.is_none() { return .None }
+    let .Some(mode) = shader_blend_mode(o, d.canvas) else { return .None }
+    let combos: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    combos.insert("BLENDMODE", mode.to_i64())
+    let made = try l.translate_own(a, BLEND_VERT, BLEND_FRAG, combos)
+    if made is .Err(e) { s.report.problem("${o.name}: blend mode $mode: $e") }
+    made.ok()
+}
+
+/// Draws the image of the layer, without effects, to the first shared one.
+fn Scene.push_base_pass(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, mut b: ImageBuild) needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    let texture = l.pool.get(mut g, mut s.textures, b.target, 0)?
+    b.passes.push(s.material_pass(mut g, mut l, a, d.props, b.material, MaterialUse {
+        textures: b.base.textures.clone(), pages: b.base.pages.clone(), target: .Image { texture }
+    })?)
+    b.output = .Some(texture)
+}
+
+/// Whether the effects can read the texture of the layer instead of a drawing of it.
+fn ImageBuild.is_plain_image(b: ImageBuild, g: grafica.Gpu) -> bool {
+    let is_generic = b.material.shader is .None || is_word(b.material.shader, "genericimage2") || is_word(b.material.shader, "genericimage4")
+    let is_whole = if g.info(b.base.textures[0]) is .Some(i) { std.f32.abs(i.uv_scale[0] - 1.0) < 1e-4 && std.f32.abs(i.uv_scale[1] - 1.0) < 1e-4 } else { false }
+    !b.is_compose && b.base.sheet is .None && is_generic && is_whole && !b.state.is_tinted() && b.material.constantshadervalues.is_empty()
+}
+
+fn Scene.build_image_effects(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, o: biblioteca.SceneObject, mut b: ImageBuild, puppet: Option<LoadedPuppet>, is_blended: bool) needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+    let ping = l.pool.get(mut g, mut s.textures, b.target, 0)?
+    let pong = l.pool.get(mut g, mut s.textures, b.target, 1)?
+    let has_channels = if puppet is .Some(p) { !p.channels.is_empty() } else { false }
+    let is_direct = b.is_plain_image(g) && !has_channels
+    let to_final = s.can_draw_to_final(l, d, b, puppet is .Some(_) || is_blended)
+    let owner = if d.sources.get_view(b.object) is .Some(source) { source.layer.clone() } else { o.name.clone() }
+    let snapshot = layer_snapshot(owner, b.state, "", o.alignment)
+    // The effects of the reference see the angles in radians, and the layer as visible.
+    snapshot.angles = b.state.angles
+    snapshot.visible = true
+    let blending = if is_shape(o) && o.color_blend_mode is .None && b.material.blending is .None && draws_directly(o, d.props) {
+        "additive"
+    } else {
+        layer_blending(o.color_blend_mode, b.material.blending)
+    }
+    let chain = s.build_chain(mut g, mut l, a, d, Chain {
+        object: b.object, owner, label: o.name.clone(), layer: snapshot, ping, pong
+        direct: if is_direct { .Some(b.base.textures[0]) } else { .None }, size: b.nominal
+        target: if to_final { Target.Final } else { Target.Scene }
+        format: if to_final { s.format } else { l.scene_format }
+        depth: s.depth_test(if b.covers { grafica.Compare.Always } else { grafica.Compare.LessEqual })
+        blending, covers_scene: b.covers, stays: puppet is .Some(_) || b.is_source || is_blended
+    })?
+    if chain.passes.is_empty() { return }
+    if chain.passes[chain.passes.len() - 1].target == .Final { l.draws_to_final = true }
+
+    if b.covers {
+        // The only pass cannot read the scene while it draws to it.
+        if !chain.is_direct { b.capture_into = ping }
+    } else if b.is_compose {
+        let capture: Option<Pass> = if copies_background(o) && !s.stage.image.is_none() { s.build_capture(mut g, mut l, a, ping) } else { .None }
+        if move capture is .Some(p) { b.passes.push(p) } else { b.clear_first = ping }
+    } else if !chain.is_direct {
+        s.push_base_pass(mut g, mut l, a, d, mut b)?
+        if has_channels { b.channels_into = .Some(ping) }
+    } else if l.scripts_tint || is_driven(o.color) || is_driven(o.alpha) {
+        // The effects read the texture itself unless the layer has a color or an opacity.
+        let image = l.pool.tinted_image(mut g, mut s.textures, b.target)?
+        let p = s.material_pass(mut g, mut l, a, d.props, b.material, MaterialUse { textures: b.base.textures.clone(), target: .Image { texture: image } })?
+        p.only_tinted = true
+        b.passes.push(p)
+        for x in mut chain.passes { x.tinted = with_replaced(x.textures, b.base.textures[0], image) }
+    }
+    let ChainResult { passes, output, effects, .. } = move chain
+    b.passes.append_move(move passes)
+    b.effects = move effects
+    if puppet is .Some(_) || b.is_source || is_blended { b.output = .Some(output) }
+}
+
+/// Whether the effects of a layer say that they draw by themselves.
+priv fn draws_directly(o: biblioteca.SceneObject, props: std.BTreeMap<str, std.json.Value>) -> bool {
+    let found = false
+    for e in o.effects {
+        if !effect_is_used(e, props) { continue }
+        for p in e.passes {
+            p.combos.for_each() { k, v => if std.text.eq_ignore_ascii_case(k, "DIRECTDRAW") && plain_combo(v) != 0 { found = true } }
+        }
+    }
+    found
+}
+
+/// Whether a layer is always the last thing drawn, over everything: it can then skip the image of
+/// the scene.
+fn Scene.can_draw_to_final(s: Scene, l: Load, d: Doc, b: ImageBuild, stays: bool) -> bool {
+    if s.stage.image.is_none() || l.has_bloom || l.adjusts_color || d.scripts_reach_layers || stays || !b.covers { return false }
+    if l.last_drawn != .Some(b.object) || !d.starts_shown(b.object) { return false }
+    let o: view biblioteca.SceneObject = d.scene.objects[b.object]
+    if has_script(o.visible) || has_script(o.alpha) { return false }
+    for p in d.parents(b.object) { if can_become_visible(d.scene.objects[p]) { return false } }
+    true
+}
+
+/// The pass that copies what is behind a composition layer.
+fn Scene.build_capture(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, into: grafica.Texture) -> Option<Pass> needs { std.sys.Fs, grafica.Metal } {
+    let made = try { l.translate_own(a, CAPTURE_VERT, CAPTURE_FRAG, std.BTreeMap.new())? }
+    let .Ok(shader) = move made else { return .None }
+    let built = try s.build_pass(mut g, l, PassSpec { shader, textures: [s.stage.image], geometry: .Capture, target: .Image { texture: into } })
+    (move built).ok()
+}
+
+/// Puts the finished image of a layer on a copy of the scene, with the blend mode of the layer.
+fn Scene.build_layer_blend(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, mut b: ImageBuild, shader: traductor.Shader) needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    if b.output is .None { s.push_base_pass(mut g, mut l, a, d, mut b)? }
+    let image = b.output ?? grafica.Texture.NONE
+    let size = TargetSize.of(s.stage.image_size)
+    let below = l.pool.get(mut g, mut s.textures, size, 0)?
+    if below == image { below = l.pool.get(mut g, mut s.textures, size, 1)? }
+    b.passes.push(s.build_pass(mut g, l, PassSpec {
+        shader: shader.clone(), textures: [image, below], format: l.scene_format, depth: s.depth_test(.Always)
+        geometry: if b.covers { Geometry.Full } else { Geometry.WholeQuad }, target: .Scene, copies: [ImageCopy { from: s.stage.image, to: below }]
+    })?)
+}
+
+/// Draws a puppet with its material.
+fn Scene.build_puppet_pass(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, o: biblioteca.SceneObject, b: ImageBuild, rig: Option<u64>) -> Pass needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    let m = b.material.clone()
+    m.cullmode = .Some("nocull")
+    if b.output is .Some(_) {
+        // The image was lit before its effects.
+        m.combos.insert("LIGHTING", std.json.Value.from_i64(0))
+        m.combos.insert("REFLECTION", std.json.Value.from_i64(0))
+    }
+    if rig is .Some(r) {
+        m.combos.insert("SKINNING", std.json.Value.from_i64(1))
+        m.combos.insert("BONECOUNT", std.json.Value.from_i64(s.rigs[r].bone_count().to_i64()))
+        if s.rigs[r].has_bone_alpha() { m.combos.insert("SKINNING_ALPHA", std.json.Value.from_i64(1)) }
+    }
+    let blending = layer_blending(o.color_blend_mode, b.material.blending)
+    if alpha_output_mode(blending) != 0 { m.combos.insert("FRAME_ALPHA_OUTPUT_MODE", std.json.Value.from_i64(alpha_output_mode(blending))) }
+    let textures = b.base.textures.clone()
+    if b.output is .Some(image) { textures[0] = image }
+    s.material_pass(mut g, mut l, a, d.props, m, MaterialUse {
+        textures, blend: grafica.Blend.from_we(blending), depth: s.depth_test(.LessEqual), target: .Scene, geometry: .Some(.Puppet)
+    })?
+}
+
+/// Builds the mesh that paints a channel of a puppet over its image. `.None` if it has no material.
+fn Scene.build_channel(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, b: ImageBuild, mesh: formatos.MdlSubmesh, into: grafica.Texture) -> Option<ChannelMesh> needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    if mesh.material_path.trim().is_empty() { return .None }
+    let .Some(m) = read_material(a, mesh.material_path) else { return .None }
+    let textures = [if t is .Some(name) { s.textures.find_or_white(mut g, a, mut s.report, name) } else { s.textures.white } for t in m.textures]
+    if textures.is_empty() { textures.push(s.textures.white) }
+    if textures.len() < 2 { textures.push(b.base.textures[0]) }
+    let uv: [f32; 2] = if g.info(textures[0]) is .Some(t) { t.uv_scale } else { [1.0, 1.0] }
+    let buffers = s.mesh_buffers(mut g, mesh_vertices(mesh, uv), mesh_indices(mesh))?
+    m.cullmode = .Some("nocull")
+    let pass = s.material_pass(mut g, mut l, a, d.props, m, MaterialUse {
+        textures, blend: grafica.Blend.from_we(m.blending ?? "translucent"), target: .Image { texture: into }, geometry: .Some(.Puppet)
+    })?
+    .Some(ChannelMesh { mesh: buffers, pass: move pass, ortho: Mat4.ortho(0.0, b.size[0], 0.0, b.size[1], -1000.0, 1000.0) })
+}
+
+/// Draws a layer without effects straight to the scene.
+fn Scene.build_scene_pass(mut s: Scene, mut g: grafica.Gpu, mut l: Load, a: Assets, d: Doc, o: biblioteca.SceneObject, b: ImageBuild) -> Pass needs { std.sys.Fs, grafica.Metal } fails { Error } {
+    let blending = layer_blending(o.color_blend_mode, b.material.blending)
+    let m = b.material.clone()
+    if alpha_output_mode(blending) != 0 { m.combos.insert("FRAME_ALPHA_OUTPUT_MODE", std.json.Value.from_i64(alpha_output_mode(blending))) }
+    let is_over_all = b.is_fullscreen(o) || m.depthtest == .Some("disabled")
+    s.material_pass(mut g, mut l, a, d.props, m, MaterialUse {
+        textures: b.base.textures.clone(), pages: b.base.pages.clone(), blend: grafica.Blend.from_we(blending)
+        depth: s.depth_test(if is_over_all { grafica.Compare.Always } else { grafica.Compare.LessEqual }), target: .Scene
+    })?
+}
+
+fn ImageBuild.is_fullscreen(b: ImageBuild, o: biblioteca.SceneObject) -> bool {
+    b.covers || o.fullscreen == .Some(true) || (b.model is .Some(m) && m.fullscreen == .Some(true))
+}
+
+/// Adds the finished layer to the scene.
+fn Scene.finish_image(
+    mut s: Scene, mut g: grafica.Gpu, l: Load, d: Doc, i: u64, order: u64, is_visible: bool, move b: ImageBuild, fitted: Option<FittedSize>
+    composite: Option<ImageCopy>, puppet: Option<Mesh>, rig: Option<u64>, move morph: Vec<MorphMesh>, move channels: Vec<ChannelMesh>
+) needs { grafica.Metal, guion.Js } fails { Error } {
+    let o: view biblioteca.SceneObject = d.scene.objects[i]
+    let bounds = aligned_bounds(b.size, o.alignment)
+    let uv: [f32; 2] = if b.base.sheet is .None && g.info(b.base.textures[0]) is .Some(t) { t.uv_scale } else { [1.0, 1.0] }
+    let whole_quad = s.vertex_buffer(mut g, quad_vertices(bounds, [1.0, 1.0]))?
+    let is_padded = std.f32.abs(uv[0] - 1.0) > 1e-4 || std.f32.abs(uv[1] - 1.0) > 1e-4
+    let quad = if is_padded { s.vertex_buffer(mut g, quad_vertices(bounds, uv))? } else { whole_quad }
+    let fullscreen = b.is_fullscreen(o)
+    let uses_audio = false
+    for p in b.passes { if p.uses.audio { uses_audio = true } }
+    let state = b.state
+    let sources: Vec<u64> = if rig is .Some(r) { s.rigs[r].layer_sources().to_vec() } else { [] }
+    // The original layer already runs the scripts of a copy for other layers.
+    let scripts = if b.is_source { LayerScripts {} } else { s.compile_layer(d, i, mut state, "", sources) }
+    if b.base.sheet is .Some(k) && !s.scripts.is_empty() {
+        let sheet: view grafica.SpriteSheet = s.textures.sheet_list[k]
+        s.scripts[0].set_layer_texture_animation(o.name, sheet.frames.len().to_u32(), sheet.total_duration)
+    }
+    s.images.push(ImageLayer {
+        group_hidden: d.is_group_hidden(i), size: b.size, pivot: alignment_pivot(o.alignment)
+        ortho: Mat4.ortho(bounds.x0, bounds.x1, bounds.y0, bounds.y1, -1000.0, 1000.0)
+        fullscreen, is_compose: b.is_compose, is_sprite: o.sprite is .Some(_), camera_relative: o.camerarelative ?? false
+        skip_when_silent: b.is_compose && !fullscreen && uses_audio, capture_into: b.capture_into, clear_first: b.clear_first, composite
+        quad, whole_quad, image_size: [b.nominal.0.to_f32(), b.nominal.1.to_f32()], fitted, puppet, rig, morph: move morph, channels: move channels
+        sheet: if b.base.sheet is .Some(sheet) { .Some(SheetUse { sheet }) } else { .None }
+        passes: std.mem.take(mut b.passes), effects: std.mem.take(mut b.effects)
+    })
+    s.add_node(l, d, i, order, .Image { at: s.images.len() - 1 }, state, move scripts)
+}

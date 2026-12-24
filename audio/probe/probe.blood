@@ -1,0 +1,132 @@
+/// `audio.probe`: tries the package by hand on the real system. Nothing here runs from the tests.
+namespace audio.probe
+
+priv const USAGE: str = """
+    uso: blood run audio.probe.main -- [orden]
+
+      (sin orden)            procesos con salida de audio y reproductores abiertos; no pide permisos
+      espectro [segundos]    escucha el audio del sistema y dibuja las bandas; macOS puede pedir permiso
+      otros [segundos]       dice si suena otra app; macOS puede pedir permiso
+      musica [segundos]      pregunta a Music, Spotify y navegadores abiertos; macOS puede pedir permiso
+      sonido ARCHIVO [vol]   dice si macOS descodifica el archivo; con vol mayor que 0 suena 5 segundos
+    """
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn number(args: [str], i: u64, fallback: f64) -> f64 {
+    if i >= args.len() { return fallback }
+    std.f64.clamp(std.num.parse_f64(args[i]) ?? fallback, 0.0, 600.0)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { audio.Bridge, audio.Live } {
+        let args = std.os.args()
+        if args.is_empty() { list(); return 0 }
+        if args[0] == "espectro" { spectrum(number(args, 1, 10.0)); return 0 }
+        if args[0] == "otros" { others(number(args, 1, 10.0)); return 0 }
+        if args[0] == "musica" { music(number(args, 1, 15.0)); return 0 }
+        if args[0] == "sonido" && args.len() > 1 { return sound(args[1], number(args, 2, 0.0)) }
+        say(USAGE)
+        2
+    }
+}
+
+/// Which processes play and which players are open.
+priv fn list() needs { audio.Bridge, audio.Processes, std.sys.Stdio } {
+    let number = audio.Processes.scan()
+    let running: Vec<audio.Process> = []
+    let end = audio.clock() + 5.0
+    while audio.clock() < end {
+        if audio.Processes.scanned(number, mut running) is .Some(s) {
+            say("dispositivo de salida ${s.output_device}, objeto de audio propio ${s.own}")
+            say("procesos con salida de audio activa: ${running.len()}")
+            for p in running { say("  ${p.pid} ${audio.Processes.path(p.pid) ?? "?"}") }
+            break
+        }
+        audio.wait(0.01)
+    }
+    let names = audio.Processes.names()
+    for app in ["Music", "Spotify", "Safari", "Google Chrome", "Brave Browser", "Microsoft Edge"] {
+        if names.has(app) { say("abierto: $app") }
+    }
+    say(USAGE)
+}
+
+/// Sixteen bands per channel as a row of digits, ten times a second.
+priv fn spectrum(seconds: f64) needs { audio.Bridge, audio.Taps, audio.Processes, std.sys.Stdio } {
+    let c = audio.Capture.new()
+    c.set_listening(true)
+    let end = audio.clock() + seconds
+    let printed: f64 = 0.0
+    while audio.clock() < end {
+        let now = audio.clock()
+        c.tick(now)
+        if now - printed >= 0.1 {
+            printed = now
+            let (l, r) = c.spectrum().bands_16()
+            say("${c.state()} izq ${digits(l)} der ${digits(r)}")
+        }
+        audio.wait(0.016)
+    }
+    c.set_listening(false)
+}
+
+priv fn digits(bands: [f32]) -> str {
+    let s = ""
+    for b in bands { s.push_u64(std.f32.min(b * 9.0, 9.0).to_u64()) }
+    s
+}
+
+priv fn others(seconds: f64) needs { audio.Bridge, audio.Taps, audio.Tools, audio.Processes, std.sys.Stdio } {
+    let o = audio.OtherAudio.new([])
+    let end = audio.clock() + seconds
+    let last: Option<bool> = .None
+    while audio.clock() < end {
+        let now = audio.clock()
+        o.tick(now)
+        let playing = o.is_playing(now)
+        if last != .Some(playing) { say(if playing { "suena otra app" } else { "no suena otra app" }) }
+        last = .Some(playing)
+        audio.wait(0.05)
+    }
+    o.set_paused(true)
+}
+
+/// Every change of track or state, with the cover's colors.
+priv fn music(seconds: f64) needs { audio.Bridge, audio.Tools, audio.Processes, std.sys.Stdio } {
+    let p = audio.Players.new(audio.PlayersOptions {})
+    let end = audio.clock() + seconds
+    let seen: Option<u64> = .None
+    while audio.clock() < end {
+        let now = audio.clock()
+        p.tick(now)
+        if seen != .Some(p.revision()) {
+            seen = .Some(p.revision())
+            let t = p.track()
+            say("${t.source_name()} ${t.state}: ${t.title} | ${t.artist} | ${t.album} | ${p.position(now)} de ${t.duration} s")
+            if t.cover is .Some(c) { say("  carátula ${c.width}x${c.height}, ${c.colors}") }
+        }
+        audio.wait(0.05)
+    }
+    p.stop()
+}
+
+priv fn sound(path: str, volume: f64) -> u8 needs { audio.Bridge, audio.Voices, std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { say("no puedo leer $path"); return 1 } }
+    let layers: Vec<audio.SoundSpec> = [audio.SoundSpec { name: path.clone(), tracks: [move bytes] }]
+    let p = audio.SoundPlayer.start(layers, volume.to_f32(), volume <= 0.0, 1, audio.clock())
+    if p.rejected().len() > 0 {
+        say("macOS no descodifica $path (error ${p.rejected()[0].code})")
+        return 1
+    }
+    say("macOS descodifica $path")
+    if volume > 0.0 {
+        let end = audio.clock() + 5.0
+        while audio.clock() < end {
+            p.tick(audio.clock())
+            audio.wait(0.05)
+        }
+    }
+    p.stop()
+    0
+}

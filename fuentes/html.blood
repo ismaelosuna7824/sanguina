@@ -1,0 +1,130 @@
+/// The little HTML reading that MotionBGs and Wallsflow need. Every helper takes untrusted text and
+/// answers `.None` or stops where the markup is broken.
+namespace fuentes.html
+
+/// Value of attribute `name` in the first tag of `tag` that has it: quoted or unquoted, and never a
+/// partial match such as `data-src` for `src`.
+pub fn attr(tag: str, name: str) -> Option<str> {
+    let needle = "$name="
+    loop (from: u64 = 0) {
+        let at = fuentes.text.find(tag, needle, from)?
+        let after = at + needle.len()
+        let before: u32 = if at == 0 { 32 } else { std.text.decode_char(tag, tag.floor_char_boundary(at - 1)).c }
+        if !(fuentes.text.is_space(before) || before == 60 || before == 34 || before == 39) {
+            continue(after)
+        }
+        let start = after
+        while start < tag.len() && std.text.is_ascii_space(tag.byte(start)) { start += 1 }
+        if start == tag.len() { break .Some("") }
+        let quote = tag.byte(start)
+        if quote == '"' || quote == '\'' {
+            let end = std.text.find_byte_from(tag, start + 1, { b => b == quote }) ?? tag.len()
+            break .Some(tag[start + 1..end].clone())
+        }
+        let end = start
+        while end < tag.len() {
+            let d = std.text.decode_char(tag, end)
+            if fuentes.text.is_space(d.c) || d.c == 62 { break }
+            end += d.len
+        }
+        break .Some(tag[start..end].clone())
+    }
+}
+
+/// Inner text of the first tag of `block` that has `class` among its classes.
+pub fn class_text(block: str, class: str) -> Option<str> {
+    loop (from: u64 = 0) {
+        let start = fuentes.text.find(block, "<", from)?
+        let end = fuentes.text.find(block, ">", start)?
+        if attr(block[start..end + 1], "class") is .Some(classes) {
+            for c in fuentes.text.collapse(classes).split(" ") {
+                if c == class {
+                    return .Some(block[end + 1..(fuentes.text.find(block, "<", end + 1) ?? block.len())].clone())
+                }
+            }
+        }
+        continue(end + 1)
+    }
+}
+
+/// The first `<name ...>` tag of `html`, with its `>`.
+pub fn first_tag(html: str, name: str) -> Option<str> {
+    let start = fuentes.text.find(html, "<$name", 0)?
+    let end = fuentes.text.find(html, ">", start)?
+    .Some(html[start..end + 1].clone())
+}
+
+/// `content` of the `<meta>` tag whose `property` is `property`.
+pub fn meta(html: str, property: str) -> Option<str> {
+    loop (from: u64 = 0) {
+        let start = fuentes.text.find(html, "<meta ", from)?
+        let end = fuentes.text.find(html, ">", start)?
+        let tag: view str = html[start..end + 1]
+        if attr(tag, "property") is .Some(p) && p == property { break attr(tag, "content") }
+        continue(end + 1)
+    }
+}
+
+/// `href` of every `<a>`, as a path when it points at one of the two scraped sites.
+pub fn hrefs(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    loop (from: u64 = 0) {
+        let .Some(start) = fuentes.text.find(html, "<a ", from) else { break out }
+        let .Some(end) = fuentes.text.find(html, ">", start) else { break out }
+        if attr(html[start..end + 1], "href") is .Some(href) { out.push(href_path(href)) }
+        continue(end + 1)
+    }
+}
+
+priv fn href_path(href: str) -> str {
+    for site in [
+        "https://motionbgs.com", "https://wallsflow.com", "https://www.wallsflow.com",
+        "http://motionbgs.com", "http://wallsflow.com",
+    ] {
+        if fuentes.text.strip_prefix(href, site) is .Some(rest) { return rest.to_owned() }
+    }
+    href.clone()
+}
+
+pub fn absolute_url(base: str, url: str) -> str {
+    if url.starts_with("https://") || url.starts_with("http://") { return url.clone() }
+    if url.starts_with("//") { return "https:$url" }
+    if url.starts_with("/") { "$base$url" } else { "$base/$url" }
+}
+
+/// Digits that follow `marker` in `url`.
+pub fn number_after(url: str, marker: str) -> Option<str> {
+    let at = fuentes.text.find(url, marker, 0)? + marker.len()
+    let digits = fuentes.text.leading_digits(url[at..url.len()]).to_owned()
+    if digits.is_empty() { .None } else { .Some(digits) }
+}
+
+/// Prefix of the numbered pages (`/`, `/tag:anime/`, `/live-wallpapers/page/`, or
+/// `/search?q=ocean&page=`), read from the first link to a page 2.
+pub fn page_base(html: str) -> Option<str> {
+    for href in hrefs(html) {
+        if fuentes.text.strip_suffix(href, "/2/") is .Some(base) { return .Some("$base/") }
+        if fuentes.text.strip_suffix(href, "page=2") is .Some(base) { return .Some("${base}page=") }
+    }
+    .None
+}
+
+/// Path of page `page` under a [[page_base]] prefix.
+pub fn page_path(base: str, page: u64) -> str {
+    if base.ends_with("=") { "$base$page" } else { "$base$page/" }
+}
+
+/// Highest page number linked under `base`.
+pub fn last_page(html: str, base: str) -> u64 {
+    let last: u64 = 1
+    for href in hrefs(html) {
+        let .Some(rest) = fuentes.text.strip_prefix(href, base) else { continue }
+        let digits = if base.ends_with("=") { rest } else {
+            let .Some(d) = fuentes.text.strip_suffix(rest, "/") else { continue }
+            d
+        }
+        let n = fuentes.text.parse_u64(digits) ?? 0
+        if n <= std.u32.MAX.to_u64() { last = std.num.max(last, n) }
+    }
+    last
+}

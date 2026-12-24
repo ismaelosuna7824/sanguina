@@ -1,0 +1,116 @@
+/// Column-major 4x4 matrices, as shaders expect them.
+namespace simulacion
+
+/// A transform in parts: `T * Rz * Ry * Rx * S`.
+@derive(Copy, Eq, Show)
+pub struct BoneTrs {
+    pub pos: [f32; 3] = [0.0, 0.0, 0.0],
+    /// Euler angles in radians.
+    pub rot: [f32; 3] = [0.0, 0.0, 0.0],
+    pub scale: [f32; 3] = [1.0, 1.0, 1.0],
+}
+
+pub const IDENTITY: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+pub fn BoneTrs.to_matrix(t: BoneTrs) -> [f32; 16] {
+    let (sx, cx) = std.f32.sin_cos(t.rot[0])
+    let (sy, cy) = std.f32.sin_cos(t.rot[1])
+    let (sz, cz) = std.f32.sin_cos(t.rot[2])
+    let s = t.scale
+    [
+        cy * cz * s[0], cy * sz * s[0], -sy * s[0], 0.0,
+        (cz * sy * sx - sz * cx) * s[1], (sz * sy * sx + cz * cx) * s[1], cy * sx * s[1], 0.0,
+        (cz * sy * cx + sz * sx) * s[2], (sz * sy * cx - cz * sx) * s[2], cy * cx * s[2], 0.0,
+        t.pos[0], t.pos[1], t.pos[2], 1.0,
+    ]
+}
+
+/// The parts of an affine matrix. A mirrored one gets a negative X scale, and an axis without
+/// length a scale of 1.
+pub fn BoneTrs.from_matrix(m: [f32; 16]) -> BoneTrs {
+    let sx = length3([m[0], m[1], m[2]])
+    let sy = length3([m[4], m[5], m[6]])
+    let sz = length3([m[8], m[9], m[10]])
+    let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5])
+    if det < 0.0 { sx = -sx }
+
+    let inv_sx = if sx.abs() > 1e-6 { 1.0 / sx } else { 0.0 }
+    let inv_sy = if sy.abs() > 1e-6 { 1.0 / sy } else { 0.0 }
+    let inv_sz = if sz.abs() > 1e-6 { 1.0 / sz } else { 0.0 }
+    if sx.abs() <= 1e-6 { sx = 1.0 }
+    if sy.abs() <= 1e-6 { sy = 1.0 }
+    if sz.abs() <= 1e-6 { sz = 1.0 }
+
+    let ry = std.f32.asin(limit(-(m[2] * inv_sx), -1.0, 1.0))
+    // At a right angle X and Z turn around the same axis.
+    let locked = !(std.f32.cos(ry).abs() > 1e-5)
+    let rx = if locked { std.f32.atan2(-(m[9] * inv_sz), m[5] * inv_sy) } else { std.f32.atan2(m[6] * inv_sy, m[10] * inv_sz) }
+    let rz = if locked { 0.0 } else { std.f32.atan2(m[1] * inv_sx, m[0] * inv_sx) }
+    BoneTrs { pos: [m[12], m[13], m[14]], rot: [rx, ry, rz], scale: [sx, sy, sz] }
+}
+
+pub fn multiply(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out: [f32; 16] = [0.0; 16]
+    for col in 0u64..4 {
+        let c = col * 4
+        for row in 0u64..4 {
+            out[c + row] = a[row] * b[c] + a[4 + row] * b[c + 1] + a[8 + row] * b[c + 2] + a[12 + row] * b[c + 3]
+        }
+    }
+    out
+}
+
+/// The identity if `m` has no inverse.
+pub fn invert(m: [f32; 16]) -> [f32; 16] {
+    // Gauss-Jordan elimination, by rows, with the identity on the right.
+    let rows: [[f64; 8]; 4] = [[0.0; 8]; 4]
+    for r in 0u64..4 {
+        for c in 0u64..4 { rows[r][c] = m[c * 4 + r].to_f64() }
+        rows[r][4 + r] = 1.0
+    }
+    for i in 0u64..4 {
+        let pivot = i
+        let largest = rows[i][i].abs()
+        for r in i + 1..4 {
+            if rows[r][i].abs() > largest {
+                largest = rows[r][i].abs()
+                pivot = r
+            }
+        }
+        if largest < 1e-12 { return IDENTITY }
+        if pivot != i {
+            let held = rows[i]
+            rows[i] = rows[pivot]
+            rows[pivot] = held
+        }
+        let divisor = rows[i][i]
+        for c in 0u64..8 { rows[i][c] = rows[i][c] / divisor }
+        for r in 0u64..4 {
+            if r != i {
+                let factor = rows[r][i]
+                for c in 0u64..8 { rows[r][c] = rows[r][c] - factor * rows[i][c] }
+            }
+        }
+    }
+    let out: [f32; 16] = [0.0; 16]
+    for c in 0u64..4 {
+        for r in 0u64..4 { out[c * 4 + r] = rows[r][4 + c].to_f32() }
+    }
+    out
+}
+
+@inline
+priv fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline
+priv fn length3(v: [f32; 3]) -> f32 { dot3(v, v).sqrt() }
+
+@inline
+priv fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}

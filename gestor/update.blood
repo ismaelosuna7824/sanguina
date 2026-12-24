@@ -1,0 +1,233 @@
+/// What an update is and which one is accepted. Everything that comes from the network is untrusted
+/// until the signature of its manifest is checked against [[UPDATE_KEY]].
+namespace gestor
+
+/// Limits of what is downloaded.
+priv const MAX_RELEASES_BYTES: u64 = 4_194_304
+priv const MAX_MANIFEST_BYTES: u64 = 65_536
+priv const MAX_SIGNATURE_BYTES: u64 = 512
+pub const MAX_UPDATE_BYTES: u64 = 268_435_456
+priv const MAX_NOTES_CHARS: u64 = 4000
+
+pub const MANIFEST_NAME: str = "update.json"
+pub const SIGNATURE_NAME: str = "update.json.sig"
+
+/// Why there is no update. `code` has a text `update.error.<code>`; `detail` is its `{detail}`.
+@derive(Eq, Show, std.Json)
+pub struct UpdateError { pub code: str, pub detail: str = "" }
+
+/// Every code of an [[UpdateError]].
+pub const UPDATE_ERRORS: [str; 25] = [
+    "offline", "limited", "server", "answer", "redirect", "unsigned", "signature", "manifest", "older", "macos",
+    "file", "too_large", "checksum", "archive", "bundle", "codesign", "broken", "translocated", "disk_image",
+    "folder", "not_app", "disk", "swap", "went_back", "broken_helper",
+]
+
+priv fn refused(code: str, detail: str) -> UpdateError { UpdateError { code: code.clone(), detail: detail.clone() } }
+
+// ---- versions --------------------------------------------------------------------------------------
+
+/// `<x>.<y>.<z>`, or with `-<suffix>` for a version before it: `1.2.0-rc.1`.
+@derive(Eq, Show)
+pub struct Version { pub major: u64, pub minor: u64, pub patch: u64, pub suffix: str = "" }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// A number without sign or needless zeros.
+priv fn version_number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 9 || (s.len() > 1 && s.starts_with("0")) { return .None }
+    for b in std.bytes.of_str(s) { if !is_digit(b) { return .None } }
+    parse_index(s)
+}
+
+pub fn Version.parse(raw: str) -> Option<Version> {
+    if raw.len() > 40 { return .None }
+    let dash = index_of(raw, "-", 0)
+    let core: str = raw[..dash ?? raw.len()].clone()
+    let suffix = ""
+    if dash is .Some(at) {
+        suffix = raw[at + 1..].clone()
+        for part in std.text.split_views(suffix, ".") {
+            if part.is_empty() { return .None }
+            for b in std.bytes.of_str(part) { if !(is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .None } }
+        }
+    }
+    let n: Vec<u64> = []
+    for part in std.text.split_views(core, ".") { n.push(version_number(part.to_owned())?) }
+    if n.len() != 3 { return .None }
+    .Some(Version { major: n[0], minor: n[1], patch: n[2], suffix })
+}
+
+/// Whether `a` comes after `b`. A version with a suffix comes before the plain one.
+pub fn Version.after(a: Version, b: Version) -> bool {
+    if a.major != b.major { return a.major > b.major }
+    if a.minor != b.minor { return a.minor > b.minor }
+    if a.patch != b.patch { return a.patch > b.patch }
+    if a.suffix.is_empty() || b.suffix.is_empty() { return a.suffix.is_empty() && !b.suffix.is_empty() }
+    suffix_after(a.suffix, b.suffix)
+}
+
+/// Compares runs of digits by value and the rest by text, so that `rc10` comes after `rc9`.
+priv fn suffix_after(a: str, b: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if is_digit(a.byte(i)) && is_digit(b.byte(j)) {
+            while i < a.len() && a.byte(i) == '0' { i += 1 }
+            while j < b.len() && b.byte(j) == '0' { j += 1 }
+            let m = i
+            let n = j
+            while m < a.len() && is_digit(a.byte(m)) { m += 1 }
+            while n < b.len() && is_digit(b.byte(n)) { n += 1 }
+            if m - i != n - j { return m - i > n - j }
+            while i < m {
+                if a.byte(i) != b.byte(j) { return a.byte(i) > b.byte(j) }
+                i += 1
+                j += 1
+            }
+        } else {
+            if a.byte(i) != b.byte(j) { return a.byte(i) > b.byte(j) }
+            i += 1
+            j += 1
+        }
+    }
+    i < a.len()
+}
+
+/// Whether version `a` of macOS, such as `15.2.1`, is at least `b`.
+pub fn macos_at_least(a: str, b: str) -> bool {
+    let have = macos_parts(a)
+    let need = macos_parts(b)
+    if need.is_empty() { return false }
+    for i in 0..need.len() {
+        let mine = if i < have.len() { have[i] } else { 0 }
+        if mine != need[i] { return mine > need[i] }
+    }
+    true
+}
+
+/// The numbers of a macOS version; none when it is not one.
+priv fn macos_parts(v: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in std.text.split_views(v, ".") {
+        let .Some(n) = version_number(part.to_owned()) else { return [] }
+        out.push(n)
+    }
+    if out.len() > 3 { [] } else { out }
+}
+
+// ---- releases --------------------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct GithubAsset { name: str, size: u64 = 0 }
+
+@derive(std.Json)
+priv struct GithubRelease {
+    tag_name: str
+    body: Option<str> = .None
+    prerelease: bool = false
+    draft: bool = false
+    assets: Vec<GithubAsset> = []
+}
+
+/// A newer release.
+@derive(Eq, Show, std.Json)
+pub struct Offer {
+    /// Without the `v` of its tag.
+    pub version: str
+    /// What it says about itself, as plain text.
+    pub notes: str
+    /// Bytes to download, as GitHub says.
+    pub size: u64
+}
+
+/// The file that the updater downloads.
+pub fn update_file(version: str) -> str { "$APP_NAME-$version-macos-arm64.zip" }
+
+/// The question to GitHub: the newest stable release, or the last ones with those before a version.
+pub fn releases_url(prereleases: bool) -> str {
+    "$UPDATE_API/repos/$UPDATE_REPO/releases${if prereleases { "?per_page=20" } else { "/latest" }}"
+}
+
+/// The page about a release, for the browser.
+pub fn release_page(version: str) -> str {
+    if version.is_empty() { "$UPDATE_SITE/$UPDATE_REPO/releases" } else { "$UPDATE_SITE/$UPDATE_REPO/releases/tag/v$version" }
+}
+
+/// Where a file of a release is. Nothing in GitHub's answer chooses an address.
+pub fn release_file_url(version: str, file: str) -> str { "$UPDATE_SITE/$UPDATE_REPO/releases/download/v$version/$file" }
+
+/// Whether a download of this repository may be sent on to `url`.
+pub fn is_release_host(url: str) -> bool {
+    for b in std.bytes.of_str(url) { if b <= 0x20 || b >= 0x7f || b == '\\' { return false } }
+    // The hosts end in a slash, so nothing can follow the name.
+    for h in UPDATE_HOSTS { if url.starts_with(h) { return true } }
+    url.starts_with("$UPDATE_SITE/$UPDATE_REPO/releases/download/")
+}
+
+/// The newest release after `current` in GitHub's answer to [[releases_url]]; `.None` when this one
+/// is the newest. One without the files of an update is not offered.
+pub fn pick_release(json: str, prereleases: bool, current: str) -> Option<Offer> fails { UpdateError } {
+    let list: Vec<GithubRelease> = try {
+        if prereleases { std.json.decode<Vec<GithubRelease>>(json)? } else { [std.json.decode<GithubRelease>(json)?] }
+    } catch { _ => fail refused("answer", "") }
+    let .Some(mine) = Version.parse(current) else { return .None }
+    let best = mine
+    let offer: Option<Offer> = .None
+    for r in list {
+        if r.draft || (r.prerelease && !prereleases) || !r.tag_name.starts_with("v") { continue }
+        let name: str = r.tag_name[1..].clone()
+        let .Some(v) = Version.parse(name) else { continue }
+        if (!v.suffix.is_empty() && !prereleases) || !v.after(best) { continue }
+        let size: Option<u64> = .None
+        let signed: u64 = 0
+        for a in r.assets {
+            if a.name == update_file(name) { size = .Some(a.size) }
+            if a.name == MANIFEST_NAME || a.name == SIGNATURE_NAME { signed += 1 }
+        }
+        let .Some(bytes) = size else { continue }
+        if signed != 2 { continue }
+        best = v
+        offer = .Some(Offer { version: name, notes: plain_notes(r.body ?? ""), size: bytes })
+    }
+    offer
+}
+
+/// Text without control characters, at most [[MAX_NOTES_CHARS]] long.
+pub fn plain_notes(raw: str) -> str {
+    let lines: Vec<str> = []
+    for l in std.text.split_views(raw, "\n") { lines.push(one_line(l.to_owned(), 500)) }
+    let text = trim(std.text.join(lines, "\n")).to_owned()
+    if text.len() <= MAX_NOTES_CHARS { return text }
+    let end = MAX_NOTES_CHARS
+    while !std.text.is_char_boundary(text, end) { end -= 1 }
+    "${text[..end]}…"
+}
+
+// ---- the manifest ---------------------------------------------------------------------------------
+
+/// `update.json`: what the signature covers.
+@derive(Eq, Show, std.Json)
+pub struct Manifest {
+    pub version: str
+    pub minimum_macos: str
+    pub file: str
+    pub size: u64
+    pub sha256: str
+}
+
+/// Checks the signature over the exact bytes, and only then what they say: they have to be about
+/// `offered`, which has to come after `current` and to run on this macOS.
+pub fn accept_manifest(raw: [u8], signature: [u8], key: str, offered: str, current: str) -> Manifest needs { Platform } fails { UpdateError } {
+    if signature.is_empty() { fail refused("unsigned", "") }
+    if raw.len() > MAX_MANIFEST_BYTES || signature.len() > MAX_SIGNATURE_BYTES || !Platform.verified(key, raw, signature) { fail refused("signature", "") }
+    let m = try { std.json.decode<Manifest>(std.text.from_utf8_lossy(raw))? } catch { _ => fail refused("manifest", "") }
+    let .Some(theirs) = Version.parse(m.version) else { fail refused("manifest", "") }
+    let .Some(mine) = Version.parse(current) else { fail refused("manifest", "") }
+    if !theirs.after(mine) { fail refused("older", m.version) }
+    if m.version != offered || m.file != update_file(m.version) { fail refused("file", m.file) }
+    if m.size == 0 || m.size > MAX_UPDATE_BYTES { fail refused("too_large", "") }
+    if m.sha256.len() != 64 || macos_parts(m.minimum_macos).is_empty() { fail refused("manifest", "") }
+    if !macos_at_least(Platform.macos(), m.minimum_macos) { fail refused("macos", m.minimum_macos) }
+    m
+}

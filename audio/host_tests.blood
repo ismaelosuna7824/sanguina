@@ -1,0 +1,115 @@
+/// The bridge itself, as far as it goes without a tap, a script or a sound.
+namespace audio
+
+/// Waits up to `limit` seconds for a tool to end.
+priv fn outcome(tool: u64, limit: f64, mut output: Vec<u8>) -> ToolState needs { Tools, Bridge, std.sys.Clock } {
+    let end = clock() + limit
+    while clock() < end {
+        let s = Tools.poll(tool, mut output)
+        if !(s is .Running) { return s }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .Running
+}
+
+test "a tool that succeeds gives its output" {
+    provide { Bridge, Live, std.sys.Clock.Live } {
+        let output: Vec<u8> = []
+        let from = clock()
+        let tool = Tools.start(["/bin/echo", "it's", "a \"b\""], 5.0, 64, false)
+        let .Done(at) = outcome(tool, 5.0, mut output) else { assert false; return }
+        assert output == std.bytes.of_str("it's a \"b\"\n")
+        assert at >= from && at <= clock()
+        Tools.close(tool)
+        assert Tools.poll(tool, mut output) is .Failed
+    }
+}
+
+test "errors, missing programs and long outputs are failures" {
+    provide { Bridge, Live, std.sys.Clock.Live } {
+        let output: Vec<u8> = []
+        assert outcome(Tools.start(["/usr/bin/false"], 5.0, 64, false), 5.0, mut output) is .Failed
+        assert outcome(Tools.start(["/nowhere/tool"], 5.0, 64, false), 5.0, mut output) is .Failed
+        assert outcome(Tools.start([], 5.0, 64, false), 5.0, mut output) is .Failed
+        assert outcome(Tools.start(["/usr/bin/yes"], 5.0, 64, false), 4.0, mut output) is .Failed
+        assert output.is_empty()
+    }
+}
+
+test "a slow tool is killed at the timeout" {
+    provide { Bridge, Live, std.sys.Clock.Live } {
+        let output: Vec<u8> = []
+        let from = clock()
+        assert outcome(Tools.start(["/bin/sleep", "10"], 0.2, 64, true), 5.0, mut output) is .Failed
+        assert clock() - from < 3.0
+    }
+}
+
+test "running processes are listed by name and by path" {
+    provide { Bridge, Live, std.sys.Clock.Live } {
+        let .Some(own) = Processes.path(Processes.own_pid()) else { assert false; return }
+        assert own.starts_with("/")
+        let names = Processes.names()
+        // macOS keeps 32 bytes of a name.
+        let name = file_name(own)
+        assert names.has(name[0..std.num.min(name.len(), 32)])
+        assert !names.has("no such process")
+        assert !names.has("")
+        assert Processes.path(-1) is .None
+        assert Processes.bundle_id("/System/Applications/Music.app") == .Some("com.apple.Music")
+        assert Processes.bundle_id("/usr/bin") is .None
+    }
+}
+
+test "a scan of the audio processes answers later" {
+    provide { Bridge, Live, std.sys.Clock.Live } {
+        let number = Processes.scan()
+        let running: Vec<Process> = []
+        let got: Option<Scan> = .None
+        let end = clock() + 10.0
+        while got is .None && clock() < end {
+            got = Processes.scanned(number, mut running)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert got.is_some()
+        for p in running { assert p.pid > 0 }
+    }
+}
+
+test "observing the players starts and stops" {
+    provide { Bridge, Live } {
+        Tools.observe_players(true)
+        assert !Tools.players_changed()
+        Tools.observe_players(false)
+    }
+}
+
+/// A mono 16-bit WAV file of silence at 44.1 kHz.
+priv fn silent_wav(samples: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(36 + samples * 2)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(44100)
+    b.push_u32_le(88200)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(samples * 2)
+    for _i in 0..samples { b.push_u16_le(0) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "macOS decodes a WAV file and names the error of what it cannot" {
+    provide { Bridge, Live } {
+        let layers: Vec<SoundSpec> = [SoundSpec { name: "rain", tracks: [silent_wav(4410), b"OggS but not really", []], start_silent: true }]
+        let p = SoundPlayer.start(layers, 0.0, true, 1, 0.0)
+        assert p.layer_count() == 1
+        assert p.rejected().len() == 2
+        for r in p.rejected() { assert r.code != 0 }
+        p.stop()
+    }
+}

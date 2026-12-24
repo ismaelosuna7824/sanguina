@@ -1,0 +1,415 @@
+/// `project.json`: what a wallpaper is, which file starts it, and the options it offers its user.
+namespace biblioteca
+
+/// Largest `project.json` that is read. Real files are a few KB, up to a few hundred KB.
+pub const MAX_PROJECT_JSON_BYTES: u64 = 4_194_304
+
+/// Lower-case extensions of the video containers that are played.
+pub const VIDEO_EXTENSIONS: [str; 7] = ["mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv"]
+
+priv fn is_video_extension(ext: str) -> bool {
+    for known in VIDEO_EXTENSIONS { if known == ext { return true } }
+    false
+}
+
+priv fn is_image_extension(ext: str) -> bool {
+    match ext {
+        "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" => true,
+        _ => false,
+    }
+}
+
+/// Why a `project.json` could not be used.
+@derive(Eq)
+pub enum ProjectError {
+    Io { source: std.sys.IoError },
+    /// `path` is `.None` for text that did not come from a file.
+    Parse { path: Option<str>, source: JsonError },
+    /// `file` is empty or leads out of the wallpaper folder.
+    InvalidEntryPath { file: str },
+    /// Larger than [[MAX_PROJECT_JSON_BYTES]].
+    TooLarge { path: str },
+}
+
+impl std.Show for ProjectError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Io { source } => s.push("cannot read `${source.path}`: ${source.kind}"),
+            .Parse { path, source } => if path is .Some(p) {
+                s.push("cannot parse `$p`: $source")
+            } else {
+                s.push("cannot parse project.json: $source")
+            },
+            .InvalidEntryPath { file } => s.push("invalid or unsafe wallpaper entry path: `$file`"),
+            .TooLarge { path } => s.push("`$path` is larger than $MAX_PROJECT_JSON_BYTES bytes"),
+        }
+    }
+}
+
+/// What a wallpaper is made of (the `type` field).
+@derive(Eq)
+pub enum WallpaperType {
+    /// Layered 2D or 3D scene (`scene.json` or `scene.pkg`).
+    Scene,
+    Video,
+    /// HTML page.
+    Web,
+    /// Windows program (`.exe`); see [[WallpaperType.unsupported_reason]].
+    Application,
+    /// Saved options for another wallpaper.
+    Preset,
+    /// Live2D Cubism model (`*.model3.json`).
+    Live2D,
+    /// The built-in "now playing" wallpaper.
+    Music,
+    /// Any other `type`, as written; [[WallpaperLibraryEntry.from_media_file]] uses `GIF` and `Image`.
+    Other { raw: str },
+}
+
+/// Reads a `type` field, ignoring case.
+pub fn WallpaperType.parse(raw: str) -> WallpaperType {
+    match folded(raw) {
+        "scene" => .Scene,
+        "video" => .Video,
+        "web" => .Web,
+        "application" => .Application,
+        "preset" => .Preset,
+        "live2d" => .Live2D,
+        "music" => .Music,
+        _ => .Other { raw: raw.clone() },
+    }
+}
+
+/// Label for lists.
+pub fn WallpaperType.label(t: WallpaperType) -> str {
+    match t {
+        .Scene => "Scene",
+        .Video => "Video",
+        .Web => "Web",
+        .Application => "Application",
+        .Preset => "Preset",
+        .Live2D => "Live2D",
+        .Music => "Music",
+        .Other { raw } => if raw.is_empty() { "Unknown" } else { raw.clone() },
+    }
+}
+
+/// Why this type can never run on macOS, or `.None` when nothing rules it out.
+pub fn WallpaperType.unsupported_reason(t: WallpaperType) -> Option<str> {
+    if t is .Application {
+        .Some("application wallpapers are Windows programs and do not run on macOS")
+    } else {
+        .None
+    }
+}
+
+pub struct WallpaperProject {
+    pub title: str = "",
+    pub description: Option<str> = .None,
+    /// Entry file, relative to the folder. Untrusted: use [[WallpaperProject.resolve_entry_path]].
+    pub file: str = "",
+    /// The `type` field as written; see [[WallpaperProject.wallpaper_type]].
+    pub raw_type: str = "",
+    /// Thumbnail, relative to the folder. Untrusted.
+    pub preview: Option<str> = .None,
+    /// `Everyone`, `Questionable` or `Mature`.
+    pub contentrating: Option<str> = .None,
+    pub tags: Vec<str> = [],
+    /// Steam Workshop id, written as a string or a number.
+    pub workshopid: Option<std.json.Value> = .None,
+    /// Workshop id of the wallpaper a preset belongs to.
+    pub dependency: Option<str> = .None,
+    /// Folder of the preset's wallpaper (a string), or the options it sets (an object).
+    pub preset: Option<std.json.Value> = .None,
+    pub general: ProjectGeneral = ProjectGeneral {},
+    /// Where old files keep the user properties; see [[WallpaperProject.all_properties]].
+    pub properties: std.BTreeMap<str, ProjectProperty> = std.BTreeMap.new(),
+}
+
+pub struct ProjectGeneral {
+    /// Wants the sound spectrum of the desktop.
+    pub supportsaudioprocessing: bool = false,
+    /// Wants to know what is playing.
+    pub supportsmultimedia: bool = false,
+    pub properties: std.BTreeMap<str, ProjectProperty> = std.BTreeMap.new(),
+}
+
+/// How the user edits a property.
+@derive(Eq)
+pub enum PropertyKind {
+    Bool,
+    Color,
+    Slider,
+    Combo,
+    TextInput,
+    /// A caption, not an option.
+    Text,
+    File,
+    Directory,
+    SceneTexture,
+    Other { raw: str },
+}
+
+/// One option that the wallpaper offers its user.
+pub struct ProjectProperty {
+    pub order: i32 = 0,
+    /// Label, or the key of its translation.
+    pub text: str = "",
+    /// The `type` field as written; see [[ProjectProperty.kind]].
+    pub property_type: str = "",
+    /// Default value; its type depends on [[ProjectProperty.kind]].
+    pub value: std.json.Value = .Null,
+    /// Expression that says when to show the option.
+    pub condition: Option<str> = .None,
+    /// Range of a slider.
+    pub min: Option<f64> = .None,
+    pub max: Option<f64> = .None,
+    /// Choices of a combo.
+    pub options: Vec<ComboOption> = [],
+}
+
+pub struct ComboOption {
+    pub label: str = "",
+    pub value: std.json.Value = .Null,
+}
+
+pub fn ProjectProperty.kind(p: ProjectProperty) -> PropertyKind {
+    match folded(p.property_type) {
+        "bool" => .Bool,
+        "color" => .Color,
+        "slider" => .Slider,
+        "combo" => .Combo,
+        "textinput" => .TextInput,
+        "text" => .Text,
+        "file" => .File,
+        "directory" => .Directory,
+        "scenetexture" => .SceneTexture,
+        _ => .Other { raw: p.property_type.clone() },
+    }
+}
+
+impl FromValue for ComboOption {
+    fn from_value(move v: std.json.Value) -> ComboOption fails { JsonError } {
+        let m = members_or_list(move v, "options", ["label", "value"])?
+        let out = ComboOption {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "label" => { out.label = flex_str(move item) }
+                "value" => { out.value = move item }
+                _ => {}
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl FromValue for ProjectProperty {
+    fn from_value(move v: std.json.Value) -> ProjectProperty fails { JsonError } {
+        let m = members_or_list(move v, "properties", ["order", "text", "type", "value", "condition", "min", "max", "options"])?
+        let out = ProjectProperty {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "order" => { out.order = flex_i32(item) ?? 0 }
+                "text" => { out.text = flex_str(move item) }
+                "type" => { out.property_type = flex_str(move item) }
+                "value" => { out.value = move item }
+                "condition" => { out.condition = flex_opt_str(move item) }
+                "min" => { out.min = flex_f64(item) }
+                "max" => { out.max = flex_f64(item) }
+                "options" => { out.options = if item.is_null() { [] } else { flex_list(move item) } }
+                _ => {}
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl FromValue for ProjectGeneral {
+    fn from_value(move v: std.json.Value) -> ProjectGeneral fails { JsonError } {
+        let out = ProjectGeneral {}
+        // Old items store `null` here.
+        if v.is_null() { return out }
+        let m = members_or_list(move v, "general", ["supportsaudioprocessing", "supportsmultimedia", "properties"])?
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "supportsaudioprocessing" => { out.supportsaudioprocessing = flex_bool(item) ?? false }
+                "supportsmultimedia" => { out.supportsmultimedia = flex_bool(item) ?? false }
+                "properties" => { out.properties = flex_map(move item) }
+                _ => {}
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+impl FromValue for WallpaperProject {
+    fn from_value(move v: std.json.Value) -> WallpaperProject fails { JsonError } {
+        let m = members(move v, "project.json")?
+        let out = WallpaperProject {}
+        let i: u64 = 0
+        for item in move m.values {
+            match m.names[i] {
+                "title" => { out.title = flex_str(move item) }
+                "description" => { out.description = flex_opt_str(move item) }
+                "file" => { out.file = flex_str(move item) }
+                "type" => { out.raw_type = flex_str(move item) }
+                "preview" => { out.preview = flex_opt_str(move item) }
+                "contentrating" => { out.contentrating = flex_opt_str(move item) }
+                "tags" => { out.tags = flex_strs(move item) }
+                "workshopid" => { out.workshopid = opt_value(move item) }
+                "dependency" => { out.dependency = flex_opt_str(move item) }
+                "preset" => { out.preset = opt_value(move item) }
+                "general" => { out.general = ProjectGeneral.from_value(move item)? }
+                "properties" => { out.properties = flex_map(move item) }
+                _ => {}
+            }
+            i += 1
+        }
+        out
+    }
+}
+
+/// Reads the bytes of a `project.json`.
+pub fn WallpaperProject.parse(src: [u8]) -> WallpaperProject fails { ProjectError } {
+    try { WallpaperProject.from_value(parse_jsonc(src)?)? } catch { e => fail ProjectError.Parse { path: .None, source: e } }
+}
+
+/// Loads `<dir>/project.json`.
+pub fn WallpaperProject.load_from_dir(dir: str) -> WallpaperProject needs { std.sys.Fs } fails { ProjectError } {
+    let path = std.path.join(dir, "project.json")
+    let bytes = read_project_json(dir, path)?
+    try { WallpaperProject.parse(bytes)? } catch {
+        ProjectError.Parse { source, .. } => fail ProjectError.Parse { path: .Some(path), source }
+        e => fail e
+    }
+}
+
+priv fn read_project_json(dir: str, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { ProjectError } {
+    try {
+        let fd = open_inside_dir(dir, path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) { fail std.sys.io(.Invalid, path) }
+        if st.len > MAX_PROJECT_JSON_BYTES { fail ProjectError.TooLarge { path: path.clone() } }
+        std.sys.Fs.read_regular_bounded_fd(fd, MAX_PROJECT_JSON_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ProjectError.Io { source: std.sys.io(kind, path) }
+        e => fail e
+    }
+}
+
+/// Loads `<dir>/project.json`, and works out from the files in the folder what a missing, broken or
+/// incomplete one does not say. `.None` when nothing there looks like a wallpaper.
+pub fn WallpaperProject.load_or_infer_from_dir(dir: str) -> Option<WallpaperProject> needs { std.sys.Fs } {
+    let loaded = try WallpaperProject.load_from_dir(dir)
+    if move loaded is .Ok(project) {
+        if trim(project.file).is_empty() && infer_dir_entry(dir) is .Some(entry) {
+            project.file = entry.1.clone()
+            if trim(project.raw_type).is_empty() { project.raw_type = entry.0.clone() }
+        }
+        return .Some(project)
+    }
+    let .Some(entry) = infer_dir_entry(dir) else { return .None }
+    let title = if std.path.file_name_view(dir) is .Some(name) { name.to_owned() } else { "Wallpaper" }
+    .Some(WallpaperProject { title, raw_type: entry.0.clone(), file: entry.1.clone() })
+}
+
+/// The type of the wallpaper, worked out from its preset fields or its file when `type` is missing.
+pub fn WallpaperProject.wallpaper_type(p: WallpaperProject) -> WallpaperType {
+    if !trim(p.raw_type).is_empty() { return WallpaperType.parse(p.raw_type) }
+    if p.preset_target() is .Some(_) || !p.preset_overrides().is_empty() { return .Preset }
+    let file = folded(p.file)
+    if file.ends_with(".model3.json") { return .Live2D }
+    match extension(file) {
+        "json" | "pkg" => .Scene,
+        "html" | "htm" => .Web,
+        "gif" => .Video,
+        "exe" => .Application,
+        ext => if is_video_extension(ext) { .Video } else { .Other { raw: p.raw_type.clone() } },
+    }
+}
+
+/// The wallpaper a preset belongs to: its Workshop id (`dependency`) or its folder (`preset`).
+pub fn WallpaperProject.preset_target(p: WallpaperProject) -> Option<view str> {
+    if p.dependency is .Some(id) && !trim(id).is_empty() { return .Some(trim(id)) }
+    match p.preset {
+        .Some(preset) => match preset {
+            .Str { value } => if trim(value).is_empty() { .None } else { .Some(trim(value)) },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The options that a preset sets.
+pub fn WallpaperProject.preset_overrides(p: WallpaperProject) -> std.BTreeMap<str, std.json.Value> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    if p.preset is .Some(preset) && preset is .Object { keys, values } {
+        for i in 0..preset.len() {
+            // The last of two equal keys counts, also when it is `null`.
+            if values.get(i).is_null() { let _ = out.remove(keys.get(i)) }
+            else { out.insert(keys.get(i).clone(), values.get(i).clone()) }
+        }
+    }
+    out
+}
+
+/// The user properties, wherever the file keeps them.
+pub fn WallpaperProject.all_properties(p: WallpaperProject) -> view std.BTreeMap<str, ProjectProperty> {
+    if p.general.properties.is_empty() { p.properties } else { p.general.properties }
+}
+
+/// The path of the entry file in `dir`. Refuses an absolute path, `..`, and a symlink that leads out
+/// of `dir`; a missing file keeps its path, so that the caller reports it as missing.
+pub fn WallpaperProject.resolve_entry_path(p: WallpaperProject, dir: str) -> str needs { std.sys.Fs } fails { ProjectError } {
+    let file = trim(p.file)
+    if file.is_empty() || std.path.is_abs(file) || has_parent_part(file) {
+        fail ProjectError.InvalidEntryPath { file: p.file.clone() }
+    }
+    let path = std.path.join(dir, file.to_owned())
+    if !(kind_at(path) is .None) && !is_inside_dir(dir, path) {
+        fail ProjectError.InvalidEntryPath { file: p.file.clone() }
+    }
+    path
+}
+
+/// The type and entry file that the files in `dir` suggest.
+priv fn infer_dir_entry(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
+    let best: Option<(str, str)> = .None
+    let best_rank = std.u64.MAX
+    for e in entries {
+        let (rank, kind) = entry_rank(std.text.ascii_lower_str(e.name))
+        if rank < best_rank && (e.kind is .File || (e.kind is .Symlink && is_file(std.path.join(dir, e.name)))) {
+            best_rank = rank
+            best = .Some((kind, e.name.clone()))
+        }
+    }
+    best
+}
+
+/// How strongly a file name, in lower case, says what its folder is (0 is strongest, `u64.MAX`
+/// says nothing), and the type it says.
+priv fn entry_rank(name: str) -> (u64, str) {
+    if name == "scene.pkg" { return (0, "scene") }
+    if name.ends_with(".pkg") { return (1, "scene") }
+    if name.ends_with(".model3.json") { return (2, "live2d") }
+    if name == "scene.json" { return (3, "scene") }
+    if name == "index.html" || name == "index.htm" { return (4, "web") }
+    let ext = extension(name)
+    match ext {
+        "html" | "htm" => (5, "web"),
+        "exe" => (7, "application"),
+        _ => if ext != "bmp" && (is_video_extension(ext) || is_image_extension(ext)) && !name.starts_with("preview.") {
+            (6, "video")
+        } else {
+            (std.u64.MAX, "")
+        },
+    }
+}

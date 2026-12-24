@@ -1,0 +1,188 @@
+/// Gets an update and puts it in the place of the application.
+///
+/// Everything happens in a folder next to the application, on the same volume: the archive is
+/// checked, unpacked and tried there, and then the two applications change places in one step of the
+/// file system. The old one stays in that folder until the new one has started, so a power cut leaves
+/// one whole application or the other.
+namespace gestor
+
+priv const HOPS: u64 = 5
+priv const TOOL_TIMEOUT_NS: u64 = 120_000_000_000
+
+/// Where an application is and where its update is prepared.
+@derive(Eq, Show)
+pub struct Place {
+    /// `<name>.app`.
+    pub app: str
+    /// The folder next to it.
+    pub work: str
+}
+
+/// The application that `program` belongs to; `.None` for a program outside of one.
+pub fn Place.of(program: str) -> Option<Place> {
+    let app = ancestor(program, 3)?
+    if !app.ends_with(".app") || parent_dir(program) != .Some("$app/Contents/MacOS") { return .None }
+    let parent = parent_dir(app)?
+    .Some(Place { app, work: std.path.join(parent, ".$APP_ID.update") })
+}
+
+/// The new application, and after the change the old one.
+pub fn Place.staged(p: Place) -> str { std.path.join(p.work, "new/$APP_NAME.app") }
+
+/// Deletes what an update left; never follows a link.
+pub fn Place.clear(p: Place) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(p.work) }
+
+/// Creates the empty work folder, or says why the application cannot change itself.
+pub fn Place.prepare(p: Place) needs { std.sys.Fs } fails { UpdateError } {
+    // macOS runs an application that was never moved from where it was downloaded in a hidden copy.
+    if p.app.contains("/AppTranslocation/") { fail refused("translocated", "") }
+    p.clear()
+    try { std.sys.Fs.create_dir_mode(p.work, 0o700)? } catch { std.sys.IoError { kind, .. } => {
+        if kind is .Other { code } && code == std.os.EROFS { fail refused("disk_image", "") }
+        fail refused("folder", parent_dir(p.app) ?? "/")
+    } }
+}
+
+// ---- downloading ----------------------------------------------------------------------------------
+
+/// Downloads `url` to `dest`, at most `max` bytes. Each address that the server sends it on to has to
+/// pass `follow`. `on_bytes` hears how much is there.
+priv fn fetch(url: str, dest: str, max: u64, timeout_s: u64, follow: |str| -> bool, cancelled: || -> bool, on_bytes: |u64| -> ()) needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let at = url.clone()
+    for _ in 0..HOPS {
+        let cmd = std.sys.command("/usr/bin/curl")
+        // `-q` first keeps the user's `.curlrc` out; without `--location` curl follows nothing.
+        cmd.args = [
+            "-q", "--proto", "=$UPDATE_PROTOCOL", "--tlsv1.2", "--silent", "--show-error", "--globoff",
+            "--connect-timeout", "15", "--max-time", "$timeout_s", "--speed-limit", "1", "--speed-time", "30",
+            "--max-filesize", "$max", "--user-agent", "$APP_NAME/$VERSION", "--output", dest.clone(),
+            "--write-out", "%{http_code} %{redirect_url}", "--", at.clone(),
+        ]
+        let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { _ => fail refused("offline", "") }
+        child.close_stdin()
+        let said = std.bytes.Bytes.new()
+        let told: u64 = 0
+        loop {
+            if cancelled() {
+                child.abort()
+                fail refused("cancelled", "")
+            }
+            let open = pipe_open(try child.read_stdout_within(mut said, 150_000_000))
+            let size = bytes_in(dest)
+            // A server may not say how much it sends.
+            if size > max || said.len() > 16_384 {
+                child.abort()
+                fail refused("too_large", "")
+            }
+            if size != told {
+                told = size
+                on_bytes(size)
+            }
+            if !open { break }
+        }
+        let status = try { child.wait()? } catch { _ => fail refused("offline", "") }
+        let code = if status is .Code { code } { code } else { 1 }
+        if code == 63 { fail refused("too_large", "") }
+        if code != 0 { fail refused("offline", "") }
+        let answer = std.text.from_utf8_lossy(said)
+        let space = index_of(answer, " ", 0) ?? answer.len()
+        let http: str = answer[..space].clone()
+        if http == "200" { return }
+        if http == "403" || http == "429" { fail refused("limited", "") }
+        if !http.starts_with("3") { fail refused("server", http) }
+        at = trim(answer[std.num.min(space + 1, answer.len())..]).to_owned()
+        if !follow(at) { fail refused("redirect", "") }
+    }
+    fail refused("redirect", "")
+}
+
+priv fn bytes_in(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Asks GitHub for a release after `current`.
+pub fn check_release(prereleases: bool, current: str, folder: str, cancelled: || -> bool) -> Option<Offer> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail refused("disk", "$e") }
+    let file = std.path.join(folder, "releases.json")
+    let _ = try std.sys.Fs.remove(file)
+    defer { let _ = try std.sys.Fs.remove(file) }
+    try { fetch(releases_url(prereleases), file, MAX_RELEASES_BYTES, 20, { to => to.starts_with("$UPDATE_API/") }, cancelled, { _ => {} })? } catch {
+        // A repository without a release yet.
+        UpdateError { code, detail } => if code == "server" && detail == "404" { return .None } else { fail UpdateError { code, detail } }
+    }
+    let text = try { std.sys.Fs.read_text(file)? } catch { _ => fail refused("answer", "") }
+    pick_release(text, prereleases, current)?
+}
+
+// ---- preparing ------------------------------------------------------------------------------------
+
+/// Downloads version `offered`, checks it and leaves it ready in [[Place.staged]]. `say` hears the
+/// stage, `downloading`, `verifying` or `unpacking`, and the bytes that are there of how many.
+pub fn prepare_update(place: Place, offered: str, current: str, cancelled: || -> bool, say: |str, u64, u64| -> ()) needs { Platform, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    if Version.parse(offered) is .None { fail refused("manifest", "") }
+    place.prepare()?
+    errdefer place.clear()
+    let raw = small_file(place, offered, MANIFEST_NAME, MAX_MANIFEST_BYTES, cancelled)?
+    let signature = try { small_file(place, offered, SIGNATURE_NAME, MAX_SIGNATURE_BYTES, cancelled)? } catch {
+        UpdateError { code, detail } => fail if code == "server" && detail == "404" { refused("unsigned", "") } else { UpdateError { code, detail } }
+    }
+    let m = accept_manifest(raw, signature, UPDATE_KEY, offered, current)?
+    let zip = std.path.join(place.work, "update.zip")
+    say("downloading", 0, m.size)
+    fetch(release_file_url(offered, m.file), zip, m.size, 1800, { u => is_release_host(u) }, cancelled, { n => say("downloading", n, m.size) })?
+    install_archive(place, m, zip, cancelled, say)?
+}
+
+/// The file `name` of a release.
+priv fn small_file(place: Place, version: str, name: str, max: u64, cancelled: || -> bool) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let to = std.path.join(place.work, name)
+    fetch(release_file_url(version, name), to, max, 30, { u => is_release_host(u) }, cancelled, { _ => {} })?
+    try { std.sys.Fs.read(to)? } catch { e => fail refused("disk", "$e") }
+}
+
+/// Checks the archive against its manifest, unpacks it and checks the application in it.
+pub fn install_archive(place: Place, m: Manifest, zip: str, cancelled: || -> bool, say: |str, u64, u64| -> ()) needs { Platform, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    say("verifying", m.size, m.size)
+    if bytes_in(zip) != m.size || Platform.sha256(zip) != .Some(std.text.ascii_lower_str(m.sha256)) { fail refused("checksum", "") }
+    say("unpacking", m.size, m.size)
+    let dir = std.path.join(place.work, "new")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        unpack_application(zip, dir)?
+        std.sys.Fs.remove(zip)?
+    } catch {
+        ArchiveError { why } => fail refused("archive", why)
+        e => fail refused("disk", "$e")
+    }
+    if cancelled() { fail refused("cancelled", "") }
+    let app = place.staged()
+    check_bundle(app, m.version)?
+    // The files were written through; this empties the disk's own cache too.
+    if !Platform.flush(place.work) { fail refused("disk", "") }
+}
+
+/// Whether `app` is this application in `version`, whole, and able to run here.
+pub fn check_bundle(app: str, version: str) needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    if !is_real_dir(app) { fail refused("bundle", "") }
+    let program = std.path.join(app, "Contents/MacOS/${std.text.ascii_lower_str(APP_NAME)}")
+    let plist = std.path.join(app, "Contents/Info.plist")
+    for (key, want) in [("CFBundleIdentifier", APP_ID.clone()), ("CFBundleShortVersionString", version.clone()), ("CFBundleExecutable", file_name(program))] {
+        let got = run_quietly("/usr/bin/plutil", ["-extract", key.clone(), "raw", "-o", "-", "--", plist.clone()])
+        if got is .Some(text) && trim(text) == want { continue }
+        fail refused("bundle", key)
+    }
+    if run_quietly("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--", app.clone()]) is .None { fail refused("codesign", "") }
+    if !is_file(std.path.join(app, "Contents/MacOS/fondo")) { fail refused("bundle", "fondo") }
+    // It says its version once it has found everything that it needs.
+    if run_quietly(program, ["--comprobar"]) is .Some(said) && trim(said) == version { return }
+    fail refused("broken", "")
+}
+
+/// What `program` writes; `.None` when it fails.
+priv fn run_quietly(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = TOOL_TIMEOUT_NS
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+    if out.status == .Code(0) { .Some(out.stdout) } else { .None }
+}

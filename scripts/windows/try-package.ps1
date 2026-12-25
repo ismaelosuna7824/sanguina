@@ -17,6 +17,7 @@ $package = "$root\scripts\package-windows.ps1"
 $key = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
 $env:SANGUINA_RELEASE_KEY = $key.ExportPkcs8PrivateKeyPem()
 $refused = try { & $package $version $Out; '' } catch { "$_" }
+Write-Host $refused
 Check 'a key that is not the one of the application signs nothing' ($refused -like '*is not the key of UPDATE_KEY*' -and !(Test-Path "$Out\update-windows.json.sig"))
 $q = $key.ExportParameters($false).Q
 $public = '04' + [Convert]::ToHexString($q.X + $q.Y).ToLowerInvariant()

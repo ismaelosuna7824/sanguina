@@ -1,0 +1,29 @@
+namespace ventanas_sistema
+
+test "text that is UTF-8 stays, and other letters are found in their code page" {
+    for s in ["", "plain", "ñandú 你好 █"] { assert console_text(std.bytes.of_str(s)) == s && plain_text(std.bytes.of_str(s)) == s }
+    let name: [u8; 11] = ['C', ':', '\\', 'N', 'u', 0xA4, 'e', 'z', ' ', 0xA0, 0x82]
+    assert console_text(name) == "C:\\Nuñez áé"
+    assert plain_text([0x4E, 0x75, 0xF1, 0x65, 0x7A]) == "Nuñez"
+}
+
+/// A row of a code, with `mark` for each block.
+priv fn row_of(mark: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str("        XXXXXXXXXXXXXX    XX  XXXX      XX  XX        ") {
+        if c == 'X' { for b in mark { out.push(b) } } else { out.push(c) }
+    }
+    out
+}
+
+test "a row of a code comes out in every code page" {
+    let want = console_text(row_of(std.bytes.of_str("█")))
+    assert want == "        ██████████████    ██  ████      ██  ██        "
+    // Most of them, simplified and traditional Chinese, and those that have no block.
+    let marks: Vec<Vec<u8>> = [[0xDB], [0xA8, 0x80], [0xA2, 0x69], [0x3F]]
+    for mark in marks { assert console_text(row_of(mark)) == want }
+}
+
+test "nothing else is taken for a code" {
+    for s in ["What?", "??", " ".repeat(60), "${" ".repeat(40)}??x", "?".repeat(39)] { assert console_text(std.bytes.of_str(s)) == s }
+}

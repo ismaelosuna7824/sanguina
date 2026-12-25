@@ -169,6 +169,9 @@ static void add_tray(void) {
     // Explorer may be starting: `TaskbarCreated` comes when it is ready.
     A.has_tray = Shell_NotifyIconW(NIM_ADD, &A.tray);
     if (A.has_tray) Shell_NotifyIconW(NIM_SETVERSION, &A.tray);
+    // Or it is there and has no time yet, as when the session starts: then nobody says when.
+    if (A.has_tray) KillTimer(A.window, 1);
+    else SetTimer(A.window, 1, 3000, NULL);
 }
 
 static void remove_tray(void) {
@@ -210,6 +213,7 @@ static LRESULT CALLBACK on_message(HWND window, UINT message, WPARAM w, LPARAM l
     case WM_SHOW_AGAIN: gestor_post(GestorActivated, 0, NULL, 0); return 0;
     case WM_HOTKEY: gestor_post(GestorHotkey, (uint64_t)w, NULL, 0); return 0;
     case WM_DISPLAYCHANGE: gestor_post(GestorDisplays, 0, NULL, 0); return 0;
+    case WM_TIMER: if (!A.has_tray) add_tray(); return 0;
     case WM_CLOSE: gestor_post(GestorQuit, 0, NULL, 0); return 0;
     case WM_ENDSESSION: if (w) gestor_post(GestorQuit, 0, NULL, 0); return 0;
     default:

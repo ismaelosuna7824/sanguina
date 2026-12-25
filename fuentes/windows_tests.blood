@@ -5,8 +5,8 @@ namespace fuentes.steam
 /// programs run.
 priv fn windows_script(dir: str, body: str) -> (str, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, "fake.ps1")
-    // The program writes UTF-8, like .NET when its output is redirected.
-    std.sys.write_text(path, "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($$false)\r\n$body\r\n")?
+    // Like .NET without a window: in the code page of its console, which is the one for old programs.
+    std.sys.write_text(path, "$body\r\n")?
     ("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path])
 }
 
@@ -60,4 +60,46 @@ test "on windows a prompt, silence and a cancellation end the program and its ch
         assert got == "cancelled"
         assert child_is_gone(child)?
     }
+}
+
+/// A made up code with the shape of a real one: 40 rows of 74 characters, two for each module, a light edge.
+priv fn made_up_code() -> Vec<Vec<bool>> {
+    let rows: Vec<Vec<bool>> = []
+    for y in 0..37u64 {
+        let row: Vec<bool> = []
+        for x in 0..37u64 { row.push(x >= 4 && x < 33 && y >= 4 && y < 33 && (x * 7 + y * 5 + x * y) % 3 != 0) }
+        rows.push(row)
+    }
+    rows
+}
+
+/// The rows of the code that a parser reads from `mark` twice for each dark module.
+priv fn rows_read(mark: [u8]) -> Vec<str> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("Logging in with QR code...\r\nUse the Steam Mobile App to sign in with this QR code:\r\n")
+    for row in made_up_code() {
+        for dark in row { for _ in 0..2u64 { if dark { for b in mark { raw.push_byte(b) } } else { raw.push_byte(' ') } } }
+        raw.push_str("\r\n")
+    }
+    raw.push_str("\r\n")
+    let lines = new_lines()
+    let pieces: Vec<Piece> = []
+    feed_lines(mut lines, raw, mut pieces)
+    let parser = Parser.new()
+    let out: Vec<str> = []
+    for p in pieces { if p is .Line { text } { if parser.line(text) is .QrLine { row } { out.push(row) } } }
+    out
+}
+
+test "a code in the code page of the console, in UTF-8 and in one without its block is the same" {
+    if !(std.os.target() is .Windows) { return }
+    let want: Vec<str> = []
+    for row in made_up_code() {
+        let line = ""
+        for dark in row { line = "$line${if dark { "██" } else { "  " }}" }
+        want.push(line)
+    }
+    // `█` is that byte in 437, 850 and every other page for old programs of the west.
+    let marks: Vec<Vec<u8>> = [[0xDB], [0xE2, 0x96, 0x88], [0x3F]]
+    for mark in marks { assert rows_read(mark) == want }
 }

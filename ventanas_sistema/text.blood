@@ -1,0 +1,64 @@
+/// What the programs of Windows write into a pipe. Few write UTF-8. One of the console, such as any of .NET, takes the
+/// code page of its console, and without a window that is the one for old programs: 437 in the United States, 850 in
+/// the west of Europe and in Spanish. Others take the one for text.
+///
+/// No package may ask Windows by itself: that needs a service in every function above it, also on macOS. So the
+/// letters are here, those of 850: 437 has the same ones in the same places, but for some capitals with an accent
+/// that it lacks. A QR code needs none of this: its shape is enough in every code page.
+namespace ventanas_sistema
+
+/// The letters of the bytes 128 to 255 in the code page 850.
+priv const PAGE_850: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈıÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµþÞÚÛÙýÝ¯´-±‗¾¶§÷¸°¨·¹³²■ "
+
+/// The text of a program that asks its console how to write.
+pub fn console_text(raw: [u8]) -> str {
+    if code_row(raw) is .Some(row) { return row }
+    if std.bytes.is_valid_utf8(raw) { return std.text.from_utf8_lossy(raw) }
+    let letters: Vec<std.text.Char> = [c for c in PAGE_850.chars()]
+    let out = ""
+    for b in raw { std.text.push_char(mut out, if b < 0x80 { std.text.Char(b.to_u32()) } else { letters[b.to_u64() - 128] }) }
+    out
+}
+
+/// The text of a program that writes as Windows does without a console: in the west of Europe a byte is the letter
+/// with the same number.
+pub fn plain_text(raw: [u8]) -> str {
+    if std.bytes.is_valid_utf8(raw) { return std.text.from_utf8_lossy(raw) }
+    let out = ""
+    for b in raw { std.text.push_char(mut out, std.text.Char(b.to_u32())) }
+    out
+}
+
+/// A row of a QR code, with `█` for whatever stands for it. That is a byte in most code pages, two in those of
+/// Chinese, and `?` where it does not exist, as in Japanese. Nothing else looks like it: at least 40 long, and only
+/// spaces and that. `.None` for any other text, also for a row of spaces and one in UTF-8.
+priv fn code_row(raw: [u8]) -> Option<str> {
+    if raw.len() < 40 { return .None }
+    let at: u64 = 0
+    while at < raw.len() && raw[at] == ' ' { at += 1 }
+    if at == raw.len() { return .None }
+    let first = raw[at]
+    let second: Option<u8> = .None
+    if first != '?' {
+        if first < 0x80 || at + 1 == raw.len() { return .None }
+        // A module is two blocks, so a block of one byte is there twice.
+        if raw[at + 1] != first { second = .Some(raw[at + 1]) }
+    }
+    let out = ""
+    at = 0
+    while at < raw.len() {
+        if raw[at] == ' ' {
+            out.push(" ")
+            at += 1
+            continue
+        }
+        if raw[at] != first { return .None }
+        if second is .Some(s) {
+            if at + 1 >= raw.len() || raw[at + 1] != s { return .None }
+            at += 1
+        }
+        out.push("█")
+        at += 1
+    }
+    .Some(out)
+}

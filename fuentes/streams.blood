@@ -25,13 +25,13 @@ priv fn feed_lines(mut l: Lines, chunk: [u8], mut out: Vec<Piece>) {
             l.pending.push_byte(b)
         }
     }
-    if !l.pending.is_empty() { out.push(.Partial { text: std.text.from_utf8_lossy(l.pending) }) }
+    if !l.pending.is_empty() { out.push(.Partial { text: if std.os.target() is .Windows { ventanas_sistema.console_text(l.pending) } else { std.text.from_utf8_lossy(l.pending) } }) }
 }
 
 /// Takes the pending text as a complete line.
 priv fn end_line(mut l: Lines, mut out: Vec<Piece>) {
     if !l.pending.is_empty() {
-        out.push(.Line { text: std.text.from_utf8_lossy(l.pending) })
+        out.push(.Line { text: if std.os.target() is .Windows { ventanas_sistema.console_text(l.pending) } else { std.text.from_utf8_lossy(l.pending) } })
         l.pending.clear()
     }
 }

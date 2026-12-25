@@ -966,7 +966,7 @@ static bool play(Voice *v) {
 fail:
     close_output(v);
     // Another output took its place: the sound goes on there.
-    if (hr == AUDCLNT_E_DEVICE_INVALIDATED) return true;
+    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED) return true;
     atomic_store(&v->failed, true);
     return false;
 }

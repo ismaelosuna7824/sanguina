@@ -7,7 +7,7 @@ Package {
     test_caps: [.Process]
     deps: [
         Dep { name: "grafica", allow_ffi: true }
-        Dep { name: "biblioteca", caps: [.Fs, .Env] }
+        Dep { name: "biblioteca", caps: [.Fs, .Env], allow_ffi: true }
         Dep { name: "image", source: .Blood }
     ]
 }

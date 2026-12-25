@@ -4,13 +4,15 @@ priv fn scan_folder(root: str) -> LibraryScanResult needs { std.sys.Fs } {
     scan_wallpaper_library_in(.None, [], [root.clone()], .None)
 }
 
+priv fn spelled(path: Option<str>) -> Option<str> { if path is .Some(p) { .Some(slashes(p)) } else { .None } }
+
 priv fn titles(r: LibraryScanResult) -> Vec<str> { [e.title.clone() for e in r.entries] }
 
 test "scans a folder and finds by id or title" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("library")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path()
+        let root = slashes(tmp.path())
         put("$root/100001/project.json", r#"{"title":"Rainy Tokyo","type":"scene","file":"scene.json","preview":"preview.jpg","workshopid":"100001"}"#)?
         put("$root/100001/preview.jpg", "fakejpg")?
         put("$root/100002/project.json", r#"{"title":"Cyber Loop","type":"video","file":"loop.mp4"}"#)?
@@ -22,7 +24,7 @@ test "scans a folder and finds by id or title" {
         let .Some(by_id) = r.find_by_id_or_title("100001") else { fail std.NotFound {} }
         assert by_id.title == "Rainy Tokyo"
         assert by_id.wallpaper_type is .Scene
-        assert by_id.preview_path == .Some("$root/100001/preview.jpg")
+        assert spelled(by_id.preview_path) == .Some("$root/100001/preview.jpg")
         let .Some(by_title) = r.find_by_id_or_title(" CYBER ") else { fail std.NotFound {} }
         assert by_title.id == "100002"
         assert by_title.wallpaper_type is .Video
@@ -35,7 +37,7 @@ test "lists one wallpaper of each type" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("each-type")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path()
+        let root = slashes(tmp.path())
         let cases: Vec<(str, str, WallpaperType)> = [
             ("application", "app.exe", .Application), ("live2d", "cat.model3.json", .Live2D), ("music", "music.json", .Music),
             ("preset", "", .Preset), ("scene", "scene.pkg", .Scene), ("video", "clip.mp4", .Video), ("web", "index.html", .Web),
@@ -55,12 +57,12 @@ test "lists one wallpaper of each type" {
             let dir = "$root/${cases[i].0}"
             assert e.title == "A ${cases[i].0}"
             assert e.wallpaper_type == cases[i].2
-            assert e.dir == dir
+            assert slashes(e.dir) == dir
             assert e.id == "7${cases[i].0.len()}"
             assert e.project.tags == ["Tag ${cases[i].0}", "Rain"]
-            assert e.preview_path == .Some("$dir/art/p.png")
+            assert spelled(e.preview_path) == .Some("$dir/art/p.png")
             let main: Option<str> = if cases[i].1.is_empty() { .None } else { .Some("$dir/${cases[i].1}") }
-            assert e.entry_file == main
+            assert spelled(e.entry_file) == main
             assert (e.wallpaper_type.unsupported_reason() is .Some(_)) == (cases[i].0 == "application")
         }
     }
@@ -70,7 +72,7 @@ test "scans the projects of an installation once" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("we-projects")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path()
+        let root = slashes(tmp.path())
         put("$root/projects/defaultprojects/preset_one/project.json", r#"{"title":"Default Preset","type":"scene","file":"scene.json"}"#)?
         put("$root/projects/myprojects/local_custom/project.json", r#"{"title":"My Local Scene","type":"scene","file":"scene.json"}"#)?
         // The second root holds the same projects.
@@ -86,7 +88,7 @@ test "a custom folder may hold lone media and one level of folders" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("media")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path()
+        let root = slashes(tmp.path())
         put("$root/neon_city.mp4", "fakemp4")?
         put("$root/preview.jpg", "skipme")?
         put("$root/sunset.png", "fakepng")?
@@ -106,10 +108,10 @@ test "a custom folder may hold lone media and one level of folders" {
         let r = scan_folder(root)
         assert titles(r) == ["loop", "neon_city", "Nested Scene", "preview", "rain", "sunset"]
         assert r.entries[0].wallpaper_type == .Other { raw: "GIF" }
-        assert r.entries[0].preview_path == .Some("$root/loop.GIF")
+        assert spelled(r.entries[0].preview_path) == .Some("$root/loop.GIF")
         assert r.entries[1].wallpaper_type is .Video
         assert r.entries[1].preview_path is .None
-        assert r.entries[1].entry_file == .Some("$root/neon_city.mp4")
+        assert spelled(r.entries[1].entry_file) == .Some("$root/neon_city.mp4")
         assert r.entries[5].wallpaper_type.label() == "Image"
     }
 }
@@ -122,7 +124,7 @@ test "preview paths must stay in the wallpaper folder" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("preview")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path()
+        let root = slashes(tmp.path())
         let dir = "$root/wallpaper"
         std.sys.Fs.make_dir_all(dir)?
         put("$root/outside.jpg", "x")?
@@ -131,7 +133,7 @@ test "preview paths must stay in the wallpaper folder" {
         std.sys.Fs.symlink("$root/outside.jpg", "$dir/link.jpg")?
         assert resolve_preview_path(dir, .Some("link.jpg")) is .None
         put("$dir/preview.gif", "x")?
-        assert resolve_preview_path(dir, .Some("link.jpg")) == .Some("$dir/preview.gif")
+        assert spelled(resolve_preview_path(dir, .Some("link.jpg"))) == .Some("$dir/preview.gif")
     }
 }
 
@@ -139,7 +141,7 @@ test "broken and unsafe wallpapers do not stop the scan" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("unsafe")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let base = tmp.path()
+        let base = slashes(tmp.path())
         let root = "$base/root"
         put("$base/secret.mp4", "x")?
         put("$base/other.json", r#"{"title":"Stolen","file":"a.mp4"}"#)?
@@ -160,8 +162,8 @@ test "broken and unsafe wallpapers do not stop the scan" {
         assert r.entries[0].entry_file is .None
         assert r.entries[1].entry_file is .None
         assert r.warnings.len() == 2
-        assert r.warnings[0].starts_with("skipped `$root/broken`: cannot parse")
-        assert r.warnings[1].starts_with("skipped `$root/stolen`: cannot read")
+        assert slashes(r.warnings[0]).starts_with("skipped `$root/broken`: cannot parse")
+        assert slashes(r.warnings[1]).starts_with("skipped `$root/stolen`: cannot read")
     }
 }
 

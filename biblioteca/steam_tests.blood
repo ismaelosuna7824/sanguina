@@ -54,6 +54,7 @@ test "finds the engine and its workshop in different libraries" {
 }
 
 test "looks in our own steam library first" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.Env.Test } {
         assert steam_roots().is_empty()
         std.sys.Env.Test.set("HOME", "/Users/me")
@@ -80,6 +81,7 @@ test "the assets folder comes from the user, the environment or steam" {
 }
 
 test "our files live under application support" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.Env.Test } {
         assert default_settings_path() == "sanguina-settings.json"
         std.sys.Env.Test.set("HOME", "relative")

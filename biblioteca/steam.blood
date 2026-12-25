@@ -69,7 +69,7 @@ priv fn quoted_tokens(line: str) -> Vec<str> {
     out
 }
 
-/// The Steam folders to look in: `STEAM_PATH`, our own library, then Steam for Mac.
+/// The Steam folders to look in: `STEAM_PATH`, our own library, then the ones of the Steam client.
 pub fn steam_roots() -> Vec<str> needs { std.sys.Env } {
     let own: Option<str> = if DataPaths.for_user() is .Some(d) { .Some(d.steam()) } else { .None }
     steam_roots_in(own)
@@ -78,6 +78,9 @@ pub fn steam_roots() -> Vec<str> needs { std.sys.Env } {
 /// [[steam_roots]] with `own_library` in place of the library under the user's data root.
 pub fn steam_roots_in(own_library: Option<str>) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
+    if std.os.target() is .Windows {
+        return windows_steam_roots(std.sys.Env.var_non_empty("STEAM_PATH"), own_library)
+    }
     if std.sys.Env.var_non_empty("STEAM_PATH") is .Some(root) { push_path(mut out, root) }
     if own_library is .Some(root) { push_path(mut out, root) }
     if in_user_library("Application Support/Steam") is .Some(root) { push_path(mut out, root) }

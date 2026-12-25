@@ -36,6 +36,7 @@ priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError
 }
 
 priv fn is_within(path: str, root: str) -> bool {
+    if std.os.target() is .Windows { return path == root || std.path.is_under_in(.Windows, path, root) }
     path == root || std.path.is_under_in(.Posix, path, root)
 }
 
@@ -96,6 +97,8 @@ pub fn is_inside_relative(path: str) -> bool {
     let b: [u8] = path
     if b.len() == 0 || b[0] == '/' || b[0] == '\\' { return false }
     if b.len() >= 2 && b[1] == ':' && std.text.is_ascii_alpha(b[0]) { return false }
+    // `name:stream` is another content of a file there.
+    if std.os.target() is .Windows && path.contains(":") { return false }
     !has_parent_part(path)
 }
 
@@ -103,6 +106,7 @@ priv fn has_parent_part(path: str) -> bool {
     for part in std.text.split_views(path, "/") {
         if part == ".." { return true }
     }
+    if std.os.target() is .Windows && path.contains("\\") { return has_parent_part(path.replace("\\", "/")) }
     false
 }
 

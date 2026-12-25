@@ -1,0 +1,45 @@
+/// What differs on Windows when fetching and downloading. Only reached on Windows, so that no other
+/// build has any of it.
+///
+/// Its programs go by their name alone: `spawn_io` looks for them in the folders of `PATH`, where
+/// System32 comes first, and never in the current folder.
+namespace fuentes.windows
+
+pub const CURL: str = "curl.exe"
+/// Reads ZIP files too.
+pub const TAR: str = "tar.exe"
+pub const CERTUTIL: str = "certutil.exe"
+
+/// The command that opens a link with the application of its scheme.
+pub fn open_command(link: str) -> std.sys.Command {
+    let cmd = std.sys.command("rundll32.exe")
+    cmd.args = ["url.dll,FileProtocolHandler", link.clone()]
+    cmd
+}
+
+/// Where the body starts in the output of `curl --include`, after the headers of every response:
+/// redirects and interim answers come first. `.None` until the last header has arrived.
+pub fn body_start(output: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while true {
+        let end = at
+        while !(end + 4 <= output.len() && output[end] == '\r' && output[end + 1] == '\n' && output[end + 2] == '\r' && output[end + 3] == '\n') {
+            if end + 4 > output.len() { return .None }
+            end += 1
+        }
+        let next = end + 4
+        // `HTTP/1.1 302 Found`: the first digit of the status.
+        let digit = at
+        while digit < end && output[digit] != ' ' { digit += 1 }
+        let more = digit + 1 < end && (output[digit + 1] == '1' || output[digit + 1] == '3')
+        if !more { return .Some(next) }
+        at = next
+    }
+    .None
+}
+
+/// The SHA-256 of a file in lower case hexadecimal, as `certutil` prints it on its second line.
+pub fn hash_line(output: str) -> str {
+    let lines = output.lines()
+    if lines.len() < 2 { "" } else { std.text.ascii_lower_str(lines[1].trim().replace(" ", "")) }
+}

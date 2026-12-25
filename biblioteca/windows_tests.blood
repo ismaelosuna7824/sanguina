@@ -1,0 +1,45 @@
+/// What is only true on Windows. The parts without the system run everywhere.
+namespace biblioteca
+
+test "steam folders keep the order: chosen, ours, then the usual ones" {
+    let found = windows_steam_roots(.Some("c:/program files (x86)/steam; D:\\Games\\Steam ;;"), .Some("E:\\Data\\steam"))
+    assert found[0..4] == ["c:\\program files (x86)\\steam", "D:\\Games\\Steam", "E:\\Data\\steam", "C:\\Program Files\\Steam"]
+    // The registry and the usual place are the same folder.
+    assert found.len() == 12
+    assert windows_steam_roots(.None, .None)[0] == "C:\\Program Files (x86)\\Steam"
+}
+
+test "our files live under local application data" {
+    provide { std.sys.Env.Test } {
+        assert windows_folder("") is .None
+        std.sys.Env.Test.set("LOCALAPPDATA", "relative")
+        assert windows_folder("") is .None
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:\\Users\\me\\AppData\\Local")
+        assert windows_folder("") == .Some("C:\\Users\\me\\AppData\\Local\\Sanguina")
+        assert windows_folder("logs") == .Some("C:\\Users\\me\\AppData\\Local\\Sanguina\\logs")
+        if !(std.os.target() is .Windows) { return }
+        assert default_settings_path() == "C:\\Users\\me\\AppData\\Local\\Sanguina\\settings.json"
+        assert caches() == .Some("C:\\Users\\me\\AppData\\Local\\Sanguina\\cache")
+        let .Some(d) = DataPaths.for_user() else { fail std.NotFound {} }
+        assert d.downloads() == "C:\\Users\\me\\AppData\\Local\\Sanguina\\downloads"
+    }
+}
+
+test "the registry answers texts and nothing else" {
+    if !(std.os.target() is .Windows) { return }
+    provide { Registry } {
+        let current = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+        assert registry_text(HKEY_LOCAL_MACHINE, current, "ProductName") is .Some(name) && name.starts_with("Windows")
+        // A number, a missing value and a missing key.
+        assert registry_text(HKEY_LOCAL_MACHINE, current, "CurrentMajorVersionNumber") is .None
+        assert registry_text(HKEY_LOCAL_MACHINE, current, "NoSuchValue") is .None
+        assert registry_text(HKEY_CURRENT_USER, "Software\\NoSuchKey", "x") is .None
+        for path in steam_clients().split(";") { assert !path.contains("/") }
+    }
+}
+
+test "names with a stream or a parent folder are refused" {
+    if !(std.os.target() is .Windows) { return }
+    for bad in ["a.jpg:hidden", "..\\a.jpg", "sub\\..\\..\\a.jpg"] { assert !is_inside_relative(bad) }
+    assert is_inside_relative("art\\a..b.png")
+}

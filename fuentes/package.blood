@@ -5,5 +5,5 @@ Package {
     entry: "fuentes.main"
     caps: [.Fs, .Env, .Process, .Clock, .Stdio]
     // How much a running Steam download has written.
-    ffi: Ffi { symbols: ["proc_pid_rusage"] }
+    ffi: Ffi { symbols: ["proc_pid_rusage", "OpenProcess", "CloseHandle", "GetProcessIoCounters"] }
 }

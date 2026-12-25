@@ -33,12 +33,20 @@ pub struct Paths {
     pub install_dir: str
     /// The Steam-style library that downloads go to.
     pub library_root: str
-    /// `~/Library/Application Support/IsolatedStorage`, where .NET keeps DepotDownloader's token.
+    /// Where .NET keeps DepotDownloader's token: `~/Library/Application Support/IsolatedStorage`, or
+    /// `AppData\Local\IsolatedStorage` on Windows.
     pub isolated_storage: str
 }
 
 /// Paths under our data folder `root`, for the user whose home folder is `home`.
 pub fn Paths.new(root: str, home: str) -> Paths {
+    if std.os.target() is .Windows {
+        return Paths {
+            install_dir: std.path.join(root, "depotdownloader")
+            library_root: std.path.join(root, "steam")
+            isolated_storage: std.path.join(home, "AppData\\Local\\IsolatedStorage")
+        }
+    }
     Paths {
         install_dir: std.path.join(root, "depotdownloader")
         library_root: std.path.join(root, "steam")
@@ -70,6 +78,13 @@ priv struct Release {
 }
 
 priv fn pinned_release() -> Release {
+    if std.os.target() is .Windows {
+        return Release {
+            url: "https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.4.0/DepotDownloader-windows-x64.zip"
+            zip_sha256: "41c9e9f0df54b3ad02e67a11726756e5c73283bd7c2e1b04acfa5ae4c2ed3767"
+            bin_sha256: "6281279efce8f1e20db9532a58e42382f81afb9e3827a8b965ffcb43fbe4531f"
+        }
+    }
     Release {
         url: "https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.4.0/DepotDownloader-macos-arm64.zip"
         zip_sha256: "60e80c7c496f3f9a079cd3c62036b35d088c27bc0149baf38f009eb57a52f6a5"
@@ -77,8 +92,19 @@ priv fn pinned_release() -> Release {
     }
 }
 
-/// SHA-256 of a file in lowercase hex, read by `shasum` in a stream.
+/// The program in a folder: `DepotDownloader`, or `DepotDownloader.exe` on Windows.
+priv fn program_in(folder: str) -> str {
+    if std.os.target() is .Windows { std.path.join(folder, "$BIN_NAME.exe") } else { std.path.join(folder, BIN_NAME) }
+}
+
+/// SHA-256 of a file in lowercase hex, read by a tool of the system in a stream.
 priv fn sha256_file(path: str) -> str needs { std.sys.Process } fails { fuentes.Error } {
+    if std.os.target() is .Windows {
+        let out = run_tool(fuentes.windows.CERTUTIL, ["-hashfile", path.clone(), "SHA256"])?
+        let hash = fuentes.windows.hash_line(out.stdout)
+        if hash.len() != 64 { fail .Local { why: "cannot hash $path" } }
+        return hash
+    }
     let out = run_tool("/usr/bin/shasum", ["-a", "256", "--", path.clone()])?
     let hash = std.text.ascii_lower_str(out.stdout[0..(fuentes.text.find(out.stdout, " ", 0) ?? 0)].clone())
     // `shasum` marks a name it had to escape with a backslash.
@@ -114,7 +140,7 @@ pub fn ensure_installed(install_dir: str, cancelled: || -> bool) -> str needs { 
 }
 
 priv fn installed_program(install_dir: str, release: Release) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    let bin = std.path.join(install_dir, BIN_NAME)
+    let bin = program_in(install_dir)
     if !is_file(bin) || (try check_hash(bin, release.bin_sha256)) is .Err(_) { return .None }
     .Some(bin)
 }
@@ -131,14 +157,18 @@ priv fn staging_dir(install_dir: str) -> str needs { std.sys.Fs } fails { fuente
 priv fn install_zip(zip: str, staging: str, install_dir: str, release: Release) -> str needs { std.sys.Fs, std.sys.Process } fails { fuentes.Error } {
     check_hash(zip, release.zip_sha256)?
     let unpacked = std.path.join(staging, "bin")
-    let _ = run_tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), unpacked.clone()])?
-    check_hash(std.path.join(unpacked, BIN_NAME), release.bin_sha256)?
+    if std.os.target() is .Windows {
+        let _ = run_tool(fuentes.windows.TAR, ["-xf", zip.clone(), "-C", unpacked.clone()])?
+    } else {
+        let _ = run_tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), unpacked.clone()])?
+    }
+    check_hash(program_in(unpacked), release.bin_sha256)?
     // An update must not lose the way to the stored sign-in.
     let note = std.path.join(install_dir, TOKEN_NOTE)
     if is_file(note) { let _ = try std.sys.Fs.copy_file(note, std.path.join(unpacked, TOKEN_NOTE)) }
     remove_tree(install_dir)
     try { std.sys.Fs.rename(unpacked, install_dir)? } catch { e => fail fuentes.Error.local("cannot move DepotDownloader", e) }
-    std.path.join(install_dir, BIN_NAME)
+    program_in(install_dir)
 }
 
 priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
@@ -367,6 +397,12 @@ priv fn wait_child(mut child: std.sys.IoChild, term_sent: Option<u64>, kill_afte
 /// number may belong to someone else by now.
 priv fn signal_group(pid: u32, signal: str) needs { std.sys.Process } {
     if pid <= 1 { return }
+    if std.os.target() is .Windows {
+        // A console program without a window has no gentler way to be asked. Its children end with
+        // the job object that `spawn_io` puts it in.
+        let _ = try std.sys.Process.kill(pid.to_u64(), 9)
+        return
+    }
     let cmd = std.sys.command("/bin/kill")
     cmd.args = [signal.clone(), "--", "-$pid"]
     let _ = try std.sys.Process.run_status(cmd)
@@ -412,7 +448,12 @@ pub fn sign_out(paths: Paths) needs { std.sys.Fs } {
     try {
         let root = std.sys.Fs.resolve(paths.isolated_storage)?
         let store = std.sys.Fs.resolve(fuentes.text.trim(recorded).to_owned())?
-        if store.starts_with("$root/") && store.ends_with("/$ACCOUNT_FILE") { std.sys.Fs.remove(store)? }
+        let ours = if std.os.target() is .Windows {
+            std.path.is_under_in(.Windows, store, root) && store.ends_with("\\$ACCOUNT_FILE")
+        } else {
+            store.starts_with("$root/") && store.ends_with("/$ACCOUNT_FILE")
+        }
+        if ours { std.sys.Fs.remove(store)? }
     } catch {
         std.sys.IoError { .. } => {},
     }

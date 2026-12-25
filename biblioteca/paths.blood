@@ -1,5 +1,5 @@
-/// Where the application keeps its own files: `~/Library/Application Support/sanguina`, or any
-/// other root that the caller names.
+/// Where the application keeps its own files: `~/Library/Application Support/sanguina`,
+/// `%LOCALAPPDATA%\Sanguina` on Windows, or any other root that the caller names.
 namespace biblioteca
 
 /// The folder of the application in `~/Library/Application Support`.
@@ -12,8 +12,12 @@ pub struct DataPaths {
 
 pub fn DataPaths.new(root: str) -> DataPaths { DataPaths { root: root.clone() } }
 
-/// The user's own data root; `.None` without a `HOME`.
+/// The user's own data root; `.None` without a `HOME`, or `LOCALAPPDATA` on Windows.
 pub fn DataPaths.for_user() -> Option<DataPaths> needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let .Some(root) = windows_folder("") else { return .None }
+        return .Some(DataPaths { root })
+    }
     let .Some(support) = app_support() else { return .None }
     .Some(DataPaths { root: std.path.join(support, APP_DIR) })
 }
@@ -46,8 +50,14 @@ priv fn in_user_library(name: str) -> Option<str> needs { std.sys.Env } {
 /// `~/Library/Application Support`.
 pub fn app_support() -> Option<str> needs { std.sys.Env } { in_user_library("Application Support") }
 
-/// `~/Library/Logs`.
-pub fn logs() -> Option<str> needs { std.sys.Env } { in_user_library("Logs") }
+/// `~/Library/Logs`, or `logs` in the data root on Windows.
+pub fn logs() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows { return windows_folder("logs") }
+    in_user_library("Logs")
+}
 
-/// `~/Library/Caches`: thumbnails and web view data.
-pub fn caches() -> Option<str> needs { std.sys.Env } { in_user_library("Caches") }
+/// Thumbnails and web view data: `~/Library/Caches`, or `cache` in the data root on Windows.
+pub fn caches() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows { return windows_folder("cache") }
+    in_user_library("Caches")
+}

@@ -3,4 +3,9 @@ Package {
     name: "biblioteca"
     version: "0.1.0"
     caps: [.Fs, .Env]
+    // Where the Steam client is, on Windows.
+    ffi: Ffi {
+        symbols: ["RegGetValueW"]
+        windows: Link { libs: ["advapi32"] }
+    }
 }

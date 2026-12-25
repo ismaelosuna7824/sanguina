@@ -17,6 +17,9 @@ pub struct OpenOptions {
     pub quality: Quality = Quality {}
     /// Format of the target of the frames.
     pub format: grafica.Format = .Bgra8
+    /// For recording: the clock and the chance of scripts follow the scene, and each frame waits for
+    /// its videos. Two scenes opened alike and given the same inputs draw the same.
+    pub steady: Option<guion.Steady> = .None
 }
 
 /// Loads a scene.
@@ -27,7 +30,7 @@ pub fn Scene.open(mut g: grafica.Gpu, from: OpenOptions) -> Scene needs { std.sy
 fn Scene.open_assets(mut g: grafica.Gpu, move assets: Assets, from: OpenOptions) -> Scene needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
     let broken: std.BTreeSet<u64> = std.BTreeSet.new()
     loop (n: u64 = 1) {
-        let s = Scene.open_once(mut g, assets, from.viewport, from.quality, from.format, broken)?
+        let s = Scene.open_once(mut g, assets, from, broken)?
         let failed = s.refused_shaders(mut g)
         if failed.is_empty() || n >= MAX_ATTEMPTS {
             if n == MAX_ATTEMPTS && !failed.is_empty() { s.report.problem("Metal does not compile ${failed.len()} shaders") }
@@ -101,20 +104,20 @@ pub fn Scene.report(s: Scene) -> view LoadReport { s.report }
 /// Takes the sound layers, for the player of the application.
 pub fn Scene.take_sounds(mut s: Scene) -> Vec<SoundSpec> { std.mem.take(mut s.sounds) }
 
-fn Scene.open_once(mut g: grafica.Gpu, a: Assets, viewport: Option<(u32, u32)>, quality: Quality, format: grafica.Format, broken: std.BTreeSet<u64>) -> Scene needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
+fn Scene.open_once(mut g: grafica.Gpu, a: Assets, from: OpenOptions, broken: std.BTreeSet<u64>) -> Scene needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Error } {
     let .Some(text) = a.read_scene() else { fail Error.Asset { message: "scene.json not found" } }
     let d = Doc.new(text, a.user_properties())?
     d.canvas = canvas_of(d, a)
     let camera = camera_of(d, a)
     let canvas: [f32; 2] = [d.canvas.0.to_f32(), d.canvas.1.to_f32()]
     let s = Scene {
-        format, quality, canvas
+        format: from.format, quality: from.quality, steady: from.steady, canvas
         camera: CameraState { projection: camera.projection, path: camera.path.clone(), has_object: camera.object is .Some(_), view: camera.view, zoom: 1.0, visible_size: canvas }
         stage: Stage3 { depth_size: (0, 0), image_size: (0, 0) }
         scripts: Vec.new_linear<guion.Engine>()
         run: FrameState { commands: grafica.Frame.new() }
     }
-    let l = load_limits(viewport, quality, format, broken)
+    let l = load_limits(from.viewport, from.quality, from.format, broken)
     let filled = try s.fill(mut g, mut l, a, d, camera.object)
     if filled is .Err(e) {
         let why = e.clone()

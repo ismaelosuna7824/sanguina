@@ -87,6 +87,66 @@
     renderSettingsTab();
   });
 
+  window.__frameReceiveLockScreen = function (lock) {
+    state.lock = lock;
+    renderLockScreen();
+  };
+
+  const LOCK_STATUS = {
+    aerial: "lock.phase.aerial",
+    music: "lock.phase.music",
+    nothing: "lock.phase.nothing",
+    recording: "lock.phase.recording",
+    failed: "lock.phase.failed",
+    cancelled: "lock.phase.cancelled",
+    on: "lock.phase.on",
+    still: "lock.phase.still",
+    placing: "lock.phase.placing",
+    power: "lock.phase.power",
+    waiting: "lock.phase.waiting",
+  };
+
+  function renderLockScreen() {
+    if (!state.lock) return;
+    const byId = (id) => document.getElementById(id);
+    const { enabled, phase, title, percent, reason, error, note, usedBytes, recordings, canClear, limitMb } = state.lock;
+    byId("lock-enabled").checked = enabled;
+    byId("lock-note").hidden = !note;
+    byId("lock-note").textContent = note || "";
+
+    const status = phase === "off" || !LOCK_STATUS[phase] ? "" : t(LOCK_STATUS[phase], { title });
+    byId("lock-status-row").hidden = !enabled;
+    // Only a change is announced to screen readers.
+    if (byId("lock-status").textContent !== status) byId("lock-status").textContent = status;
+    byId("lock-reason").hidden = !reason;
+    byId("lock-reason").textContent = reason || "";
+    byId("lock-aerials").hidden = phase !== "aerial";
+    byId("lock-now").hidden = !["waiting", "power", "failed", "cancelled"].includes(phase);
+    byId("lock-now").textContent = t(phase === "failed" ? "common.retry" : "lock.now");
+    byId("lock-cancel").hidden = phase !== "recording";
+
+    const progress = byId("lock-progress");
+    progress.hidden = phase !== "recording";
+    progress.setAttribute("aria-valuenow", String(percent));
+    byId("lock-fill").style.width = `${percent}%`;
+    byId("lock-error").hidden = !error;
+    byId("lock-error").textContent = error || "";
+
+    byId("lock-space").hidden = !enabled && !recordings;
+    byId("lock-used").textContent = t("lock.used", { size: usedBytes ? formatBytes(usedBytes) : "0 MB", count: recordings });
+    byId("lock-clear").hidden = !canClear;
+    byId("lock-limit").value = String(limitMb);
+  }
+
+  document.getElementById("lock-enabled").addEventListener("change", (e) => post({ cmd: "setLockScreen", enabled: e.target.checked }));
+  document.getElementById("lock-limit").addEventListener("change", (e) => post({ cmd: "setLockScreenLimit", megabytes: Number(e.target.value) }));
+  [
+    ["lock-now", "recordLockScreen"],
+    ["lock-cancel", "cancelLockScreen"],
+    ["lock-clear", "clearLockScreen"],
+    ["lock-aerials", "openWallpaperSettings"],
+  ].forEach(([id, cmd]) => document.getElementById(id).addEventListener("click", () => post({ cmd })));
+
   window.__frameReceiveSteam = function (steam) {
     const prev = state.steam;
     state.steam = steam;
@@ -277,6 +337,7 @@
     ]],
     ["display", "mac.settings.section.display", [
       ["settings.group.display", ["#set-default-monitor", "#set-single-decode", "#set-hide-icons"]],
+      ["lock.group", ["#lock-enabled"]],
       ["settings.group.graphics", ["#quality-presets", "#set-fps", "#set-render-scale", "#set-particle-density"]],
       ["@advanced", ["#set-bloom", "#set-shadow-quality", "#set-reflections", "#set-ssao"]],
     ]],
@@ -514,7 +575,10 @@
 
   // Called by `app.js` through `mac(name, ...)`.
   window.__frameMac = {
-    renderUpdate,
+    renderUpdate() {
+      renderUpdate();
+      renderLockScreen();
+    },
     workshopEmptyHint: () => t("mac.workshop.emptyHint"),
     renderWorkshopGuide(text) {
       text.textContent = t("steam.guide");

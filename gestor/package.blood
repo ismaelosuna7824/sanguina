@@ -6,16 +6,17 @@ Package {
     caps: [.Fs, .Env, .Process, .Clock, .Stdio]
     deps: [
         Dep { name: "biblioteca", caps: [.Fs, .Env] }
+        Dep { name: "bloqueo", caps: [.Fs, .Env, .Stdio, .Clock], allow_ffi: true }
         Dep { name: "fuentes", caps: [.Fs, .Env, .Process, .Clock, .Stdio], allow_ffi: true }
         Dep { name: "tar", source: .Blood }
     ]
     ffi: Ffi {
         symbols: ["gestor_*"]
         macos: Link {
-            c_sources: ["host_app.m", "host_page.m", "host_child.m", "host_update.m"]
+            c_sources: ["host_app.m", "host_page.m", "host_child.m", "host_update.m", "host_lock.m"]
             include_dirs: ["."]
             c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
-            frameworks: ["AppKit", "AVFoundation", "Carbon", "CoreMedia", "ImageIO", "Security", "UniformTypeIdentifiers", "WebKit"]
+            frameworks: ["AppKit", "AVFoundation", "Carbon", "CoreMedia", "IOKit", "ImageIO", "Security", "UniformTypeIdentifiers", "WebKit"]
         }
     }
 }

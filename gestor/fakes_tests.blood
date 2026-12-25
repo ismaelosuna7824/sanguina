@@ -182,3 +182,76 @@ priv layer FakePlatform: Platform, PlatformControl {
     fn holding() -> bool { Shared.with_mutex(state, { mut s => s.held }) }
     fn break_swaps() { Shared.with_mutex(state, { mut s => s.stuck = true }) }
 }
+
+priv struct LockHostState {
+    state: LockState = .Ready,
+    calls: Vec<str> = [],
+    roots: Vec<str> = [],
+    fails: Option<LockError> = .None,
+    refreshed: u64 = 0,
+    saves_power: bool = false,
+    forgets: bool = false,
+}
+
+priv service LockControl {
+    /// What was asked since the last time: `install <movie>`, `repair <movie>`, `remove`.
+    fn lock_calls() -> Vec<str>
+    /// Every folder of macOS that was ever named.
+    fn lock_roots() -> Vec<str>
+    fn lock_becomes(new: LockState)
+    /// Makes every later change fail, or none.
+    fn lock_fails(e: Option<LockError>)
+    fn refreshed() -> u64
+    fn power(saves: bool)
+    /// macOS writes its old choice over ours.
+    fn lock_forgets()
+}
+
+priv layer FakeLock: LockScreen, LockControl {
+    let state_of: Shared<Mutex<LockHostState>> = Shared.new_mutex(LockHostState {})
+    fn state(p: bloqueo.Place) -> LockState fails { LockError } {
+        Shared.with_mutex(state_of, { mut s =>
+            s.roots.push(p.root.clone())
+            s.state.clone()
+        })
+    }
+    fn install(p: bloqueo.Place, video: str, thumb: str) fails { LockError } {
+        let _ = p
+        let _ = thumb
+        let failed = Shared.with_mutex(state_of, { mut s =>
+            s.calls.push("install $video")
+            if s.fails is .None { s.state = .Ours { chosen: if s.forgets { 0 } else { 1 }, whole: true } }
+            s.fails.clone()
+        })
+        if failed is .Some(e) { fail e.clone() }
+    }
+    fn repair(p: bloqueo.Place, video: str) -> bool fails { LockError } {
+        let _ = p
+        let failed = Shared.with_mutex(state_of, { mut s =>
+            s.calls.push("repair $video")
+            if s.fails is .None && s.state is .Ours { chosen, .. } { s.state = .Ours { chosen, whole: true } }
+            s.fails.clone()
+        })
+        if failed is .Some(e) { fail e.clone() }
+        true
+    }
+    fn remove(p: bloqueo.Place) fails { LockError } {
+        let _ = p
+        let failed = Shared.with_mutex(state_of, { mut s =>
+            s.calls.push("remove")
+            if s.fails is .None { s.state = .Ready }
+            s.fails.clone()
+        })
+        if failed is .Some(e) { fail e.clone() }
+    }
+    fn refresh(p: bloqueo.Place) { let _ = p; Shared.with_mutex(state_of, { mut s => s.refreshed += 1 }) }
+    fn saves_power() -> bool { Shared.with_mutex(state_of, { mut s => s.saves_power }) }
+
+    fn lock_calls() -> Vec<str> { Shared.with_mutex(state_of, { mut s => std.mem.take(mut s.calls) }) }
+    fn lock_roots() -> Vec<str> { Shared.with_mutex(state_of, { mut s => s.roots.clone() }) }
+    fn lock_becomes(new: LockState) { Shared.with_mutex(state_of, { mut s => s.state = new.clone() }) }
+    fn lock_fails(e: Option<LockError>) { Shared.with_mutex(state_of, { mut s => s.fails = e.clone() }) }
+    fn refreshed() -> u64 { Shared.with_mutex(state_of, { mut s => s.refreshed }) }
+    fn power(saves: bool) { Shared.with_mutex(state_of, { mut s => s.saves_power = saves }) }
+    fn lock_forgets() { Shared.with_mutex(state_of, { mut s => s.forgets = true }) }
+}

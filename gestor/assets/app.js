@@ -3788,7 +3788,18 @@
     };
   }
 
+  /** Whether the words of the header fit depends on the language, the counts and the notice of an update. */
+  function fitHeader() {
+    const row = document.querySelector(".header-tab-row");
+    const header = row.closest(".we-header");
+    header.classList.remove("is-snug", "is-tight");
+    for (const step of ["is-snug", "is-tight"]) if (row.scrollWidth > row.clientWidth) header.classList.add(step);
+  }
+
   function wireEvents() {
+    const headerSizes = new ResizeObserver(fitHeader);
+    for (const el of document.querySelectorAll(".header-tab-row, .header-left, .header-right-bar")) headerSizes.observe(el);
+
     buildFilterDrawers();
 
     window.addEventListener("contextmenu", (e) => {

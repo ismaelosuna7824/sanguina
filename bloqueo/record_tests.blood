@@ -1,0 +1,234 @@
+/// With the encoder of this Mac and AVFoundation, at small sizes. A Mac without the encoder, as a virtual one, has nothing
+/// to test here.
+namespace bloqueo
+
+priv const W: u32 = 640
+priv const H: u32 = 360
+
+/// A frame that says its number: eight bars, bright for the bits that are set, over a shade that moves.
+priv fn numbered(index: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(W.to_u64() * H.to_u64() * 4)
+    for y in 0..H.to_u64() {
+        for x in 0..W.to_u64() {
+            let at = (y * W.to_u64() + x) * 4
+            let is_on = (index >> (x / 80)) & 1 == 1
+            let v: u8 = if y < 180 { if is_on { 220 } else { 30 } } else { (64 + (x + index * 2) % 128).to_u8() }
+            out[at] = v
+            out[at + 1] = v
+            out[at + 2] = if y < 180 { v } else { 90 }
+            out[at + 3] = 255
+        }
+    }
+    out
+}
+
+priv fn number_of(rows: [u8]) -> u64 {
+    let n: u64 = 0
+    for bit in 0u64..8 { if rows[(90 * W.to_u64() + bit * 80 + 40) * 4] > 125 { n += 1u64 << bit } }
+    n
+}
+
+/// Whether the test can go on. If not, it says so.
+priv fn has_encoder(name: str) -> bool needs { Mac, std.sys.Stdio } { goes_on(name, can_encode(W, H)) }
+
+priv fn goes_on(name: str, can: bool) -> bool needs { std.sys.Stdio } {
+    if !can { std.sys.Stdio.eprintln("SKIPPED, this Mac has no hardware HEVC encoder with levels: $name") }
+    can
+}
+
+test "a Mac without the encoder is told, and its tests skip" {
+    provide { Mac, std.sys.Stdio.Capture } {
+        assert !can_encode_with(W, H, { => 0 })
+        assert !goes_on("simulated", false)
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("SKIPPED")
+    }
+}
+
+/// Every frame of a movie as AVFoundation shows it.
+priv fn decoded(path: str, frames: u64) -> Vec<Vec<u8>> needs { Mac } fails { MacError, Damaged } {
+    let about: Vec<f64> = Vec.filled(11, 0.0f64)
+    let reel = check_handle(Mac.reel(std.bytes.of_str(path), mut about))?
+    defer Mac.reel_close(reel)
+    assert about[9].to_u64() == frames
+    let times: Vec<f64> = Vec.filled(frames, 0.0f64)
+    let segments: Vec<f64> = Vec.filled(about[10].to_u64() * 4, 0.0f64)
+    Mac.reel_times(reel, mut times, mut segments)
+    times = shown_times(times, segments)
+    let easel = check_handle(Mac.easel(SHADERS))?
+    defer Mac.easel_close(easel)
+    let plan = FramePlan { anchors: [Anchor { index: i, frame: i } for i in 0..frames], frames }
+    let maker = Maker { between: 0 }
+    let s = Strand.open(reel, times, plan, 0, canvas_for(about, W, H, .Fill, false, false)?, false)?
+    defer s.close()
+    let out: Vec<Vec<u8>> = []
+    for i in 0..frames { out.push(read_rows(easel, s.frame(plan, i, 0, mut maker)?, [], W, H)?) }
+    out
+}
+
+priv fn record_numbers(path: str, o: Options) -> Report needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    let r = Recorder.open(path, o)?
+    defer Recorder.close(move r)
+    while r.wanted() is .Some(w) {
+        let picture = Mac.rows(W, H, numbered(w.index))
+        defer Mac.drop(picture)
+        r.add(.Pixels { at: picture }, .None)?
+    }
+    r.finish()?
+}
+
+test "a recorded loop plays, and every repeat shows the same frames" {
+    provide { Mac, std.sys.Host } {
+        if !has_encoder("a recorded loop plays, and every repeat shows the same frames") { return }
+        let t = std.r#test.TempDir.with_prefix("bloqueo")?
+        defer t.close()?
+        let one = record_numbers(t.join("one.mov")?, Options { width: W, height: H, frames: 48, bit_rate: 6_000_000, is_srgb: false })?
+        let r = record_numbers(t.join("loop.mov")?, Options { width: W, height: H, frames: 48, repeats: 4, bit_rate: 6_000_000, is_srgb: false })?
+        assert r.problems == [] && r.frames == 192 && r.stored == 48 && r.keyframes == 4
+        assert r.bytes < one.bytes + 144 * 13 + 1000
+        let shown = decoded(t.join("loop.mov")?, 192)?
+        for i in 0..192 {
+            assert number_of(shown[i]) == i % 48
+            assert shown[i] == shown[i % 48]
+            assert difference(shown[i], numbered(i % 48)) < 2.0
+        }
+        assert !std.sys.Fs.exists(t.join("loop.mov.part")?)?
+    }
+}
+
+test "the end of a loop turns into what came before its beginning" {
+    provide { Mac, std.sys.Host } {
+        if !has_encoder("the end of a loop turns into what came before its beginning") { return }
+        let t = std.r#test.TempDir.with_prefix("bloqueo")?
+        defer t.close()?
+        let dark = Mac.rows(W, H, Vec.filled(W.to_u64() * H.to_u64() * 4, 40u8))
+        let light = Mac.rows(W, H, Vec.filled(W.to_u64() * H.to_u64() * 4, 200u8))
+        let weights: Vec<f64> = []
+        let r = Recorder.open(t.join("a.mov")?, Options { width: W, height: H, frames: 64, blend: 32, bit_rate: 6_000_000, is_srgb: false })?
+        defer Recorder.close(move r)
+        while r.wanted() is .Some(w) {
+            assert (w.second is .Some(_)) == (w.index >= 32)
+            if w.second is .Some(s) { assert std.f64.abs(s - (w.seconds - seconds_of(64))) < 0.000001 }
+            weights.push(w.weight)
+            r.add(.Pixels { at: dark }, if w.second is .Some(_) { .Some(.Pixels { at: light }) } else { .None })?
+        }
+        let _ = r.finish()?
+        Mac.drop(dark)
+        Mac.drop(light)
+        let shown = decoded(t.join("a.mov")?, 64)?
+        for i in 0u64..64 { assert std.f64.abs(shown[i][0].to_f64() - (40.0 + 160.0 * weights[i])) < 2.0 }
+        assert weights[32] < 0.01 && weights[63] > 0.99
+    }
+}
+
+test "a recorder that is given up leaves nothing" {
+    provide { Mac, std.sys.Host } {
+        if !has_encoder("a recorder that is given up leaves nothing") { return }
+        let t = std.r#test.TempDir.with_prefix("bloqueo")?
+        defer t.close()?
+        let picture = Mac.rows(W, H, numbered(1))
+        defer Mac.drop(picture)
+        {
+            let r = Recorder.open(t.join("a.mov")?, Options { width: W, height: H, frames: 16 })?
+            defer Recorder.close(move r)
+            r.add(.Pixels { at: picture }, .None)?
+            assert std.sys.Fs.exists(t.join("a.mov.part")?)?
+            let early: Option<Report> = try r.finish()
+            assert early is .None
+        }
+        assert std.sys.Fs.list(t.path())?.is_empty()
+        assert try {
+            Recorder.close(Recorder.open(t.join("c.mov")?, Options { width: 641, height: H })?)
+            false
+        } catch { Damaged { .. } => true, MacError { .. } | std.sys.IoError { .. } => false }
+    }
+}
+
+/// A video of 240 frames per second that grows from dark to light, and is lighter on its left.
+priv fn record_ramp(path: str, frames: u64) needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    let r = Recorder.open(path, Options { width: W, height: H, frames, bit_rate: 6_000_000, is_srgb: false })?
+    defer Recorder.close(move r)
+    while r.wanted() is .Some(w) {
+        let rows = Vec.zeroed_u8(W.to_u64() * H.to_u64() * 4)
+        for i in 0..rows.len() { rows[i] = (30 + w.index / 2 + if i / 4 % W.to_u64() < 320 { 40 } else { 0 }).to_u8() }
+        let picture = Mac.rows(W, H, rows)
+        defer Mac.drop(picture)
+        r.add(.Pixels { at: picture }, .None)?
+    }
+    let _ = r.finish()?
+}
+
+/// The left and the right half of a frame.
+priv fn halves(rows: [u8]) -> (f64, f64) { (rows[(180 * W.to_u64() + 160) * 4].to_f64(), rows[(180 * W.to_u64() + 480) * 4].to_f64()) }
+
+test "a video becomes a loop, whose end is its own beginning" {
+    provide { Mac, std.sys.Host } {
+        if !has_encoder("a video becomes a loop, whose end is its own beginning") { return }
+        let t = std.r#test.TempDir.with_prefix("bloqueo")?
+        defer t.close()?
+        record_ramp(t.join("ramp.mov")?, 200)?
+        let made = convert_video(t.join("ramp.mov")?, t.join("out")?, Conversion { width: W, height: H, seconds: 0.6, flip_x: true, bit_rate: 6_000_000 })?
+        assert made.is_blended && !made.is_interpolated && made.report.problems == []
+        // 48 frames of blend, from the 48th on.
+        assert made.report.frames == 144
+        let shown = decoded(made.video, 144)?
+        for i in 0u64..144 {
+            let value = 30.0 + (48 + i).to_f64() / 2.0
+            let (left, right) = halves(shown[i])
+            if i < 96 { assert std.f64.abs(right - value - 40.0) < 3.0 && std.f64.abs(left - value) < 3.0 }
+        }
+        assert std.f64.abs(halves(shown[143]).0 - halves(shown[0]).0) < 3.0
+        for f in [made.still, made.thumb] { assert std.bytes.starts_with(std.sys.Fs.read(f)?, b"\x89PNG") }
+    }
+}
+
+test "the user's colours are in the video and its still" {
+    provide { Mac, std.sys.Host } {
+        if !has_encoder("the user's colours are in the video and its still") { return }
+        let t = std.r#test.TempDir.with_prefix("bloqueo")?
+        defer t.close()?
+        let grey = Mac.rows(W, H, Vec.filled(W.to_u64() * H.to_u64() * 4, 128u8))
+        defer Mac.drop(grey)
+        // Squared, red from green alone, no blue, and a tenth more of all.
+        let look: [f32; 11] = [2.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.1]
+        let r = Recorder.open(t.join("a.mov")?, Options { width: W, height: H, frames: 8, bit_rate: 6_000_000, is_srgb: false, look: .Some(look) })?
+        defer Recorder.close(move r)
+        while r.wanted() is .Some(_) { r.add(.Pixels { at: grey }, .None)? }
+        let _ = r.finish()?
+        let shown = decoded(t.join("a.mov")?, 8)?
+        for c in [(0u64, 89.7f64), (1u64, 57.6f64), (2u64, 25.5f64)] { assert std.f64.abs(shown[4][c.0].to_f64() - c.1) < 2.5 }
+        let still = read_rows(r.easel, .Pixels { at: grey }, look, 4, 4)?
+        assert still[0..4].to_vec() == [90u8, 58, 26, 255]
+    }
+}
+
+test "a conversion that is given up leaves the folder as it was" {
+    provide { Mac, std.sys.Host } {
+        if !has_encoder("a conversion that is given up leaves the folder as it was") { return }
+        let t = std.r#test.TempDir.with_prefix("bloqueo")?
+        defer t.close()?
+        record_ramp(t.join("ramp.mov")?, 100)?
+        std.sys.Fs.make_dir_all(t.join("out")?)?
+        std.sys.write_text(t.join("out/loop.mov")?, "the one before")?
+        {
+            let job = VideoJob.open(t.join("ramp.mov")?, t.join("out")?, Conversion { width: W, height: H, seconds: 0.3 })?
+            defer VideoJob.close(move job)
+            let done = job.step()? ?? 1.0
+            assert done > 0.0 && done < 0.5
+        }
+        let left = std.sys.Fs.list(t.join("out")?)?
+        assert left.len() == 1 && std.sys.Fs.read_text(t.join("out/loop.mov")?)? == "the one before"
+    }
+}
+
+test "marks stay on a file of the disk" {
+    provide { Mac, Marks.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloqueo")?
+        defer t.close()?
+        std.sys.write_text(t.join("a")?, "x")?
+        assert Marks.get(t.join("a")?, SOURCE_MARK) is .None
+        Marks.put(t.join("a")?, SOURCE_MARK, entry_url())?
+        std.sys.Fs.rename(t.join("a")?, t.join("b")?)?
+        assert Marks.get(t.join("b")?, SOURCE_MARK) == .Some(entry_url())
+        assert (try Marks.put(t.join("none")?, SOURCE_MARK, "x")).is_err()
+    }
+}

@@ -1,0 +1,329 @@
+/// Records pages. A page runs on a clock of ours (`reloj_web.blood`): time goes by one frame, the page draws, and its
+/// picture goes into a film, however long that takes. The film then becomes a loop like any other video. A page that
+/// refuses is filmed in real time, and one in which nothing moves is a still picture.
+namespace fondo
+
+/// All the frames of the loop.
+priv const EVERY: f64 = 240000.0 / 1001.0
+/// Real frames per second of a film whose other frames are made: whole parts of the 240.
+priv const FAST: f64 = 240000.0 / 1001.0 / 4.0
+priv const SLOW: f64 = 240000.0 / 1001.0 / 8.0
+/// Up to this cost of a picture, in seconds, taking all of them is as quick as making those between fewer ones.
+priv const CHEAP: f64 = 0.028
+/// The same between twice the frames and half of them.
+priv const FAIR: f64 = 0.032
+/// Longest wait for what a page loads, and for it to draw something after that (seconds of the page).
+priv const LOAD_PATIENCE: f64 = 20.0
+priv const DRAW_PATIENCE: f64 = 20.0
+/// What a page runs before its film: long enough to fade in.
+priv const PAGE_WARM: f64 = 6.0
+/// Seconds that a real-time look at a page takes to say that nothing moves.
+priv const LOOK_TIME: f64 = 4.0
+/// Thousandths of the work that a film is; the rest makes the loop.
+priv const FILM_PART: u64 = 550
+
+/// Seconds of film that a loop of `seconds` needs: its end turns into what came before its beginning.
+pub fn film_seconds(seconds: f64) -> f64 { bloqueo.seconds_of(bloqueo.frames_for(seconds) + bloqueo.BLEND) + 0.2 }
+
+/// How many of the 240 frames per second of a page are real. `eightfold`: how much more it changes in the same time when
+/// it draws eight times instead of once; a page that follows the clock changes the same, and one that moves a little with
+/// every frame has to be drawn as often as on the desktop, `fps`. `cost`: seconds for a picture.
+pub fn page_rate(eightfold: f64, fps: f64, cost: f64) -> f64 {
+    if eightfold > 1.3 { return if fps > 45.0 { FAST } else { SLOW } }
+    if cost <= CHEAP { EVERY } else if cost <= FAIR { FAST } else { SLOW }
+}
+
+/// The size for the film of a video of `w` by `h` that is shown on `size`: no larger than the video needs, as making the
+/// frames between others takes most of the time, and enlarging the result none.
+pub fn film_size(fit: Fit, w: u32, h: u32, size: (u32, u32)) -> (u32, u32) {
+    if w == 0 || h == 0 { return size }
+    let at = fit.place(w, h, size.0, size.1)
+    let grows = std.f64.min(at.w.to_f64() / w.to_f64(), at.h.to_f64() / h.to_f64())
+    let least = 256.0 / std.num.min(size.0, size.1).to_f64()
+    if grows <= 1.0 { return size }
+    let k = std.f64.max(1.0 / grows, std.f64.min(least, 1.0))
+    ((size.0.to_f64() * k / 2.0 + 0.5).to_u32() * 2, (size.1.to_f64() * k / 2.0 + 0.5).to_u32() * 2)
+}
+
+/// How long a video file is filmed: whole if it is not much longer than the loop, as its end may go on with its beginning.
+pub fn clip_seconds(length: f64, seconds: f64) -> f64 {
+    if length.is_finite() && length > 0.0 && length <= seconds * 1.5 { length } else { film_seconds(seconds) }
+}
+
+priv fn ask(js: str, seconds: f64) -> Option<f64> needs { Tape } {
+    let answer = 0.0
+    if Tape.page_ask(std.bytes.of_str(js), seconds, mut answer) == 0 { .Some(answer) } else { .None }
+}
+
+/// Lets `seconds` go by in the page. False if it did not answer.
+priv fn step_page(seconds: f64) -> bool needs { Tape } {
+    // Something has to hold on to the promise: WebKit gives up on one that it could collect.
+    ask("return await (window.__fondoWait=window.__fondoStep(${std.text.show(seconds * 1000.0)}))", 10.0) is .Some(_)
+}
+
+priv const IS_LOADING: str = "return window.__fondoLoading()?1:0"
+priv const IS_COMPLETE: str = "return document.readyState==='complete'?0:1"
+
+/// Opens the page for a recording at `fps`, on our clock or in real time.
+fn Take.open_page(t: Take, src: Source, fps: f64, is_steady: bool) needs { Host, Tape, std.sys.Clock } fails { Failure } {
+    let is_video = src.kind == .PageVideo
+    let project = src.project.clone() ?? biblioteca.WallpaperProject {}
+    let preload = web_preload(WebOptions {
+        fps: std.f64.round(fps), flip_x: t.now.flip_x, flip_y: t.now.flip_y, colors: t.now.colors
+        paints_itself: true, user: properties_object(page_properties(project, src.choices(t.now.properties)), [])
+    })
+    let page = if is_video { video_page(src.entry, t.now.fit, true, t.now.rate) } else { "" }
+    let entry: str = if is_video { "__fondo__.html" } else { src.entry.clone() }
+    let _ = Host.web_redirects(int(t.now.redirects))
+    check(Host.web(std.bytes.of_str(src.root), std.bytes.of_str(entry), std.bytes.of_str(page), std.bytes.of_str(preload)), src.entry)?
+    let clock = if is_steady { web_clock(wall_seconds(), 1) } else { "" }
+    Tape.page_open(t.display.0.to_f64() / t.density, t.display.1.to_f64() / t.density, std.bytes.of_str(clock))
+}
+
+/// Goes on answering the page, which waits for the first settings.
+priv fn check_page(mut pages: Vec<Page>, src: Source) needs { Host, Tape } fails { Failure } {
+    Tape.page_wait(0.0)
+    read_messages(mut pages)
+    if src.kind == .PageVideo && pages[0].state.media_failed { fail failure(if src.entry.ends_with(".webm") { .BrokenVideo } else { .UnsupportedVideo }, src.entry) }
+}
+
+/// The page as it is, in the film at `seconds`. How far it is from the picture before; `.None` if there is none.
+priv fn film_page(seconds: f64) -> Option<f64> needs { Tape } {
+    let change = 0.0
+    let picture = Tape.page_picture(mut change)
+    if picture == 0 { return .None }
+    let status = Tape.film_add(picture, seconds)
+    Tape.picture_drop(picture)
+    if status == 0 { .Some(change) } else { .None }
+}
+
+/// How far the page goes in `times` steps that take `seconds` together.
+priv fn change_in(seconds: f64, times: u64) -> Option<f64> needs { Tape } {
+    for _ in 0..times { if !step_page(seconds / times.to_f64()) { return .None } }
+    let change = 0.0
+    let picture = Tape.page_picture(mut change)
+    if picture == 0 { return .None }
+    Tape.picture_drop(picture)
+    .Some(change)
+}
+
+/// What a page is like, for [[page_rate]].
+@derive(Copy)
+priv struct Manner { moves: bool, eightfold: f64, cost: f64 }
+
+/// Tries the page: the same time in one step and in eight, by turns, as the page may be calmer now than later.
+fn Take.try_page(mut t: Take) -> Option<Manner> needs { Host, Tape, std.sys.Stdio } fails { Cancelled } {
+    if change_in(1.0 / SLOW, 1) is .None { return .None }
+    let (one, eight): (f64, f64) = (0.0, 0.0)
+    let costs: Vec<f64> = []
+    for i in 0u64..24 {
+        let began = Host.clock()
+        let times: u64 = if i % 2 == 0 { 1 } else { 8 }
+        let .Some(d) = change_in(1.0 / SLOW, times) else { return .None }
+        if times == 1 {
+            one += d
+            costs.push(Host.clock() - began)
+        } else { eight += d }
+        t.step(0)?
+    }
+    let moves = one + eight > 0.0
+    // It may only move now and then, as a clock does.
+    let tries: u64 = 0
+    while !moves && tries < 60 {
+        let .Some(d) = change_in(0.5, 4) else { return .None }
+        moves = d > 0.0
+        tries += 1
+        t.step(0)?
+    }
+    costs.sort_by({ (a: f64, b: f64) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    .Some(Manner { moves, eightfold: if one > 0.0 { eight / one } else { 1.0 }, cost: costs[costs.len() / 2] })
+}
+
+/// What came of a page.
+priv enum Outcome { Made { loop_made: Loop }, Filmed, Still, Refused }
+
+/// Films a page on our clock, or makes its loop at once if every frame of it is real.
+fn Take.film_steady(mut t: Take, src: Source, path: str) -> Outcome needs { Host, Tape, bloqueo.Mac, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    let is_video = src.kind == .PageVideo
+    t.open_page(src, EVERY, true)?
+    defer Tape.page_close()
+    Tape.page_size(t.size.0, t.size.1)
+    let pages: Vec<Page> = [Page { id: 0 }]
+    // Its scripts may need time to go by to load the rest, but no more than really goes by.
+    let ends = Host.clock() + LOAD_PATIENCE
+    let quiet: u64 = 0
+    while Host.clock() < ends && quiet < 3 {
+        Tape.page_wait(0.015)
+        check_page(mut pages, src)?
+        t.step(0)?
+        let is_loading = ask(IS_LOADING, 5.0) ?? 1.0
+        if !is_video && is_loading == 0.0 && !step_page(1.0 / FAST) { return .Refused }
+        quiet = if is_loading == 0.0 && pages[0].state.loaded { quiet + 1 } else { 0 }
+    }
+    // Some requests never end, such as those that wait for news. The page goes on without them.
+    if quiet == 0 && ask(IS_COMPLETE, 5.0) != .Some(0.0) { return .Refused }
+    if is_video {
+        let length = ask("var v=document.getElementById('v');return isFinite(v.duration)?v.duration/v.playbackRate:-1", 5.0) ?? -1.0
+        // The first step takes the video out of its own hands.
+        if !step_page(0.0) { return .Refused }
+        // One picture for each frame of the file, from its middle, so that none is missed or repeated.
+        let gap = ask("return await (window.__fondoWait=window.__fondoGap())", 20.0) ?? 0.0
+        let speed = ask("return document.getElementById('v').playbackRate", 5.0) ?? 1.0
+        let rate = if gap > 0.004 && gap < 0.2 { speed / gap } else { FAST }
+        if !step_page(0.5 / rate) { return .Refused }
+        std.sys.Stdio.eprintln("fondo: ${Note.ClipRate.say(t.now.language, [std.text.show(std.f64.round(rate / speed * 100.0) / 100.0)])}")
+        let wide = ask("return document.getElementById('v').videoWidth", 5.0) ?? 0.0
+        let high = ask("return document.getElementById('v').videoHeight", 5.0) ?? 0.0
+        return t.film_at(rate, clip_seconds(length, t.seconds), film_size(t.now.fit, wide.to_u32(), high.to_u32(), t.size), path)?
+    }
+    let most = ((PAGE_WARM + DRAW_PATIENCE) * FAST).to_u64()
+    for frame in 1..most {
+        if !step_page(1.0 / FAST) { return .Refused }
+        if frame % 10 == 0 { check_page(mut pages, src)? }
+        t.step(0)?
+        // A page that shows a single colour has not begun.
+        if frame.to_f64() >= PAGE_WARM * FAST && frame % 30 == 0 && Tape.page_draws() != 0 { break }
+    }
+    let .Some(m) = t.try_page()? else { return .Refused }
+    if !m.moves { return .Still }
+    let rate = page_rate(m.eightfold, t.now.fps, m.cost)
+    std.sys.Stdio.eprintln("fondo: ${Note.PageRate.say(t.now.language, [std.text.show(std.f64.round(rate * 100.0) / 100.0), std.text.show(std.f64.round(m.eightfold * 100.0) / 100.0), std.text.show(std.f64.round(m.cost * 10000.0) / 10.0)])}")
+    if rate == EVERY { return t.page_loop(path)? }
+    if ask("window.__frameBridge.applyGeneralProperties({fps:${std.f64.round(rate)}});return 0", 5.0) is .None { return .Refused }
+    t.film_at(rate, film_seconds(t.seconds), t.size, path)?
+}
+
+/// Films the page at `rate` for `seconds`.
+fn Take.film_at(mut t: Take, rate: f64, seconds: f64, size: (u32, u32), path: str) -> Outcome needs { Host, Tape, std.sys.Stdio } fails { Failure, Cancelled } {
+    let frames = std.num.max(std.f64.round(seconds * rate).to_u64(), 2)
+    Tape.page_size(size.0, size.1)
+    if Tape.film(std.bytes.of_str(path), size.0, size.1) != 0 { fail broken("the film of the page cannot be written") }
+    let moves = false
+    for n in 0..frames {
+        let change = film_page(n.to_f64() / rate)
+        if change is .None || !step_page(1.0 / rate) {
+            let _ = Tape.film_end((n + 1).to_f64() / rate)
+            return .Refused
+        }
+        if n > 0 && change is .Some(d) && d > 0.0 { moves = true }
+        t.done = n * FILM_PART / frames
+        t.step(0)?
+    }
+    if Tape.film_end(frames.to_f64() / rate) != 0 { fail broken("the film of the page cannot be written") }
+    if moves { .Filmed } else { .Still }
+}
+
+/// Records every frame of the loop. Only what comes before its beginning, which its end turns into, goes through a film.
+fn Take.page_loop(mut t: Take, path: str) -> Outcome needs { Host, Tape, bloqueo.Mac, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    let frames = bloqueo.frames_for(t.seconds)
+    let blend = std.num.min(bloqueo.BLEND, frames / 4)
+    let all = frames + blend
+    if Tape.film(std.bytes.of_str(path), t.size.0, t.size.1) != 0 { fail broken("the film of the page cannot be written") }
+    for n in 0..blend {
+        if film_page(n.to_f64() / EVERY) is .None || !step_page(1.0 / EVERY) {
+            let _ = Tape.film_end((n + 1).to_f64() / EVERY)
+            return .Refused
+        }
+        t.done = n * 1000 / all
+        t.step(0)?
+    }
+    if Tape.film_end(blend.to_f64() / EVERY) != 0 || Tape.film_open(std.bytes.of_str(path)) != 0 { fail broken("the film of the page cannot be written") }
+    defer Tape.film_close()
+    let r = t.tape(frames, blend, 1)?
+    defer bloqueo.Recorder.close(move r)
+    while r.wanted() is .Some(w) {
+        let change = 0.0
+        let picture = Tape.page_picture(mut change)
+        if picture == 0 { return .Refused }
+        defer Tape.picture_drop(picture)
+        if w.index == 0 { t.write_stills(mut r, .Pixels { at: picture })? }
+        let before = if w.second is .Some(_) { Tape.film_next() } else { 0 }
+        defer Tape.picture_drop(before)
+        add_source(mut r, .Pixels { at: picture }, if before != 0 { .Some(.Pixels { at: before }) } else { .None })?
+        if !step_page(1.0 / EVERY) { return .Refused }
+        t.done = (blend + w.index) * 1000 / all
+        t.step(0)?
+    }
+    .Made { loop_made: finish(mut r, false)? }
+}
+
+/// Films a page while it runs by itself.
+fn Take.film_live(mut t: Take, src: Source, path: str) -> Outcome needs { Host, Tape, std.sys.Clock, std.sys.Stdio } fails { Failure, Cancelled } {
+    t.open_page(src, FAST, false)?
+    defer Tape.page_close()
+    let pages: Vec<Page> = [Page { id: 0 }]
+    let ends = Host.clock() + LOAD_PATIENCE
+    let is_loading = true
+    while Host.clock() < ends && is_loading {
+        Tape.page_wait(0.05)
+        check_page(mut pages, src)?
+        t.step(0)?
+        is_loading = (ask(IS_COMPLETE, 5.0) ?? 1.0) != 0.0
+    }
+    if is_loading { return .Refused }
+    let warm = Host.clock() + PAGE_WARM
+    while Host.clock() < warm {
+        Tape.page_wait(0.05)
+        check_page(mut pages, src)?
+        t.step(0)?
+    }
+    let total = film_seconds(t.seconds)
+    Tape.page_size(t.size.0, t.size.1)
+    if Tape.film(std.bytes.of_str(path), t.size.0, t.size.1) != 0 { fail broken("the film of the page cannot be written") }
+    let began = Host.clock()
+    let at = 0.0
+    let moves = false
+    while at < total {
+        let .Some(change) = film_page(at) else {
+            let _ = Tape.film_end(at + 0.1)
+            return .Refused
+        }
+        if at > 0.0 && change > 0.0 { moves = true }
+        if !moves && at > LOOK_TIME {
+            let _ = Tape.film_end(at + 0.1)
+            return .Still
+        }
+        t.done = (at / total * FILM_PART.to_f64()).to_u64()
+        t.step(0)?
+        Tape.page_wait(0.004)
+        at = std.f64.max(Host.clock() - began, at + 0.004)
+    }
+    if Tape.film_end(at) != 0 { fail broken("the film of the page cannot be written") }
+    if moves { .Filmed } else { .Still }
+}
+
+/// One picture of the page, however little it answers.
+fn Take.page_still(mut t: Take, src: Source, why: Reluctance) -> Loop needs { Host, Tape, bloqueo.Mac, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    t.open_page(src, 30.0, false)?
+    defer Tape.page_close()
+    let pages: Vec<Page> = [Page { id: 0 }]
+    let ends = Host.clock() + PAGE_WARM
+    while Host.clock() < ends {
+        Tape.page_wait(0.05)
+        check_page(mut pages, src)?
+        t.step(0)?
+    }
+    let shot = Tape.page_shot(t.size.0)
+    if shot == 0 { fail broken("the page gave no picture") }
+    defer Tape.sheet_drop(shot)
+    Loop { why: .Some(why), ..t.still(shot)? }
+}
+
+/// The colours of a film of ours are the numbers of sRGB, and stay so.
+priv const AS_THEY_ARE: [f32; 11] = [1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+fn Take.page(mut t: Take, src: Source) -> Loop needs { Host, Tape, bloqueo.Mac, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    let path = std.path.join(t.folder, "film.mov")
+    t.all = 1000
+    let went = move t.film_steady(src, path)?
+    if went is .Still | .Refused {
+        std.sys.Stdio.eprintln("fondo: ${Note.PageLive.say(t.now.language, [])}")
+        went = t.film_live(src, path)?
+    }
+    match move went {
+        .Made { loop_made } => loop_made
+        .Still => t.page_still(src, .Still)?
+        .Refused => t.page_still(src, .NotCaptured)?
+        .Filmed => t.convert(path, FILM_PART, bloqueo.Conversion { width: t.size.0, height: t.size.1, seconds: t.seconds, look: .Some(AS_THEY_ARE) })?
+    }
+}

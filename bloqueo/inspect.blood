@@ -1,0 +1,303 @@
+/// Reads a movie back and says what the player of the lock screen would not take. The file may be anybody's: every
+/// size in it is checked before it is used.
+namespace bloqueo
+
+/// The largest `moov` that is read. An hour of frames needs 60 MB.
+priv const MAX_TABLES: u64 = 134_217_728
+
+/// What a movie has.
+@derive(Eq, Show)
+pub struct Report {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Frames shown, repeats included.
+    pub frames: u64 = 0
+    pub seconds: f64 = 0.0
+    pub keyframes: u64 = 0
+    /// Frames whose bytes are in the file: fewer than `frames` when a loop repeats.
+    pub stored: u64 = 0
+    pub bytes: u64 = 0
+    /// How many of the frames shown are of each level.
+    pub levels: Vec<u64> = []
+    /// What is wrong; empty for a movie that the player takes.
+    pub problems: Vec<str> = []
+}
+
+pub fn Report.is_good(r: Report) -> bool { r.problems.is_empty() }
+
+@derive(Copy)
+priv struct Box { kind: u32, from: u64, to: u64 }
+
+priv fn kind_of(name: str) -> u32 { be32(std.bytes.of_str(name), 0) }
+
+/// The boxes from `from` to `to`, one after the other.
+priv fn boxes(b: [u8], from: u64, to: u64) -> Vec<Box> fails { Damaged } {
+    let out: Vec<Box> = []
+    let at = from
+    while at + 8 <= to {
+        let size = be32(b, at).to_u64()
+        if size < 8 || size > to - at { fail Damaged { why: "a table of the movie does not fit in it" } }
+        out.push(Box { kind: be32(b, at + 4), from: at + 8, to: at + size })
+        at += size
+    }
+    out
+}
+
+priv fn find_box(all: [Box], name: str) -> Option<Box> {
+    for x in all { if x.kind == kind_of(name) { return .Some(x) } }
+    .None
+}
+
+priv fn need_box(all: [Box], name: str) -> Box fails { Damaged } {
+    if find_box(all, name) is .Some(x) { x } else { fail Damaged { why: "the movie has no $name" } }
+}
+
+priv fn inside(b: [u8], all: [Box], name: str) -> Vec<Box> fails { Damaged } {
+    let x = need_box(all, name)?
+    boxes(b, x.from, x.to)?
+}
+
+/// The numbers of a table that says how many rows it has, `width` words each, after `skip` bytes.
+priv fn rows(b: [u8], x: Box, skip: u64, width: u64) -> Vec<u32> fails { Damaged } {
+    let room = x.to - x.from
+    if room < skip + 4 { fail Damaged { why: "a table of the movie is cut" } }
+    let count = be32(b, x.from + skip).to_u64()
+    if count * width * 4 > room - skip - 4 { fail Damaged { why: "a table of the movie is cut" } }
+    [be32(b, x.from + skip + 4 + i * 4) for i in 0..count * width]
+}
+
+/// Which description of a group each frame has; 0 for none.
+priv fn group_of(b: [u8], all: [Box], name: str, frames: u64) -> Vec<u32> fails { Damaged } {
+    let out: Vec<u32> = Vec.with_capacity(frames)
+    let long = Damaged { why: "a group names more frames than there are" }
+    let cut = Damaged { why: "a group of the movie is cut" }
+    for x in all {
+        if x.to - x.from < 20 || be32(b, x.from + 4) != kind_of(name) { continue }
+        if x.kind == kind_of("sbgp") {
+            let runs = rows(b, x, if b[x.from] == 1 { 12 } else { 8 }, 2)?
+            for i in 0..runs.len() / 2 {
+                if runs[i * 2].to_u64() > frames - out.len() { fail long }
+                for _ in 0..runs[i * 2] { out.push(runs[i * 2 + 1]) }
+            }
+        }
+        if x.kind == kind_of("csgm") {
+            let width = be32(b, x.from + 12).to_u64()
+            let runs = rows(b, x, 16, 2)?
+            if width == 0 || width > 32 { fail cut }
+            let r = BitReader { bytes: b[x.from + 20 + runs.len() * 4..x.to] }
+            for i in 0..runs.len() / 2 {
+                let period = runs[i * 2].to_u64()
+                let count = runs[i * 2 + 1].to_u64()
+                if period == 0 || count > frames - out.len() || period * width > r.left() { fail cut }
+                let first = out.len()
+                for k in 0..period {
+                    let v = r.take(width)?.to_u32()
+                    if k < count { out.push(v) }
+                }
+                for k in period..std.num.max(count, period) { out.push(out[first + k % period]) }
+            }
+        }
+    }
+    // Frames that no group names.
+    out.append_move(Vec.filled(frames - out.len(), 0u32))
+    out
+}
+
+/// The level that each description of `tscl` stands for.
+priv fn levels_said(b: [u8], all: [Box]) -> Vec<u8> fails { Damaged } {
+    for x in all {
+        if x.kind != kind_of("sgpd") || x.to - x.from < 16 || be32(b, x.from + 4) != kind_of("tscl") { continue }
+        let size = be32(b, x.from + 8).to_u64()
+        let count = be32(b, x.from + 12).to_u64()
+        if b[x.from] != 1 || size == 0 || count > 7 || size * count > x.to - x.from - 16 { fail Damaged { why: "the levels of the movie are not said as macOS says them" } }
+        return [b[x.from + 16 + i * size] for i in 0..count]
+    }
+    []
+}
+
+/// Reads `moov` whole and where it is.
+priv fn read_tables(fd: std.os.Fd, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let at: u64 = 0
+    // More than any movie has at its top.
+    for _ in 0..64 {
+        if at + 16 > size { break }
+        let head = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd, at, 16, mut head)? < 16 { break }
+        let n = be32(head, 0).to_u64()
+        if n == 1 { n = be32(head, 8).to_u64() << 32 | be32(head, 12).to_u64() }
+        if n == 0 { n = size - at }
+        if n < 8 || n > size - at { break }
+        if be32(head, 4) == kind_of("moov") {
+            if n > MAX_TABLES { fail Damaged { why: "the tables of the movie are too large" } }
+            let out = std.bytes.Bytes.with_capacity(n)
+            if std.sys.Fs.read_at(fd, at + 8, n - 8, mut out)? < n - 8 { break }
+            return out
+        }
+        at += n
+    }
+    fail Damaged { why: "the file is not a whole QuickTime movie" }
+}
+
+/// Reads the movie at `path`. A file that is no movie at all fails; anything else is told in the report.
+pub fn inspect(path: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) { fail Damaged { why: "this is not a file" } }
+    let tables = read_tables(fd, st.len)?
+    read_movie(fd, tables, st.len)?
+}
+
+priv fn read_movie(fd: std.os.Fd, b: [u8], size: u64) -> Report needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let r = Report { bytes: size }
+    let trak = inside(b, boxes(b, 0, b.len())?, "trak")?
+    let mdia = inside(b, trak, "mdia")?
+    let all = inside(b, inside(b, mdia, "minf")?, "stbl")?
+    let sizes_box = need_box(all, "stsz")?
+    if sizes_box.to - sizes_box.from < 12 || be32(b, sizes_box.from + 4) != 0 { fail Damaged { why: "the sizes of the frames are not said one by one" } }
+    let sizes = rows(b, sizes_box, 8, 1)?
+    let n = sizes.len()
+    if n == 0 || n > MAX_FRAMES { fail Damaged { why: "the movie has no frames, or too many" } }
+    r.frames = n
+    let offsets = frame_offsets(b, all, sizes)?
+
+    read_description(b, all, mut r)?
+    check_times(b, trak, mdia, all, mut r)?
+    let kinds = [be32(b, x.from + 4) for x in all if x.kind == kind_of("sgpd") && x.to - x.from >= 8]
+    if kinds.len() != 2 || !kinds.contains(kind_of("tscl")) || !kinds.contains(kind_of("tsas")) { r.problems.push("the groups are not tscl and tsas alone") }
+    let said = levels_said(b, all)?
+    if said != [0u8, 1, 2, 3, 4] { r.problems.push("the table of levels is not 0, 1, 2, 3, 4") }
+    let is_key: Vec<bool> = Vec.filled(n, false)
+    for k in rows(b, need_box(all, "stss")?, 4, 1)? {
+        if k == 0 || k.to_u64() > n { fail Damaged { why: "a keyframe is not in the movie" } }
+        is_key[k.to_u64() - 1] = true
+    }
+    r.keyframes = is_key.count { k => k }
+    if !is_key[0] { r.problems.push("the first frame is not a keyframe") }
+    if find_box(all, "sdtp") is .Some(x) {
+        if x.to - x.from != n + 4 { r.problems.push("sdtp does not have a value for each frame") }
+        for v in b[std.num.min(x.from + 4, x.to)..x.to] {
+            if v != 0 && v != 8 {
+                r.problems.push("sdtp says more than that a frame is not used")
+                break
+            }
+        }
+    } else { r.problems.push("there is no sdtp") }
+
+    // The labels in the frames themselves, against the tables.
+    let level_at = group_of(b, all, "tscl", n)?
+    let switch_at = group_of(b, all, "tsas", n)?
+    r.levels = Vec.filled(LEVELS, 0u64)
+    let seen: Map<u64, Label> = Map.new()
+    let wrong: u64 = 0
+    for i in 0..n {
+        let l = if seen.lookup(offsets[i]) is .Some(known) { known } else {
+            if offsets[i] > size || sizes[i].to_u64() > size - offsets[i] { fail Damaged { why: "a frame is outside of the file" } }
+            let l = frame_label(fd, offsets[i], sizes[i].to_u64())?
+            seen.insert(offsets[i], l)
+            l
+        }
+        if l.level.to_u64() < LEVELS { r.levels[l.level] += 1 }
+        let named = level_at[i].to_u64()
+        let is_same = named > 0 && named <= said.len() && said[named - 1] == l.level
+        if !is_same || (switch_at[i] == 1) != l.is_switch || (l.level > 0 && !l.is_switch) || l.is_key != is_key[i] { wrong += 1 }
+    }
+    r.stored = seen.len()
+    if wrong > 0 { r.problems.push("$wrong frames are not what the tables say, or are not switch points") }
+    r
+}
+
+/// Reads as little of the frame as says what it is.
+priv fn frame_label(fd: std.os.Fd, offset: u64, size: u64) -> Label needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let at: u64 = 0
+    let head = std.bytes.Bytes.with_capacity(6)
+    // More parts than any frame has before its picture.
+    for _ in 0..64 {
+        if at + 6 > size { break }
+        head.clear()
+        if std.sys.Fs.read_at(fd, offset + at, 6, mut head)? < 6 { break }
+        let kind = part_kind(head.byte(4))
+        if kind < 32 { return label_of(kind, head.byte(5))? }
+        at += 4 + be32(head, 0).to_u64()
+    }
+    fail Damaged { why: "a frame of the video has no picture" }
+}
+
+/// Where each frame starts, from the chunks.
+priv fn frame_offsets(b: [u8], all: [Box], sizes: [u32]) -> Vec<u64> fails { Damaged } {
+    let runs = rows(b, need_box(all, "stsc")?, 4, 3)?
+    let chunks: Vec<u64> = []
+    if find_box(all, "stco") is .Some(x) {
+        for v in rows(b, x, 4, 1)? { chunks.push(v.to_u64()) }
+    } else {
+        let v = rows(b, need_box(all, "co64")?, 4, 2)?
+        for i in 0..v.len() / 2 { chunks.push(v[i * 2].to_u64() << 32 | v[i * 2 + 1].to_u64()) }
+    }
+    let out: Vec<u64> = Vec.with_capacity(sizes.len())
+    let run: u64 = 0
+    for c in 0..chunks.len() {
+        while (run + 1) * 3 < runs.len() && runs[(run + 1) * 3].to_u64() <= c + 1 { run += 1 }
+        if runs.is_empty() || runs[0] != 1 || chunks[c] > 1u64 << 62 { fail Damaged { why: "the chunks of the movie are not in order" } }
+        let at = chunks[c]
+        for _ in 0..runs[run * 3 + 1] {
+            if out.len() == sizes.len() { fail Damaged { why: "the chunks have more frames than the movie" } }
+            out.push(at)
+            at += sizes[out.len() - 1].to_u64()
+        }
+    }
+    if out.len() != sizes.len() { fail Damaged { why: "the chunks have fewer frames than the movie" } }
+    out
+}
+
+priv fn read_description(b: [u8], all: [Box], mut r: Report) fails { Damaged } {
+    let stsd = need_box(all, "stsd")?
+    let first = if stsd.to - stsd.from > 8 { boxes(b, stsd.from + 8, stsd.to)? } else { [] }
+    let entry = need_box(first, "hvc1")?
+    // The four zeros at the end of an entry are no box.
+    if entry.to - entry.from < 78 { fail Damaged { why: "the description of the video is cut" } }
+    r.width = be32(b, entry.from + 24) >> 16
+    r.height = be32(b, entry.from + 24) & 0xffff
+    let hvcc = need_box(boxes(b, entry.from + 78, entry.to)?, "hvcC")?
+    if hvcc.to - hvcc.from < 23 { fail Damaged { why: "the header of the video ends too soon" } }
+    let levels = b[hvcc.from + 21] >> 3 & 7
+    if levels.to_u64() != LEVELS { r.problems.push("the header says $levels levels") }
+    if b[hvcc.from + 1] & 31 != 2 { r.problems.push("the video is not HEVC Main 10") }
+}
+
+/// The clock: even steps, both orders from 0, an edit list that hides nothing.
+priv fn check_times(b: [u8], trak: [Box], mdia: [Box], all: [Box], mut r: Report) fails { Damaged } {
+    let mdhd = need_box(mdia, "mdhd")?
+    if mdhd.to - mdhd.from < 24 { fail Damaged { why: "the movie does not say its time" } }
+    let scale = be32(b, mdhd.from + if b[mdhd.from] == 1 { 20 } else { 12 })
+    if scale == 0 { fail Damaged { why: "the movie does not say its time" } }
+    let steps = rows(b, need_box(all, "stts")?, 4, 2)?
+    for i in 0..steps.len() / 2 { r.seconds += steps[i * 2].to_f64() * steps[i * 2 + 1].to_f64() / scale.to_f64() }
+    let n = r.frames
+    let is_even = steps.len() == 2 && steps[0].to_u64() == n && steps[1] > 0
+    if !is_even { r.problems.push("the frames do not last the same") }
+    let rate = if is_even { scale.to_f64() / steps[1].to_f64() } else { 0.0 }
+    if rate < 239.0 || rate > 241.0 { r.problems.push("the movie does not have 240 frames per second") }
+
+    if find_box(trak, "edts") is .Some(x) {
+        let elst = need_box(boxes(b, x.from, x.to)?, "elst")?
+        if elst.to - elst.from < 20 || b[elst.from] != 0 || be32(b, elst.from + 4) != 1 || be32(b, elst.from + 12) != 0 { r.problems.push("the edit list does not start at 0") }
+    }
+    if !is_even { return }
+    let step = steps[1].to_i64()
+    let shown: Vec<bool> = Vec.filled(n, false)
+    let i: u64 = 0
+    let runs = if find_box(all, "ctts") is .Some(x) { rows(b, x, 4, 2)? } else { [steps[0], 0u32].to_vec() }
+    for k in 0..runs.len() / 2 {
+        let off = runs[k * 2 + 1].to_i32().to_i64()
+        for _ in 0..runs[k * 2] {
+            let place = i.to_i64() + off / step
+            if i >= n || off % step != 0 || place < 0 || place >= n.to_i64() || shown[place.to_u64()] {
+                r.problems.push("the frames are not shown once each, from 0 on")
+                return
+            }
+            shown[place.to_u64()] = true
+            i += 1
+        }
+    }
+    if i != n { r.problems.push("the frames are not shown once each, from 0 on") }
+}

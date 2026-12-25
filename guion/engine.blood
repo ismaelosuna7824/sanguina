@@ -93,6 +93,21 @@ priv enum Answer {
 
 /// Starts an engine for a scene with the size of its canvas and the values of the user properties.
 pub fn Engine.open(width: u32, height: u32, move user_props: std.BTreeMap<str, std.json.Value>) -> Engine needs { Js } fails { Error } {
+    open_with(width, height, move user_props, .None)?
+}
+
+/// Like [[Engine.open]], for scripts that do the same every time they are told the same: their clock
+/// is the one of the scene, and chance comes from a seed. A script that is stopped for taking too
+/// long can still be stopped at different times.
+pub fn Engine.open_steady(
+    width: u32, height: u32, move user_props: std.BTreeMap<str, std.json.Value>, steady: Steady,
+) -> Engine needs { Js } fails { Error } {
+    open_with(width, height, move user_props, .Some(steady))?
+}
+
+priv fn open_with(
+    width: u32, height: u32, move user_props: std.BTreeMap<str, std.json.Value>, steady: Option<Steady>,
+) -> Engine needs { Js } fails { Error } {
     let c = Command.new("canvas")
     c.number(width.to_f64())
     c.number(height.to_f64())
@@ -103,7 +118,16 @@ pub fn Engine.open(width: u32, height: u32, move user_props: std.BTreeMap<str, s
     }
     props.push_str(if props.is_empty() { "{}" } else { "}" })
     c.raw(props.to_str() ?? "{}")
-    let e = Engine { user_props: move user_props, setup: [c.end()] }
+    let setup: Vec<std.bytes.Bytes> = [c.end()]
+    if steady is .Some(s) {
+        let clock = Command.new("steady")
+        clock.number(s.wall)
+        // A number of JavaScript does not hold the 64 bits.
+        clock.number((s.seed >> 32).to_f64())
+        clock.number((s.seed & 0xffffffff).to_f64())
+        setup.push(clock.end())
+    }
+    let e = Engine { user_props: move user_props, setup: move setup }
     e.revive()
     if e.host == 0 {
         let message = e.reports.pop() ?? "unknown error"

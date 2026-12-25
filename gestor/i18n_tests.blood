@@ -70,7 +70,7 @@ test "every key that the page and the program use is there, and every key is use
         for key in texts.keys_cloned() {
             let made = key.ends_with(".one")
             // These are put together from a name.
-            for start in ["error.", "phrase.", "worker.", "catalog.", "language.", "update.error."] { if key.starts_with(start) { made = true } }
+            for start in ["error.", "phrase.", "worker.", "catalog.", "language.", "update.error.", "lock.error.", "lock.note.", "lock.still."] { if key.starts_with(start) { made = true } }
             if !made && !used.contains(key) { idle.push(key.clone()) }
         }
         assert idle == []

@@ -18,6 +18,16 @@ pub enum Value {
     Vec3([f32; 3])
 }
 
+/// What takes the place of the clock and of chance in [[Engine.open_steady]].
+@derive(Copy, Eq, Show)
+pub struct Steady {
+    /// Unix time in seconds when the runtime of the scene is 0. From there, the clock of the scripts
+    /// follows the runtime that [[Engine.begin_frame]] gets.
+    pub wall: f64
+    /// Seed of `Math.random`, which all the scripts share.
+    pub seed: u64
+}
+
 /// A compiled script, in the [[Engine]] that made it.
 @derive(Copy, Eq, Hash, Show)
 pub struct ScriptHandle { priv id: u64 }

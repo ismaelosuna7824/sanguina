@@ -90,7 +90,7 @@ button, input, select { font-family: inherit; }
 .we-header { flex-shrink: 0; padding: 16px 24px 0; }
 .header-tab-row { display: flex; align-items: center; justify-content: space-between; gap: 24px; min-width: 0; }
 .header-left { display: flex; align-items: center; gap: 26px; flex-shrink: 0; }
-.header-right-bar, .header-controls { display: flex; align-items: center; gap: 16px; min-width: 0; }
+.header-right-bar, .header-controls { display: flex; align-items: center; gap: 16px; flex-shrink: 0; }
 
 .wordmark {
   margin: 0;
@@ -722,17 +722,19 @@ summary::-webkit-details-marker { display: none; }
 
 @media (max-width: 1560px) { .live-pill .live-meta { display: none; } }
 @media (max-width: 1340px) { .live-pill { display: none; } }
-/* Displays, settings and Import keep only their icon. */
+/* Set by `fitHeader` when the words do not fit: first the wallpaper's name goes, then Displays, settings and Import keep
+   only their icon. */
+.is-snug .live-pill { display: none; }
+.is-tight .folder-tabs-right { gap: 8px; }
+.is-tight .folder-tabs-right .folder-tab > svg, .is-tight #btn-import > svg:first-child { display: block; }
+.is-tight .folder-tabs-right .folder-tab span, .is-tight .util-tab span, .is-tight #btn-update-version { display: none; }
+.is-tight .folder-tabs-right .folder-tab, .is-tight .util-tab { padding: 6px 4px 7px; }
+.is-tight .header-right-bar, .is-tight .header-controls { gap: 8px; }
 @media (max-width: 1180px) {
   .command-bar { column-gap: 14px; }
   .filter-toggle-btn > svg { display: none; }
   .we-header { padding-inline: 20px; }
   .header-left, .folder-tabs { gap: 18px; }
-  .folder-tabs-right { gap: 8px; }
-  .folder-tabs-right .folder-tab > svg, #btn-import > svg:first-child { display: block; }
-  .folder-tabs-right .folder-tab span, .util-tab span, #btn-update-version { display: none; }
-  .folder-tabs-right .folder-tab, .util-tab { padding: 6px 4px 7px; }
-  .header-right-bar, .header-controls { gap: 8px; }
   .inspector { width: 324px; }
 }
 @media (max-width: 1080px) { .folder-tab { font-size: 14px; letter-spacing: 0; } .header-left, .folder-tabs { gap: 15px; } .wordmark { font-size: 26px; } }

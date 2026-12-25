@@ -1,0 +1,465 @@
+namespace bloqueo
+
+priv const NOW: i64 = 1_800_000_000_000_000_000
+
+test "a property list comes back as it was" {
+    let p = full_index()
+    p.set("Text", Plist.of_text("añ😀"))
+    p.set("Long", Plist.of_data(Vec.filled(70_000, 7u8)))
+    p.set("Many", Plist.list([Plist.of_text("$i") for i in 0u64..400]))
+    p.set("Number", Plist { kind: .Int, bytes: [255u8, 255, 255, 255, 255, 255, 255, 254] })
+    p.set("Real", Plist { kind: .Real, bytes: [0u8, 0, 0, 1] })
+    p.set("Yes", Plist { kind: .True })
+    p.set("Uid", Plist { kind: .Uid, bytes: [3u8] })
+    assert Plist.read(p.write())? == p
+}
+
+test "a property list of macOS is read" {
+    let list: Vec<u8> = b"bplist00".to_vec()
+    // d2 [1 2] [3 4]; "a"; "d"; a3 [5 6 7]; <0102>; 1; true; é
+    list.push_bytes([0xd2, 1, 2, 3, 4, 0x51, 'a', 0x51, 'd', 0xa3, 5, 6, 7, 0x42, 1, 2, 0x10, 1, 9, 0x61, 0, 0xe9])
+    let table = list.len()
+    list.push_bytes([8, 13, 15, 17, 21, 24, 26, 27])
+    list.push_bytes([0, 0, 0, 0, 0, 0, 1, 1])
+    for v in [8u64, 0, table] { list.push_u64_be(v) }
+    let p = Plist.read(list)?
+    assert p.keys == ["a", "d"]
+    assert p.items[0].items[2].text == "é" && p.items[0].items[1].kind is .True && p.items[1].bytes == [1u8, 2]
+}
+
+test "a property list with a loop, or that grows without end, is refused" {
+    let b: Vec<u8> = b"bplist00".to_vec()
+    b.push_bytes([0xa1, 0])
+    b.push_bytes([8])
+    b.push_bytes([0, 0, 0, 0, 0, 0, 1, 1])
+    for v in [1u64, 0, 10] { b.push_u64_be(v) }
+    assert (try Plist.read(b)).is_err()
+    // Forty lists, each with the next one twice.
+    let b: Vec<u8> = b"bplist00".to_vec()
+    for i in 0u8..40 { b.push_bytes([0xa2, i + 1, i + 1]) }
+    b.push(9u8)
+    let table = b.len()
+    for i in 0u8..41 { b.push(8 + i * 3) }
+    b.push_bytes([0, 0, 0, 0, 0, 0, 1, 1])
+    for v in [41u64, 0, table] { b.push_u64_be(v) }
+    assert (try Plist.read(b)).is_err()
+}
+
+test "a property list with any byte changed or cut never traps" {
+    let good = plain_index().write()
+    for n in 0..good.len() { assert (try Plist.read(good[0..n])).is_err() }
+    for i in 0..good.len() {
+        for v in [0u8, 1, 0x0f, 0x7f, 0xff] {
+            let b = good.clone()
+            b[i] = v
+            let back = try Plist.read(b)
+            if back is .Ok(p) { let _ = (try choose_ours(p, NOW)).is_ok() }
+        }
+    }
+}
+
+test "ours is chosen for every desktop, and no screen saver" {
+    for (index, places) in [(plain_index(), 2u64), (full_index(), 6u64)] {
+        let ours = choose_ours(index, NOW)?
+        assert count_ours(index)? == 0 && count_ours(ours)? == places
+        assert Plist.read(ours.write())? == ours
+        // Back to the very same.
+        assert without_ours(ours, .Some(index.clone()), NOW)? == index
+    }
+    let ours = choose_ours(full_index(), NOW)?
+    let .Some(d1) = node_at(ours, ["Displays", "D1"]) else { fail strange("no D1") }
+    assert is_ours(d1.items[0]) && d1.items[1] == picture_section("d1-saver")
+}
+
+test "a form that is not known is refused" {
+    let forms: Vec<Plist> = [Plist.dict(), Plist.of_text("x"), Plist.list([])]
+    let odd = plain_index()
+    odd.set("Profiles", Plist.dict())
+    forms.push(move odd)
+    let odd = plain_index()
+    odd.set("SystemDefault", made_node("both", "x"))
+    forms.push(move odd)
+    let odd = plain_index()
+    let empty = Plist.dict()
+    empty.set("Type", Plist.of_text("individual"))
+    odd.set("SystemDefault", move empty)
+    forms.push(move odd)
+    let odd = plain_index()
+    odd.set("Displays", Plist.list([]))
+    forms.push(move odd)
+    let odd = plain_index()
+    odd.set("AllSpacesAndDisplays", Plist.of_text("x"))
+    forms.push(move odd)
+    for f in forms { assert (try choose_ours(f, NOW)).is_err() }
+    // A number that somebody adds chooses nothing.
+    let fine = plain_index()
+    fine.set("Version", Plist { kind: .Int, bytes: [2u8] })
+    assert count_ours(choose_ours(fine, NOW)?)? == 2
+}
+
+test "a display that is new since then gets what the others had" {
+    let before = plain_index()
+    let now = choose_ours(before, NOW)?
+    let displays = Plist.dict()
+    let node = Plist.dict()
+    let .Some(all) = node_at(now, ["AllSpacesAndDisplays", "Linked"]) else { fail strange("no Linked") }
+    node.set("Desktop", all.to_owned())
+    node.set("Idle", picture_section("their saver"))
+    node.set("Type", Plist.of_text("individual"))
+    displays.set("NEW", move node)
+    now.set("Displays", move displays)
+    let back = without_ours(now, .Some(before.clone()), NOW)?
+    assert count_ours(back)? == 0
+    let .Some(got) = node_at(back, ["Displays", "NEW"]) else { fail strange("no NEW") }
+    assert got.items[0] == picture_section("all") && got.items[1] == picture_section("their saver")
+}
+
+test "our entry is a copy that stands alone, and all else keeps its bytes" {
+    let list = std.bytes.of_str(made_list(1))
+    let ours = with_entry(list, "BBBB", 2)?
+    let text = std.text.from_utf8_slice(ours)?
+    let c = read_catalog(ours)?
+    assert c.version == 2 && c.assets.len() == 4 && c.assets[2].id == ENTRY_ID && c.assets[2].is_plain && c.assets[2].is_template
+    let entry = text[c.assets[2].spot.from..c.assets[2].spot.to]
+    for part in ["\"accessibilityLabel\" : \"Sanguina\"", "\"localizedNameKey\" : \"Sanguina\"", "\"includeInShuffle\" : false", "\"pointsOfInterest\" : {}", entry_url(), "\"previewImage\" : \"https:\\/\\/example.com\\/a.png\""] { assert entry.contains(part) }
+    assert !entry.contains("PLACE") && !entry.contains("resize")
+    assert with_entry(ours, "BBBB", 2)? == ours
+    assert with_version(without_entry(ours)?, 1)? == list
+    // First, last and alone.
+    for id in ["AAAA", "CCCC"] { assert without_entry(with_entry(list, id, 0)?)? == list }
+    let swapped = std.text.from_utf8_slice(list)?.replace("AAAA", ENTRY_ID)
+    let rest = read_catalog(without_entry(std.bytes.of_str(swapped))?)?
+    assert rest.assets.len() == 2 && rest.assets[0].id == "BBBB"
+    let alone = "{\"assets\":[${made_aerial(ENTRY_ID, "")}]}"
+    assert without_entry(std.bytes.of_str(alone))? == std.bytes.of_str("{\"assets\":[]}")
+    let bare = "{\"assets\":[${made_aerial("A", "")}]}"
+    assert read_catalog(with_entry(std.bytes.of_str(bare), "A", 2)?)?.version == 2
+}
+
+test "a list that is not one is refused, and a cut one never traps" {
+    for text in ["", "[]", "{}", "{\"assets\":{}}", "{\"assets\":[1]}", "{\"assets\":[],\"assets\":[]}", "{\"assets\":[],\"version\":\"x\"}"] { assert (try read_catalog(std.bytes.of_str(text))).is_err() }
+    let list = std.bytes.of_str(made_list(1))
+    for n in 0..list.len() - 2 { assert (try with_entry(list[0..n], "AAAA", 2)).is_err() }
+}
+
+/// Why an install is refused; `.None` when it is not.
+priv fn refusal(p: Place, video: str, still: str) -> Option<StoreError> needs { std.sys.Fs, Marks } fails { std.sys.IoError, MacError } {
+    try {
+        install(p, video, still, NOW)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        MacError { why } => fail MacError { why },
+        e => .Some(e),
+    }
+}
+
+/// The part of a list at `path`; an empty one when there is none.
+priv fn copy_at(root: Plist, path: [str]) -> Plist { if node_at(root, path) is .Some(x) { x.to_owned() } else { Plist.dict() } }
+
+priv const LIST: str = "/w/aerials/manifest/entries.json"
+priv const INDEX: str = "/w/Store/Index.plist"
+
+/// Every file in the folder of macOS and that of the copy.
+priv fn all_files() -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for d in ["/w/Store", "/w/aerials/manifest", "/w/aerials/videos", "/w/aerials/thumbnails", "/keep"] {
+        for e in std.sys.Fs.list(d)? { out.push(("$d/${e.name}", std.sys.Fs.read("$d/${e.name}")?)) }
+    }
+    out
+}
+
+test "installed and removed, everything is as before, byte for byte" {
+    for full in [false, true] {
+        for version in [1u64, 2] {
+            provide { std.sys.MemFs, MemMarks } {
+                make_mac(if full { full_index() } else { plain_index() }, version, ["AAAA"])?
+                let before = all_files()?
+                let p = made_place()
+                assert state(p)? == State { phase: .Ready }
+                install(p, "/made/loop.mov", "/made/thumb.png", NOW)?
+                assert state(p)? == State { phase: .Installed, chosen: if full { 6 } else { 2 }, has_backup: true }
+                assert std.sys.Fs.read(p.video())? == std.sys.Fs.read("/made/loop.mov")?
+                assert std.sys.Fs.read_text("/w/aerials/videos/AAAA.mov")? == "apple's AAAA"
+                assert !repair(p, .None, NOW)?
+                // Another movie, twice.
+                install(p, "/made/loop.mov", "/made/thumb.png", NOW + 5_000_000_000)?
+                install(p, "/made/loop.mov", "/made/thumb.png", NOW + 9_000_000_000)?
+                remove(p, NOW)?
+                assert all_files()? == before
+                remove(p, NOW)?
+                assert all_files()? == before
+            }
+        }
+    }
+}
+
+test "what the user chose since then stays" {
+    provide { std.sys.MemFs, MemMarks } {
+        make_mac(full_index(), 1, ["CCCC"])?
+        let p = made_place()
+        install(p, "/made/loop.mov", "/made/thumb.png", NOW)?
+        let now = Plist.read(std.sys.Fs.read(INDEX)?)?
+        let displays = Plist.dict()
+        displays.set("D1", made_node("linked", "chosen later"))
+        displays.set("D2", copy_at(now, ["Displays", "D2"]))
+        now.set("Displays", move displays)
+        std.sys.Fs.write(INDEX, now.write())?
+        assert state(p)?.chosen == 5
+        // Neither a repair nor the removal takes it back.
+        std.sys.write_text(LIST, made_list(1))?
+        assert repair(p, .None, NOW)?
+        remove(p, NOW)?
+        let left = Plist.read(std.sys.Fs.read(INDEX)?)?
+        let want = full_index()
+        let displays = Plist.dict()
+        displays.set("D1", made_node("linked", "chosen later"))
+        displays.set("D2", made_node("linked", "d2"))
+        want.set("Displays", move displays)
+        assert left == want
+    }
+}
+
+test "a choice made between two installs is the one that comes back" {
+    provide { std.sys.MemFs, MemMarks } {
+        make_mac(plain_index(), 1, ["CCCC"])?
+        let p = made_place()
+        install(p, "/made/loop.mov", "/made/thumb.png", NOW)?
+        let later = plain_index()
+        later.set("AllSpacesAndDisplays", made_node("individual", "later"))
+        later.set("SystemDefault", made_node("individual", "later"))
+        std.sys.Fs.write(INDEX, later.write())?
+        install(p, "/made/loop.mov", "/made/thumb.png", NOW)?
+        remove(p, NOW)?
+        assert std.sys.Fs.read(INDEX)? == later.write()
+        assert std.sys.Fs.read_text(LIST)? == made_list(1)
+    }
+}
+
+test "without a list or an aerial it says so and changes nothing" {
+    provide { std.sys.MemFs, MemMarks } {
+        make_mac(plain_index(), 1, [])?
+        let p = made_place()
+        let before = all_files()?
+        assert state(p)?.phase == .NoAerial
+        assert refusal(p, "/made/loop.mov", "/made/thumb.png")? is .Some(e) && e is .NoAerial
+        assert all_files()? == before
+        std.sys.Fs.remove(LIST)?
+        assert state(p)?.phase == .NoList
+        assert refusal(p, "/made/loop.mov", "/made/thumb.png")? is .Some(e) && e is .NoList
+    }
+}
+
+test "what is refused changes nothing" {
+    provide { std.sys.MemFs, MemMarks } {
+        let odd = plain_index()
+        odd.set("SystemDefault", made_node("both", "x"))
+        make_mac(odd, 1, ["AAAA"])?
+        let p = made_place()
+        let before = all_files()?
+        assert state(p)?.phase is .Strange { .. }
+        assert refusal(p, "/made/loop.mov", "/made/thumb.png")? is .Some(e) && e is .Strange { .. }
+        assert all_files()? == before
+        std.sys.Fs.write(INDEX, plain_index().write())?
+        let before = all_files()?
+        assert refusal(p, "/made/thumb.png", "/made/thumb.png")? is .Some(e) && e is .BadVideo { .. }
+        assert refusal(p, "/made/loop.mov", "/made/loop.mov")? is .Some(e) && e is .BadStill
+        assert all_files()? == before
+    }
+}
+
+test "what macOS takes away is put back, and the user's choice is left alone" {
+    provide { std.sys.MemFs, MemMarks } {
+        make_mac(plain_index(), 1, ["AAAA"])?
+        let p = made_place()
+        assert !repair(p, .None, NOW)?
+        install(p, "/made/loop.mov", "/made/thumb.png", NOW)?
+        let whole = all_files()?
+        std.sys.write_text(LIST, made_list(1))?
+        assert state(p)?.phase == .Replaced
+        assert repair(p, .None, NOW)?
+        assert all_files()? == whole
+        // A newer list in the system hides ours.
+        std.sys.write_text("/system/entries.json", made_list(7))?
+        assert state(p)?.phase == .Replaced
+        assert repair(p, .None, NOW)?
+        assert state(p)?.phase == .Installed && read_catalog(std.sys.Fs.read(LIST)?)?.version == 7
+        // Also when Apple's video, of which ours is a copy, is gone.
+        std.sys.Fs.remove("/w/aerials/videos/AAAA.mov")?
+        std.sys.write_text("/system/entries.json", made_list(9))?
+        assert repair(p, .None, NOW)?
+        assert state(p)?.phase == .Installed
+        std.sys.Fs.remove(p.video())?
+        assert state(p)?.phase is .Damaged { .. }
+        let given: Option<bool> = try repair(p, .None, NOW)
+        assert given is .None
+        assert repair(p, .Some("/made/loop.mov"), NOW)?
+        assert state(p)?.phase == .Installed
+        // Without its mark macOS would ask for it.
+        Marks.put(p.video(), SOURCE_MARK, "x")?
+        assert state(p)?.phase is .Damaged { .. }
+        assert repair(p, .Some("/made/loop.mov"), NOW)?
+        assert state(p)?.phase == .Installed
+    }
+}
+
+test "without the copy the removal leaves macOS's own wallpaper" {
+    provide { std.sys.MemFs, MemMarks } {
+        make_mac(plain_index(), 2, ["AAAA"])?
+        let p = made_place()
+        install(p, "/made/loop.mov", "/made/thumb.png", NOW)?
+        std.sys.Fs.remove(p.backup)?
+        remove(p, NOW)?
+        let left = Plist.read(std.sys.Fs.read(INDEX)?)?
+        assert count_ours(left)? == 0
+        assert copy_at(left, ["SystemDefault", "Linked"]) == default_section(NOW)
+        assert std.sys.Fs.read_text(LIST)? == made_list(2)
+    }
+}
+
+// ---- a crash at every point ---------------------------------------------------------------------
+
+/// How many more changes there are before the Mac goes off.
+priv shareable service Fuse {
+    fn set(changes: u64)
+    fn burn() -> bool
+}
+
+priv layer MemFuse: Fuse {
+    let left: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+    fn set(changes: u64) { Shared.with_mutex(left, { mut n => n = changes }) }
+    fn burn() -> bool {
+        Shared.with_mutex(left, { mut n =>
+            let is_on = n > 0
+            if is_on { n -= 1 }
+            is_on
+        })
+    }
+}
+
+priv fn step() needs { Fuse } fails { std.sys.IoError } { if !Fuse.burn() { fail std.sys.io(.Other { code: 5 }, "off") } }
+
+/// Everything that changes a file fails once the fuse has burnt.
+priv layer CrashFs: std.sys.Fs needs { std.sys.Fs, Fuse } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        step()?
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        step()?
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        step()?
+        std.sys.Fs.rename(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        step()?
+        std.sys.Fs.remove(path)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        step()?
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+/// Whatever happened, macOS finds a choice that it can show and all that is Apple's.
+priv fn check_valid(p: Place) needs { std.sys.Fs, Marks } fails { std.sys.IoError, Damaged } {
+    let chosen = count_ours(Plist.read(std.sys.Fs.read(INDEX)?)?)?
+    let list = std.sys.Fs.read(LIST)?
+    let c = read_catalog(list)?
+    if chosen > 0 {
+        assert c.has_ours() && c.version >= 2
+        assert inspect(p.video())?.is_good()
+        assert video_fault(p) is .None
+    }
+    assert with_version(without_entry(list)?, 1)? == std.bytes.of_str(made_list(1))
+    assert std.sys.Fs.read("/w/aerials/videos/AAAA.mov")? == std.bytes.of_str("apple's AAAA")
+}
+
+/// Runs one of the two up to its `n`th change; answers whether it came to its end.
+priv fn runs(is_install: bool, p: Place, n: u64) -> bool needs { std.sys.Fs, Marks, Fuse } {
+    Fuse.set(n)
+    provide { CrashFs } {
+        let got: Option<()> = if is_install { try install(p, "/made/loop.mov", "/made/thumb.png", NOW) } else { try remove(p, NOW) }
+        got is .Some(_)
+    }
+}
+
+test "a crash at any point of an install leaves a valid Mac, and a removal cleans it" {
+    for is_second in [false, true] {
+        let n: u64 = 0
+        let is_done = false
+        while !is_done {
+            provide { std.sys.MemFs, MemMarks, MemFuse } {
+                make_mac(full_index(), 1, ["AAAA"])?
+                let p = made_place()
+                let before = all_files()?
+                if is_second { install(p, "/made/loop.mov", "/made/thumb.png", NOW - 5_000_000_000)? }
+                is_done = runs(true, p, n)
+                check_valid(p)?
+                if is_second { assert state(p)?.chosen == 6 }
+                // Trying again works, and so does giving up.
+                if n % 2 == 0 {
+                    install(p, "/made/loop.mov", "/made/thumb.png", NOW)?
+                    assert state(p)?.phase == .Installed
+                }
+                remove(p, NOW)?
+                assert all_files()? == before
+            }
+            n += 1
+        }
+        assert n > 5
+    }
+}
+
+test "a crash at any point of a removal leaves a valid Mac, and it can be ended" {
+    let n: u64 = 0
+    let is_done = false
+    while !is_done {
+        for by_repair in [false, true] {
+            provide { std.sys.MemFs, MemMarks, MemFuse } {
+                make_mac(plain_index(), 1, ["AAAA"])?
+                let p = made_place()
+                install(p, "/made/loop.mov", "/made/thumb.png", NOW)?
+                is_done = runs(false, p, n)
+                check_valid(p)?
+                let s = state(p)?
+                assert s.has_backup || s.chosen == 0
+                if by_repair { let _ = repair(p, .None, NOW)? }
+                if !by_repair || state(p)?.has_backup { remove(p, NOW)? }
+                assert std.sys.Fs.read(INDEX)? == plain_index().write()
+                check_valid(p)?
+                assert !read_catalog(std.sys.Fs.read(LIST)?)?.has_ours()
+                for f in [p.video(), p.copying(), p.thumb(), p.backup.clone()] { assert !std.sys.Fs.exists(f)? }
+            }
+        }
+        n += 1
+    }
+    assert n > 4
+}
+
+test "a folder that somebody else is changing is left alone" {
+    provide { std.sys.MemFs, MemMarks } {
+        make_mac(plain_index(), 1, ["AAAA"])?
+        let p = made_place()
+        let before = all_files()?
+        let other = hold(p)?
+        let got: Option<()> = try install(p, "/made/loop.mov", "/made/thumb.png", NOW)
+        assert got is .None
+        std.sys.Fs.close(move other)?
+        assert all_files()? == before
+        install(p, "/made/loop.mov", "/made/thumb.png", NOW)?
+    }
+}
+
+test "the command line is understood or refused" {
+    let of = parse_command(["convert", "a.mp4", "/f", "--segundos", "20", "--repeticiones", "3", "--tamano", "3024x1964"])
+    assert of == .Some(Command { names: ["convert", "a.mp4", "/f"], how: Conversion { seconds: 20.0, repeats: 3, width: 3024, height: 1964 } })
+    assert parse_command(["remove", "--raiz", "/w", "--copia", "/c"]) == .Some(Command { names: ["remove"], root: "/w", backup: "/c" })
+    let of = parse_command(["convert", "a", "b", "--modo", "center", "--espejo", "xy", "--velocidad", "0.5", "--colores", "1,1,0,0,0,1,0,0,0,1,0.5"])
+    assert of is .Some(c) && c.how.fit == .Center && c.how.flip_x && c.how.flip_y && c.how.rate == 0.5 && c.how.look is .Some(l) && l[9] == 1.0 && l[10] == 0.5
+    let wrong: Vec<Vec<str>> = [[], ["convert", "a"], ["state"], ["state", "--raiz", "/w"], ["inspect", "a", "--raiz", "/w", "--copia", "/c"], ["convert", "a", "b", "--segundos", "0"], ["convert", "a", "b", "--tamano", "12"], ["convert", "a", "b", "--colores", "1,2"], ["convert", "a", "b", "--modo", "x"], ["install", "a", "--raiz"], ["dance"]]
+    for args in wrong { assert parse_command(args) is .None }
+}

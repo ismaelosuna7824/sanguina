@@ -1,0 +1,111 @@
+namespace guion
+
+/// Everything that a script can read of the clock and of chance.
+priv const LOOK: str = "
+const loaded = [Date.now(), Math.random()];
+class Late extends Date { twice() { return this.getTime() * 2; } }
+export function update() {
+    const iso = (d) => d.toISOString();
+    return JSON.stringify([
+        loaded, Date.now(), iso(new Date()), iso(new Date(Date())), iso(new Late()), new Late().twice(),
+        iso(Reflect.construct(Date, [])), iso(new (new Date(5).constructor)()), engine.timeOfDay,
+        new Date().toLocaleTimeString(), new Intl.DateTimeFormat('en', { dateStyle: 'full' }).format(),
+        new Intl.DateTimeFormat().formatToParts().length, [1, 2, 3].map(() => Math.random()),
+    ]); }"
+
+/// What a script sees in a few frames.
+priv fn looks(steady: Steady, late_ms: i64) -> Vec<str> needs { Js, std.sys.Clock } fails { Error } {
+    let e = Engine.open_steady(100, 100, no_props(), steady)?
+    defer e.close()
+    let script = compile_on(mut e, "", LOOK, .Str(""))?.script
+    let out: Vec<str> = []
+    for i in 0..4 {
+        std.sys.Clock.sleep(std.time.millis(late_ms))
+        frame(mut e, i.to_f32() * 1000.25)
+        out.push(e.update_str(script, ""))
+    }
+    out
+}
+
+test "steady scenes do the same at any speed" {
+    provide { Js, std.sys.Clock.Live } {
+        let steady = Steady { wall: 1700000000.5, seed: 0xfedcba9876543210 }
+        let first = looks(steady, 0)?
+        assert first == looks(steady, 30)?
+        assert first[1].contains("1700001000750,\"2023-11-14T22:30:00.750Z\",\"2023-11-14T22:30:00.000Z\",\"2023-11-14T22:30:00.750Z\",3400002001500,\"2023-11-14T22:30:00.750Z\",\"2023-11-14T22:30:00.750Z\"")
+        // Every bit of the seed counts, and time does not change chance.
+        for other in [0xfedcba9876543211u64, 0xfedcba8876543210] {
+            assert first[1] != looks(Steady { seed: other, ..steady }, 0)?[1]
+        }
+        assert first[1] != first[2]
+    }
+}
+
+test "chance is even in a steady scene" {
+    provide { Js } {
+        let e = Engine.open_steady(100, 100, no_props(), Steady { wall: 0.0, seed: 0 })?
+        defer e.close()
+        let source = "export function update() {
+            const bins = new Array(10).fill(0);
+            for (let i = 0; i < 20000; i++) {
+                const n = Math.random();
+                if (!(n >= 0 && n < 1)) return false;
+                bins[Math.floor(n * 10)]++;
+            }
+            return bins.every((n) => n > 1800 && n < 2200); }"
+        let script = compile_on(mut e, "", source, .Bool(false))?.script
+        assert e.update_bool(script, false)
+    }
+}
+
+test "dates are still dates in a steady scene" {
+    provide { Js } {
+        let e = Engine.open_steady(100, 100, no_props(), Steady { wall: 1700000000.0, seed: 1 })?
+        defer e.close()
+        let source = "export function update() {
+            const d = new Date(2026, 11, 22, 14, 5, 9);
+            const ref = new WeakRef(d);
+            new FinalizationRegistry(() => {}).register(d, 1);
+            const checks = [d instanceof Date, new Date() instanceof Date, d.constructor === Date, typeof Date() === 'string',
+                d.getMonth() === 11, new Date(0).getTime() === 0, new Date('2020-01-01T00:00:00Z').getTime() === Date.UTC(2020, 0, 1),
+                Number.isNaN(new Date(undefined).getTime()), Date.parse('1970-01-01T00:00:01Z') === 1000, Date.length === 7, Date.name === 'Date',
+                Number.isInteger(Date.now()), ref.deref() === d, Object.keys(Date).length === 0];
+            return checks.indexOf(false); }"
+        let script = compile_on(mut e, "", source, .Float(5.0))?.script
+        frame(mut e, 0.1234)
+        assert e.update_f32(script, 5.0) == -1.0
+    }
+}
+
+test "a new process keeps the scene steady" {
+    provide { Js } {
+        let seen: Vec<str> = []
+        for _ in 0..2 {
+            let e = Engine.open_steady(100, 100, no_props(), Steady { wall: 1700000000.0, seed: 7 })?
+            defer e.close()
+            let script = compile_on(mut e, "", "export function update() { return Date.now() + ' ' + Math.random(); }", .Str(""))?.script
+            let evil = compile_on(mut e, "Evil", "export function update(v) { return update(v); }", .Float(0.0))?.script
+            frame(mut e, 1.0)
+            let _ = e.update_str(script, "")
+            let _ = e.update_f32(evil, 0.0)
+            assert e.take_reports().len() == 1
+            frame(mut e, 2.0)
+            seen.push(e.update_str(script, ""))
+        }
+        assert seen[0] == seen[1]
+        assert seen[0].starts_with("1700000002000 ")
+    }
+}
+
+test "other scenes have the clock of the system" {
+    provide { Js, std.sys.Clock.Live } {
+        let e = start()?
+        defer e.close()
+        let source = "const first = Math.random(); export function update() { return Date.now() / 1000 + ' ' + first; }"
+        let script = compile_on(mut e, "", source, .Str(""))?.script
+        frame(mut e, 100000.0)
+        let parts = e.update_str(script, "").split(" ")
+        let apart = std.num.parse_f64(parts[0])? - std.sys.Clock.wall().ns.to_f64() / 1.0e9
+        assert std.f64.abs(apart) < 60.0
+    }
+}

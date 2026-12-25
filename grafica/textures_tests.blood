@@ -206,3 +206,25 @@ test "compact targets draw, copy and read like the others" {
         assert g.stats().faults == 0
     }
 }
+
+test "the Metal texture is lent once everything is drawn" {
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let t = canvas(mut g, 4)?
+        let frames = g.stats().frames
+        let p = g.native_texture(t)
+        // Its zeros were waiting for a frame.
+        assert p != 0 && g.stats().frames == frames + 1
+        let red = ready(mut g, flat(Blend.REPLACE, .None))
+        let f = Frame.new()
+        f.begin_pass(Pass { color: t })
+        fill(mut f, red, FULL, [1.0, 0.0, 0.0, 1.0], 0.0)
+        f.end_pass()
+        let _ = g.submit(mut f)?
+        assert g.native_texture(t) == p && g.stats().frames == frames + 2
+        assert g.native_texture(canvas(mut g, 4)?) != p
+        g.free_texture(t)
+        assert g.native_texture(t) == 0 && g.native_texture(Texture.NONE) == 0
+    }
+}

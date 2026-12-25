@@ -1,0 +1,168 @@
+/// The command line.
+namespace bloqueo
+
+priv const USAGE: str = """
+    usage: bloqueo convert <video|picture> <folder> [--segundos 15] [--repeticiones 1] 
+                           [--tamano 3840x2160 | --pantalla <display's pixels>] [--mbps 12]
+                           [--modo fill|fit|stretch|center] [--espejo x|y|xy] [--velocidad 1] [--colores <11 numbers>]
+           bloqueo inspect <movie>
+           bloqueo state   --raiz <folder> --copia <file>
+           bloqueo install <converted folder> --raiz <folder> --copia <file>
+           bloqueo repair  [<converted folder>] --raiz <folder> --copia <file>
+           bloqueo remove  --raiz <folder> --copia <file>
+
+    --modo and what follows are for videos. --colores: exponent, matrix by rows and what is added, with commas between.
+    --raiz: "~/Library/Application Support/com.apple.wallpaper", or a folder like it.
+    --copia: the file that keeps what the user had.
+    macOS shows a change once WallpaperAgent starts again; this command does not touch it.
+    """
+
+/// A command line that was understood.
+@derive(Eq)
+priv struct Command {
+    names: Vec<str> = []
+    how: Conversion = Conversion {}
+    root: str = ""
+    backup: str = ""
+}
+
+/// `.None` for a usage error.
+priv fn parse_command(args: [str]) -> Option<Command> {
+    let c = Command {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        if !name.starts_with("--") {
+            c.names.push(name.clone())
+            continue
+        }
+        if i == args.len() { return .None }
+        let value = args[i]
+        i += 1
+        match name {
+            "--segundos" => { c.how.seconds = number_between(value, 1.0, 600.0)? }
+            "--repeticiones" => { c.how.repeats = number_between(value, 1.0, 1000.0)?.to_u64() }
+            "--mbps" => { c.how.bit_rate = (number_between(value, 0.5, 100.0)? * 1_000_000.0).to_u32() }
+            "--tamano" | "--pantalla" => {
+                let sides = value.split("x")
+                if sides.len() != 2 { return .None }
+                let size = (number_between(sides[0], 128.0, 8192.0)?.to_u32(), number_between(sides[1], 128.0, 4320.0)?.to_u32())
+                if name == "--pantalla" { size = size_for(size.0, size.1) }
+                c.how.width = size.0
+                c.how.height = size.1
+            }
+            "--modo" => { c.how.fit = match value { "fill" => .Fill, "fit" => .Fit, "stretch" => .Stretch, "center" => .Center, _ => return .None } }
+            "--espejo" => {
+                c.how.flip_x = value.contains("x")
+                c.how.flip_y = value.contains("y")
+            }
+            "--velocidad" => { c.how.rate = number_between(value, 0.1, 10.0)? }
+            "--colores" => {
+                let look: [f32; 11] = [0.0; 11]
+                let numbers = value.split(",")
+                if numbers.len() != 11 { return .None }
+                for i in 0u64..11 { look[i] = number_between(numbers[i], if i == 0 { 0.01 } else { -100.0 }, 100.0)?.to_f32() }
+                c.how.look = .Some(look)
+            }
+            "--raiz" => { c.root = value.clone() }
+            "--copia" => { c.backup = value.clone() }
+            _ => return .None
+        }
+    }
+    let .Some(verb) = c.names.get_view(0) else { return .None }
+    let (least, most, has_place) = match verb {
+        "convert" => (3u64, 3u64, false),
+        "inspect" => (2u64, 2u64, false),
+        "state" | "remove" => (1u64, 1u64, true),
+        "install" => (2u64, 2u64, true),
+        "repair" => (1u64, 2u64, true),
+        _ => return .None,
+    }
+    if c.names.len() < least || c.names.len() > most || has_place == (c.root.is_empty() || c.backup.is_empty()) { .None } else { .Some(c) }
+}
+
+priv fn number_between(text: str, least: f64, most: f64) -> Option<f64> {
+    let v = std.num.parse_f64(text) ?? -1.0
+    if v >= least && v <= most { .Some(v) } else { .None }
+}
+
+priv const PICTURES: [str; 10] = ["png", "jpg", "jpeg", "heic", "heif", "webp", "tif", "tiff", "bmp", "gif"]
+
+priv fn is_picture(path: str) -> bool {
+    let ext = std.text.ascii_lower_str((std.path.extension_view(path) ?? "").to_owned())
+    for p in PICTURES { if p == ext { return true } }
+    false
+}
+
+priv fn report_text(r: Report) -> str {
+    let out = "${r.width}x${r.height}, ${r.seconds} s, ${r.frames} frames (${r.stored} stored), ${r.keyframes} keyframes, levels ${r.levels}, ${r.bytes} bytes"
+    if r.is_good() { out.push("\nthe player takes it") }
+    for p in r.problems { out.push("\nproblem: $p") }
+    out
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let .Some(c) = parse_command(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { Mac, Marks.Live } {
+        try { run_command(c)? } catch {
+            MacError { why } | Damaged { why } => failed(why),
+            std.sys.IoError { path, kind } => failed("$path: $kind"),
+            e => failed(store_text(e)),
+        }
+    }
+}
+
+priv fn store_text(e: StoreError) -> str {
+    match e {
+        .NoList => "macOS has no list of aerials here; open Wallpaper in the settings once",
+        .NoAerial => "no aerial of Apple's is downloaded; choose one in the settings of Wallpaper once",
+        .Strange { why } | .BadVideo { why } => why.clone(),
+        .BadStill => "the still is not a PNG",
+        .NoVideo => "the video is gone; name the converted folder",
+        .Changed { path } => "macOS changed $path at the same time; try again",
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloqueo: $why")
+    1
+}
+
+priv fn run_command(c: Command) -> u8 needs { Mac, Marks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { MacError, Damaged, std.sys.IoError, StoreError } {
+    let place = Place { root: c.root.clone(), backup: c.backup.clone() }
+    let now = std.sys.Clock.wall().ns
+    match c.names[0] {
+        "convert" => {
+            if !can_encode(c.how.width, c.how.height) { fail MacError { why: "this Mac has no hardware encoder for this video" } }
+            let made = if is_picture(c.names[1]) { convert_picture(c.names[1], c.names[2], c.how)? } else { convert_video(c.names[1], c.names[2], c.how)? }
+            say(report_text(made.report))?
+            say("made frames: ${made.is_interpolated}, blended end: ${made.is_blended}")?
+        }
+        "inspect" => {
+            let r = inspect(c.names[1])?
+            say(report_text(r))?
+            return if r.is_good() { 0 } else { 1 }
+        }
+        "state" => say("${state(place)?}")?,
+        "install" => {
+            let (video, _, thumb) = made_paths(c.names[1])
+            install(place, video, thumb, now)?
+            say("installed")?
+        }
+        "repair" => {
+            let video: Option<str> = if c.names.len() > 1 { .Some(made_paths(c.names[1]).0) } else { .None }
+            say(if repair(place, video, now)? { "repaired" } else { "nothing to repair" })?
+        }
+        _ => {
+            remove(place, now)?
+            say("removed")?
+        }
+    }
+    0
+}

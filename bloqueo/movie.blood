@@ -1,0 +1,354 @@
+/// The file: a QuickTime movie laid out like Apple's own aerials, as "aerial" (MIT, see NOTICE) measured them.
+///
+/// Decoding and presentation both start at 0, so a frame that is shown before it is decoded has a negative offset; the
+/// edit list starts at 0; the only groups are `tscl` (the level) and `tsas` (the switch points), and `sdtp` says nothing
+/// but that no frame uses those of the highest level. The player reads the raw times, and anything else leaves the
+/// desktop grey after unlocking.
+///
+/// A movie can show its loop several times: the tables name the same bytes again, which costs 13 bytes per frame.
+namespace bloqueo
+
+/// A frame lasts 1001/240000 s: 239.76 per second.
+pub const TICK: u64 = 1001
+pub const SCALE: u64 = 240000
+
+/// Frames in the pattern of levels. A loop that is drawn has a whole number of them.
+pub const PATTERN: u64 = 8
+
+/// The most frames that a movie shows, an hour and more.
+pub const MAX_FRAMES: u64 = 1_000_000
+
+/// A frame of the loop, in the order of decoding.
+@derive(Copy, Eq, Show)
+struct Sample {
+    /// Where it is in the file.
+    offset: u64
+    size: u32
+    /// Its place in the order of display.
+    index: u32
+    label: Label
+}
+
+struct Movie {
+    width: u32
+    height: u32
+    /// The numbers follow the curve of sRGB instead of that of BT.709.
+    is_srgb: bool
+    /// With five levels.
+    hvcc: Vec<u8>
+    samples: Vec<Sample>
+    repeats: u64 = 1
+}
+
+/// Bytes before the frames: `ftyp`, and room for the longer of the two headings of `mdat`.
+priv const HEADING: u64 = 36
+priv const FTYP: [u8; 20] = b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  "
+
+/// What stands before the frames once their size is known.
+priv fn heading(media: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(HEADING)
+    b.push_bytes(FTYP)
+    if media + 8 <= std.u32.MAX.to_u64() {
+        b.push_u32_be(8)
+        b.push_str("wide")
+        b.push_u32_be((media + 8).to_u32())
+        b.push_str("mdat")
+    } else {
+        b.push_u32_be(1)
+        b.push_str("mdat")
+        b.push_u64_be(media + 16)
+    }
+    b
+}
+
+priv fn open_box(mut b: std.bytes.Bytes, kind: str) -> u64 {
+    let at = b.len()
+    b.push_u32_be(0)
+    b.push_str(kind)
+    at
+}
+
+/// With its version and flags.
+priv fn open_full(mut b: std.bytes.Bytes, kind: str, flags: u32) -> u64 {
+    let at = open_box(mut b, kind)
+    b.push_u32_be(flags)
+    at
+}
+
+priv fn close_box(mut b: std.bytes.Bytes, at: u64) { b.put_u32_be(at, (b.len() - at).to_u32()) }
+
+priv fn push_zeros(mut b: std.bytes.Bytes, n: u64) { b.resize(b.len() + n, 0) }
+
+priv fn push_words(mut b: std.bytes.Bytes, words: [u32]) { for w in words { b.push_u32_be(w) } }
+
+/// The unit matrix of QuickTime.
+priv const UNIT: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000]
+
+/// The whole `moov`.
+fn Movie.tables(m: Movie) -> std.bytes.Bytes fails { Damaged } {
+    let n = m.samples.len()
+    let total = check_loop(m.samples, m.repeats)?
+    let ticks = (total * TICK).to_u32()
+    let b = std.bytes.Bytes.with_capacity(4096 + total * 14)
+    let moov = open_box(mut b, "moov")
+
+    let mvhd = open_full(mut b, "mvhd", 0)
+    push_words(mut b, [0, 0, SCALE.to_u32(), ticks, 0x10000])
+    b.push_u16_be(0x100)
+    push_zeros(mut b, 10)
+    push_words(mut b, UNIT)
+    push_zeros(mut b, 24)
+    b.push_u32_be(2)
+    close_box(mut b, mvhd)
+
+    let trak = open_box(mut b, "trak")
+    let tkhd = open_full(mut b, "tkhd", 15)
+    push_words(mut b, [0, 0, 1, 0, ticks, 0, 0, 0, 0])
+    push_words(mut b, UNIT)
+    push_words(mut b, [m.width << 16, m.height << 16])
+    close_box(mut b, tkhd)
+
+    let tapt = open_box(mut b, "tapt")
+    for kind in ["clef", "prof", "enof"] {
+        let one = open_full(mut b, kind, 0)
+        push_words(mut b, [m.width << 16, m.height << 16])
+        close_box(mut b, one)
+    }
+    close_box(mut b, tapt)
+
+    let edts = open_box(mut b, "edts")
+    let elst = open_full(mut b, "elst", 0)
+    push_words(mut b, [1, ticks, 0, 0x10000])
+    close_box(mut b, elst)
+    close_box(mut b, edts)
+
+    let mdia = open_box(mut b, "mdia")
+    let mdhd = open_full(mut b, "mdhd", 0)
+    push_words(mut b, [0, 0, SCALE.to_u32(), ticks, 0x55c4_0000])
+    close_box(mut b, mdhd)
+    push_handler(mut b, "mhlrvide", "Core Media Video")
+
+    let minf = open_box(mut b, "minf")
+    let vmhd = open_full(mut b, "vmhd", 1)
+    for v in [0x40u16, 0x8000, 0x8000, 0x8000] { b.push_u16_be(v) }
+    close_box(mut b, vmhd)
+    push_handler(mut b, "dhlralis", "Core Media Data Handler")
+    let dinf = open_box(mut b, "dinf")
+    let dref = open_full(mut b, "dref", 0)
+    b.push_u32_be(1)
+    let own = open_full(mut b, "alis", 1)
+    close_box(mut b, own)
+    close_box(mut b, dref)
+    close_box(mut b, dinf)
+
+    let stbl = open_box(mut b, "stbl")
+    push_description(mut b, m)
+    push_groups(mut b, m)
+    let stts = open_full(mut b, "stts", 0)
+    push_words(mut b, [1, total.to_u32(), TICK.to_u32()])
+    close_box(mut b, stts)
+    push_offsets(mut b, m, ticks)
+    let stss = open_full(mut b, "stss", 0)
+    b.push_u32_be((m.samples.count { s => s.label.is_key } * m.repeats).to_u32())
+    for r in 0..m.repeats { for i in 0..n { if m.samples[i].label.is_key { b.push_u32_be((r * n + i + 1).to_u32()) } } }
+    close_box(mut b, stss)
+    let sdtp = open_full(mut b, "sdtp", 0)
+    for _ in 0..m.repeats { for s in m.samples { b.push_byte(if s.label.level.to_u64() == LEVELS - 1 { 8 } else { 0 }) } }
+    close_box(mut b, sdtp)
+    push_places(mut b, m)
+    for at in [stbl, minf, mdia, trak, moov] { close_box(mut b, at) }
+    b
+}
+
+/// How many frames the movie shows. The loop must start with a keyframe and show each of its places once.
+priv fn check_loop(samples: [Sample], repeats: u64) -> u64 fails { Damaged } {
+    let n = samples.len()
+    if n == 0 || !samples[0].label.is_key { fail Damaged { why: "the loop does not start with a keyframe" } }
+    if repeats == 0 || repeats > MAX_FRAMES || n * repeats > MAX_FRAMES { fail Damaged { why: "the movie is too long" } }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for s in samples {
+        let i = s.index.to_u64()
+        if i >= n || seen[i] { fail Damaged { why: "the encoder lost a frame" } }
+        seen[i] = true
+    }
+    n * repeats
+}
+
+priv fn push_handler(mut b: std.bytes.Bytes, kind: str, name: str) {
+    let hdlr = open_full(mut b, "hdlr", 0)
+    b.push_str(kind)
+    b.push_str("appl")
+    push_zeros(mut b, 8)
+    b.push_byte(name.len().to_u8())
+    b.push_str(name)
+    close_box(mut b, hdlr)
+}
+
+priv fn push_description(mut b: std.bytes.Bytes, m: Movie) {
+    let stsd = open_full(mut b, "stsd", 0)
+    b.push_u32_be(1)
+    let hvc1 = open_box(mut b, "hvc1")
+    push_words(mut b, [0, 1, 0, 0, 0x200, 0x200])
+    b.push_u16_be(m.width.to_u16())
+    b.push_u16_be(m.height.to_u16())
+    push_words(mut b, [0x480000, 0x480000, 0])
+    b.push_u16_be(1)
+    b.push_str("\x04HEVC")
+    push_zeros(mut b, 27)
+    b.push_u32_be(0x18ffff)
+    let hvcc = open_box(mut b, "hvcC")
+    b.push_bytes(m.hvcc)
+    close_box(mut b, hvcc)
+    let colr = open_box(mut b, "colr")
+    b.push_str("nclc")
+    for v in [1u16, if m.is_srgb { 13 } else { 1 }, 1] { b.push_u16_be(v) }
+    close_box(mut b, colr)
+    let fiel = open_box(mut b, "fiel")
+    b.push_u16_be(0x100)
+    close_box(mut b, fiel)
+    let chrm = open_box(mut b, "chrm")
+    b.push_u16_be(0)
+    close_box(mut b, chrm)
+    push_zeros(mut b, 4)
+    close_box(mut b, hvc1)
+    close_box(mut b, stsd)
+}
+
+/// The two groups: what they can say, in the order of the levels, and what each frame is.
+priv fn push_groups(mut b: std.bytes.Bytes, m: Movie) {
+    let says = open_full(mut b, "sgpd", 0x0100_0000)
+    b.push_str("tscl")
+    push_words(mut b, [20, LEVELS.to_u32()])
+    for level in 0..LEVELS {
+        b.push_byte(level.to_u8())
+        b.push_bytes(m.hvcc[1..13])     // profile, compatibility, constraints, level
+        push_zeros(mut b, 7)            // rates, not said
+    }
+    close_box(mut b, says)
+    let switches = open_full(mut b, "sgpd", 0x0100_0000)
+    b.push_str("tsas")
+    push_words(mut b, [0, 1, 0])
+    close_box(mut b, switches)
+    push_group(mut b, "tscl", [s.label.level + 1 for s in m.samples], m.repeats)
+    push_group(mut b, "tsas", [if s.label.is_switch { 1 } else { 0 } for s in m.samples], m.repeats)
+}
+
+/// Decoding turns around in this many frames, so the groups are written as patterns of that length.
+priv const TURN: u64 = 8
+
+/// Runs of the same `TURN` values, and what stands between them, as (length of the pattern, how many values).
+priv fn patterns_of(values: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let loose: u64 = 0
+    let i: u64 = 0
+    while i < values.len() {
+        let end = i + TURN
+        while end < values.len() && values[end] == values[end - TURN] { end += 1 }
+        if end >= i + 3 * TURN && end <= values.len() {
+            if loose > 0 { out.push((loose, loose)) }
+            out.push((TURN, end - i))
+            loose = 0
+            i = end
+        } else {
+            loose += 1
+            i += 1
+        }
+    }
+    if loose > 0 { out.push((loose, loose)) }
+    out
+}
+
+/// `csgm` as macOS writes it: patterns, then their values in four bits each.
+priv fn push_group(mut b: std.bytes.Bytes, kind: str, values: [u8], repeats: u64) {
+    let runs = patterns_of(values)
+    let csgm = open_full(mut b, "csgm", 0)
+    b.push_str(kind)
+    push_words(mut b, [0, 4, (runs.len() * repeats).to_u32()])
+    for _ in 0..repeats { for r in runs { push_words(mut b, [r.0.to_u32(), r.1.to_u32()]) } }
+    let half: Option<u8> = .None
+    for _ in 0..repeats {
+        let at: u64 = 0
+        for r in runs {
+            for v in values[at..at + r.0] {
+                if half is .Some(high) {
+                    b.push_byte(high << 4 | v)
+                    half = .None
+                } else { half = .Some(v) }
+            }
+            at += r.1
+        }
+    }
+    if half is .Some(high) { b.push_byte(high << 4) }
+    close_box(mut b, csgm)
+}
+
+/// `ctts` and `cslg`: how far each frame is shown from where it is decoded.
+priv fn push_offsets(mut b: std.bytes.Bytes, m: Movie, ticks: u32) {
+    let n = m.samples.len()
+    let ctts = open_full(mut b, "ctts", 0)
+    let count_at = b.len()
+    b.push_u32_be(0)
+    let runs: u64 = 0
+    let last: i64 = std.i64.MIN
+    let least: i64 = 0
+    let greatest: i64 = 0
+    for _ in 0..m.repeats {
+        for i in 0..n {
+            let off = (m.samples[i].index.to_i64() - i.to_i64()) * TICK.to_i64()
+            if off == last {
+                let at = b.len() - 8
+                b.put_u32_be(at, be32(b, at) + 1)
+                continue
+            }
+            push_words(mut b, [1, off.to_u32()])
+            runs += 1
+            last = off
+            least = std.num.min(least, off)
+            greatest = std.num.max(greatest, off)
+        }
+    }
+    b.put_u32_be(count_at, runs.to_u32())
+    close_box(mut b, ctts)
+    let cslg = open_full(mut b, "cslg", 0)
+    push_words(mut b, [(0 - least).to_u32(), least.to_u32(), greatest.to_u32(), 0, ticks])
+    close_box(mut b, cslg)
+}
+
+/// Frames that are read in one go: a second.
+priv const CHUNK: u64 = 240
+
+/// `stsc`, `stsz` and `stco` or `co64`: where the bytes are. Every showing of the loop has the same ones.
+priv fn push_places(mut b: std.bytes.Bytes, m: Movie) {
+    let n = m.samples.len()
+    let chunks = (n + CHUNK - 1) / CHUNK
+    let last = n - (chunks - 1) * CHUNK
+    let stsc = open_full(mut b, "stsc", 0)
+    if last == CHUNK {
+        push_words(mut b, [1, 1, CHUNK.to_u32(), 1])
+    } else {
+        b.push_u32_be((m.repeats * if chunks > 1 { 2 } else { 1 }).to_u32())
+        for r in 0..m.repeats {
+            if chunks > 1 { push_words(mut b, [(r * chunks + 1).to_u32(), CHUNK.to_u32(), 1]) }
+            push_words(mut b, [((r + 1) * chunks).to_u32(), last.to_u32(), 1])
+        }
+    }
+    close_box(mut b, stsc)
+
+    let stsz = open_full(mut b, "stsz", 0)
+    push_words(mut b, [0, (n * m.repeats).to_u32()])
+    for _ in 0..m.repeats { for s in m.samples { b.push_u32_be(s.size) } }
+    close_box(mut b, stsz)
+
+    let is_far = m.samples[(chunks - 1) * CHUNK].offset > std.u32.MAX.to_u64()
+    let places = open_full(mut b, if is_far { "co64" } else { "stco" }, 0)
+    b.push_u32_be((chunks * m.repeats).to_u32())
+    for _ in 0..m.repeats {
+        for c in 0..chunks {
+            let at = m.samples[c * CHUNK].offset
+            if is_far { b.push_u64_be(at) } else { b.push_u32_be(at.to_u32()) }
+        }
+    }
+    close_box(mut b, places)
+}
+
+priv fn be32(b: [u8], at: u64) -> u32 { b[at].to_u32() << 24 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 8 | b[at + 3].to_u32() }

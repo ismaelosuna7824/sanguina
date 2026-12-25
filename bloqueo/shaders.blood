@@ -1,0 +1,84 @@
+namespace bloqueo
+
+/// Draws sources as 10-bit video, limited range and the matrix of BT.709, or as rows of bytes. The numbers of the colours
+/// stay as they are: what they mean is said in the file. A larger picture comes out of a smaller one with a cubic curve.
+priv const SHADERS: str = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct Job {
+        float4 part, part2;
+        float4 rows[3];
+        uint2 size;
+        float weight;
+        uint two;
+        float power;
+        packed_float3 unused;
+    };
+
+    constexpr sampler smooth(coord::normalized, address::clamp_to_edge, filter::linear);
+
+    // Catmull-Rom in five reads; the four corners, which hardly count, are left out.
+    static float3 cubic(texture2d<float> t, float2 uv) {
+        float2 size = float2(t.get_width(), t.get_height());
+        float2 at = uv * size, middle = floor(at - 0.5) + 0.5, f = at - middle;
+        float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (1.5 * f - 2.5);
+        float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (0.5 * f - 0.5), w = w1 + w2;
+        float2 p0 = (middle - 1.0) / size, p = (middle + w2 / w) / size, p3 = (middle + 2.0) / size;
+        float3 c = t.sample(smooth, p).rgb * (w.x * w.y);
+        c += t.sample(smooth, float2(p.x, p0.y)).rgb * (w.x * w0.y) + t.sample(smooth, float2(p.x, p3.y)).rgb * (w.x * w3.y);
+        c += t.sample(smooth, float2(p0.x, p.y)).rgb * (w0.x * w.y) + t.sample(smooth, float2(p3.x, p.y)).rgb * (w3.x * w.y);
+        return c / (w.x * w.y + w.x * (w0.y + w3.y) + w.y * (w0.x + w3.x));
+    }
+
+    static float3 one(texture2d<float> t, float4 part, float2 at, uint2 size, bool sharp) {
+        float2 uv = part.xy + at / float2(size) * part.zw;
+        bool grows = part.z * t.get_width() < 0.99 * size.x || part.w * t.get_height() < 0.99 * size.y;
+        return sharp && grows ? cubic(t, uv) : t.sample(smooth, uv).rgb;
+    }
+
+    // The user's colours, which work on the numbers as they are.
+    static float3 colored(float3 c, constant Job &job) {
+        c = saturate(c);
+        if (job.power == 0.0) return c;
+        float4 v = float4(pow(c, job.power), 1.0);
+        return saturate(float3(dot(job.rows[0], v), dot(job.rows[1], v), dot(job.rows[2], v)));
+    }
+
+    static float3 both(texture2d<float> a, texture2d<float> b, constant Job &job, float2 at, bool sharp) {
+        float3 c = one(a, job.part, at, job.size, sharp);
+        if (job.two) c = mix(c, one(b, job.part2, at, job.size, sharp), job.weight);
+        return colored(c, job);
+    }
+
+    constant float3 LUMA(0.2126, 0.7152, 0.0722);
+
+    // A number of 10 bits in the high part of 16.
+    static float ten(float v) { return round(v) * 64.0 / 65535.0; }
+
+    // Four pixels of luma and their one of chroma, which lies on the left column, between the two rows.
+    kernel void to_video(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]],
+                         texture2d<float, access::write> luma [[texture(2)]], texture2d<float, access::write> chroma [[texture(3)]],
+                         constant Job &job [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+        for (uint i = 0; i < 4; i++) {
+            uint2 p = id * 2 + uint2(i & 1, i >> 1);
+            luma.write(float4(ten(64.0 + 876.0 * dot(both(a, b, job, float2(p) + 0.5, true), LUMA))), p);
+        }
+        float2 left = float2(id * 2) + float2(0.0, 1.0);
+        float3 c = (both(a, b, job, left, false) + both(a, b, job, left + float2(1.0, 0.0), false)) * 0.5;
+        float y = dot(c, LUMA);
+        chroma.write(float4(ten(512.0 + 896.0 * (c.b - y) / 1.8556), ten(512.0 + 896.0 * (c.r - y) / 1.5748), 0.0, 0.0), id);
+    }
+
+    // As many reads for each pixel as the picture shrinks by, up to 16 by 16.
+    kernel void to_rows(texture2d<float> a [[texture(0)]], constant Job &job [[buffer(0)]], device packed_uchar4 *out [[buffer(1)]],
+                        uint2 id [[thread_position_in_grid]]) {
+        float2 shrink = job.part.zw * float2(a.get_width(), a.get_height()) / float2(job.size);
+        uint2 n = uint2(clamp(ceil(shrink * 0.5), 1.0, 16.0));
+        float3 sum = 0.0;
+        for (uint y = 0; y < n.y; y++) {
+            for (uint x = 0; x < n.x; x++) sum += one(a, job.part, float2(id) + (float2(x, y) + 0.5) / float2(n), job.size, true);
+        }
+        out[id.y * job.size.x + id.x] = packed_uchar4(uchar4(round(float4(colored(sum / float(n.x * n.y), job), 1.0) * 255.0)));
+    }
+    """

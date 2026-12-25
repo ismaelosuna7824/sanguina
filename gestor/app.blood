@@ -3,7 +3,7 @@
 namespace gestor
 
 /// What the application asks of the system.
-pub bundle System = { Children, Desktop, Platform, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+pub bundle System = { Children, Desktop, LockScreen, Platform, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
 
 /// How the program was started.
 pub struct Launch {
@@ -88,6 +88,7 @@ pub struct App {
     /// The message on the page, to say it again in another language.
     priv said: Option<Said> = .None,
     pub updates: Updates = Updates {},
+    pub lock: Lock = Lock {},
     /// To choose from.
     priv languages: Vec<Language> = [],
     priv startup_toast: Option<Toast> = .None,
@@ -164,6 +165,7 @@ pub fn App.run(mut a: App) needs { System } {
 pub fn App.shut_down(mut a: App) needs { System } {
     for t in a.tasks { Children.stop(t.child) }
     a.tasks.clear()
+    a.stop_recording()
     a.drop_trial()
     a.sup.stop()
     a.delete_doomed()
@@ -179,6 +181,7 @@ pub fn App.patience(a: App, now: u64) -> f64 needs { Desktop } {
     if Desktop.window_visible() { out = std.num.min(out, 2.0) }
     if any_rotation(a.settings) && a.rotation_check > now { out = std.num.min(out, (a.rotation_check - now).to_f64() / 1.0e9 + 0.01) }
     out = std.num.min(out, a.update_patience(now))
+    out = std.num.min(out, a.lock_patience(now))
     if a.launch.seconds is .Some(s) {
         let end = a.started_at + s * 1_000_000_000
         out = std.num.min(out, if end > now { (end - now).to_f64() / 1.0e9 } else { 0.0 })
@@ -224,6 +227,8 @@ pub fn App.tick(mut a: App) needs { System } {
     let changed = a.sup.poll(a.settings)
     a.tick_update(now)
     a.tick_trial(changed)
+    if changed { a.lock.look_at = 0 }
+    a.tick_lock(now)
     a.delete_doomed()
     if !a.sup.paused() && a.trial is .None { a.rotate_due(now) }
     if changed && a.trial is .None { a.tell_wallpapers() }
@@ -298,6 +303,8 @@ pub fn App.show(mut a: App, toast: Option<Toast>) needs { System } {
     a.catalog = std.mem.take(mut parts.catalog)
     a.push_trial()
     a.push_update()
+    a.lock.shown = ""
+    a.push_lock()
 }
 
 /// Shows the text `key` as a message of `kind`.
@@ -453,14 +460,17 @@ fn App.resume(mut a: App) needs { System } {
 
 fn App.displays_changed(mut a: App) needs { System } {
     let before = a.display_ids()
-    a.displays = Desktop.displays()
+    let displays = Desktop.displays()
+    // macOS says this many times a day for screens that are as they were.
+    if displays == a.displays { return }
+    a.displays = displays
     let ids = a.display_ids()
     a.sup.displays = ids.clone()
     if ids != before {
         if a.trial is .Some(t) && t.is_playing() {
             let title = t.title.clone()
             a.end_trial()
-            a.say_info("toast.tryDisplaysChanged", [("title", title.clone())])
+            a.say_info("toast.tryDisplaysChanged", [("title", title)])
         }
         let paused = a.sup.paused()
         for key in a.sup.keys() { if key != ALL_DISPLAYS && !ids.contains(key) { a.sup.stop_display(key, a.settings) } }

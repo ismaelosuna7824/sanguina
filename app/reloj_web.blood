@@ -1,0 +1,244 @@
+namespace fondo
+
+/// The clock of a page that is recorded. It goes into every frame before any other script; `__fondoStep(ms)` then lets
+/// time go by, runs what is due in its order, and answers when the page has nothing more to do. `__SEED__` and
+/// `__WALL__` are filled in.
+priv const WEB_CLOCK: str = r##"
+(function(){
+'use strict';
+var G=self,isPage=typeof document!=='undefined';
+if(G.__fondoStep)return;
+var now=0,wall=__WALL__,seed=__SEED__,ids=0,timers=new Map(),frames=new Map(),busy=0,nest=0;
+var RealDate=Date,later=G.setTimeout.bind(G),RealPromise=Promise;
+var port=new MessageChannel(),turns=[];
+port.port1.onmessage=function(){var f=turns.shift();if(f)f();};
+// Lets everything that the browser itself has ready run.
+function turn(){return new RealPromise(function(r){turns.push(r);port.port2.postMessage(0);});}
+function put(o,k,v){try{Object.defineProperty(o,k,{configurable:true,writable:true,value:v});}catch(e){}}
+function getter(o,k,f,s){try{Object.defineProperty(o,k,{configurable:true,get:f,set:s});}catch(e){}}
+function report(e){try{later(function(){throw e;},0);}catch(x){}}
+
+put(Performance.prototype,'now',function(){return now;});
+put(Math,'random',function(){seed=(seed+0x6D2B79F5)|0;var t=Math.imul(seed^(seed>>>15),1|seed);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;});
+var SteadyDate=new Proxy(RealDate,{
+ construct:function(T,a,N){return Reflect.construct(T,a.length?a:[wall+now],N);},
+ apply:function(){return new RealDate(wall+now).toString();},
+ get:function(T,k,r){return k==='now'?function(){return Math.floor(wall+now);}:Reflect.get(T,k,T);}
+});
+G.Date=SteadyDate;put(RealDate.prototype,'constructor',SteadyDate);
+getter(Event.prototype,'timeStamp',function(){return now;});
+
+function run(f,a){if(typeof f!=='function'){try{(0,eval)(String(f));}catch(e){report(e);}return;}try{f.apply(G,a);}catch(e){report(e);}}
+function add(f,ms,a,every){
+ ms=Number(ms);if(!(ms>=0))ms=0;
+ // As browsers do: short waits inside others grow to 4 ms, so that a chain of them cannot stop time.
+ ms=Math.max(ms,nest>4?4:(every?1:0));
+ var id=++ids;timers.set(id,{at:now+ms,f:f,a:a,every:every?Math.max(ms,1):0,nest:nest+1});return id;
+}
+G.setTimeout=function(f,ms){return add(f,ms,Array.prototype.slice.call(arguments,2),false);};
+G.setInterval=function(f,ms){return add(f,ms,Array.prototype.slice.call(arguments,2),true);};
+G.clearTimeout=G.clearInterval=function(id){timers.delete(Number(id));};
+if(G.requestAnimationFrame){
+ G.requestAnimationFrame=function(f){var id=++ids;frames.set(id,f);return id;};
+ G.cancelAnimationFrame=function(id){frames.delete(id);};
+ G.webkitRequestAnimationFrame=G.requestAnimationFrame;G.webkitCancelAnimationFrame=G.cancelAnimationFrame;
+}
+G.requestIdleCallback=function(f){return add(function(){f({didTimeout:false,timeRemaining:function(){return 8;}});},1,[],false);};
+G.cancelIdleCallback=G.clearTimeout;
+
+async function runTimers(to){
+ // More than any page needs in one frame; one that asks for more is cut there.
+ for(var left=5000;left>0;left--){
+  var next=null,id=0;
+  timers.forEach(function(t,k){if(t.at<=to&&(!next||t.at<next.at)){next=t;id=k;}});
+  if(!next)break;
+  now=Math.max(now,next.at);
+  if(next.every)next.at+=next.every;else timers.delete(id);
+  nest=next.nest;run(next.f,next.a);nest=0;
+  await null;
+ }
+ now=to;
+}
+async function runFrames(){
+ var all=Array.from(frames.values());frames.clear();
+ for(var i=0;i<all.length;i++){run(all[i],[now]);await null;}
+}
+
+// ---- what is loading ----
+var loading=0;
+function count(p){loading++;var end=function(){loading--;};p.then(end,end);return p;}
+if(G.fetch){var fetch0=G.fetch.bind(G);G.fetch=function(){return count(fetch0.apply(null,arguments));};}
+if(G.XMLHttpRequest){var send0=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.send=function(){loading++;this.addEventListener('loadend',function(){loading--;},{once:true});return send0.apply(this,arguments);};}
+
+// ---- workers ----
+var workers=new Set(),SELF_SOURCE='__SOURCE__';
+if(G.Worker&&SELF_SOURCE.length>20){
+ var RealWorker=G.Worker;
+ var Steady=function(url,o){
+  var w=null;
+  try{
+   if(!(o&&o.type==='module')){
+    var full=new URL(String(url),isPage?document.baseURI:G.location.href).href;
+    var code=SELF_SOURCE+';(function(){var b='+JSON.stringify(full)+',i=self.importScripts.bind(self);self.importScripts=function(){i.apply(null,Array.prototype.map.call(arguments,function(u){return new URL(String(u),b).href;}));};})();importScripts('+JSON.stringify(full)+');';
+    w=new RealWorker(URL.createObjectURL(new Blob([code],{type:'text/javascript'})),o);
+    var s={w:w,done:null};workers.add(s);
+    w.addEventListener('message',function(e){if(e.data&&e.data.__fondoDone!==undefined){e.stopImmediatePropagation();if(s.done)s.done();}});
+    w.addEventListener('error',function(){workers.delete(s);if(s.done)s.done();});
+    var end0=w.terminate.bind(w);w.terminate=function(){workers.delete(s);if(s.done)s.done();end0();};
+   }
+  }catch(e){w=null;}
+  return w||new RealWorker(url,o);
+ };
+ Steady.prototype=RealWorker.prototype;put(G,'Worker',Steady);
+}
+function stepWorkers(ms){
+ return RealPromise.all(Array.from(workers,function(s){return new RealPromise(function(r){
+  var ok=false;s.done=function(){if(!ok){ok=true;s.done=null;r();}};
+  s.w.postMessage({__fondoStep:ms});later(function(){if(!ok){workers.delete(s);s.done&&s.done();}},2000);
+ });}));
+}
+if(!isPage){
+ G.addEventListener('message',function(e){
+  if(!e.data||e.data.__fondoStep===undefined)return;
+  e.stopImmediatePropagation();
+  G.__fondoStep(e.data.__fondoStep).then(function(){G.postMessage({__fondoDone:now});});
+ });
+ G.__fondoStep=async function(ms){await turn();await runTimers(now+ms);await runFrames();await turn();return true;};
+ return;
+}
+
+// ---- animations of CSS and of scripts ----
+var moving=new WeakMap(),AP=G.Animation&&Animation.prototype,rate0=AP&&Object.getOwnPropertyDescriptor(AP,'playbackRate'),time0=AP&&Object.getOwnPropertyDescriptor(AP,'currentTime');
+if(rate0&&time0){
+ getter(AP,'playbackRate',function(){var m=moving.get(this);return m?m.rate:rate0.get.call(this);},function(v){var m=moving.get(this);if(m)m.rate=Number(v)||0;else rate0.set.call(this,v);});
+ put(AP,'updatePlaybackRate',function(v){this.playbackRate=v;});
+ var TL=G.AnimationTimeline&&AnimationTimeline.prototype;if(TL)getter(TL,'currentTime',function(){return now;});
+}
+function moveAnimations(ms){
+ if(!rate0||!document.getAnimations)return;
+ var all=document.getAnimations();
+ for(var i=0;i<all.length;i++){
+  var a=all[i],m=moving.get(a);
+  try{
+   if(!m){
+    // It started since the last step. From here on it goes only as far as it is told to.
+    m={rate:rate0.get.call(a)};moving.set(a,m);rate0.set.call(a,0);
+    if(a.playState==='running')time0.set.call(a,m.rate<0?time0.get.call(a):0);
+    continue;
+   }
+   if(a.playState==='paused'||a.playState==='idle')continue;
+   var t=(time0.get.call(a)||0)+ms*m.rate,end=a.effect?a.effect.getComputedTiming().endTime:Infinity;
+   if((m.rate>0&&t>=end)||(m.rate<0&&t<=0)){rate0.set.call(a,m.rate);moving.delete(a);a.finish();}
+   else time0.set.call(a,t);
+  }catch(e){}
+ }
+}
+
+// ---- video and sound ----
+var MP=G.HTMLMediaElement&&HTMLMediaElement.prototype,media=new Set();
+if(MP){
+ var pause0=MP.pause,at0=Object.getOwnPropertyDescriptor(MP,'currentTime'),rateM=Object.getOwnPropertyDescriptor(MP,'playbackRate');
+ var state=function(m){var s=m.__fondo;if(!s){s={plays:false,rate:1,ended:false,to:null};put(m,'__fondo',s);media.add(m);}return s;};
+ var tell=function(m,n){m.dispatchEvent(new Event(n));};
+ put(MP,'play',function(){var m=this,s=state(m);if(s.ended){s.ended=false;s.to=0;}if(!s.plays){s.plays=true;add(function(){tell(m,'play');tell(m,'playing');},0,[],false);}return RealPromise.resolve();});
+ put(MP,'pause',function(){var s=state(this);s.asked=true;pause0.call(this);if(s.plays){s.plays=false;add(tell.bind(null,this,'pause'),0,[],false);}});
+ getter(MP,'paused',function(){return !state(this).plays;});getter(MP,'ended',function(){return state(this).ended;});
+ getter(MP,'currentTime',function(){var s=state(this);return s.to===null?at0.get.call(this):s.to;},function(v){var s=state(this);s.ended=false;s.to=Number(v)||0;s.sought=true;});
+ getter(MP,'playbackRate',function(){return state(this).rate;},function(v){state(this).rate=Number(v)||0;});
+}
+var video0=G.HTMLVideoElement&&HTMLVideoElement.prototype.requestVideoFrameCallback;
+if(video0){put(HTMLVideoElement.prototype,'requestVideoFrameCallback',function(f){var s=state(this);(s.calls=s.calls||new Map()).set(++ids,f);return ids;});
+ put(HTMLVideoElement.prototype,'cancelVideoFrameCallback',function(id){var s=state(this);if(s.calls)s.calls.delete(id);});}
+function seek(m,t){return new RealPromise(function(r){
+ var ok=false,end=function(){if(ok)return;ok=true;m.removeEventListener('seeked',hear,true);m.removeEventListener('error',end,true);r();};
+ var hear=function(e){e.stopImmediatePropagation();end();};
+ m.addEventListener('seeked',hear,true);m.addEventListener('error',end,true);later(end,3000);
+ at0.set.call(m,t);
+});}
+async function moveMedia(ms){
+ if(!MP)return;
+ document.querySelectorAll('video,audio').forEach(function(m){var s=state(m);if(!s.seen){s.seen=true;if(m.autoplay&&!s.asked)s.plays=true;pause0.call(m);}});
+ var waits=[];
+ media.forEach(function(m){
+  var s=m.__fondo,long=m.duration;
+  if(!m.isConnected&&!s.plays)return;
+  if(m.readyState<1)return;
+  var t=s.to===null?at0.get.call(m):s.to;
+  if(s.plays&&!s.ended){
+   t+=ms/1000*s.rate;
+   if(isFinite(long)&&t>=long){if(m.loop)t=t%long;else{t=long;s.ended=true;s.plays=false;add(tell.bind(null,m,'ended'),0,[],false);}}
+  }else if(!s.sought)return;
+  var asked=s.sought;s.sought=false;s.to=t;
+  if(m.tagName!=='VIDEO'){if(s.plays)tell(m,'timeupdate');return;}
+  // Just past the beginning of the moment, so that rounding cannot show the frame before.
+  waits.push(seek(m,Math.min(t+0.0005,isFinite(long)?Math.max(long-0.001,0):t+0.0005)).then(function(){
+   if(asked)tell(m,'seeked');tell(m,'timeupdate');
+   if(s.calls){var c=Array.from(s.calls.values());s.calls.clear();c.forEach(function(f){run(f,[now,{presentationTime:now,expectedDisplayTime:now,width:m.videoWidth,height:m.videoHeight,mediaTime:t,presentedFrames:++s.shown||(s.shown=1)}]);});}
+  }));
+ });
+ await RealPromise.all(waits);
+}
+
+// ---- frames inside ----
+var asks=new Map();
+addEventListener('message',function(e){
+ var d=e.data;if(!d)return;
+ if(d.__fondoAsk!==undefined){e.stopImmediatePropagation();G.__fondoStep(d.ms).then(function(){e.source.postMessage({__fondoAnswer:d.__fondoAsk},'*');});}
+ if(d.__fondoAnswer!==undefined){e.stopImmediatePropagation();var f=asks.get(d.__fondoAnswer);asks.delete(d.__fondoAnswer);if(f)f();}
+},true);
+function stepInside(ms){
+ return RealPromise.all(Array.from(document.querySelectorAll('iframe,frame'),function(f){
+  if(!f.contentWindow)return null;
+  try{if(f.contentWindow.__fondoStep)return f.contentWindow.__fondoStep(ms);if(f.contentDocument)return null;}catch(e){}
+  // Another site: it hears messages, if our script is in it.
+  return new RealPromise(function(r){var id=++ids;asks.set(id,r);f.contentWindow.postMessage({__fondoAsk:id,ms:ms},'*');later(function(){asks.delete(id);r();},1000);});
+ }));
+}
+
+put(G,'__fondoStep',async function(ms){
+ await turn();
+ await runTimers(now+ms);
+ moveAnimations(ms);
+ await moveMedia(ms);
+ await stepWorkers(ms);
+ await runFrames();
+ await stepInside(ms);
+ // What this step started goes from here on, and what it asked the browser for may be ready.
+ moveAnimations(0);
+ await turn();
+ return true;
+});
+// Seconds between two frames of the first video, by the times that the file gives to those at its beginning; 0 if they
+// are not told.
+put(G,'__fondoGap',async function(){
+ var v=document.querySelector('video'),times=[],until=Math.min(0.6,isFinite(v.duration)?v.duration:0.6);
+ if(!video0)return 0;
+ for(var t=0;t<until;t+=1/120){
+  var told=new RealPromise(function(r){video0.call(v,function(n,m){r(m.mediaTime);});later(function(){r(-1);},60);});
+  await seek(v,t+0.0005);
+  var at=await told;
+  if(at>=0&&(!times.length||at>times[times.length-1]))times.push(at);
+ }
+ var gaps=[];for(var i=1;i<times.length;i++)gaps.push(times[i]-times[i-1]);
+ gaps.sort(function(a,b){return a-b;});
+ return gaps.length<3?0:(times[times.length-1]-times[0])/Math.round((times[times.length-1]-times[0])/gaps[gaps.length>>1]);
+});
+// Whether the page is still getting what it needs.
+put(G,'__fondoLoading',function(){
+ if(document.readyState!=='complete')return 'document';
+ if(loading>0)return 'requests';
+ if(document.fonts&&document.fonts.status==='loading')return 'fonts';
+ var i=document.images;for(var k=0;k<i.length;k++)if(!i[k].complete)return 'pictures';
+ var v=document.querySelectorAll('video');for(k=0;k<v.length;k++)if((v[k].currentSrc||v[k].src)&&v[k].readyState<2&&!v[k].error)return 'videos';
+ return '';
+});
+})();
+"##
+
+/// The clock with its numbers. `wall` is in seconds of Unix.
+pub fn web_clock(wall: f64, seed: u32) -> str {
+    let code = WEB_CLOCK.replace("__WALL__", "${std.f64.floor(wall * 1000.0).to_i64()}").replace("__SEED__", "$seed")
+    // Workers start with the same script, which carries itself as a text.
+    let inner = code.replace("'__SOURCE__'", "''")
+    code.replace("'__SOURCE__'", std.json.encode(inner).replace("<", "\\u003c").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029"))
+}

@@ -19,6 +19,16 @@ pub enum UiRequest {
     CancelUpdate
     /// Open the page of the version that was found.
     OpenReleasePage
+    /// Show the wallpaper on the lock screen, or give back what was there.
+    SetLockScreen { enabled: bool }
+    /// Record now, without waiting for the time or for power.
+    RecordLockScreen
+    CancelLockScreen
+    /// Delete the recordings that are not in use.
+    ClearLockScreen
+    SetLockScreenLimit { megabytes: u64 }
+    /// Where macOS has its aerials.
+    OpenWallpaperSettings
     OpenDisplaySettings
     ApplyWallpaper {
         path: str,

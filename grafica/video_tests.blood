@@ -64,6 +64,7 @@ fn left_behind() -> u64 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoErro
 fn watch(mut g: Gpu, mp4: [u8]) needs { Metal, std.test.Asserts } fails { Error } {
     let v = g.open_video(mp4, formatos.TEX_FLAG_CLAMP_UVS, .Some(64))?
     let t = g.video_texture(v)
+    assert g.native_texture(t) == 0
     assert g.info(t) is .Some(i) && i.texture_size == (64, 32) && i.natural_size == (128, 64) && i.sampler == g.sampler(SamplerDesc.CLAMP)
     assert g.video_seconds(v) > 0.95 && g.video_seconds(v) < 1.05
     assert !g.video_has_started(v)

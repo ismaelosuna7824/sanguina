@@ -1,7 +1,7 @@
 /// The whole application with stand-ins for macOS and for every program that it runs.
 namespace gestor
 
-priv bundle Stage = { System, ChildrenControl, DesktopControl, PlatformControl, std.sys.Clock.TestControl }
+priv bundle Stage = { System, ChildrenControl, DesktopControl, PlatformControl, LockControl, std.sys.Clock.TestControl }
 
 /// The application on a data folder with three wallpapers, its page loaded.
 priv fn staged(root: str) -> App needs { Stage } fails { std.sys.IoError, biblioteca.SettingsError } {
@@ -39,7 +39,7 @@ priv fn shown_by_default(root: str) -> str needs { std.sys.Fs } fails { bibliote
 }
 
 test "the page gets the state only once it asks" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -57,7 +57,7 @@ test "the page gets the state only once it asks" {
 }
 
 test "a new folder starts in English and the choice holds" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -83,7 +83,7 @@ test "a new folder starts in English and the choice holds" {
 }
 
 test "a wallpaper is saved, shown and there after a restart" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -106,7 +106,7 @@ test "a wallpaper is saved, shown and there after a restart" {
 }
 
 test "a tried wallpaper goes back by itself and is not saved" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -126,7 +126,7 @@ test "a tried wallpaper goes back by itself and is not saved" {
 }
 
 test "keeping a tried wallpaper saves it, and only with its own number" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -148,7 +148,7 @@ test "keeping a tried wallpaper saves it, and only with its own number" {
 }
 
 test "a tried wallpaper that fails is told and undone" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -164,7 +164,7 @@ test "a tried wallpaper that fails is told and undone" {
 priv const ITEM: str = "{\"id\":\"wh-1\",\"source\":\"wallhaven\",\"title\":\"One\",\"wallpaperType\":\"Image\"}"
 
 test "searches run in a helper and answer with their number" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -186,7 +186,7 @@ test "searches run in a helper and answer with their number" {
 }
 
 test "an item is downloaded once and applied when asked meanwhile" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -207,7 +207,7 @@ test "an item is downloaded once and applied when asked meanwhile" {
 }
 
 test "leaving a trial stops its download" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let app = staged(tmp.path())?
@@ -219,7 +219,7 @@ test "leaving a trial stops its download" {
 }
 
 test "playlists rotate after their interval, but not once stopped" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -242,7 +242,7 @@ test "playlists rotate after their interval, but not once stopped" {
 }
 
 test "the menu pauses, mutes and offers playlists that have something" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -264,7 +264,7 @@ test "the menu pauses, mutes and offers playlists that have something" {
 }
 
 test "closing the window ends the page, and the application only when asked" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let app = staged(tmp.path())?
@@ -278,7 +278,7 @@ test "closing the window ends the page, and the application only when asked" {
 }
 
 test "starting with the session is written only when asked, and hotkeys stay out of a test run" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -301,7 +301,7 @@ test "starting with the session is written only when asked, and hotkeys stay out
 }
 
 test "wallpapers listen only once the user allows it" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -322,7 +322,7 @@ test "wallpapers listen only once the user allows it" {
 }
 
 test "span and freeing memory reach the player" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -342,7 +342,7 @@ test "span and freeing memory reach the player" {
 }
 
 test "how much of the desktop has to be hidden is saved and reaches the player" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -361,7 +361,7 @@ test "how much of the desktop has to be hidden is saved and reaches the player" 
 }
 
 test "dropped files are imported and folders are looked through" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -386,7 +386,7 @@ test "dropped files are imported and folders are looked through" {
 }
 
 test "panels answer the question that opened them" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -408,7 +408,7 @@ test "panels answer the question that opened them" {
 }
 
 test "displays that come and go" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -428,7 +428,7 @@ test "displays that come and go" {
 }
 
 test "only what the application downloaded is deleted" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -443,7 +443,7 @@ test "only what the application downloaded is deleted" {
 }
 
 test "a wallpaper that something else deleted can be deleted here too" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -457,7 +457,7 @@ test "a wallpaper that something else deleted can be deleted here too" {
 }
 
 test "wallpapers that disappear leave the library, and the choice stays" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -479,7 +479,7 @@ test "wallpapers that disappear leave the library, and the choice stays" {
 }
 
 test "Steam jobs show their code, end once and can be stopped" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -507,7 +507,7 @@ test "Steam jobs show their code, end once and can be stopped" {
 }
 
 test "damaged settings are kept aside and told" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()

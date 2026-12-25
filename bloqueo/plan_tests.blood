@@ -1,0 +1,118 @@
+namespace bloqueo
+
+priv fn even_times(n: u64, rate: f64) -> Vec<f64> { [i.to_f64() / rate for i in 0..n] }
+
+test "real frames are where the player stops" {
+    for (rate, spacing) in [(29.97f64, 8u64), (30.0f64, 8u64), (59.94f64, 4u64), (60.0f64, 4u64), (15.0f64, 16u64), (120.0f64, 2u64), (240.0f64, 1u64)] {
+        let p = plan_frames(even_times(20, rate))?
+        assert p.anchors.len() == 20 && p.frames == 20 * spacing
+        for i in 0u64..20 { assert p.anchors[i] == Anchor { index: i * spacing, frame: i } }
+    }
+}
+
+test "a faster file shows the nearest real frame at every eighth" {
+    let p = plan_frames(even_times(500, 50.0))?
+    assert p.frames == 2400 && p.anchors.len() == 300
+    for i in 0u64..300 {
+        assert p.anchors[i].index == i * 8
+        assert std.f64.abs(p.anchors[i].frame.to_f64() / 50.0 - seconds_of(i * 8)) <= 0.5 / 50.0 + 0.0001
+    }
+}
+
+test "a slower file has every real frame once, at an eighth" {
+    for rate in [24.0f64, 25.0f64, 10.0f64, 7.5f64, 1.0f64] {
+        let p = plan_frames(even_times(100, rate))?
+        assert p.anchors.len() == 100 && p.anchors[0] == Anchor { index: 0, frame: 0 }
+        for i in 0u64..100 {
+            let a = p.anchors[i]
+            assert a.frame == i && a.index % 8 == 0 && (i == 0 || a.index > p.anchors[i - 1].index) && a.index < p.frames
+            assert std.f64.abs(i.to_f64() / rate - seconds_of(a.index)) <= seconds_of(4) + 0.0001
+        }
+        assert std.f64.abs(seconds_of(p.frames) - 100.0 / rate) <= seconds_of(8)
+        assert p.before(p.frames - 1) == 99 && p.before(p.anchors[50].index) == 50 && p.before(p.anchors[50].index - 1) == 49
+        assert p.place(100) == p.frames
+    }
+}
+
+test "a file with fewer than two frames has no plan" {
+    assert (try plan_frames([])).is_err()
+    assert (try plan_frames([0.0])).is_err()
+}
+
+test "times follow the edits of the file" {
+    // From 3 s on, at half speed, shown from 0.
+    let got = shown_times([2.0, 3.5, 3.0, 4.0, 9.0], [3.0, 1.0, 0.0, 2.0])
+    assert got == [0.0f64, 1.0]
+    assert shown_times([1.0, 0.0], []) == [0.0f64, 1.0]
+}
+
+test "a loop is cut with room for its blend" {
+    // A loop of its own stays whole, a little longer or much shorter than asked for.
+    assert cut_loop(4800, 4792, true, 3600) == Cut { start: 0, frames: 4800, blend: 0, repeats: 1 }
+    assert cut_loop(1200, 1192, true, 3600) == Cut { start: 0, frames: 1200, blend: 0, repeats: 3 }
+    // Any other file loses its first 1.5 s, which come back at the end.
+    let c = cut_loop(4800, 4792, false, 3600)
+    assert c == Cut { start: BLEND, frames: 3600, blend: BLEND, repeats: 1 }
+    for length in 1..700u64 {
+        let c = cut_loop(length * 8, length * 8 - 8, false, 3600)
+        assert c.frames > c.blend && c.start == c.blend && c.repeats > 0
+        if c.blend > 0 { assert c.start + c.frames <= length * 8 - 8 && c.frames % 16 == 0 }
+    }
+}
+
+test "the end of a loop is told from a cut" {
+    assert is_seamless(2.0, 1.8, 2.1)
+    assert is_seamless(0.2, 0.0, 0.0)
+    assert !is_seamless(9.0, 2.0, 2.0)
+}
+
+/// Where a point of the file lands on the canvas.
+priv fn land(c: Canvas, x: f64, y: f64) -> (f64, f64) { (c.fit[0] * x + c.fit[2] * y + c.fit[4], c.fit[1] * x + c.fit[3] * y + c.fit[5]) }
+
+test "a file is drawn upright, whole on one side and centred on the other" {
+    // Small: drawn at its own size and enlarged later.
+    let c = canvas_for([1280.0, 720.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 3840, 2160, .Fill, false, false)?
+    assert c.width == 1280 && c.height == 720
+    assert land(c, 640.0, 360.0) == (640.0, 360.0)
+    // Large and taller.
+    let c = canvas_for([5000.0, 5000.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 3840, 2160, .Fill, false, false)?
+    assert c.width == 3840 && c.height == 2160
+    assert land(c, 2500.0, 2500.0) == (1920.0, 1080.0)
+    // A quarter turn, as telephones write it.
+    let c = canvas_for([1920.0, 1080.0, 0.0, 1.0, -1.0, 0.0, 1080.0, 0.0], 1080, 1920, .Fill, false, false)?
+    assert c.width == 1080 && c.height == 1920
+    assert land(c, 0.0, 0.0) == (1080.0, 0.0) && land(c, 1920.0, 1080.0) == (0.0, 1920.0)
+    assert (try canvas_for([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 3840, 2160, .Fill, false, false)).is_err()
+}
+
+test "a file fills a video of another shape as it is told, and turns around" {
+    let square = [1000.0f64, 1000.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    // Black on both sides; the canvas grows 1.08 times at the end.
+    let c = canvas_for(square, 1920, 1080, .Fit, false, false)?
+    assert c.height == 1000 && c.width == 1778 && land(c, 0.0, 0.0) == (389.0, 0.0) && land(c, 1000.0, 1000.0) == (1389.0, 1000.0)
+    let c = canvas_for(square, 1920, 1080, .Stretch, false, false)?
+    assert c.width == 1000 && c.height == 1000 && land(c, 1000.0, 1000.0) == (1000.0, 1000.0)
+    let c = canvas_for(square, 1920, 540, .Stretch, false, false)?
+    assert c.width == 1000 && c.height == 540 && land(c, 1000.0, 1000.0) == (1000.0, 540.0)
+    let c = canvas_for(square, 1920, 1080, .Center, false, false)?
+    assert c.width == 1920 && c.height == 1080 && land(c, 0.0, 0.0) == (460.0, 40.0) && land(c, 1000.0, 1000.0) == (1460.0, 1040.0)
+    let c = canvas_for(square, 1920, 1080, .Center, true, false)?
+    assert land(c, 0.0, 0.0) == (1460.0, 40.0) && land(c, 1000.0, 1000.0) == (460.0, 1040.0)
+    let c = canvas_for(square, 1920, 1080, .Center, false, true)?
+    assert land(c, 0.0, 0.0) == (460.0, 1040.0) && land(c, 1000.0, 1000.0) == (1460.0, 40.0)
+}
+
+test "sizes for a display keep its shape and are even" {
+    assert size_for(3840, 2160) == (3840u32, 2160u32)
+    assert size_for(3024, 1964) == (3024u32, 1964u32)
+    let (w, h) = size_for(6016, 3384)
+    assert w % 2 == 0 && h % 2 == 0 && w * h <= 3840 * 2160
+    assert std.f64.abs(w.to_f64() / h.to_f64() - 6016.0 / 3384.0) < 0.002
+}
+
+test "seconds become whole patterns" {
+    assert frames_for(15.0) == 3600
+    assert frames_for(20.0) == 4792
+    assert frames_for(0.0) == 8 && frames_for(-5.0) == 8
+    assert frames_for(1.0e300) <= MAX_FRAMES
+}

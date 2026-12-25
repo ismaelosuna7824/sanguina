@@ -1,0 +1,322 @@
+/// Puts our movie among the aerials of macOS and takes it away again. After `Engine.swift` of Mayfly's Wallpaper Lab
+/// (MIT, see NOTICE).
+///
+/// Everything that is written is whole or not there, in an order that never leaves a choice without its video: the copy
+/// of the user's choice, the video, the entry in the list, the choice; and back in the opposite order. macOS shows a
+/// change once `WallpaperAgent` starts again, which is left to the caller.
+namespace bloqueo
+
+/// The list inside of the system.
+pub const SYSTEM_LIST: str = "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/Resources/entries.json"
+
+pub struct Place {
+    /// `~/Library/Application Support/com.apple.wallpaper`, or a folder like it.
+    pub root: str
+    /// The file that keeps what the user had, for the removal. Its folder must exist.
+    pub backup: str
+    pub system_list: str = SYSTEM_LIST
+}
+
+fn Place.index(p: Place) -> str { std.path.join(p.root, "Store/Index.plist") }
+fn Place.list(p: Place) -> str { std.path.join(p.root, "aerials/manifest/entries.json") }
+fn Place.videos(p: Place) -> str { std.path.join(p.root, "aerials/videos") }
+fn Place.video(p: Place) -> str { std.path.join(p.videos(), "$ENTRY_ID.mov") }
+/// A video that is still being copied. macOS passes over hidden files.
+fn Place.copying(p: Place) -> str { std.path.join(p.videos(), ".$ENTRY_ID.part") }
+fn Place.thumb(p: Place) -> str { std.path.join(p.root, "aerials/thumbnails/$ENTRY_ID.png") }
+
+@derive(Eq, Show)
+pub enum StoreError {
+    /// macOS has no list of aerials here: nobody has opened them in the settings yet.
+    NoList
+    /// No aerial of Apple's is downloaded, and ours must be a copy of one. The user has to choose one once.
+    NoAerial
+    /// A file of macOS is not like the ones that are known. Nothing was changed.
+    Strange { why: str }
+    /// The movie is not one that the player takes.
+    BadVideo { why: str }
+    /// The still is not a PNG.
+    BadStill
+    /// The video is gone, and none was given.
+    NoVideo
+    /// macOS wrote the file at the same time. What was done so far is valid; try again.
+    Changed { path: str }
+}
+
+@derive(Eq, Show)
+pub enum Phase {
+    NoList
+    NoAerial
+    Strange { why: str }
+    /// Ours is not there and can be installed.
+    Ready
+    Installed
+    /// [[repair]] puts it right, with a video if that is what is missing.
+    Damaged { why: str }
+    /// Apple has published another list, or the system has a newer one: ours is not in it until [[repair]].
+    Replaced
+}
+
+@derive(Eq, Show)
+pub struct State {
+    pub phase: Phase
+    /// Places that show ours: displays, Spaces and screen savers. 0 when the user has chosen something else.
+    pub chosen: u64 = 0
+    /// What the user had is kept.
+    pub has_backup: bool = false
+}
+
+/// The marks that the downloader of macOS leaves on a file. Without them macOS downloads the video again.
+pub service Marks default Marks.Live {
+    fn put(path: str, name: str, value: str) fails { MacError }
+    fn get(path: str, name: str) -> Option<str>
+}
+
+pub layer Marks.Live: Marks needs { Mac } {
+    fn put(path: str, name: str, value: str) fails { MacError } { check(Mac.mark(std.bytes.of_str(path), std.bytes.of_str(name), std.bytes.of_str(value)))? }
+    fn get(path: str, name: str) -> Option<str> {
+        let out = Vec.zeroed_u8(1024)
+        let n = Mac.marked(std.bytes.of_str(path), std.bytes.of_str(name), mut out)
+        if n < 0 { .None } else { .Some(std.text.from_utf8_lossy(out[0..n.to_u64()])) }
+    }
+}
+
+priv const SOURCE_MARK: str = "SourceURL"
+priv const TAG_MARK: str = "LastETag"
+priv const TAG: str = "\"sanguina\""
+
+priv const MAX_LIST: u64 = 67_108_864
+priv const MAX_STILL: u64 = 67_108_864
+
+/// The bytes of a file; `.None` when there is none.
+priv fn read_if_there(path: str, most: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(path, most)?))
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
+
+/// Replaces a file of macOS, if it is still the one that was read.
+priv fn replace(path: str, old: [u8], move new: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    if old == new[..] { return false }
+    if std.sys.Fs.read(path)?[..] != old { fail .Changed { path: path.clone() } }
+    std.sys.Fs.write(path, new)?
+    true
+}
+
+/// What the user had before us.
+struct Backup {
+    /// `Index.plist`, byte for byte.
+    index: Vec<u8>
+    /// The number of the list, and the one that we gave it.
+    version: u64
+    raised: u64
+}
+
+priv fn read_backup(p: Place) -> Option<Backup> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(raw) = read_if_there(p.backup, MAX_PLIST)? else { return .None }
+    let kept = try Plist.read(raw)
+    if kept is .Ok(all) && all.get("Index") is .Some(index) {
+        return .Some(Backup { index: index.bytes.clone(), version: number_in(all, "Version"), raised: number_in(all, "Raised") })
+    }
+    .None
+}
+
+priv fn number_in(all: Plist, key: str) -> u64 { if all.get(key) is .Some(v) { std.num.parse_u64(v.text) ?? 0 } else { 0 } }
+
+priv fn write_backup(p: Place, b: Backup) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = Plist.dict()
+    all.set("Index", Plist.of_data(b.index))
+    all.set("Version", Plist.of_text("${b.version}"))
+    all.set("Raised", Plist.of_text("${b.raised}"))
+    std.sys.Fs.write(p.backup, all.write())?
+}
+
+priv fn saved_choice(b: Option<Backup>) -> Option<Plist> {
+    let .Some(kept) = b else { return .None }
+    let root = try Plist.read(kept.index)
+    if root is .Ok(r) { .Some(r.clone()) } else { .None }
+}
+
+/// The names of the videos in the folder.
+priv fn downloaded(p: Place) -> Vec<str> needs { std.sys.Fs } {
+    let all = try std.sys.Fs.list(p.videos())
+    let out: Vec<str> = []
+    if all is .Ok(found) { for e in found { if e.kind is .File && e.name.ends_with(".mov") { out.push(e.name[..e.name.len() - 4].clone()) } } }
+    out
+}
+
+/// The number of the list inside of the system; 0 when it has none.
+priv fn system_version(p: Place) -> u64 needs { std.sys.Fs } {
+    let raw = try read_if_there(p.system_list, MAX_LIST)
+    if raw is .Ok(there) && there is .Some(b) { try { read_catalog(b)?.version } catch { Damaged { .. } => 0 } } else { 0 }
+}
+
+/// What is wrong with our video, if anything is.
+priv fn video_fault(p: Place) -> Option<str> needs { std.sys.Fs, Marks } {
+    let st = try std.sys.Fs.lstat(p.video())
+    let is_whole = st is .Ok(s) && s.kind is .File && s.len > HEADING
+    if !is_whole { return .Some("the video is missing") }
+    if Marks.get(p.video(), SOURCE_MARK) != .Some(entry_url()) || Marks.get(p.video(), TAG_MARK) != .Some(TAG.clone()) { return .Some("the video has lost its marks") }
+    .None
+}
+
+/// How things are. Changes nothing.
+pub fn state(p: Place) -> State needs { std.sys.Fs, Marks } fails { std.sys.IoError } {
+    let s = State { phase: .NoList, has_backup: read_backup(p)? is .Some(_) }
+    let .Some(list) = read_if_there(p.list(), MAX_LIST)? else { return s }
+    let .Some(index) = read_if_there(p.index(), MAX_PLIST)? else {
+        s.phase = .Strange { why: "there is no choice of wallpaper" }
+        return s
+    }
+    try {
+        s.chosen = count_ours(Plist.read(index)?)?
+        let c = read_catalog(list)?
+        let fault = video_fault(p)
+        let is_seen = c.has_ours() && c.version >= system_version(p)
+        s.phase = if fault is .None { if is_seen { .Installed } else { .Replaced } }
+            else if c.has_ours() || s.chosen > 0 { .Damaged { why: fault ?? "" } }
+            else if template_of(c, downloaded(p)) is .None { .NoAerial }
+            else { .Ready }
+    } catch { Damaged { why } => { s.phase = .Strange { why } } }
+    s
+}
+
+/// One at a time in the folder.
+priv fn hold(p: Place) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(p.root, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    fd
+}
+
+/// The list with our entry in it.
+priv fn listed(p: Place, list: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { StoreError, Damaged } {
+    let c = read_catalog(list)?
+    let .Some(i) = template_of(c, downloaded(p)) else {
+        // The one that ours is a copy of may be gone, but ours is there.
+        if c.has_ours() { return if c.version < system_version(p) { with_version(list, system_version(p))? } else { list.to_vec() } }
+        fail .NoAerial
+    }
+    with_entry(list, c.assets[i].id, system_version(p))?
+}
+
+/// Copies the video beside its place, marks it, and moves it there.
+priv fn put_video(p: Place, video: str) needs { std.sys.Fs, Marks } fails { std.sys.IoError, MacError } {
+    let new = p.copying()
+    remove_file(new)?
+    let _ = std.sys.Fs.copy_file(video, new)?
+    Marks.put(new, SOURCE_MARK, entry_url())?
+    Marks.put(new, TAG_MARK, TAG)?
+    std.sys.Fs.rename(new, p.video())?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(p.videos()))?
+}
+
+priv fn check_video(video: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let report = try { inspect(video)? } catch { Damaged { why } => fail .BadVideo { why }, _ => ? }
+    if report.problems.get_view(0) is .Some(why) { fail .BadVideo { why: why.to_owned() } }
+}
+
+/// Installs a movie of [[Recorder]] or the converters, with a PNG for the settings, and chooses it for the desktop of
+/// every display and Space, which the lock screen follows. A second time it changes the movie. What the user had is kept
+/// for [[remove]]. On failure macOS keeps what it had.
+pub fn install(p: Place, video: str, still: str, now_ns: i64) needs { std.sys.Fs, Marks } fails { StoreError, std.sys.IoError, MacError } {
+    try { install_now(p, video, still, now_ns)? } catch { Damaged { why } => fail .Strange { why }, _ => ? }
+}
+
+priv fn install_now(p: Place, video: str, still: str, now_ns: i64) needs { std.sys.Fs, Marks } fails { StoreError, std.sys.IoError, MacError, Damaged } {
+    let .Some(list) = read_if_there(p.list(), MAX_LIST)? else { fail .NoList }
+    let guard = hold(p)?
+    defer std.sys.Fs.close_quiet(move guard)
+    // Everything that can be refused, before anything is written.
+    let new_list = listed(p, list)?
+    let .Some(index) = read_if_there(p.index(), MAX_PLIST)? else { fail .Strange { why: "there is no choice of wallpaper" } }
+    let root = Plist.read(index)?
+    let ours = count_ours(root)?
+    let new_index = choose_ours(root, now_ns)?.write()
+    check_video(video)?
+    let picture = std.sys.Fs.read_regular_bounded(still, MAX_STILL)?
+    if !std.bytes.starts_with(picture, b"\x89PNG\r\n\x1a\n") { fail .BadStill }
+
+    let kept = read_backup(p)?
+    let was = read_catalog(list)?.version
+    let now = read_catalog(new_list)?.version
+    let user_index = if ours == 0 { index.clone() } else { without_ours(root, saved_choice(kept), now_ns)?.write() }
+    // A list that has our number already had another before.
+    let first = if kept is .Some(k) && k.raised == was { k.version } else { was }
+    write_backup(p, Backup { index: move user_index, version: first, raised: now })?
+    put_video(p, video)?
+    if std.sys.Fs.exists(std.path.parent(p.thumb()) ?? "")? { std.sys.Fs.write(p.thumb(), std.bytes.Bytes.into_vec(move picture))? }
+    let _ = replace(p.list(), list, move new_list)?
+    let _ = replace(p.index(), index, move new_index)?
+}
+
+/// Puts back what macOS or a crash has taken: the entry, the number of the list, the marks, and the video if one is given.
+/// Never the choice, which is the user's. Ends a removal that was cut short. Answers whether anything changed.
+pub fn repair(p: Place, video: Option<str>, now_ns: i64) -> bool needs { std.sys.Fs, Marks } fails { StoreError, std.sys.IoError, MacError } {
+    try { repair_now(p, video, now_ns)? } catch { Damaged { why } => fail .Strange { why }, _ => ? }
+}
+
+priv fn repair_now(p: Place, video: Option<str>, now_ns: i64) -> bool needs { std.sys.Fs, Marks } fails { StoreError, std.sys.IoError, MacError, Damaged } {
+    let s = state(p)?
+    match s.phase {
+        .NoList => fail .NoList,
+        .Strange { why } => fail .Strange { why: why.clone() },
+        .Ready | .NoAerial => return false,
+        _ => {}
+    }
+    if !s.has_backup && s.chosen == 0 {
+        remove_now(p, now_ns)?
+        return true
+    }
+    if s.phase is .Installed { return false }
+    let guard = hold(p)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let list = std.sys.Fs.read(p.list())?
+    let new_list = listed(p, list)?
+    if video_fault(p) is .Some(_) {
+        let .Some(given) = video else { fail .NoVideo }
+        check_video(given)?
+        put_video(p, given)?
+    }
+    let _ = replace(p.list(), list, move new_list)?
+    true
+}
+
+/// Takes away exactly the files and the entry that [[install]] made, and puts back what the user had wherever ours is
+/// still chosen. What the user has chosen since then stays.
+pub fn remove(p: Place, now_ns: i64) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    try { remove_now(p, now_ns)? } catch { Damaged { why } => fail .Strange { why }, _ => ? }
+}
+
+priv fn remove_now(p: Place, now_ns: i64) needs { std.sys.Fs } fails { StoreError, std.sys.IoError, Damaged } {
+    let guard = hold(p)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let kept = read_backup(p)?
+    if read_if_there(p.index(), MAX_PLIST)? is .Some(index) {
+        let root = Plist.read(index)?
+        if count_ours(root)? > 0 {
+            let saved = saved_choice(kept)
+            let back = without_ours(root, saved, now_ns)?
+            // The very file, when that is what it comes to.
+            let bytes = if saved is .Some(s) && s == back && kept is .Some(k) { k.index.clone() } else { back.write() }
+            let _ = replace(p.index(), index, move bytes)?
+        }
+    }
+    // From here on ours is not installed, whatever happens: `repair` ends what is left.
+    remove_file(p.backup)?
+    if read_if_there(p.list(), MAX_LIST)? is .Some(list) { drop_entry(p, list, kept)? }
+    remove_file(p.thumb())?
+    remove_file(p.copying())?
+    remove_file(p.video())?
+}
+
+priv fn drop_entry(p: Place, list: [u8], kept: Option<Backup>) needs { std.sys.Fs } fails { StoreError, std.sys.IoError, Damaged } {
+    let out = try { without_entry(list)? } catch {
+        // Ours is not in a list that nobody can read.
+        Damaged { .. } => return
+    }
+    if out[..] == list { return }
+    if kept is .Some(k) && k.raised != k.version && read_catalog(out)?.version == k.raised { out = with_version(out, k.version)? }
+    let _ = replace(p.list(), list, move out)?
+}

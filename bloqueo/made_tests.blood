@@ -1,0 +1,200 @@
+/// Small files made by the tests themselves.
+namespace bloqueo
+
+/// A parameter set of HEVC as the hardware encoder writes it: `levels` of them, with the fields after them that a
+/// change of the number moves.
+priv fn made_set(kind: u8, levels: u64) -> Vec<u8> {
+    let w = BitWriter {}
+    w.put(8, kind.to_u64() << 1)
+    w.put(8, 1)
+    if kind == VPS {
+        w.put(12, 0x0c0)        // id 0, both flags of the base layer, one layer
+        w.put(3, levels - 1)
+        w.put(17, 0x1ffff)
+    } else {
+        w.put(4, 0)
+        w.put(3, levels - 1)
+        w.put(1, 1)
+    }
+    w.put(32, 0x0220_0000)      // Main 10, and zeros that need an escape
+    w.put(32, 0x00b0_0000)
+    w.put(32, 0x0000_00b7)
+    for i in 0..levels - 1 { w.put(2, if i == 0 { 1 } else { 0 }) }
+    if levels > 1 { w.put(2 * (9 - levels), 0) }
+    if levels > 1 { w.put(8, 0x5a) }        // the level of the lowest one
+    if kind == SPS {
+        for v in [0u64, 1, 640, 360] { w.golomb(v) }
+        w.put(1, 0)
+        for v in [2u64, 2, 4] { w.golomb(v) }
+    }
+    w.put(1, 1)
+    for i in 0..levels { for v in [4 + i, 2, 0] { w.golomb(v) } }
+    w.put(24, 0xabcdef)
+    w.put(1, 1)
+    escape(w.bytes)
+}
+
+priv fn made_header(levels: u64) -> Vec<u8> {
+    let b: Vec<u8> = [1u8, 0x22, 0x20, 0, 0, 0, 0xb0, 0, 0, 0, 0, 0, 0xb7, 0xf0, 0, 0xfc, 0xfd, 0xfa, 0xfa, 0, 0, 0x0b, 2]
+    for kind in [VPS, SPS] {
+        let set = made_set(kind, levels)
+        b.push_bytes([0xa0 | kind, 0, 1])
+        b.push_u16_be(set.len().to_u16())
+        b.push_bytes(set)
+    }
+    b
+}
+
+/// A frame of one part, as the encoder makes it.
+priv fn made_frame(kind: u8, level: u8, size: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_be((size - 4).to_u32())
+    b.push(kind << 1)
+    b.push(level + 1)
+    while b.len() < size { b.push((b.len() % 251).to_u8()) }
+    b
+}
+
+/// The order in which the encoder makes eight frames, with their levels.
+priv const ORDER: [(u64, u8); 8] = [(4, 1), (2, 2), (1, 3), (3, 3), (8, 0), (6, 2), (5, 3), (7, 3)]
+
+/// A movie of a keyframe and `groups` groups of eight, less the last frame, without a real picture in it.
+priv fn made_movie(groups: u64, repeats: u64) -> Vec<u8> fails { Damaged } {
+    let frames = groups * 8
+    let samples: Vec<Sample> = []
+    let media: Vec<u8> = []
+    let add = [(0u64, 0u8)].to_vec()
+    for g in 0..groups {
+        for o in ORDER {
+            // The last base frame would be the next loop's keyframe: it moves one place back, and 7 is it.
+            let at = g * 8 + o.0
+            if at < frames && !(at == frames - 1) { add.push((at, o.1)) }
+            if at == frames { add.push((frames - 1, 0u8)) }
+        }
+    }
+    for i in 0..add.len() {
+        let (index, level) = add[i]
+        let frame = made_frame(if i == 0 { 20 } else if level == 3 { 0 } else { 1 }, level, 20 + index % 7)
+        let label = relabel(mut frame.slice_mut(0, frame.len()), index)?
+        samples.push(Sample { offset: HEADING + media.len(), size: frame.len().to_u32(), index: index.to_u32(), label })
+        media.push_bytes(frame)
+    }
+    let out = std.bytes.Bytes.into_vec(heading(media.len()))
+    out.push_bytes(media)
+    out.push_bytes(Movie { width: 640, height: 360, is_srgb: true, hvcc: with_five_levels(made_header(4))?, samples: move samples, repeats }.tables()?)
+    out
+}
+
+/// Where `name` is in a movie, as the first byte after it.
+priv fn after_name(b: [u8], name: str) -> u64 { std.bytes.find(b, 0, b.len(), std.bytes.of_str(name)) + 4 }
+
+// ---- a folder of macOS ------------------------------------------------------------------------------
+
+priv const ROOT: str = "/w"
+priv fn made_place() -> Place { Place { root: ROOT, backup: "/keep/before.plist", system_list: "/system/entries.json" } }
+
+priv fn made_aerial(id: str, more: str) -> str {
+    """
+    {
+          "accessibilityLabel" : "A place \\u00e9",
+          "categories" : [ "land" ],
+          "id" : "$id",
+          "includeInShuffle" : true,
+          "localizedNameKey" : "PLACE_NAME",
+          "pointsOfInterest" : { "0" : "PLACE_0" },
+          "preferredOrder" : 3,
+          "previewImage" : "https:\\/\\/example.com\\/a.png",
+          "shotID" : "PLACE",
+          "showInTopLevel" : true,$more
+          "subcategories" : [ "sub" ],
+          "url-4K-SDR-240FPS" : "https:\\/\\/example.com\\/a.mov"
+        }
+    """
+}
+
+priv const MORE: str = "\n      \"variant\" : { \"appearance\" : \"light\" },\n      \"videoGravity\" : \"resize\","
+
+priv fn made_list(version: u64) -> str {
+    "{\n  \"assets\" : [\n    ${made_aerial("AAAA", "")},\n    ${made_aerial("BBBB", MORE)},\n    ${made_aerial("CCCC", "")}\n  ],\n  \"categories\" : [ { \"id\" : \"land\" } ],\n  \"version\" : $version\n}\n"
+}
+
+/// A section that shows a picture.
+priv fn picture_section(name: str) -> Plist {
+    let choice = Plist.dict()
+    choice.set("Configuration", Plist.of_data(std.bytes.of_str(name)))
+    choice.set("Files", Plist.list([]))
+    choice.set("Provider", Plist.of_text("com.apple.wallpaper.choice.image"))
+    let content = Plist.dict()
+    content.set("Choices", Plist.list([move choice]))
+    content.set("EncodedOptionValues", Plist.of_data([1, 2, 3]))
+    content.set("Shuffle", Plist.of_text("$$null"))
+    let out = Plist.dict()
+    out.set("Content", move content)
+    out.set("LastSet", Plist.of_time(1_700_000_000_000_000_000))
+    out.set("LastUse", Plist.of_time(1_700_000_000_000_000_000))
+    out
+}
+
+priv fn made_node(kind: str, name: str) -> Plist {
+    let out = Plist.dict()
+    if kind == "linked" { out.set("Linked", picture_section(name)) }
+    if kind == "individual" || kind == "desktop" { out.set("Desktop", picture_section(name)) }
+    if kind == "individual" || kind == "idle" { out.set("Idle", picture_section("$name-saver")) }
+    out.set("Type", Plist.of_text(kind))
+    out
+}
+
+/// The form with one wallpaper for everything, as on a new Mac.
+priv fn plain_index() -> Plist {
+    let out = Plist.dict()
+    out.set("AllSpacesAndDisplays", made_node("linked", "all"))
+    out.set("Displays", Plist.dict())
+    out.set("Spaces", Plist.dict())
+    out.set("SystemDefault", made_node("linked", "system"))
+    out
+}
+
+/// The form with everything apart.
+priv fn full_index() -> Plist {
+    let displays = Plist.dict()
+    displays.set("D1", made_node("individual", "d1"))
+    displays.set("D2", made_node("linked", "d2"))
+    let one = Plist.dict()
+    one.set("Default", made_node("individual", "s1"))
+    let inner = Plist.dict()
+    inner.set("D1", made_node("desktop", "s1d1"))
+    one.set("Displays", move inner)
+    let spaces = Plist.dict()
+    spaces.set("", move one)
+    spaces.set("S2", made_node("individual", "s2"))
+    let out = Plist.dict()
+    out.set("AllSpacesAndDisplays", made_node("idle", "all"))
+    out.set("Displays", move displays)
+    out.set("Spaces", move spaces)
+    out.set("SystemDefault", made_node("individual", "system"))
+    out
+}
+
+/// Marks in memory. Like the real ones they belong to the file, and go with it to another name.
+priv layer MemMarks: Marks needs { std.sys.Fs } {
+    let all: Shared<Mutex<Map<str, str>>> = Shared.new_mutex(Map<str, str>.new())
+    fn put(path: str, name: str, value: str) fails { MacError } {
+        let file = try { std.sys.Fs.lstat(path)?.inode } catch { std.sys.IoError { .. } => fail MacError { why: "no such file" } }
+        Shared.with_mutex(all, { mut m => m.insert("$file $name", value.clone()) })
+    }
+    fn get(path: str, name: str) -> Option<str> {
+        let file = try { std.sys.Fs.lstat(path)?.inode } catch { std.sys.IoError { .. } => return .None }
+        Shared.with_mutex(all, { mut m => m.lookup("$file $name") })
+    }
+}
+
+/// A Mac with aerials: `videos` are those that were downloaded.
+priv fn make_mac(index: Plist, version: u64, videos: [str]) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    for d in ["/w/Store", "/w/aerials/manifest", "/w/aerials/videos", "/w/aerials/thumbnails", "/keep", "/system", "/made"] { std.sys.Fs.make_dir_all(d)? }
+    std.sys.Fs.write("/w/Store/Index.plist", index.write())?
+    std.sys.write_text("/w/aerials/manifest/entries.json", made_list(version))?
+    std.sys.write_text("/system/entries.json", made_list(2))?
+    for v in videos { std.sys.write_text("/w/aerials/videos/$v.mov", "apple's $v")? }
+    std.sys.Fs.write("/made/loop.mov", made_movie(3, 1)?)?
+    std.sys.Fs.write("/made/thumb.png", b"\x89PNG\r\n\x1a\nrest".to_vec())?
+}

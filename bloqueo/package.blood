@@ -1,0 +1,16 @@
+/// `bloqueo`: a wallpaper of ours on the lock screen of macOS, as one more aerial.
+Package {
+    name: "bloqueo"
+    version: "0.1.0"
+    entry: "bloqueo.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    ffi: Ffi {
+        symbols: ["bloqueo_*"]
+        macos: Link {
+            c_sources: ["pictures_mac.m", "video_mac.m"]
+            include_dirs: ["."]
+            c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
+            frameworks: ["AVFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "ImageIO", "Metal", "VideoToolbox"]
+        }
+    }
+}

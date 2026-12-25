@@ -33,7 +33,8 @@ contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources" "$out"
 
 echo "==> building"
-(cd "$work" && blood build gestor.main --release -o "$contents/MacOS/$executable" && if [[ -n "$player" ]]; then cp "$player" "$contents/MacOS/fondo"; else blood build fondo.main --release -o "$contents/MacOS/fondo"; fi)
+# The application waits most of the time, so it is built small. `fondo` draws, so it is built fast.
+(cd "$work" && blood build gestor.main --release --opt z --lto full -o "$contents/MacOS/$executable" && if [[ -n "$player" ]]; then cp "$player" "$contents/MacOS/fondo"; else blood build fondo.main --release -o "$contents/MacOS/fondo"; fi)
 
 echo "==> assembling"
 cp -R "$here/assets" "$contents/Resources/assets"
@@ -42,7 +43,7 @@ for l in "$here"/*.lproj; do
     named "$l/InfoPlist.strings" > "$contents/Resources/$(basename "$l")/InfoPlist.strings"
 done
 cp "$root/LICENSE" "$contents/Resources/"
-cat "$root/NOTICE" "$here/NOTICE" > "$contents/Resources/NOTICE"
+cat "$root/NOTICE" "$here/NOTICE" "$root/bloqueo/NOTICE" > "$contents/Resources/NOTICE"
 iconset="$tmp/AppIcon.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do

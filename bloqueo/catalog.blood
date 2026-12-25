@@ -1,0 +1,178 @@
+/// The list of aerials, `aerials/manifest/entries.json`. It is edited as text: ours goes in and comes out, and every
+/// other byte stays as Apple wrote it.
+///
+/// Found by Mayfly's Wallpaper Lab (MIT, see NOTICE): macOS passes over an entry that is not shaped like its own, so ours
+/// is a copy of one whose video is on this Mac. And since macOS 27.2 a list inside of the system wins while its `version`
+/// is higher, so ours takes that number.
+namespace bloqueo
+
+pub const ENTRY_NAME: str = "Sanguina"
+
+/// Never asked for, as `.invalid` leads nowhere. It only has to be the one that the video is marked with.
+priv fn entry_url() -> str { "https://sanguina.invalid/$ENTRY_ID.mov" }
+
+priv const VIDEO_KEY: str = "url-4K-SDR-240FPS"
+
+@derive(Copy, Eq, Show)
+priv struct Spot { from: u64, to: u64 }
+
+struct Asset { id: str, spot: Spot, is_template: bool, is_plain: bool }
+
+struct Catalog {
+    assets: Vec<Asset>
+    version: u64
+    version_at: Option<Spot>
+}
+
+priv fn strange_list(why: str) -> Damaged { Damaged { why: "the list of aerials $why" } }
+
+priv fn read_catalog(b: [u8]) -> Catalog fails { Damaged } {
+    try { scan_catalog(b)? } catch { std.json.Bad { .. } => fail strange_list("cannot be read"), Damaged { why } => fail Damaged { why } }
+}
+
+priv fn scan_catalog(b: [u8]) -> Catalog fails { Damaged, std.json.Bad } {
+    let root = std.json.Cursor.new(b)
+    if !(root.kind()? is .Object) { fail strange_list("is not one") }
+    let out = Catalog { assets: [], version: 0, version_at: .None }
+    let has_assets = false
+    loop {
+        // Only after a value is it known where it ends.
+        let is_version = false
+        let is_assets = false
+        let length: u64 = 0
+        if root.next_field()? is .Some(f) {
+            is_version = f.key_eq("version")
+            is_assets = f.key_eq("assets")
+            length = f.value.raw()?.len()
+        } else { break }
+        let spot = Spot { from: root.offset() - length, to: root.offset() }
+        if is_version {
+            out.version = std.json.Cursor.new(b[spot.from..spot.to]).as_u64()?
+            out.version_at = .Some(spot)
+        }
+        if is_assets {
+            if has_assets { fail strange_list("has no aerials") }
+            has_assets = true
+            out.assets = read_assets(b[spot.from..spot.to], spot.from)?
+        }
+    }
+    if !root.at_end() { fail strange_list("has something after it") }
+    if !has_assets { fail strange_list("has no aerials") }
+    out
+}
+
+/// `base`: where the aerials start in the list.
+priv fn read_assets(b: [u8], base: u64) -> Vec<Asset> fails { Damaged, std.json.Bad } {
+    let all = std.json.Cursor.new(b)
+    if !(all.kind()? is .Array) { fail strange_list("has no aerials") }
+    let out: Vec<Asset> = []
+    loop {
+        let length: u64 = 0
+        if all.next_elem()? is .Some(x) { length = x.raw()?.len() } else { break }
+        let to = all.offset()
+        out.push(read_asset(std.json.Cursor.new(b[to - length..to]), Spot { from: base + to - length, to: base + to })?)
+    }
+    out
+}
+
+priv fn read_asset(x: std.json.Cursor, spot: Spot) -> Asset fails { Damaged, std.json.Bad } {
+    if !(x.kind()? is .Object) { fail strange_list("has an aerial that is not one") }
+    let has_url = x.opt_field(VIDEO_KEY)? is .Some(_)
+    let is_plain = x.opt_field("variant")? is .None && x.opt_field("group")? is .None && x.opt_field("videoGravity")? is .None
+    Asset {
+        id: x.opt_str("id")? ?? "", spot, is_plain
+        is_template: has_url && has_items(x, "categories")? && has_items(x, "subcategories")?
+    }
+}
+
+priv fn has_items(x: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(list) = x.opt_field(key)? else { return false }
+    list.kind()? is .Array && list.next_elem()? is .Some(_)
+}
+
+fn Catalog.has_ours(c: Catalog) -> bool { c.assets.any { a => a.id == ENTRY_ID } }
+
+/// The aerial to copy: one that is on this Mac, and rather one that does not depend on others.
+priv fn template_of(c: Catalog, downloaded: [str]) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..c.assets.len() {
+        let a = c.assets[i]
+        if !a.is_template || a.id == ENTRY_ID || !has_text(downloaded, a.id) { continue }
+        if a.is_plain { return .Some(i) }
+        if found is .None { found = .Some(i) }
+    }
+    found
+}
+
+priv fn has_text(all: [str], one: str) -> bool {
+    for x in all { if x == one { return true } }
+    false
+}
+
+priv fn spliced(b: [u8], at: Spot, new: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len() + new.len())
+    out.push_bytes(b[..at.from])
+    out.push_bytes(new)
+    out.push_bytes(b[at.to..])
+    out
+}
+
+/// The list without our entry, and otherwise the same bytes.
+priv fn without_entry(b: [u8]) -> Vec<u8> fails { Damaged } {
+    let out = b.to_vec()
+    loop {
+        let c = read_catalog(out)?
+        let .Some(i) = c.assets.find_index({ a => a.id == ENTRY_ID }) else { break }
+        let here = c.assets[i].spot
+        // With the comma that goes with it.
+        let cut = if i > 0 { Spot { from: c.assets[i - 1].spot.to, to: here.to } } else if c.assets.len() > 1 { Spot { from: here.from, to: c.assets[1].spot.from } } else { here }
+        out = spliced(out, cut, [])
+    }
+    out
+}
+
+/// The list with `version` as its number.
+priv fn with_version(b: [u8], version: u64) -> Vec<u8> fails { Damaged } {
+    if read_catalog(b)?.version_at is .Some(at) { return spliced(b, at, std.bytes.of_str("$version")) }
+    let open = std.bytes.find_byte(b, 0, b.len(), '{') + 1
+    spliced(b, Spot { from: open, to: open }, std.bytes.of_str("\n  \"version\" : $version,"))
+}
+
+/// The list with our entry in it, after the aerial at `template`, and a number of at least `least`.
+priv fn with_entry(b: [u8], template: str, least: u64) -> Vec<u8> fails { Damaged } {
+    let out = without_entry(b)?
+    let c = read_catalog(out)?
+    let .Some(i) = c.assets.find_index({ a => a.id == template }) else { fail strange_list("has no aerial to copy") }
+    let spot = c.assets[i].spot
+    let entry = try { entry_like(out[spot.from..spot.to])? } catch { std.json.Bad { .. } => fail strange_list("cannot be read") }
+    out = spliced(out, Spot { from: spot.to, to: spot.to }, std.bytes.of_str(entry))
+    if c.version < least { with_version(out, least)? } else { out }
+}
+
+/// A comma and a copy of `asset` with our name, video and nothing that ties it to others.
+priv fn entry_like(asset: [u8]) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(asset)
+    let out = ",\n    {"
+    let first = true
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let value = match key {
+            "group" | "variant" | "videoGravity" => continue,
+            "id" => "\"$ENTRY_ID\"",
+            // No translation has this name, so macOS shows the name itself.
+            "accessibilityLabel" | "localizedNameKey" => "\"$ENTRY_NAME\"",
+            "shotID" => "\"SANGUINA\"",
+            "url-4K-SDR-240FPS" => "\"${entry_url()}\"",
+            "includeInShuffle" => "false",
+            "pointsOfInterest" => "{}",
+            _ => std.text.from_utf8_lossy(f.value.raw()?),
+        }
+        out.push(if first { "\n      " } else { ",\n      " })
+        out.push(std.json.encode(key))
+        out.push(" : ")
+        out.push(value)
+        first = false
+    }
+    out.push("\n    }")
+    out
+}

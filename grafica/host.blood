@@ -46,6 +46,7 @@ pub extern service Metal {
     priv fn texture(host: u64, d: GraficaTexture) -> u32 = "grafica_texture"
     priv fn texture_write(host: u64, id: u32, level: u32, bytes: [u8]) -> i32 = "grafica_texture_write"
     priv fn mipmaps(host: u64, id: u32) -> i32 = "grafica_mipmaps"
+    priv fn native(host: u64, id: u32) -> u64 = "grafica_native"
     priv fn read(host: u64, id: u32, mut out: [u8]) -> i32 = "grafica_read"
     priv fn layer(host: u64, layer: u64, width: u32, height: u32) -> u32 = "grafica_layer"
     priv fn layer_resize(host: u64, id: u32, width: u32, height: u32) -> i32 = "grafica_layer_resize"

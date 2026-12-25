@@ -128,6 +128,8 @@ NSView *fondo_web_view(NSRect frame) {
     c.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     [c setURLSchemeHandler:W forURLScheme:@"frame"];
     [c.userContentController addScriptMessageHandler:W name:@"ipc"];
+    if (fondo_page_clock.length)
+        [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:fondo_page_clock injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
     NSString *ipc = @"window.ipc={postMessage:function(s){window.webkit.messageHandlers.ipc.postMessage(String(s));}};\n";
     [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:[ipc stringByAppendingString:W.preload]
                                                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];

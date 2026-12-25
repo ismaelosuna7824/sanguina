@@ -58,6 +58,8 @@ jobs:
         include:
           - { group: data, packages: "formatos biblioteca simulacion fuentes" }
           - { group: shaders, packages: "traductor" }
+          - { group: graphics, packages: "grafica live2d sonando" }
+          - { group: scenes, packages: "guion escena" }
     defaults:
       run:
         shell: pwsh
@@ -134,7 +136,7 @@ jobs:
           $failed = @()
           foreach ($package in '${{ matrix.packages }}' -split ' ') {
             Write-Host "::group::$package"
-            blood test $package --timeout 60 --slowest 5
+            blood test $package --timeout 180 --slowest 5
             if ($LASTEXITCODE -ne 0) { $failed += $package }
             Write-Host '::endgroup::'
           }

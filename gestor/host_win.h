@@ -50,5 +50,7 @@ const WCHAR *gestor_root(void);
 bool gestor_is_spanish(void);
 // The window that people see, or NULL.
 HWND gestor_window(void);
+// Without a window there is little to do: soon, everything that is not in use goes back to Windows.
+void gestor_rest(void);
 // Ends the window with its page.
 void gestor_window_close(void);

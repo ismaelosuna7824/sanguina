@@ -38,6 +38,7 @@
 #define View_OnWindow(o, handler, token) CALL(o, 44, (void *, void *, int64_t *), handler, token)
 #define View_OnRequest(o, handler, token) CALL(o, 55, (void *, void *, int64_t *), handler, token)
 #define View_FilterRequests(o, url) CALL(o, 57, (void *, LPCWSTR, int), url, 0)
+#define View19_SetSaving(o, on) CALL(o, 120, (void *, int), on)
 // Texts that somebody has to free, of a request, a message, a navigation and a file.
 #define Get_Text(o, i, out) CALL(o, i, (void *, WCHAR **), out)
 #define Args_GetRequest(o, out) CALL(o, 3, (void *, void **), out)
@@ -51,6 +52,7 @@
 typedef struct { BYTE a, r, g, b; } Color;
 static const GUID IID_Env10 = {0xEE0EB9DF, 0x6F12, 0x46CE, {0xB5, 0x3F, 0x3F, 0x47, 0xB9, 0xC9, 0x28, 0xE0}};
 static const GUID IID_Ctl2 = {0xC979903E, 0xD4CA, 0x4228, {0x92, 0xEB, 0x47, 0xEE, 0x3F, 0xA9, 0x6E, 0xAB}};
+static const GUID IID_View19 = {0x6921F954, 0x79B0, 0x437F, {0xA9, 0x97, 0xC8, 0x58, 0x11, 0x89, 0x7C, 0x68}};
 static const GUID IID_Settings3 = {0xFDB5AB74, 0xAF33, 0x4854, {0x84, 0xF0, 0x0A, 0x63, 0x1D, 0xEB, 0x5E, 0xBA}};
 static const GUID IID_Message2 = {0x06FC7AB7, 0xC90C, 0x4297, {0x93, 0x89, 0x33, 0xCA, 0x01, 0xCF, 0x6D, 0x5E}};
 static const GUID IID_File = {0xF2C19559, 0x6BC1, 0x4583, {0xA7, 0x57, 0x90, 0x02, 0x1B, 0xE9, 0xAF, 0xEC}};
@@ -344,6 +346,14 @@ void gestor_window_close(void) {
     P.window = NULL;
     P.shown = false;
     DestroyWindow(window);
+    gestor_rest();
+}
+
+// The browser gives back what it can while the user works in another window.
+static void save_memory(bool on) {
+    void *v19 = NULL;
+    if (P.view && SUCCEEDED(IUnknown_QueryInterface((IUnknown *)P.view, &IID_View19, &v19))) View19_SetSaving(v19, on);
+    RELEASE(v19);
 }
 
 static LRESULT CALLBACK on_window(HWND window, UINT message, WPARAM w, LPARAM l) {
@@ -360,6 +370,9 @@ static LRESULT CALLBACK on_window(HWND window, UINT message, WPARAM w, LPARAM l)
     case WM_MOVE:
         if (P.controller) Ctl_ParentMoved(P.controller);
         return 0;
+    case WM_ACTIVATE:
+        save_memory(LOWORD(w) == WA_INACTIVE);
+        return DefWindowProcW(window, message, w, l);
     case WM_SETFOCUS:
         if (P.controller) Ctl_MoveFocus(P.controller);
         return 0;

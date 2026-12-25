@@ -25,6 +25,7 @@ static struct {
     HICON icon, dim;
     Bytes menu;                  // the entries as they came: id, title, id, title
     bool has_tray;
+    ULONGLONG rest_at;           // when `rest` is due, or 0
 } A;
 
 // ---- bytes and texts -------------------------------------------------------------------------------
@@ -102,6 +103,18 @@ void gestor_wake(void) { if (A.woken) SetEvent(A.woken); }
 
 void gestor_on_main(void (*work)(void *), void *data) { PostMessageW(A.window, WM_WORK, (WPARAM)work, (LPARAM)data); }
 
+void gestor_rest(void) { A.rest_at = GetTickCount64() + 3000; }
+
+// What was needed to start, or for the window that closed, is not needed again.
+static void rest(void) {
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION how = {.Version = HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION};
+    A.rest_at = 0;
+    if (gestor_window()) return;
+    HeapSetInformation(NULL, HeapOptimizeResources, &how, sizeof how);
+    HeapCompact(GetProcessHeap(), 0);
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
 void gestor_app_wait(double seconds) {
     ULONGLONG end = GetTickCount64() + (ULONGLONG)(MIN(MAX(seconds, 0), 86400) * 1000);
     for (bool woken = false;;) {
@@ -112,8 +125,9 @@ void gestor_app_wait(double seconds) {
             DispatchMessageW(&m);
         }
         ULONGLONG now = GetTickCount64();
+        if (A.rest_at && now >= A.rest_at) rest();
         if (woken || A.first || now >= end) return;
-        DWORD got = MsgWaitForMultipleObjectsEx(A.woken ? 1 : 0, &A.woken, (DWORD)(end - now), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        DWORD got = MsgWaitForMultipleObjectsEx(A.woken ? 1 : 0, &A.woken, (DWORD)((A.rest_at ? MIN(end, A.rest_at) : end) - now), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         woken = got == WAIT_OBJECT_0 && A.woken;
         if (got == WAIT_FAILED) return;
     }
@@ -364,6 +378,7 @@ void gestor_app_start(const uint8_t *name, size_t nameLen, const uint8_t *id, si
         free(wide_id);
     }
     A.woken = CreateEventW(NULL, FALSE, FALSE, NULL);
+    gestor_rest();
     A.root = gestor_path(root, rootLen);
     A.name = gestor_wide(name, nameLen);
     find_steam();

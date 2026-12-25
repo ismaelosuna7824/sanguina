@@ -1,0 +1,7 @@
+/// `ventanas_sistema`: what the shared packages need of the system on Windows. They reach it from branches on the system and it only
+/// takes and gives plain data, so that nothing of it is in any other build.
+Package {
+    name: "ventanas_sistema"
+    version: "0.1.0"
+    caps: [.Fs, .Env]
+}

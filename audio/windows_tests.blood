@@ -3,16 +3,29 @@ namespace audio
 
 priv fn row(app: str, state: str, title: str) -> str { "$app\u{1f}$state\u{1f}$title\u{1f}Artist\u{1f}Album\u{1f}\u{1f}200.000\u{1f}12.500\u{1e}" }
 
+fn heard(rows: str, given: PlayersOptions) -> Track {
+    provide { FakeTools, FakeProcesses } {
+        let p = Players.new(PlayersOptions { artwork: false, ..given })
+        p.tick(0.0)
+        ToolsControl.finish(1, rows, 0.1)
+        p.tick(0.2)
+        let t = p.track().to_owned()
+        p.stop()
+        t
+    }
+}
+
 test "the session that plays wins, and then one that is paused" {
+    if !(std.os.target() is .Windows) { return }
     let spotify = row("Spotify.exe", "paused", "Quiet")
     let chrome = row("Chrome", "playing", "Loud")
-    let all = pick_session("$spotify$chrome", PlayersOptions {})
+    let all = heard("$spotify$chrome", PlayersOptions {})
     assert all.title == "Loud" && all.source_name() == "Chrome" && all.position == 12.5 && all.duration == 200.0
-    assert pick_session("$spotify$chrome", PlayersOptions { exclude_browsers: true }).title == "Quiet"
-    assert pick_session("$chrome$spotify", PlayersOptions { filter: .Spotify }).title == "Quiet"
-    assert pick_session(chrome, PlayersOptions { filter: .AppleMusic }).title.is_empty()
-    assert !pick_session(row("a.exe", "stopped", "Old"), PlayersOptions {}).has_info()
-    for odd in ["", "\u{1e}", "\u{1f}\u{1f}", "a.exe\u{1f}playing\u{1e}"] { assert !pick_session(odd, PlayersOptions {}).has_info() }
+    assert heard("$spotify$chrome", PlayersOptions { exclude_browsers: true }).title == "Quiet"
+    assert heard("$chrome$spotify", PlayersOptions { filter: .Spotify }).title == "Quiet"
+    assert heard(chrome, PlayersOptions { filter: .AppleMusic }).title.is_empty()
+    assert !heard(row("a.exe", "stopped", "Old"), PlayersOptions {}).has_info()
+    for odd in ["", "\u{1e}", "\u{1f}\u{1f}", "a.exe\u{1f}playing\u{1e}"] { assert !heard(odd, PlayersOptions {}).has_info() }
 }
 
 test "Windows answers about its sessions, and to nothing else" {

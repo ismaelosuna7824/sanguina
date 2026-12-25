@@ -84,8 +84,8 @@ pub fn Player.open(mut g: grafica.Gpu, width: u32, height: u32, options: Options
     let before = plain_art(mut g)?
     Player {
         options: options.clone(), size: (width, height), fonts: Fonts { regular, bold }, grain, now, before
-        stage_pipeline: g.pipeline(grafica.PipelineDesc { source: if std.os.target() is .Windows { STAGE_HLSL } else { STAGE_MSL }, vertex: "stage_vertex", fragment: "stage_fragment", format })
-        text_pipeline: g.pipeline(grafica.PipelineDesc { source: if std.os.target() is .Windows { TEXT_HLSL } else { TEXT_MSL }, vertex: "text_vertex", fragment: "text_fragment", format, blend: grafica.Blend.PREMULTIPLIED })
+        stage_pipeline: g.pipeline(grafica.PipelineDesc { msl: if std.os.target() is .Windows { ventanas.STAGE_HLSL } else { STAGE_MSL }, vertex: "stage_vertex", fragment: "stage_fragment", format })
+        text_pipeline: g.pipeline(grafica.PipelineDesc { msl: if std.os.target() is .Windows { ventanas.MUSIC_TEXT_HLSL } else { TEXT_MSL }, vertex: "text_vertex", fragment: "text_fragment", format, blend: grafica.Blend.PREMULTIPLIED })
         smooth: g.sampler(grafica.SamplerDesc.TEXT)
         tiled: g.sampler(grafica.SamplerDesc { linear: false, mip_linear: false, repeat: true })
         frame: grafica.Frame.new(), bytes: std.bytes.Bytes.with_capacity(STAGE_BYTES)

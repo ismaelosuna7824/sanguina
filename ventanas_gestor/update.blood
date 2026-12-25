@@ -3,6 +3,8 @@ namespace ventanas_gestor
 
 pub const PROGRAM: str = "sanguina.exe"
 pub const PLAYER: str = "fondo.exe"
+/// The least Windows, for the installer and the manifest; the scripts that package read this line.
+pub const MINIMUM: str = "10.0.17763"
 priv const CHECK_TIMEOUT_NS: u64 = 120_000_000_000
 
 /// The folder of the application that `program` belongs to, and the one next to it where the update `id` is

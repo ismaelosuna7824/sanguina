@@ -177,7 +177,7 @@ priv fn Transfer.next(mut t: Transfer, mut into: std.bytes.Bytes) -> Step fails 
     if t.received == 0 {
         // Headers are flushed before the body starts.
         let _ = try t.child.read_stderr_within(mut t.notes, 0)
-        t.total = content_length(if std.os.target() is .Windows { ventanas.headers(std.text.from_utf8_lossy(t.notes)) } else { std.text.from_utf8_lossy(t.notes) })
+        t.total = content_length(if std.os.target() is .Windows { ventanas_sistema.headers(std.text.from_utf8_lossy(t.notes)) } else { std.text.from_utf8_lossy(t.notes) })
     }
     t.received += n
     if t.received > t.max_bytes || t.total > t.max_bytes {

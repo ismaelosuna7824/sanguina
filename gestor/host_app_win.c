@@ -270,6 +270,26 @@ static void find_start(void) {
     SetEnvironmentVariableW(L"SANGUINA_STARTS_WITH_SESSION", *command && !is_off ? L"1" : L"0");
 }
 
+// The list of programs in the settings of Windows says the version that was installed, also after an update of
+// our own. `id` is the one of the installer.
+static void tell_version(const WCHAR *id) {
+    WCHAR key[256], folder[MAX_PATH], self[1024], known[64], version[64];
+    DWORD n = GetModuleFileNameW(NULL, self, ARRAYSIZE(self)), size;
+    if (!n || n == ARRAYSIZE(self)) return;
+    swprintf(key, ARRAYSIZE(key), L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%ls_is1", id);
+    registry_text(HKEY_CURRENT_USER, key, L"InstallLocation", folder, MAX_PATH);
+    if (!*folder || _wcsnicmp(self, folder, wcslen(folder))) return;
+    void *info = (size = GetFileVersionInfoSizeW(self, NULL)) ? malloc(size) : NULL;
+    VS_FIXEDFILEINFO *v = NULL;
+    UINT length = 0;
+    if (info && GetFileVersionInfoW(self, 0, size, info) && VerQueryValueW(info, L"\\", (void **)&v, &length) && length >= sizeof *v) {
+        swprintf(version, ARRAYSIZE(version), L"%u.%u.%u", HIWORD(v->dwProductVersionMS), LOWORD(v->dwProductVersionMS), HIWORD(v->dwProductVersionLS));
+        registry_text(HKEY_CURRENT_USER, key, L"DisplayVersion", known, ARRAYSIZE(known));
+        if (wcscmp(known, version)) RegSetKeyValueW(HKEY_CURRENT_USER, key, L"DisplayVersion", REG_SZ, version, (DWORD)((wcslen(version) + 1) * sizeof *version));
+    }
+    free(info);
+}
+
 // ---- start -------------------------------------------------------------------------------------------
 
 #define CLASS_NAME L"SanguinaManager"
@@ -335,8 +355,11 @@ void gestor_app_start(const uint8_t *name, size_t nameLen, const uint8_t *id, si
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     // The taskbar keeps its window apart from others, and under this name.
-    if (wide_id) SetCurrentProcessExplicitAppUserModelID(wide_id);
-    free(wide_id);
+    if (wide_id) {
+        SetCurrentProcessExplicitAppUserModelID(wide_id);
+        tell_version(wide_id);
+        free(wide_id);
+    }
     A.woken = CreateEventW(NULL, FALSE, FALSE, NULL);
     A.root = gestor_path(root, rootLen);
     A.name = gestor_wide(name, nameLen);

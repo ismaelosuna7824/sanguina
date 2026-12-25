@@ -76,7 +76,7 @@ pub fn steam_roots() -> Vec<str> needs { std.sys.Env } {
 }
 
 /// [[steam_roots]] with `own_library` in place of the library under the user's data root.
-pub fn steam_roots_in(own_library: Option<str>) -> Vec<str> needs { std.sys.Env } { if std.os.target() is .Windows { return ventanas.steam_roots(std.sys.Env.var_non_empty("STEAM_PATH"), own_library) }
+pub fn steam_roots_in(own_library: Option<str>) -> Vec<str> needs { std.sys.Env } { if std.os.target() is .Windows { return ventanas_sistema.steam_roots(std.sys.Env.var_non_empty("STEAM_PATH"), own_library) }
     let out: Vec<str> = []
     if std.sys.Env.var_non_empty("STEAM_PATH") is .Some(root) { push_path(mut out, root) }
     if own_library is .Some(root) { push_path(mut out, root) }

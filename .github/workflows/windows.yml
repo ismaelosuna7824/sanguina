@@ -55,7 +55,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { group: data, packages: "formatos ventanas biblioteca simulacion fuentes" }
+          - { group: data, packages: "formatos ventanas_sistema biblioteca simulacion fuentes" }
           - { group: shaders, packages: "traductor" }
           - { group: graphics, packages: "grafica live2d sonando" }
           - { group: scenes, packages: "guion escena" }

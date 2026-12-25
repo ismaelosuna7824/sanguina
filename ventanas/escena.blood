@@ -1,11 +1,9 @@
-/// The shaders of the scene itself in HLSL. Only reached on Windows. They say the same as the ones in
-/// `shaders.blood`: a change goes in both, and the tests draw either.
-///
-/// A matrix that Blood writes by columns is `row_major` here: its rows are the columns, so a vector goes
-/// on its left.
-namespace escena
+/// The shaders of `escena` in HLSL. They say the same as the ones in its `shaders.blood`: a change goes
+/// in both, and the tests draw either. A matrix that Blood writes by columns is `row_major` here: its rows
+/// are the columns, so a vector goes on its left.
+namespace ventanas
 
-priv const FULLSCREEN_HLSL: str = r#"
+pub const FULLSCREEN_HLSL: str = r#"
 struct Out { float4 pos : SV_Position; float2 uv : UV; };
 
 Out fullscreen(uint i : SV_VertexID) {
@@ -17,7 +15,7 @@ Out fullscreen(uint i : SV_VertexID) {
 }
 "#
 
-priv const BLIT_HLSL: str = r#"
+pub const BLIT_HLSL: str = r#"
 // x brightness, y contrast, z saturation, w hue in radians; then x gamma, y whether colors change,
 // z and w whether it is mirrored.
 cbuffer Blit : register(b0) { float4 bcsh; float4 gp; };
@@ -45,7 +43,7 @@ float4 blit(Out v) : SV_Target0 {
 }
 "#
 
-priv const BLOOM_HLSL: str = r#"
+pub const BLOOM_HLSL: str = r#"
 cbuffer Bloom : register(b0) { float2 pace; float threshold; float strength; float4 tint; };
 Texture2D<float4> t : register(t0);
 SamplerState s : register(s0);
@@ -75,7 +73,7 @@ float4 blur(Out v) : SV_Target0 {
 }
 "#
 
-priv const DEPTH_HLSL: str = r#"
+pub const DEPTH_HLSL: str = r#"
 cbuffer Place : register(b0) { row_major float4x4 mvp; };
 struct Out { float4 pos : SV_Position; float w : W; };
 
@@ -89,7 +87,7 @@ float4 shadow_depth(Out v) : SV_Target0 { return float4(v.pos.z, 0.0, 0.0, 1.0);
 float4 scene_depth(Out v) : SV_Target0 { return float4(v.w, 0.0, 0.0, 1.0); }
 "#
 
-priv const SSAO_HLSL: str = r#"
+pub const SSAO_HLSL: str = r#"
 cbuffer Ssao : register(b0) { float2 texel; float strength; float radius; float bias; };
 Texture2D<float4> t : register(t0);
 SamplerState s : register(s0);
@@ -112,7 +110,7 @@ float4 occlusion(Out v) : SV_Target0 {
 }
 "#
 
-priv const PARTICLE_HLSL: str = r#"
+pub const PARTICLE_HLSL: str = r#"
 cbuffer Uniforms : register(b0) { row_major float4x4 model; row_major float4x4 vp; float4 tint; float4 params; };
 Texture2D<float4> t : register(t0);
 Texture2D<float4> normals : register(t1);

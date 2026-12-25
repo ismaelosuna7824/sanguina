@@ -82,7 +82,7 @@ float4 fs(float4 p : SV_Position) : SV_Target0 {
 }
 "#
         let t = canvas(mut g, 2)?
-        let p = ready(mut g, PipelineDesc { source: loop_of, vertex: "vs", fragment: "fs" })
+        let p = ready(mut g, PipelineDesc { msl: loop_of, vertex: "vs", fragment: "fs" })
         let still = g.solid([200, 100, 0, 255])?
         let f = Frame.new()
         f.begin_pass(cleared(t, [0.0, 0.0, 0.0, 0.0]))

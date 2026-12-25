@@ -36,10 +36,10 @@ fn floats(xs: [f32]) -> Vec<u8> {
 }
 
 fn flat(blend: Blend, depth: Option<Depth>) -> PipelineDesc {
-    PipelineDesc { source: flat_source(), vertex: "vs", fragment: "fs", blend, depth }
+    PipelineDesc { msl: flat_source(), vertex: "vs", fragment: "fs", blend, depth }
 }
 
-fn picture() -> PipelineDesc { PipelineDesc { source: picture_source(), vertex: "vs", fragment: "fs" } }
+fn picture() -> PipelineDesc { PipelineDesc { msl: picture_source(), vertex: "vs", fragment: "fs" } }
 
 /// Compiles a pipeline that must work.
 fn ready(mut g: Gpu, d: PipelineDesc) -> Pipeline needs { Metal, std.test.Asserts } {

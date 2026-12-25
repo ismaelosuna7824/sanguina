@@ -156,7 +156,7 @@ test "the write mask and back faces" {
 /// Corners per vertex, and place and color per instance.
 fn instanced() -> PipelineDesc {
     PipelineDesc {
-        source: native(r#"
+        msl: native(r#"
 #include <metal_stdlib>
 using namespace metal;
 struct In { float2 corner [[attribute(0)]]; float2 at [[attribute(3)]]; float4 color [[attribute(7)]]; };
@@ -295,7 +295,7 @@ test "a slot that nobody set reads white, in cubes too" {
         defer Gpu.close(move g)
         let t = canvas(mut g, 2)?
         let p = ready(mut g, PipelineDesc {
-            source: native(r#"
+            msl: native(r#"
 #include <metal_stdlib>
 using namespace metal;
 vertex float4 vs(uint i [[vertex_id]]) { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }
@@ -475,9 +475,9 @@ test "pipelines are shared, tell their errors and skip draws" {
         g.release_pipeline(a)
         assert g.pipeline_state(a) is .Failed { .. }
 
-        let wrong = g.pipeline(PipelineDesc { source: native("fragment float4 fs() { return nonsense; }", "float4 vs() : SV_Position { return 0; }\nfloat4 fs() : SV_Target0 { return nonsense; }"), vertex: "vs", fragment: "fs" })
+        let wrong = g.pipeline(PipelineDesc { msl: native("fragment float4 fs() { return nonsense; }", "float4 vs() : SV_Position { return 0; }\nfloat4 fs() : SV_Target0 { return nonsense; }"), vertex: "vs", fragment: "fs" })
         let absent = g.pipeline(PipelineDesc { vertex: "elsewhere", ..flat(Blend.REPLACE, .None) })
-        let buffers = g.pipeline(PipelineDesc { source: flat_source().replace(native("buffer(0)", "b0"), native("buffer(5)", "b5")), ..flat(Blend.REPLACE, .None) })
+        let buffers = g.pipeline(PipelineDesc { msl: flat_source().replace(native("buffer(0)", "b0"), native("buffer(5)", "b5")), ..flat(Blend.REPLACE, .None) })
         let layout = g.pipeline(PipelineDesc { layout: VertexLayout { attributes: [Attribute { location: 0, format: .Float4, offset: 4 }], stride: 16 }, ..flat(Blend.REPLACE, .None) })
         g.wait_pipelines()
         assert g.pipeline_state(wrong) is .Failed { log } && log.contains("nonsense")

@@ -1,4 +1,4 @@
-namespace ventanas
+namespace ventanas_sistema
 
 test "steam folders keep the order: chosen, ours, then the usual ones" {
     let found = steam_roots(.Some("c:/program files (x86)/steam; D:\\Games\\Steam ;;"), .Some("E:\\Data\\steam"))

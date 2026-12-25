@@ -13,7 +13,7 @@ pub struct DataPaths {
 pub fn DataPaths.new(root: str) -> DataPaths { DataPaths { root: root.clone() } }
 
 /// The user's own data root; `.None` without a `HOME`.
-pub fn DataPaths.for_user() -> Option<DataPaths> needs { std.sys.Env } { if std.os.target() is .Windows { return if ventanas.folder("") is .Some(root) { .Some(DataPaths { root }) } else { .None } }
+pub fn DataPaths.for_user() -> Option<DataPaths> needs { std.sys.Env } { if std.os.target() is .Windows { return if ventanas_sistema.folder("") is .Some(root) { .Some(DataPaths { root }) } else { .None } }
     let .Some(support) = app_support() else { return .None }
     .Some(DataPaths { root: std.path.join(support, APP_DIR) })
 }
@@ -47,7 +47,7 @@ priv fn in_user_library(name: str) -> Option<str> needs { std.sys.Env } {
 pub fn app_support() -> Option<str> needs { std.sys.Env } { in_user_library("Application Support") }
 
 /// `~/Library/Logs`.
-pub fn logs() -> Option<str> needs { std.sys.Env } { if std.os.target() is .Windows { ventanas.folder("logs") } else { in_user_library("Logs") } }
+pub fn logs() -> Option<str> needs { std.sys.Env } { if std.os.target() is .Windows { ventanas_sistema.folder("logs") } else { in_user_library("Logs") } }
 
 /// `~/Library/Caches`: thumbnails and web view data.
-pub fn caches() -> Option<str> needs { std.sys.Env } { if std.os.target() is .Windows { ventanas.folder("cache") } else { in_user_library("Caches") } }
+pub fn caches() -> Option<str> needs { std.sys.Env } { if std.os.target() is .Windows { ventanas_sistema.folder("cache") } else { in_user_library("Caches") } }

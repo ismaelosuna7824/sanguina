@@ -1,0 +1,75 @@
+/// Fonts, texts and the media sessions of Windows.
+namespace ventanas
+
+/// Instead of a font that is nowhere. Names without a folder are the fonts of Windows.
+pub const FONTS: [str; 2] = ["arial.ttf", "segoeui.ttf"]
+/// For characters that a font lacks: Chinese, Japanese and Korean, and most symbols.
+pub const FALLBACK_FONTS: [str; 6] = ["msyh.ttc", "YuGothM.ttc", "malgun.ttf", "simsun.ttc", "msgothic.ttc", "seguisym.ttf"]
+
+/// Whether a file name can be asked for in the folder of the fonts.
+pub fn is_font_name(name: str) -> bool { !(name.is_empty() || name == ".." || name.contains(":")) }
+
+/// The shader of the texts of `grafica`.
+pub const TEXT_HLSL: str = r#"
+cbuffer Uniforms : register(b0) { row_major float4x4 mvp; float4 tint; };
+Texture2D<float4> t : register(t0);
+SamplerState s : register(s0);
+struct In { float3 at : ATTRIBUTE0; float2 uv : ATTRIBUTE1; };
+struct Out { float4 at : SV_Position; float2 uv : UV; };
+Out text_vertex(In v) {
+    Out o;
+    o.at = mul(float4(v.at, 1), mvp);
+    o.uv = v.uv;
+    return o;
+}
+float4 text_fragment(Out v) : SV_Target0 { return t.Sample(s, v.uv) * tint; }
+"#
+
+/// The same as `PART_MSL` of `fondo`.
+pub const PART_HLSL: str = r#"
+cbuffer Part : register(b0) { float4 part; };
+Texture2D<float4> t : register(t0);
+SamplerState s : register(s0);
+struct Out { float4 at : SV_Position; float2 uv : UV; };
+Out part_vs(uint i : SV_VertexID) {
+    float2 p = float2((i << 1) & 2, i & 2);
+    Out o;
+    o.at = float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1);
+    o.uv = part.xy + p * part.zw;
+    return o;
+}
+float4 part_fs(Out v) : SV_Target0 { return float4(t.Sample(s, v.uv).rgb, 1); }
+"#
+
+/// What `fondo` says of the system, in English and Spanish, by the code of its cause. `.None` for the others.
+pub fn text_of(code: str) -> Option<(str, str)> {
+    match code {
+        "windows_application" => .Some(("application wallpapers are not supported yet", "los fondos de tipo aplicación todavía no se admiten"))
+        "unsupported_video" => .Some(("Windows cannot play this video format; convert it to MP4 (H.264): {}", "Windows no puede reproducir este formato de video; conviértelo a MP4 (H.264): {}"))
+        "broken_video" => .Some(("this video is damaged or uses a codec that Windows does not have: {}", "este video está dañado o usa un códec que Windows no tiene: {}"))
+        "unsupported_image" => .Some(("Windows cannot read this image: {}", "Windows no puede leer esta imagen: {}"))
+        "no_metal" => .Some(("this PC has no GPU for Direct3D 11.1", "este PC no tiene una GPU con Direct3D 11.1"))
+        _ => .None
+    }
+}
+
+/// For any answer of the system about its players.
+pub const SESSIONS_TIMEOUT: f64 = 5.0
+priv const BROWSERS: [str; 7] = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc"]
+
+pub fn is_browser(app: str) -> bool {
+    let low = std.text.ascii_lower_str(app)
+    for b in BROWSERS { if low.contains(b) { return true } }
+    false
+}
+
+/// Takes `app␟state␟title␟artist␟album␟album artist␟duration␟position␞` for each session apart: the
+/// application, and the rest.
+pub fn sessions(output: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for row in output.split("\u{1e}") {
+        let at = row.find("\u{1f}") catch { NotFound => continue }
+        out.push((row[0..at].clone(), row[at + 1..row.len()].clone()))
+    }
+    out
+}

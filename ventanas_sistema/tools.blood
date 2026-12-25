@@ -1,6 +1,6 @@
 /// The programs of Windows that take the place of the ones of macOS. They go by their name alone: `std`
 /// looks for them in the folders of `PATH`, where System32 comes first, and never in the current folder.
-namespace ventanas
+namespace ventanas_sistema
 
 /// The command that opens a link with the application of its scheme.
 pub fn open_command(link: str) -> std.sys.Command {

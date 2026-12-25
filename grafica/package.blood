@@ -5,6 +5,7 @@ Package {
     caps: []
     test_caps: [.Fs, .Env, .Process]
     deps: [
+        Dep { name: "ventanas" }
         Dep { name: "formatos" }
     ]
     ffi: Ffi {

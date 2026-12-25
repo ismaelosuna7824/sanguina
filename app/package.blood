@@ -5,6 +5,7 @@ Package {
     entry: "fondo.main"
     caps: [.Fs, .Env, .Stdio, .Clock]
     deps: [
+        Dep { name: "ventanas" }
         Dep { name: "shader", source: .Blood }
         Dep { name: "biblioteca", caps: [.Fs, .Env], allow_ffi: true }
         Dep { name: "escena", caps: [.Fs, .Env, .Stdio], allow_ffi: true }

@@ -3,6 +3,6 @@ Package {
     name: "biblioteca"
     version: "0.1.0"
     caps: [.Fs, .Env]
-    deps: [Dep { name: "ventanas", caps: [.Fs, .Env] }]
+    deps: [Dep { name: "ventanas_sistema", caps: [.Fs, .Env] }]
     test_caps: [.Process]
 }

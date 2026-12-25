@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     entry: "fuentes.main"
     caps: [.Fs, .Env, .Process, .Clock, .Stdio]
-    deps: [Dep { name: "ventanas", caps: [.Fs, .Env] }]
+    deps: [Dep { name: "ventanas_sistema", caps: [.Fs, .Env] }]
     // How much a running Steam download has written.
     ffi: Ffi { symbols: ["proc_pid_rusage", "OpenProcess", "CloseHandle", "GetProcessIoCounters"] }
 }

@@ -1,5 +1,5 @@
 /// Where Windows keeps the files of the application, of its user and of Steam.
-namespace ventanas
+namespace ventanas_sistema
 
 /// The folder of the application in `%LOCALAPPDATA%`.
 priv const APP_DIR: str = "Sanguina"

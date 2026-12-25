@@ -1,8 +1,9 @@
-/// The shaders in HLSL. Only reached on Windows. They say the same as the ones in `shaders.blood`: a
-/// change goes in both, and the tests draw either.
-namespace live2d
+/// The shaders of `live2d` in HLSL. They say the same as the ones in its `shaders.blood`: a change goes
+/// in both, and the tests draw either. A matrix that Blood writes by columns is `row_major` here: its rows
+/// are the columns, so a vector goes on its left.
+namespace ventanas
 
-priv const BACKDROP_HLSL: str = r"
+pub const BACKDROP_HLSL: str = r"
 cbuffer Backdrop : register(b0) { float4 center; float4 edge; float4 crop; float4 flags; };
 Texture2D<float4> picture : register(t0);
 SamplerState s : register(s0);
@@ -21,7 +22,7 @@ float4 backdrop_fragment(Out v) : SV_Target0 {
 }
 "
 
-priv const MESH_HLSL: str = r"
+pub const MESH_HLSL: str = r"
 #ifdef STAGE_VERTEX
 // Scale and offset from the model to the target, and to the texture of the masks.
 cbuffer Place : register(b0) { float4 target; float4 mask; };

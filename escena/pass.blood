@@ -165,7 +165,7 @@ fn Scene.build_pass(mut s: Scene, mut g: grafica.Gpu, l: Load, move spec: PassSp
     let PassSpec { shader, textures, pages, scripted: scripts, animated: tracks, format, blend, write_mask, depth, culls, geometry, target, copies, .. } = move spec
     let traductor.Shader { msl, .. } = move shader
     let pipeline = g.pipeline(grafica.PipelineDesc {
-        source: move msl, vertex: traductor.VERTEX_ENTRY, fragment: traductor.FRAGMENT_ENTRY
+        msl: move msl, vertex: traductor.VERTEX_ENTRY, fragment: traductor.FRAGMENT_ENTRY
         layout: move layout, format, blend, write_mask, depth, cull_back: culls
     })
     s.pipelines.push(pipeline)

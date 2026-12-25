@@ -49,7 +49,7 @@ pub fn is_inside_dir(root: str, path: str) -> bool needs { std.sys.Fs } {
             return !is_link
         }
     }
-    if std.os.target() is .Windows { return ventanas.is_under(try { canonical(path)? } catch { std.sys.IoError { .. } => "" }, real_root) }; try { is_within(canonical(path)?, real_root) } catch { std.sys.IoError { .. } => false }
+    if std.os.target() is .Windows { return ventanas_sistema.is_under(try { canonical(path)? } catch { std.sys.IoError { .. } => "" }, real_root) }; try { is_within(canonical(path)?, real_root) } catch { std.sys.IoError { .. } => false }
 }
 
 /// Opens `path` for reading only if the file that was opened is the one [[is_inside_dir]] would
@@ -80,7 +80,7 @@ priv fn check_opened(root: str, path: str, opened: std.sys.Stat) needs { std.sys
     // A symlink's own metadata never matches the file it leads to.
     let expected = if real_root is .Some(inside) {
         let real = std.sys.Fs.resolve(path)?
-        if if std.os.target() is .Windows { !ventanas.is_under(real, inside) } else { !is_within(real, inside) } { fail std.sys.io(.Denied, path) }
+        if if std.os.target() is .Windows { !ventanas_sistema.is_under(real, inside) } else { !is_within(real, inside) } { fail std.sys.io(.Denied, path) }
         std.sys.Fs.lstat(real)?
     } else {
         std.sys.Fs.lstat(path)?

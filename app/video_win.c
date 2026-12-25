@@ -145,16 +145,17 @@ static void follow_sound(double now) {
     if (volume <= 0) { if (V.engine) close_sound(); return; }
     if (!V.engine) { open_sound(); return; }
     if (!atomic_load(&V.can_play)) return;
-    if (volume != V.loudness) { IMFMediaEngine_SetVolume(V.engine, volume); V.loudness = volume; }
+    if (volume != V.loudness && SUCCEEDED(IMFMediaEngine_SetVolume(V.engine, volume))) V.loudness = volume;
     if (IMFMediaEngine_GetDefaultPlaybackRate(V.engine) != V.speed) {
         IMFMediaEngine_SetDefaultPlaybackRate(V.engine, V.speed);
         IMFMediaEngine_SetPlaybackRate(V.engine, V.speed);
     }
     if (V.is_heard != V.runs) {
-        V.is_heard = V.runs;
-        if (!V.runs) { IMFMediaEngine_Pause(V.engine); return; }
+        // One that fails is asked again with the next picture.
+        if (!V.runs) { if (SUCCEEDED(IMFMediaEngine_Pause(V.engine))) V.is_heard = false; return; }
         IMFMediaEngine_SetCurrentTime(V.engine, position(now));
-        IMFMediaEngine_Play(V.engine);
+        if (FAILED(IMFMediaEngine_Play(V.engine))) return;
+        V.is_heard = true;
         V.checked = now;
     }
     // One that is longer or shorter than the picture goes its own way.

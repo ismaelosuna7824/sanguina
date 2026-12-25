@@ -68,8 +68,26 @@ test "an import with a stand-in for the tool" {
         let tmp = std.r#test.TempDir.with_prefix("gestor-yt")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = slashes(tmp.path())
-        let tool = "$root/yt-dlp"
-        write_file(tool, """
+        let tool = if std.os.target() is .Windows { "$root/yt-dlp.exe" } else { "$root/yt-dlp" }
+        // Windows starts no scripts.
+        if std.os.target() is .Windows {
+            write_file("$root/main.c", """
+            #include <stdio.h>
+            #include <string.h>
+            int main(int n, char **a) {
+                for (int i = 1; i < n; i++) {
+                    if (strstr(a[i], "--version")) return puts("2026.01.01") < 0;
+                    if (strstr(a[i], "--dump-single-json")) return printf("{%ctitle%c:%cT%c,%cis_live%c:false}", 34, 34, 34, 34, 34, 34) < 0;
+                }
+                puts("gestor-yt:1|2|NA|50%|1MiB/s|00:01");
+                FILE *f = fopen("media.mp4", "wb");
+                return !f || fputs("video", f) < 0 || fclose(f);
+            }
+            """)?
+            let cc = std.sys.command(std.sys.Env.var("BLOOD_CC") ?? "clang.exe")
+            cc.args = ["-w", "-o", tool.clone(), "$root/main.c"]
+            assert std.sys.Process.run_status(cc)?.status == .Code(0)
+        } else { write_file(tool, """
         #!/bin/sh
         case "$$*" in
           *--version*) echo 2026.01.01 ;;
@@ -77,9 +95,10 @@ test "an import with a stand-in for the tool" {
           *) echo 'gestor-yt:1|2|NA|50%|1MiB/s|00:01'; printf video > media.mp4 ;;
         esac
         """)?
-        let chmod = std.sys.command("/bin/chmod")
-        chmod.args = ["+x", tool.clone()]
-        let _ = std.sys.Process.run_status(chmod)?
+            let chmod = std.sys.command("/bin/chmod")
+            chmod.args = ["+x", tool.clone()]
+            let _ = std.sys.Process.run_status(chmod)?
+        }
         let tools = Tools { ytdlp: .Some(tool.clone()), ffmpeg: .None }
         assert youtube_tools(tools, root).ytdlp_version == .Some("2026.01.01")
         let seen: Vec<str> = []

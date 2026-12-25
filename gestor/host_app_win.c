@@ -301,8 +301,11 @@ static void name_of(const WCHAR *root, WCHAR out[32]) {
     swprintf(out, 32, L"%016llx", hash);
 }
 
-// What the console of Blood's signals would call: a helper has none.
+// What Windows calls in a program with a console, and Blood's signals hear. A helper has no console, so it is
+// called here. A program that hears no signals, such as the tests, does not have it.
 extern int32_t blood_win_console_ctrl_handler(uint32_t event);
+int32_t gestor_no_signals(uint32_t event) { (void)event; return 0; }
+#pragma comment(linker, "/alternatename:blood_win_console_ctrl_handler=gestor_no_signals")
 
 // The end of its input asks a helper to stop. The task in it is read elsewhere, so this only looks whether
 // somebody still holds the other end.

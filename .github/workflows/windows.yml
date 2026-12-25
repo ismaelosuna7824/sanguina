@@ -4,12 +4,13 @@ on:
   push:
     branches: [windows, windows-app]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.ref }}
+  group: windows-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -22,6 +23,8 @@ jobs:
   # Windows costs the macOS application nothing: not a function, not a byte.
   macos:
     name: macos unchanged
+    # Once the branch is in `main` there is nothing left to compare.
+    if: github.ref_type != 'tag'
     runs-on: macos-15
     timeout-minutes: 40
     env:

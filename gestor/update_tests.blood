@@ -162,8 +162,32 @@ priv fn try_install(place: Place, version: str, from: str, options: Vec<str>) ->
     for o in options { args.push(o.clone()) }
     for a in ["-C", from.clone(), BUNDLE] { args.push(a.clone()) }
     run(if std.os.target() is .Windows { "tar.exe" } else { "/usr/bin/bsdtar" }, args)?
-    let m = Manifest { version: version.clone(), minimum_macos: "15.0", file: zip_of(version), size: bytes_in(zip), sha256: Platform.sha256(zip) ?? "" }
-    outcome(place, m, zip)
+    install_zip(place, version, zip)
+}
+
+priv fn install_zip(place: Place, version: str, zip: str) -> str needs { Machine } {
+    outcome(place, Manifest { version: version.clone(), minimum_macos: "15.0", file: zip_of(version), size: bytes_in(zip), sha256: Platform.sha256(zip) ?? "" }, zip)
+}
+
+/// [[try_install]] where `about.txt` has the name `to`, of the same length. The `tar.exe` of Windows
+/// cannot change names, so they are changed in the archive.
+priv fn try_renamed(place: Place, from: str, to: str) -> str needs { Machine } fails { std.sys.IoError, UpdateError } {
+    let name = "$BUNDLE/$RESOURCES/about.txt"
+    assert to.len() == name.len()
+    place.prepare()?
+    let zip = "${place.work}/a.zip"
+    run("tar.exe", ["--format", "zip", "-cf", zip.clone(), "-C", from.clone(), BUNDLE])?
+    let raw = std.sys.Fs.read(zip)?
+    let (old, new) = (std.bytes.of_str(name), std.bytes.of_str(to))
+    let found: u64 = 0
+    for at in 0..raw.len() - old.len() {
+        if raw[at..at + old.len()] != old[..] { continue }
+        for i in 0..new.len() { raw[at + i] = new[i] }
+        found += 1
+    }
+    assert found == 2
+    std.sys.Fs.write(zip, raw)?
+    install_zip(place, "1.0.1", zip)
 }
 
 priv fn outcome(place: Place, m: Manifest, zip: str) -> str needs { Machine } {
@@ -209,16 +233,21 @@ test "only a whole application of this name and version is installed" {
         assert try_install(place, "1.0.1", "$root/dead", [])? == "broken"
 
         // Entries that lead out of the folder, or beside the application.
+        if std.os.target() is .Windows {
+            for to in [
+                "../sanguina-gestor-ev.txt", "..\\sanguina-gestor-ev.txt", "/sanguina-gestor-evil.txt", "C:/sanguina-gestor-ev.txt",
+                "sanguina-gestor-besid.txt", "Sanguina/../../about1.txt", "Sanguina/assets/._out.txt",
+            ] { assert "$to ${try_renamed(place, "$root/good", to)?}" == "$to archive" }
+            assert !exists("$root/Apps/about1.txt") && !exists("$root/Apps/.update/sanguina-gestor-ev.txt")
+            std.sys.Fs.remove("$root/good/$BUNDLE/fondo.exe")?
+            assert try_install(place, "1.0.1", "$root/good", [])? == "bundle"
+            return
+        }
         for to in ["../about.txt", "/private/tmp/gestor-evil.txt", "beside.txt", "$BUNDLE/../../about.txt", "$BUNDLE/._about"] {
             assert try_install(place, "1.0.1", "$root/good", ["-P", "-s", ",^$BUNDLE/$RESOURCES/about.txt,$to,"])? == "archive"
         }
         assert !exists("$root/Apps/about.txt") && !exists("/private/tmp/gestor-evil.txt")
 
-        if std.os.target() is .Windows {
-            std.sys.Fs.remove("$root/good/$BUNDLE/fondo.exe")?
-            assert try_install(place, "1.0.1", "$root/good", [])? == "bundle"
-            return
-        }
         write_file("$root/good/$BUNDLE/$RESOURCES/about.txt", "changed")?
         assert try_install(place, "1.0.1", "$root/good", [])? == "codesign"
         put_link("/etc/passwd", "$root/good/$BUNDLE/$RESOURCES/link")?

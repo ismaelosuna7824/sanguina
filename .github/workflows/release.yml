@@ -15,8 +15,11 @@ jobs:
   test:
     uses: ./.github/workflows/ci.yml
 
+  test-windows:
+    uses: ./.github/workflows/windows.yml
+
   release:
-    needs: test
+    needs: [test, test-windows]
     runs-on: macos-15
     timeout-minutes: 60
     permissions:
@@ -82,6 +85,13 @@ jobs:
           Already have Sanguina? It updates itself: **Settings > About > Check for updates**.
 
           To check a download: `shasum -a 256 --ignore-missing -c SHA256SUMS.txt` and `gh attestation verify Sanguina-@VERSION@-macos-arm64.dmg --repo @REPO@`.
+
+          ## Install (Windows 10 or 11, x86-64)
+
+          1. Download `Sanguina-@VERSION@-windows-x86_64-setup.exe` and open it. It installs for you alone and asks for no administrator.
+          2. It has no certificate, so SmartScreen may say **Windows protected your PC**. Click **More info** and **Run anyway**.
+
+          Without installing: unpack `Sanguina-@VERSION@-windows-x86_64.zip` anywhere and open `sanguina.exe`. Both update themselves too. These files arrive some minutes after the ones for macOS; `SHA256SUMS-windows.txt` has their sums.
           EOF
           )"
           template="${template//@VERSION@/$VERSION}"
@@ -90,3 +100,108 @@ jobs:
           if [[ "$VERSION" == *-* ]]; then kind=--prerelease; fi
           gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release/* --repo "$GITHUB_REPOSITORY" --verify-tag "$kind" \
             --title "Sanguina $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+
+  # Adds its files to the release of the job before, whose files keep their names.
+  release-windows:
+    needs: release
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: write # add the files to the release
+      id-token: write # identify this run to the attestation service
+      attestations: write
+    env:
+      BLOOD_SHA256: 52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff
+      BLOOD_WIN_DIRECT_LLD: "1"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep the line ends of the repository
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood
+        id: blood
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\blood
+          key: blood-windows-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+
+      - name: Install Blood
+        if: steps.blood.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          curl.exe --fail --silent --show-error --location --proto '=https' --retry 3 --output $zip `
+            "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'cannot download Blood' }
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($hash -ne $env:BLOOD_SHA256) { throw "Blood has SHA-256 $hash" }
+          New-Item -ItemType Directory -Force C:\blood | Out-Null
+          tar.exe -xf $zip -C C:\blood
+          if ($LASTEXITCODE -ne 0) { throw 'cannot unpack Blood' }
+
+      # docs/windows-bootstrap.md of Blood: Clang 16 or later, lld-link, the C++ build tools and an SDK.
+      - name: Find the C tools
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, 'C:\blood', "$env:LOCALAPPDATA\blood")) {
+            New-Item -ItemType Directory -Force $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "no Defender exclusion for $p" }
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          $before = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $env:PATH -split ';' | Where-Object { $_ -and $before -notcontains $_ } | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          foreach ($v in 'INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir') {
+            "$v=$([Environment]::GetEnvironmentVariable($v))" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          "$env:ProgramFiles\LLVM\bin" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          'C:\blood\bin' | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_CC=$env:ProgramFiles\LLVM\bin\clang.exe" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Versions
+        run: |
+          blood --version
+          & $env:BLOOD_CC --version
+          Get-ComputerInfo -Property OsName, OsVersion, CsProcessors, CsTotalPhysicalMemory | Format-List
+
+      - name: Cache the packages in package.lock
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\blood\pkgs
+          key: blood-packages-${{ hashFiles('package.lock') }}
+
+      - name: Fetch the packages in package.lock
+        run: blood pkg fetch
+
+      - name: Package and sign
+        env:
+          SANGUINA_RELEASE_KEY: ${{ secrets.SANGUINA_RELEASE_KEY }}
+        run: |
+          if (!$env:SANGUINA_RELEASE_KEY) {
+            Write-Host '::error::The secret SANGUINA_RELEASE_KEY is missing'
+            exit 1
+          }
+          scripts/package-windows.ps1 ($env:GITHUB_REF_NAME -replace '^v') (Join-Path $env:RUNNER_TEMP 'release')
+
+      - name: Attest where the files were built
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/*
+
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'release') | ForEach-Object FullName
+          gh release upload $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

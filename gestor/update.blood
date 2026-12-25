@@ -225,7 +225,7 @@ pub fn accept_manifest(raw: [u8], signature: [u8], key: str, offered: str, curre
     let .Some(theirs) = Version.parse(m.version) else { fail refused("manifest", "") }
     let .Some(mine) = Version.parse(current) else { fail refused("manifest", "") }
     if !theirs.after(mine) { fail refused("older", m.version) }
-    if m.version != offered || m.file != update_file(m.version) { fail refused("file", m.file) }
+    if m.version != offered || (if std.os.target() is .Windows { m.file != ventanas_gestor.update_file(m.version) } else { m.file != update_file(m.version) }) { fail refused("file", m.file) }
     if m.size == 0 || m.size > MAX_UPDATE_BYTES { fail refused("too_large", "") }
     if m.sha256.len() != 64 || macos_parts(m.minimum_macos).is_empty() { fail refused("manifest", "") }
     if !macos_at_least(Platform.macos(), m.minimum_macos) { fail refused("macos", m.minimum_macos) }

@@ -3,13 +3,13 @@
 <h1 align="center">Sanguina</h1>
 
 <p align="center">
-  Live wallpapers for macOS, written in <a href="https://blood-lang.org/">Blood</a>.<br>
+  Live wallpapers for macOS and Windows, written in <a href="https://blood-lang.org/">Blood</a>.<br>
   Video, web pages, shaders, Live2D and Wallpaper Engine scenes, on half the memory of the app it was rewritten from.
 </p>
 
 <p align="center">
   <a href="https://github.com/ismaelosuna7824/sanguina/releases/latest"><b>Download</b></a> ·
-  <a href="docs/BENCHMARKS.md">Benchmarks</a> ·
+  Benchmarks: <a href="docs/BENCHMARKS.md">macOS</a>, <a href="docs/BENCHMARKS-WINDOWS.md">Windows</a> ·
   <a href="#build-it">Build it</a>
 </p>
 
@@ -25,7 +25,7 @@ Sanguina is a rewrite of [frame-rust](https://github.com/aliumutidiz/frame-rust)
 |---|---|
 | ![Installed wallpapers](docs/images/installed.png) | ![Finding a wallpaper](docs/images/discover.png) |
 
-## Performance
+## Performance on macOS
 
 Against the published build of frame-rust for Mac 3.2.0, on the same Mac with the same wallpapers. Lower is better.
 
@@ -57,6 +57,30 @@ process. 100 % CPU is one core. Energy is what macOS charges to the processes, w
 also give the memory back while paused: the scenes above drop from 231–408 MB to about 40 MB.
 
 [All the tables and the method](docs/BENCHMARKS.md)
+
+## Performance on Windows
+
+Against frame-rust 3.2.0, on a Ryzen 7 5700X with an RTX 3080, covering two displays (3440×1440 and 1920×1080), 30 fps. Medians of
+three alternated rounds with every helper process. Lower is better.
+
+| While playing | Memory, Sanguina | Memory, frame-rust | CPU, Sanguina | CPU, frame-rust | Graphics card, Sanguina | Graphics card, frame-rust |
+|---|---:|---:|---:|---:|---:|---:|
+| Picture, 4K | **4 MB** | 310 MB | **0** | 9 | 44 W | 45 W |
+| GIF | **62 MB** | 585 MB | **94** | 185 | 46 W | 47 W |
+| Video, 1080p | **98 MB** | 303 MB | **65** | 260 | 48 W | 51 W |
+| Video, 4K | **129 MB** | 756 MB | **61** | 312 | **53 W** | 97 W |
+| WebM | **88 MB** | 226 MB | **55** | 215 | 48 W | 49 W |
+| Web page | 242 MB | 237 MB | 267 | 305 | 49 W | 51 W |
+| Live2D model | **68 MB** | 157 MB | **89** | 116 | 50 W | 51 W |
+| Workshop scene 1959836574 | **106 MB** | 207 MB | **84** | 153 | 53 W | 54 W |
+| Workshop scene 3477054430 | **151 MB** | 256 MB | **109** | 149 | 54 W | 56 W |
+| Workshop scene 2447397404 | **164 MB** | 281 MB | **113** | 266 | 56 W | 61 W |
+| Workshop scene 3085606089 | **225 MB** | 366 MB | **133** | 196 | **62 W** | 90 W |
+
+Memory is private commit. CPU is in millions of cycles per second. The card takes about 37 W with no wallpaper at all.
+
+**Where it does not win:** web pages are a tie, in the same WebView2. Videos, pages and Live2D show a higher share of the 3D engine,
+although the card takes no more power. Next to the clock, without a wallpaper, the application commits 4.7 MB against 2.3 to 3.3.
 
 ## Storage
 
@@ -95,7 +119,7 @@ Lock screen** records a loop of about 15 seconds of the wallpaper on your main d
   what you had. If you choose another wallpaper in the settings of macOS, yours stays and the switch goes off.
 - **Turn it off before you delete Sanguina**: once the app is gone, nothing can clean up after it.
 
-## Install
+## Install on macOS
 
 For Apple silicon, macOS 15 or later. It was tested by hand on macOS 27.2 only.
 
@@ -105,6 +129,16 @@ For Apple silicon, macOS 15 or later. It was tested by hand on macOS 27.2 only.
 3. In **System Settings > Privacy & Security**, click **Open Anyway** next to the message about Sanguina.
 
 Later versions arrive from inside the app: **Settings > About**.
+
+## Install on Windows
+
+For Windows 10 or 11, x86-64. It was tested on Windows 11 only.
+
+1. Download the `-setup.exe` from the [latest release](https://github.com/ismaelosuna7824/sanguina/releases/latest). It installs for
+   you alone and does not ask for an administrator.
+2. It has no certificate, so SmartScreen may stop it the first time: **More info > Run anyway**.
+
+It needs WebView2, which Windows 11 includes. The lock screen feature is only for macOS.
 
 Wallpaper Engine scenes also need the shared files that come with Wallpaper Engine. Sanguina includes nothing from it.
 
@@ -137,7 +171,7 @@ scripts/package.sh 1.1.0   # out/release: the app as DMG and ZIP
 | `bloqueo` | The loop for the lock screen: its video format, and adding it to the aerials of macOS |
 | `trailer` | The program that renders the video above |
 
-The logic is in Blood. Objective-C and C are only the bridge to macOS.
+The logic is in Blood. Objective-C and C are only the bridge to each system, and the folders `ventanas*` are only for Windows.
 
 ## License and credits
 

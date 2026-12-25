@@ -223,7 +223,8 @@ test "file kinds" {
     assert split_path("solo.webm") == (".", "solo.webm")
     for name in ["b.AVI", "c.ogv", "d.wmv"] {
         let cause = try { let _ = source_of_file(name)?; "" } catch { e => e.cause.code() }
-        assert cause == "unsupported_video"
+        // Media Foundation says there what it plays.
+        assert cause == (if std.os.target() is .Windows { "" } else { "unsupported_video" })
     }
 }
 

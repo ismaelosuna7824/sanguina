@@ -32,14 +32,23 @@ priv struct Hlsl {
     repeated: u64 = 0
 }
 
-/// [[traductor.translate]] with HLSL for shader model 5 in the place of its MSL.
+/// [[traductor.translate]] with HLSL for shader model 5 in the place of its MSL. `given` are its combos, each a
+/// `name=value`, with zeros between them: a map in the call would change the binaries for macOS.
 pub fn translate(
     vertex: traductor.Source,
     fragment: traductor.Source,
-    combos: std.BTreeMap<str, i64>,
+    given: str,
     resolve: str -> Option<str> fails E,
 ) -> traductor.Shader fails { E, traductor.Error } {
-    let shared = shared_combos(vertex, fragment, combos)
+    let lines: Vec<str> = []
+    // The first one of each name counts.
+    for one in given.split("\0") {
+        let at = one.find("=") ?? continue
+        lines.push("// [COMBO] {\"combo\":${std.json.encode(one[0..at].clone())},\"default\":${one[at + 1..one.len()]}}")
+    }
+    lines.append_move(vertex.text.lines())
+    lines.append_move(fragment.text.lines())
+    let shared = traductor.combo_defaults(lines)
     let vs = traductor.compile(.Vertex, vertex, shared, resolve)?
     let fs = traductor.compile(.Fragment, fragment, shared, resolve)?
     let link = traductor.link_varyings(vs)?
@@ -47,16 +56,6 @@ pub fn translate(
     text.push(hlsl_stage(vs, link)?)
     text.push(hlsl_stage(fs, link)?)
     traductor.Shader { msl: text, vertex: traductor.reflect(vs, link), fragment: traductor.reflect(fs, link) }
-}
-
-/// What [[traductor.translate]] does first. It has its own copy, so that this package adds nothing to macOS.
-priv fn shared_combos(vertex: traductor.Source, fragment: traductor.Source, combos: std.BTreeMap<str, i64>) -> std.BTreeMap<str, i64> {
-    let shared = traductor.combo_defaults(vertex.text.lines())
-    traductor.combo_defaults(fragment.text.lines()).for_each { k, v =>
-        if !shared.contains(k) { shared.insert(k.clone(), v) }
-    }
-    combos.for_each { k, v => shared.insert(k.clone(), v) }
-    shared
 }
 
 /// [[traductor.translate_stage]] with HLSL for shader model 5 in the place of its MSL.

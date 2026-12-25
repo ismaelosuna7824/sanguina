@@ -474,8 +474,8 @@ typedef __x_ABI_CWindows_CMedia_CControl_CIGlobalSystemMediaTransportControlsSes
 typedef __x_ABI_CWindows_CMedia_CControl_CIGlobalSystemMediaTransportControlsSessionTimelineProperties Timeline;
 typedef __FIVectorView_1_Windows__CMedia__CControl__CGlobalSystemMediaTransportControlsSession Sessions;
 
-// Blood asks these as it asks programs on macOS: `media ask`, `media cover APP` and
-// `media play|pause|toggle|next|previous APP`.
+// Blood asks these as it asks programs on macOS: `media ask`, `media cover APP`, and `media -e SCRIPT` with
+// the same words that a player takes there: `tell application "APP" to play|pause|playpause|next track|previous track`.
 typedef struct {
     Object o;
     _Atomic int32_t state;
@@ -684,9 +684,9 @@ static bool command(Tool *t, Session *s) {
     __FIAsyncOperation_1_boolean *op = NULL;
     if (!strcmp(t->order, "play")) s->lpVtbl->TryPlayAsync(s, &op);
     else if (!strcmp(t->order, "pause")) s->lpVtbl->TryPauseAsync(s, &op);
-    else if (!strcmp(t->order, "toggle")) s->lpVtbl->TryTogglePlayPauseAsync(s, &op);
-    else if (!strcmp(t->order, "next")) s->lpVtbl->TrySkipNextAsync(s, &op);
-    else if (!strcmp(t->order, "previous")) s->lpVtbl->TrySkipPreviousAsync(s, &op);
+    else if (!strcmp(t->order, "playpause")) s->lpVtbl->TryTogglePlayPauseAsync(s, &op);
+    else if (!strcmp(t->order, "next track")) s->lpVtbl->TrySkipNextAsync(s, &op);
+    else if (!strcmp(t->order, "previous track")) s->lpVtbl->TrySkipPreviousAsync(s, &op);
     bool ok = done(t, op);
     RELEASE(op);
     return ok;
@@ -737,8 +737,11 @@ uint64_t audio_tool_start(const uint8_t *argv, size_t n, double timeout, uint64_
     for (size_t at = 0, i = 0; i < n; i++) if (!argv[i]) { if (words < 3) word[words++] = (const char *)argv + at; at = i + 1; }
     t->end = audio_now() + timeout;
     t->max = (size_t)max;
-    snprintf(t->order, sizeof t->order, "%s", word[1]);
-    bool good = !strcmp(word[0], "media") && MultiByteToWideChar(CP_UTF8, 0, word[2], -1, t->app, 256);
+    char app[256] = "";
+    bool is_script = !strcmp(word[1], "-e");
+    bool good = !strcmp(word[0], "media") && (!is_script || sscanf(word[2], "tell application \"%255[^\"]\" to %15[a-z ]", app, t->order) == 2);
+    if (!is_script) snprintf(t->order, sizeof t->order, "%s", word[1]);
+    good = good && MultiByteToWideChar(CP_UTF8, 0, is_script ? app : word[2], -1, t->app, 256);
     if (!good || !TrySubmitThreadpoolCallback(run_tool, hold(t), NULL)) {
         if (good) drop(t);
         atomic_store(&t->state, TOOL_FAILED);

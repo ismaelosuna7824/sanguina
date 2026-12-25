@@ -21,7 +21,7 @@ test "wallpaper folders" {
         assert web.kind == .Page && web.root == "/w/web" && web.entry == "a/index.html"
         assert open_source("/w/plain", [])?.entry == "index.html" && open_source("/w/clip", [])?.path == "/w/clip/a.mp4"
         assert open_source("/w/model", [])?.kind == .Model
-        assert cause("/w/old") == "unsupported_video"
+        assert cause("/w/old") == (if std.os.target() is .Windows { "" } else { "unsupported_video" })
     }
 }
 

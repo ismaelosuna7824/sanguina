@@ -48,11 +48,11 @@ fn Load.translate(mut l: Load, a: Assets, name: str, text: ShaderText, combos: s
         id.push_byte('=')
         id.push_i64(v)
     }
-    let key = std.hash.xxh64(id, 0)
+    let given = if std.os.target() is .Windows { id.to_str_range(text.vertex.len() + text.fragment.len() + 2, id.len()) ?? "" } else { "" }; let key = std.hash.xxh64(id, 0)
     if l.shaders.get_cloned(key) is .Some(known) { return known }
     let vertex = traductor.Source { name: "$name.vert", text: text.vertex.clone() }
     let fragment = traductor.Source { name: "$name.frag", text: text.fragment.clone() }
-    let out = try { if std.os.target() is .Windows { ventanas_hlsl.translate(vertex, fragment, combos, { path => a.read_include(path) })? } else { traductor.translate(vertex, fragment, combos, { path => a.read_include(path) })? } } catch {
+    let out = try { if std.os.target() is .Windows { ventanas_hlsl.translate(vertex, fragment, given, { path => a.read_include(path) })? } else { traductor.translate(vertex, fragment, combos, { path => a.read_include(path) })? } } catch {
         e => fail Error.Shader { message: "${e.shader}:${e.line}: ${e.message}" }
     }
     l.shaders.insert(key, out.clone())

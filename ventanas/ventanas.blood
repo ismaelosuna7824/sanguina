@@ -21,22 +21,22 @@ pub fn spoken(text: str) -> str {
 /// For any answer of the system about its players.
 pub const SESSIONS_TIMEOUT: f64 = 5.0
 
-priv fn has_any(app: str, names: Vec<str>) -> bool {
+priv fn has_any(app: str, names: str) -> bool {
     let low = std.text.ascii_lower_str(app)
-    for n in names { if low.contains(n) { return true } }
+    for n in names.split(",") { if low.contains(n) { return true } }
     false
 }
 
 /// The session to show, from `app␟state␟title␟artist␟album␟album artist␟duration␟position␞` for each one:
-/// the first that plays, or else the first that is paused, of the applications with one of `names` in
-/// theirs. Its fields, or nothing.
-pub fn best_session(output: str, no_browsers: bool, names: Vec<str>) -> Vec<str> {
+/// the first that plays, or else the first that is paused, of the applications with one of `names`, with
+/// commas between them, in theirs. Its fields, or nothing.
+pub fn best_session(output: str, no_browsers: bool, names: str) -> Vec<str> {
     let best: Vec<str> = []
     for row in output.split("\u{1e}") {
         let f = row.split("\u{1f}")
         if f.len() != 8 || f[2].trim().is_empty() || !(f[1] == "playing" || f[1] == "paused") { continue }
         if !best.is_empty() && (best[1] == "playing" || f[1] != "playing") { continue }
-        if !has_any(f[0], names) || (no_browsers && has_any(f[0], ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc"])) { continue }
+        if !has_any(f[0], names) || (no_browsers && has_any(f[0], "chrome,msedge,firefox,brave,opera,vivaldi,arc")) { continue }
         best = f.clone()
     }
     best

@@ -33,7 +33,7 @@ test "Windows answers about its sessions, and to nothing else" {
     provide { Bridge, Live, std.sys.Clock.Live } {
         let output: Vec<u8> = []
         assert outcome(Tools.start(["media", "ask", ""], 5.0, 65536, false), 6.0, mut output) is .Done | .Failed
-        assert outcome(Tools.start(["media", "play", "no such player"], 5.0, 64, false), 6.0, mut output) is .Failed
+        assert outcome(Tools.start(["media", "-e", transport_script("no such player", .Play)], 5.0, 64, false), 6.0, mut output) is .Failed
         assert outcome(Tools.start(["cmd.exe", "/c", "exit"], 5.0, 64, false), 1.0, mut output) is .Failed
         assert outcome(Tools.start([], 5.0, 64, false), 1.0, mut output) is .Failed
     }
@@ -64,7 +64,7 @@ test "Windows is asked for its sessions, for a new cover, and takes commands for
         assert can_control("Spotify.exe") && !can_control("")
         p.send(.PlayPause, 6.0)
         p.tick(6.1)
-        assert ToolsControl.command(4) == "media play Spotify.exe" && p.track().state is .Playing
+        assert ToolsControl.command(4) == "media -e ${transport_script("Spotify.exe", .Play)}" && p.track().state is .Playing
         p.stop()
     }
 }

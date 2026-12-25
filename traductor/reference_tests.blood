@@ -53,7 +53,9 @@ priv fn translate_sample(s: Sample) -> Shader fails { Error } { translate_sample
 priv fn translate_sample_to(s: Sample, to_hlsl: bool) -> Shader fails { Error } {
     let vertex = Source { name: "${s.name}.vert", text: s.vertex.clone() }
     let fragment = Source { name: "${s.name}.frag", text: s.fragment.clone() }
-    if to_hlsl { return ventanas_hlsl.translate(vertex, fragment, combo_map(s.combos)) { path => include_file(path) }? }
+    let given = ""
+    combo_map(s.combos).for_each { k, v => given.push("$k=$v\0") }
+    if to_hlsl { return ventanas_hlsl.translate(vertex, fragment, given) { path => include_file(path) }? }
     translate(vertex, fragment, combo_map(s.combos)) { path => include_file(path) }?
 }
 

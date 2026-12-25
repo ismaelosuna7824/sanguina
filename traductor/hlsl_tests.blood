@@ -243,7 +243,7 @@ priv fn hlsl_runner(dir: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs
 
 test "the metal output is byte for byte the one of version 1.0" {
     let h = std.hash.Blake3.new()
-    for s in samples() { h.update(translate_sample_to(s, false)?.source) }
+    for s in samples() { h.update(translate_sample_to(s, false)?.msl) }
     assert std.enc.hex_32(h.finish()) == "bf1df9334a8e086d2488516068823589510ca803ec4be824a0cff2806f91a136"
 }
 
@@ -381,7 +381,7 @@ test "what HLSL does in another way draws the same" {
 
 test "what Direct3D cannot do is refused with its line" {
     let text = "float n = 0.0;\nbool f() { n += 1.0; return true; }\nvoid main() {\n    for (int i = 0; i < 3; i += (n > 5.0 || f()) ? 1 : 2) {}\n    gl_FragColor = vec4(n);\n}"
-    let r = try translate_stage_hlsl(.Fragment, Source { name: "f", text }, std.BTreeMap.new()) { _ => .None }
+    let r = try ventanas_hlsl.translate_stage(.Fragment, Source { name: "f", text }, std.BTreeMap.new()) { _ => .None }
     let .Err(e) = r else { assert false; return }
     assert e.kind == .Unsupported && e.line == 4
 }

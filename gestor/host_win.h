@@ -46,6 +46,8 @@ uint64_t gestor_hand_over(Bytes *b, uint8_t *out, size_t cap);
 HICON gestor_icon(int side);
 // The data folder.
 const WCHAR *gestor_root(void);
+// Whether the user chose Spanish, for the few texts that are written in C.
+bool gestor_is_spanish(void);
 // The window that people see, or NULL.
 HWND gestor_window(void);
 // Ends the window with its page.

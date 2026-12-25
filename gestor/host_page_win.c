@@ -437,7 +437,9 @@ void gestor_window_open(const uint8_t *url, size_t urlLen, const uint8_t *title,
     if (SUCCEEDED(hr)) return;
     // Windows 11 has it, and Windows 10 gets it with Edge. Without it there is only the icon of the taskbar.
     gestor_window_close();
-    if (MessageBoxW(NULL, L"Sanguina needs WebView2, a part of Windows made by Microsoft, and it is not installed.\n\nOpen its download page?", L"Sanguina", MB_OKCANCEL | MB_ICONWARNING) == IDOK) {
+    const WCHAR *why = gestor_is_spanish() ? L"Sanguina necesita WebView2, un componente de Windows que hace Microsoft, y no está instalado.\n\n¿Abrir su página de descarga?"
+                                           : L"Sanguina needs WebView2, a part of Windows made by Microsoft, and it is not installed.\n\nOpen its download page?";
+    if (MessageBoxW(NULL, why, L"Sanguina", MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND) == IDOK) {
         static const char PAGE[] = "https://developer.microsoft.com/microsoft-edge/webview2/consumer/";
         extern int32_t gestor_open_url(const uint8_t *, size_t);
         gestor_open_url((const uint8_t *)PAGE, sizeof PAGE - 1);

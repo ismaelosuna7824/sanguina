@@ -3,6 +3,6 @@ Package {
     name: "traductor"
     version: "0.1.0"
     caps: []
-    test_deps: [Dep { name: "formatos" }]
+    test_deps: [Dep { name: "formatos" }, Dep { name: "ventanas_hlsl" }]
     test_caps: [.Fs, .Env, .Process, .Stdio]
 }

@@ -9,6 +9,8 @@ Package {
         Dep { name: "bloqueo", caps: [.Fs, .Env, .Stdio, .Clock], allow_ffi: true }
         Dep { name: "fuentes", caps: [.Fs, .Env, .Process, .Clock, .Stdio], allow_ffi: true }
         Dep { name: "tar", source: .Blood }
+        Dep { name: "ventanas", caps: [.Fs, .Env] }
+        Dep { name: "ventanas_gestor", caps: [.Fs, .Env, .Process] }
     ]
     ffi: Ffi {
         symbols: ["gestor_*"]

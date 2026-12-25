@@ -9,6 +9,7 @@ Package {
         Dep { name: "formatos" }
         Dep { name: "biblioteca", caps: [.Fs, .Env], allow_ffi: true }
         Dep { name: "traductor" }
+        Dep { name: "ventanas_hlsl" }
         Dep { name: "guion", allow_ffi: true }
         Dep { name: "grafica", allow_ffi: true }
         Dep { name: "simulacion", caps: [.Fs, .Env] }

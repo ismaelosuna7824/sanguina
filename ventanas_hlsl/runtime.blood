@@ -1,11 +1,11 @@
-/// HLSL every library starts with, the counterpart of `runtime.blood`. Only reached on Windows.
+/// HLSL every library starts with, the counterpart of `runtime.blood` of `traductor`. Only reached on Windows.
 ///
 /// A GLSL matrix of `c` columns and `r` rows is an HLSL one of `c` rows and `r` columns: `m[i]` is the
 /// same vector in both, constructors take the same arguments, and `a * b` turns into `mul(b, a)`.
 ///
 /// `LOOPS_WITHOUT_GRADIENTS` is for a second try with a shader whose loops sample textures and do
 /// not unroll: Direct3D refuses the derivatives there, so those textures read their largest level.
-namespace traductor
+namespace ventanas_hlsl
 
 priv const HLSL_RUNTIME: str = r#"
 uint we_at(int i, uint n) { return min((uint)i, n - 1u); }
@@ -90,17 +90,17 @@ float4x4 we_inverse(float4x4 m) {
 
 // Without derivatives, outside of fragment shaders, there is only a level to ask for.
 #if defined(STAGE_VERTEX) || defined(LOOPS_WITHOUT_GRADIENTS)
-#define WE_TEXTURE(NAME, T, P) \
-float4 we_tex_##NAME(T t, SamplerState s, P p) { return t.SampleLevel(s, p, 0.0); } \
-float4 we_tex_bias_##NAME(T t, SamplerState s, P p, float b) { return t.SampleLevel(s, p, max(b, 0.0)); }
+#define WE_TEXTURE(NAME, T, traductor.P) \
+float4 we_tex_##NAME(T t, SamplerState s, traductor.P p) { return t.SampleLevel(s, p, 0.0); } \
+float4 we_tex_bias_##NAME(T t, SamplerState s, traductor.P p, float b) { return t.SampleLevel(s, p, max(b, 0.0)); }
 #else
-#define WE_TEXTURE(NAME, T, P) \
-float4 we_tex_##NAME(T t, SamplerState s, P p) { return t.Sample(s, p); } \
-float4 we_tex_bias_##NAME(T t, SamplerState s, P p, float b) { return t.SampleBias(s, p, b); }
+#define WE_TEXTURE(NAME, T, traductor.P) \
+float4 we_tex_##NAME(T t, SamplerState s, traductor.P p) { return t.Sample(s, p); } \
+float4 we_tex_bias_##NAME(T t, SamplerState s, traductor.P p, float b) { return t.SampleBias(s, p, b); }
 #endif
-#define WE_LEVELS(NAME, T, P) \
-float4 we_tex_level_##NAME(T t, SamplerState s, P p, float l) { return t.SampleLevel(s, p, l); } \
-float4 we_tex_grad_##NAME(T t, SamplerState s, P p, P x, P y) { return t.SampleGrad(s, p, x, y); }
+#define WE_LEVELS(NAME, T, traductor.P) \
+float4 we_tex_level_##NAME(T t, SamplerState s, traductor.P p, float l) { return t.SampleLevel(s, p, l); } \
+float4 we_tex_grad_##NAME(T t, SamplerState s, traductor.P p, traductor.P x, traductor.P y) { return t.SampleGrad(s, p, x, y); }
 WE_TEXTURE(flat, Texture2D<float4>, float2)
 WE_TEXTURE(cube, TextureCube<float4>, float3)
 WE_TEXTURE(volume, Texture3D<float4>, float3)

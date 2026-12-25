@@ -1,0 +1,7 @@
+/// `ventanas`: what the other packages need of Windows. They reach it from branches on the system and it only
+/// takes and gives plain data, so that nothing of it is in any other build.
+Package {
+    name: "ventanas"
+    version: "0.1.0"
+    caps: [.Fs, .Env]
+}

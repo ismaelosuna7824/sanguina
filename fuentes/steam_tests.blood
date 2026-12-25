@@ -161,7 +161,7 @@ test "a release is installed only when both hashes match" {
         std.sys.write_text("$install/old", "x")?
         let zip = "$base/r.zip"
         if std.os.target() is .Windows {
-            let _ = run_tool(UNZIPPER, ["-a", "-cf", zip.clone(), "-C", source.clone(), BIN_NAME.clone()])?
+            let _ = run_tool("tar.exe", ["-a", "-cf", zip.clone(), "-C", source.clone(), BIN_NAME.clone()])?
         } else {
             let _ = run_tool("/usr/bin/ditto", ["-c", "-k", source.clone(), zip.clone()])?
         }

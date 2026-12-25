@@ -141,7 +141,7 @@ priv fn vertex_layout(attributes: [traductor.Attribute]) -> grafica.VertexLayout
 
 /// Builds a pass. Fails if its shader needs what scenes do not have, or did not compile before.
 fn Scene.build_pass(mut s: Scene, mut g: grafica.Gpu, l: Load, move spec: PassSpec) -> Pass needs { grafica.Metal } fails { Error } {
-    let shader_key = std.hash.xxh64(spec.shader.source, 0)
+    let shader_key = std.hash.xxh64(spec.shader.msl, 0)
     if l.broken.contains(shader_key) { fail Error.Shader { message: "Metal does not compile it" } }
     let bindings: Vec<Binding> = []
     for t in spec.shader.vertex.textures {
@@ -163,9 +163,9 @@ fn Scene.build_pass(mut s: Scene, mut g: grafica.Gpu, l: Load, move spec: PassSp
     let layout = if spec.of_particles { particle_layout(spec.shader.vertex.attributes) } else { vertex_layout(spec.shader.vertex.attributes) }
     let spec_of_particles = spec.of_particles
     let PassSpec { shader, textures, pages, scripted: scripts, animated: tracks, format, blend, write_mask, depth, culls, geometry, target, copies, .. } = move spec
-    let traductor.Shader { source, .. } = move shader
+    let traductor.Shader { msl, .. } = move shader
     let pipeline = g.pipeline(grafica.PipelineDesc {
-        source: move source, vertex: traductor.VERTEX_ENTRY, fragment: traductor.FRAGMENT_ENTRY
+        source: move msl, vertex: traductor.VERTEX_ENTRY, fragment: traductor.FRAGMENT_ENTRY
         layout: move layout, format, blend, write_mask, depth, cull_back: culls
     })
     s.pipelines.push(pipeline)

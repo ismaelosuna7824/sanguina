@@ -1,0 +1,67 @@
+/// Where Windows keeps the files of the application, of its user and of Steam.
+namespace ventanas
+
+/// The folder of the application in `%LOCALAPPDATA%`.
+priv const APP_DIR: str = "Sanguina"
+
+/// A folder under `%LOCALAPPDATA%\Sanguina`, or that folder itself for `""`.
+pub fn folder(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(root) = local_folder(APP_DIR) else { return .None }
+    .Some(if name.is_empty() { root } else { std.path.join_in(.Windows, root, name) })
+}
+
+priv fn local_folder(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(local) = std.sys.Env.var("LOCALAPPDATA") else { return .None }
+    if !std.path.is_abs_in(.Windows, local) { return .None }
+    .Some(std.path.join_in(.Windows, local, name))
+}
+
+/// The folders of `STEAM_PATH`, our own library, and where Steam usually is. There can be several in
+/// `STEAM_PATH`, with `;` between them: the application adds the ones that the registry names.
+pub fn steam_roots(chosen: Option<str>, own_library: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if chosen is .Some(list) {
+        for path in list.split(";") {
+            // Steam writes some of its paths with `/`.
+            let clean = std.text.trim_view(path).to_owned().replace("/", "\\")
+            if !clean.is_empty() { push_path(mut out, clean) }
+        }
+    }
+    if own_library is .Some(root) { push_path(mut out, root) }
+    push_path(mut out, "C:\\Program Files (x86)\\Steam")
+    push_path(mut out, "C:\\Program Files\\Steam")
+    for drive in ["D", "E", "F", "G"] {
+        push_path(mut out, "$drive:\\Steam")
+        push_path(mut out, "$drive:\\SteamLibrary")
+    }
+    out
+}
+
+priv fn push_path(mut paths: Vec<str>, path: str) {
+    for known in paths { if std.text.eq_ignore_ascii_case(known, path) { return } }
+    paths.push(path.clone())
+}
+
+/// The program `name` beside our own, in the folders of `PATH`, and where winget puts links to programs.
+pub fn find_tool(name: str, own_dir: Option<str>, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = []
+    if own_dir is .Some(d) { dirs.push(d.clone()) }
+    for d in path.split(";") { dirs.push(d.clone()) }
+    if local_folder("Microsoft\\WinGet\\Links") is .Some(d) { dirs.push(d) }
+    for d in dirs {
+        if !std.path.is_abs_in(.Windows, d) || d.contains("..") { continue }
+        let file = std.path.join_in(.Windows, d, "$name.exe")
+        if is_file(file) { return .Some(file) }
+    }
+    .None
+}
+
+/// Whether the user named this program themselves, and it is there.
+pub fn is_program(path: str) -> bool needs { std.sys.Fs } { std.path.is_abs_in(.Windows, path) && is_file(path) }
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether `path` is `root` or lies in it. Both must be resolved already.
+pub fn is_under(path: str, root: str) -> bool { path == root || std.path.is_under_in(.Windows, path, root) }

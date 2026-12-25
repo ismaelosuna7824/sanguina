@@ -120,7 +120,7 @@ priv fn json_text(v: Option<std.json.Value>, key: str) -> Option<str> {
     field.as_str()
 }
 
-priv fn combo_defaults(lines: Vec<str>) -> std.BTreeMap<str, i64> {
+pub fn combo_defaults(lines: Vec<str>) -> std.BTreeMap<str, i64> {
     let out = std.BTreeMap.new<str, i64>()
     for line in lines {
         let at = line.find("[COMBO]") ?? continue

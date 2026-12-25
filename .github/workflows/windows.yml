@@ -2,7 +2,7 @@ name: Windows
 
 on:
   push:
-    branches: [windows]
+    branches: [windows, windows-app]
   workflow_dispatch:
 
 permissions:
@@ -45,8 +45,7 @@ jobs:
       - name: Compare with the macOS application before the branch
         run: |
           blood pkg fetch
-          # The last commit of `main` that this branch has; `origin/main` once it is there.
-          scripts/macos_unchanged.sh 5857942
+          scripts/macos_unchanged.sh origin/main
 
   test:
     name: ${{ matrix.group }}
@@ -56,12 +55,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { group: data, packages: "formatos biblioteca simulacion fuentes" }
+          - { group: data, packages: "formatos ventanas biblioteca simulacion fuentes" }
           - { group: shaders, packages: "traductor" }
           - { group: graphics, packages: "grafica live2d sonando" }
           - { group: scenes, packages: "guion escena" }
           - { group: sound, packages: "audio" }
           - { group: application, packages: "fondo" }
+          - { group: manager, packages: "ventanas_gestor gestor" }
     defaults:
       run:
         shell: pwsh

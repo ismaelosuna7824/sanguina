@@ -1,5 +1,4 @@
-/// What the Unix tests of `steam_tests.blood` check with `/bin/sh`, with PowerShell in its place, and
-/// the pure parts that only Windows uses.
+/// What the Unix tests of `steam_tests.blood` check with `/bin/sh`, with PowerShell in its place.
 namespace fuentes.steam
 
 /// Writes a script and returns the program that runs it, with its first arguments: on Windows only
@@ -9,26 +8,6 @@ priv fn windows_script(dir: str, body: str) -> (str, Vec<str>) needs { std.sys.F
     // The program writes UTF-8, like .NET when its output is redirected.
     std.sys.write_text(path, "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($$false)\r\n$body\r\n")?
     ("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path])
-}
-
-test "the headers of every response come before the body" {
-    let one = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"
-    assert fuentes.windows.body_start(one) == .Some(one.len() - 4)
-    let two = "HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 9\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n$one"
-    let at = fuentes.windows.body_start(two) ?? 0
-    assert two[at..] == "body"
-    assert fuentes.curl.content_length(two[..at]) == 4
-    // Until the last header has arrived there is no body.
-    for cut in 0..at { assert fuentes.windows.body_start(two[..cut]) is .None }
-    // A body that looks like headers is still one.
-    assert fuentes.windows.body_start("HTTP/2 200 \r\n\r\nHTTP/1.1 302 x\r\n\r\n") == .Some(15)
-    assert fuentes.windows.body_start("") is .None
-}
-
-test "the hash is on the second line of certutil in any language" {
-    let hash = "a1".repeat(32)
-    assert fuentes.windows.hash_line("Hash SHA256 de x:\r\n${std.text.ascii_upper_str(hash)}\r\nCertUtil: ok\r\n") == hash
-    assert fuentes.windows.hash_line("CertUtil: -hashfile FAILED") == ""
 }
 
 test "powershell stands for a program that signs in" {

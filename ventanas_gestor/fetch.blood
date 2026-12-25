@@ -1,0 +1,91 @@
+/// The downloads of an update, with the system's own curl. Everything here answers with the code of an error
+/// and its detail, both empty when it worked.
+namespace ventanas_gestor
+
+priv const HOPS: u64 = 5
+priv const MAX_SIGNATURE_BYTES: u64 = 512
+/// How long the silence of curl lasts at most before somebody asks whether to stop.
+priv const TICK_NS: u64 = 150_000_000
+
+/// Downloads `url` to `dest`, at most `max` bytes. Each address that the server sends it on to has to
+/// pass `follow`. `on_bytes` hears how much is there.
+pub fn fetch(url: str, dest: str, max: u64, timeout_s: u64, agent: str, follow: |str| -> bool, cancelled: || -> bool, on_bytes: |u64| -> ()) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let at = url.clone()
+    for _ in 0..HOPS {
+        let cmd = std.sys.command("curl.exe")
+        // `-q` first keeps the user's `.curlrc` out; without `--location` curl follows nothing.
+        cmd.args = [
+            "-q", "--proto", "=https", "--tlsv1.2", "--silent", "--show-error", "--globoff",
+            "--connect-timeout", "15", "--max-time", "$timeout_s", "--speed-limit", "1", "--speed-time", "30",
+            "--max-filesize", "$max", "--user-agent", agent.clone(), "--output", dest.clone(),
+            "--write-out", "%{http_code} %{redirect_url}", "--", at.clone(),
+        ]
+        let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { _ => return ("offline", "") }
+        child.close_stdin()
+        let said = std.bytes.Bytes.new()
+        let told: u64 = 0
+        loop {
+            if cancelled() {
+                child.abort()
+                return ("cancelled", "")
+            }
+            let open = match try child.read_stdout_within(mut said, TICK_NS) {
+                .Ok(n) => n > 0,
+                .Err(e) => e.kind == .TimedOut,
+            }
+            let size = bytes_in(dest)
+            // A server may not say how much it sends.
+            if size > max || said.len() > 16_384 {
+                child.abort()
+                return ("too_large", "")
+            }
+            if size != told {
+                told = size
+                on_bytes(size)
+            }
+            if !open { break }
+        }
+        let status = try { child.wait()? } catch { _ => return ("offline", "") }
+        let code = if status is .Code { code } { code } else { 1 }
+        if code == 63 { return ("too_large", "") }
+        if code != 0 { return ("offline", "") }
+        let answer = std.text.from_utf8_lossy(said)
+        let space = answer.find(" ") catch { std.NotFound => answer.len() }
+        let http: str = answer[..space].clone()
+        if http == "200" { return ("", "") }
+        if http == "403" || http == "429" { return ("limited", "") }
+        if !http.starts_with("3") { return ("server", http) }
+        at = std.text.trim_view(answer[std.num.min(space + 1, answer.len())..]).to_owned()
+        if !follow(at) { return ("redirect", "") }
+    }
+    ("redirect", "")
+}
+
+/// Downloads a manifest and its signature, the same address with `.sig`, into the folder `work`.
+pub fn fetch_manifest(url: str, work: str, max: u64, agent: str, follow: |str| -> bool, cancelled: || -> bool) -> (Vec<u8>, Vec<u8>, str, str) needs { std.sys.Fs, std.sys.Process } {
+    let file = std.path.join(work, "manifest")
+    let sign = std.path.join(work, "signature")
+    let (code, detail) = fetch(url, file, max, 30, agent, follow, cancelled, { _ => {} })
+    if !code.is_empty() { return ([], [], code, detail) }
+    let (missing, status) = fetch("$url.sig", sign, MAX_SIGNATURE_BYTES, 30, agent, follow, cancelled, { _ => {} })
+    if missing == "server" && status == "404" { return ([], [], "unsigned", "") }
+    if !missing.is_empty() { return ([], [], missing, status) }
+    try { (std.sys.Fs.read(file)?, std.sys.Fs.read(sign)?, "", "") } catch { e => ([], [], "disk", "$e") }
+}
+
+/// GitHub's answer to `url`, which only the hosts that pass `follow` may give. The file `file` holds it for a
+/// moment.
+pub fn fetch_text(url: str, file: str, max: u64, agent: str, follow: |str| -> bool, cancelled: || -> bool) -> (str, str, str) needs { std.sys.Fs, std.sys.Process } {
+    if std.path.parent_view(file) is .Some(folder) {
+        try { std.sys.Fs.make_dir_all(folder.to_owned())? } catch { e => return ("", "disk", "$e") }
+    }
+    let _ = try std.sys.Fs.remove(file)
+    defer { let _ = try std.sys.Fs.remove(file) }
+    let (code, detail) = fetch(url, file, max, 20, agent, follow, cancelled, { _ => {} })
+    if !code.is_empty() { return ("", code, detail) }
+    try { (std.sys.Fs.read_text(file)?, "", "") } catch { _ => ("", "answer", "") }
+}
+
+priv fn bytes_in(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}

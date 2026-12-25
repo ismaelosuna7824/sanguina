@@ -194,7 +194,7 @@ pub struct Tools {
     pub ffmpeg: Option<str>,
 }
 
-pub fn Tools.find(own_dir: Option<str>) -> Tools needs { std.sys.Fs, std.sys.Env } {
+pub fn Tools.find(own_dir: Option<str>) -> Tools needs { std.sys.Fs, std.sys.Env } { if std.os.target() is .Windows { let listed = std.sys.Env.var("PATH") ?? ""; return Tools { ytdlp: if std.sys.Env.var("FONDO_YTDLP") is .Some(c) { if ventanas.is_program(c) { .Some(c) } else { .None } } else { ventanas.find_tool("yt-dlp", own_dir, listed) }, ffmpeg: ventanas.find_tool("ffmpeg", own_dir, listed) } }
     let path = std.sys.Env.var("PATH") ?? ""
     let home = std.sys.Env.var("HOME")
     // The user may name another copy.
@@ -217,11 +217,10 @@ priv fn run_ytdlp(
     on_line: |str| -> (),
 ) -> str needs { std.sys.Process, std.sys.Clock } fails { YoutubeError } {
     // Python would run code that these name.
-    if std.os.target() is .Windows { fail YoutubeError { why: "importing from YouTube is not supported on Windows yet" } }
     let cmd = std.sys.command("/usr/bin/env")
     cmd.args = ["-u", "PYTHONPATH", "-u", "PYTHONHOME", "-u", "PYTHONSTARTUP", program.clone()]
     for a in args { cmd.args.push(a.clone()) }
-    cmd.cwd = cwd.clone()
+    cmd.cwd = cwd.clone(); if std.os.target() is .Windows { cmd = ventanas.without_env(cmd) }
     let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { e => fail YoutubeError { why: "Failed to start yt-dlp: $e" } }
     child.close_stdin()
     let start = std.sys.Clock.now()

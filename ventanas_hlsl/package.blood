@@ -1,0 +1,7 @@
+/// `ventanas_hlsl`: writes the shaders that `traductor` has checked for Direct3D 11. Only reached on Windows.
+Package {
+    name: "ventanas_hlsl"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "traductor" }]
+}

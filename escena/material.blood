@@ -53,7 +53,7 @@ fn Load.translate(mut l: Load, a: Assets, name: str, text: ShaderText, combos: s
     let vertex = traductor.Source { name: "$name.vert", text: text.vertex.clone() }
     let fragment = traductor.Source { name: "$name.frag", text: text.fragment.clone() }
     let out = try {
-        if std.os.target() is .Windows { traductor.translate_hlsl(vertex, fragment, combos, { path => a.read_include(path) })? } else {
+        if std.os.target() is .Windows { ventanas_hlsl.translate(vertex, fragment, combos, { path => a.read_include(path) })? } else {
             traductor.translate(vertex, fragment, combos, { path => a.read_include(path) })?
         }
     } catch {
@@ -142,7 +142,7 @@ fn Scene.material_shader(mut s: Scene, g: grafica.Gpu, mut l: Load, a: Assets, p
 }
 
 /// Whether an earlier attempt found that Metal does not compile a shader.
-fn Load.is_broken(l: Load, shader: traductor.Shader) -> bool { l.broken.contains(std.hash.xxh64(shader.source, 0)) }
+fn Load.is_broken(l: Load, shader: traductor.Shader) -> bool { l.broken.contains(std.hash.xxh64(shader.msl, 0)) }
 
 /// The constants of a material: the choices of the user, and then its own values.
 priv fn material_constants(m: biblioteca.MaterialPass, props: std.BTreeMap<str, std.json.Value>) -> std.BTreeMap<str, std.json.Value> {

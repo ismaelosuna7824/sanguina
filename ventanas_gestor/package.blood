@@ -1,0 +1,6 @@
+/// `ventanas_gestor`: what only the manager needs of Windows, in the way of `ventanas`.
+Package {
+    name: "ventanas_gestor"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Process]
+}

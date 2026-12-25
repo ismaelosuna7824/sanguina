@@ -196,7 +196,7 @@ priv fn Transfer.finish(move t: Transfer) -> str needs { std.sys.Process } fails
     let Transfer { child, url, notes, .. } = move t
     let out = try { child.close()? } catch { e => fail fuentes.Error.local("curl wait failed", e) }
     notes.push_str(out.stderr)
-    outcome(url, std.text.from_utf8_lossy(notes), out.status is .Code { code: 0 })?
+    outcome(url, if std.os.target() is .Windows { ventanas_sistema.plain_text(notes) } else { std.text.from_utf8_lossy(notes) }, out.status is .Code { code: 0 })?
 }
 
 /// Length announced by the last response in `notes` (earlier ones are redirects), or 0.

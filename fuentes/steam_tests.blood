@@ -331,7 +331,14 @@ test "the token store is recorded, and only it is deleted" {
         // A note that leaves the store, also through a link or `..`, deletes nothing.
         let outside = "$base/account.config"
         std.sys.write_text(outside, "keep")?
-        std.sys.Fs.symlink(base, "${paths.isolated_storage}/link")?
+        if std.os.target() is .Windows {
+            // The standard library makes no links there.
+            let cmd = std.sys.command("cmd.exe")
+            cmd.args = ["/d", "/c", "mklink", "/d", "${paths.isolated_storage}/link".replace("/", "\\"), base.replace("/", "\\")]
+            assert std.sys.Process.run_status(cmd)?.status == .Code(0)
+        } else {
+            std.sys.Fs.symlink(base, "${paths.isolated_storage}/link")?
+        }
         for path in [outside.clone(), "${paths.isolated_storage}/../../../../account.config", "${paths.isolated_storage}/link/account.config", "${paths.isolated_storage}/a/other.config"] {
             std.sys.write_text(note, path)?
             sign_out(paths)

@@ -21,6 +21,41 @@ pub fn end_command(pid: u32) -> std.sys.Command {
 /// of a program there, where the headers have to go.
 pub fn headers(notes: str) -> str { notes.replace("\n< ", "\n") }
 
+/// The arguments of curl without `--write-out`. The curl 8.8.0 that Windows 11 came with for a while then asks
+/// for the details of the certificate and ends with error 43 where that has a key of elliptic curves, such as
+/// GitHub, Wikimedia and Wallhaven.
+pub fn without_report(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < args.len() {
+        if args[at] == "--write-out" { at += 2; continue }
+        out.push(args[at].clone())
+        at += 1
+    }
+    out
+}
+
+/// What `--write-out` would have said, after `mark`, from what `curl --verbose` writes about a request for
+/// `url`: the last status and the last address. Before it, the error of curl. A line of the server starts with
+/// `< `, so it cannot pass for one of curl.
+pub fn report(notes: str, url: str, mark: str) -> str {
+    let status = "000"
+    let final_url = url.clone()
+    let error = ""
+    let next = "* Issue another request to this URL: '"
+    for line in notes.lines() {
+        if line.starts_with("< HTTP/") {
+            let words = line.trim().split(" ")
+            status = if words.len() > 2 { words[2].clone() } else { "000" }
+        } else if line.starts_with(next) {
+            final_url = line[next.len()..].trim().replace("'", "")
+        } else if line.starts_with("curl: (") {
+            error = line.trim()
+        }
+    }
+    "$error\n$mark$status $final_url\n"
+}
+
 /// The SHA-256 of a file in lower case hexadecimal, as `certutil` prints it on its second line in any
 /// language; empty when it could not.
 pub fn hash_line(output: str) -> str {

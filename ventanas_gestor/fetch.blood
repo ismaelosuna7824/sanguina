@@ -18,7 +18,8 @@ pub fn fetch(url: str, dest: str, max: u64, timeout_s: u64, agent: str, follow: 
             "-q", "--proto", "=https", "--tlsv1.2", "--silent", "--show-error", "--globoff",
             "--connect-timeout", "15", "--max-time", "$timeout_s", "--speed-limit", "1", "--speed-time", "30",
             "--max-filesize", "$max", "--user-agent", agent.clone(), "--output", dest.clone(),
-            "--write-out", "%{http_code} %{redirect_url}", "--", at.clone(),
+            // Not `--write-out`, with which the curl 8.8.0 of Windows 11 cannot talk to GitHub (error 43).
+            "--dump-header", "-", "--", at.clone(),
         ]
         let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { _ => return ("offline", "") }
         child.close_stdin()
@@ -35,7 +36,7 @@ pub fn fetch(url: str, dest: str, max: u64, timeout_s: u64, agent: str, follow: 
             }
             let size = bytes_in(dest)
             // A server may not say how much it sends.
-            if size > max || said.len() > 16_384 {
+            if size > max || said.len() > 65_536 {
                 child.abort()
                 return ("too_large", "")
             }
@@ -49,16 +50,29 @@ pub fn fetch(url: str, dest: str, max: u64, timeout_s: u64, agent: str, follow: 
         let code = if status is .Code { code } { code } else { 1 }
         if code == 63 { return ("too_large", "") }
         if code != 0 { return ("offline", "") }
-        let answer = std.text.from_utf8_lossy(said)
-        let space = answer.find(" ") catch { std.NotFound => answer.len() }
-        let http: str = answer[..space].clone()
+        let (http, next) = answer(std.text.from_utf8_lossy(said))
         if http == "200" { return ("", "") }
         if http == "403" || http == "429" { return ("limited", "") }
         if !http.starts_with("3") { return ("server", http) }
-        at = std.text.trim_view(answer[std.num.min(space + 1, answer.len())..]).to_owned()
+        at = next
         if !follow(at) { return ("redirect", "") }
     }
     ("redirect", "")
+}
+
+/// The status of the last answer in `headers`, after those of a proxy, and the address that it sends on to.
+priv fn answer(headers: str) -> (str, str) {
+    let (http, next) = ("", "")
+    for line in headers.lines() {
+        if line.starts_with("HTTP/") {
+            let words = line.trim().split(" ")
+            http = if words.len() > 1 { words[1].clone() } else { "" }
+            next = ""
+        } else if next.is_empty() && std.text.ascii_lower_str(line).starts_with("location:") {
+            next = line["location:".len()..].trim()
+        }
+    }
+    (http, next)
 }
 
 /// Downloads a manifest and its signature, the same address with `.sig`, into the folder `work`.

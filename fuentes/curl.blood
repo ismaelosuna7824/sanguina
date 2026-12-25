@@ -19,7 +19,7 @@ pub fn args(url: str, timeout_s: u64, extra: Vec<str>) -> Vec<str> {
         "--show-error", "--location", "--max-redirs", "5", "--max-time",
         "${std.num.max(timeout_s, 1u64)}", "--user-agent", USER_AGENT, "--globoff", if std.os.target() is .Windows { "--verbose" } else { "--dump-header" },
         if std.os.target() is .Windows { "--no-progress-meter" } else { "/dev/stderr" }, "--write-out", "%{stderr}\\n$TRAILER%{http_code} %{url_effective}\\n",
-    ]
+    ]; if std.os.target() is .Windows { out = ventanas_sistema.without_report(out) }
     for e in extra { out.push(e.clone()) }
     out.push("--")
     out.push(url.clone())
@@ -196,7 +196,7 @@ priv fn Transfer.finish(move t: Transfer) -> str needs { std.sys.Process } fails
     let Transfer { child, url, notes, .. } = move t
     let out = try { child.close()? } catch { e => fail fuentes.Error.local("curl wait failed", e) }
     notes.push_str(out.stderr)
-    outcome(url, if std.os.target() is .Windows { ventanas_sistema.plain_text(notes) } else { std.text.from_utf8_lossy(notes) }, out.status is .Code { code: 0 })?
+    outcome(url, if std.os.target() is .Windows { ventanas_sistema.report(ventanas_sistema.plain_text(notes), url, TRAILER) } else { std.text.from_utf8_lossy(notes) }, out.status is .Code { code: 0 })?
 }
 
 /// Length announced by the last response in `notes` (earlier ones are redirects), or 0.

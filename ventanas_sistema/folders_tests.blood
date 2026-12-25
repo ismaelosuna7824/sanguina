@@ -35,6 +35,14 @@ test "the headers of verbose curl read as plain ones" {
     assert headers(said).contains("\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n")
 }
 
+test "curl is not asked for the report that breaks 8.8.0, and its notes give the same" {
+    assert without_report(["-q", "--write-out", "%{http_code}", "--", "u"]) == ["-q", "--", "u"]
+    let moved = "* Trying\r\n< HTTP/1.1 200 Connection established\r\n< HTTP/2 302 \r\n< location: https://c.d/x?y=1\r\n* Issue another request to this URL: 'https://c.d/x?y=1'\r\n< HTTP/1.1 200 OK\r\n< X: * Issue another request to this URL: 'https://evil.example/'\r\n"
+    assert report(moved, "https://a.b/", "end ") == "\nend 200 https://c.d/x?y=1\n"
+    assert report("* Trying\r\ncurl: (6) Could not resolve host: a.b\r\n", "https://a.b/", "end ") == "curl: (6) Could not resolve host: a.b\nend 000 https://a.b/\n"
+    assert report("< HTTP/2 429 \r\ncurl: (22) x\r\n", "https://a.b/", "end ") == "curl: (22) x\nend 429 https://a.b/\n"
+}
+
 test "the hash is on the second line of certutil in any language" {
     let hash = "a1".repeat(32)
     assert hash_line("Hash SHA256 de x:\r\n${std.text.ascii_upper_str(hash)}\r\nCertUtil: ok\r\n") == hash

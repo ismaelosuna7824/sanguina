@@ -27,3 +27,10 @@ test "starting with the session of a folder of its own never reaches the registr
         assert starts_with_session("C:\\Users\\me") && !starts_with_session("/data/home")
     }
 }
+
+test "where an answer sends on to is in its headers" {
+    assert answer("HTTP/1.1 302 Found\r\nServer: x\r\nLocation: https://a.b/c\r\nlocation: https://evil.example/\r\n\r\n") == ("302", "https://a.b/c")
+    // What a proxy says comes first.
+    assert answer("HTTP/1.1 200 Connection established\r\nLocation: https://evil.example/\r\n\r\nHTTP/2 200 \r\n\r\n") == ("200", "")
+    assert answer("") == ("", "") && answer("HTTP/1.1") == ("", "")
+}

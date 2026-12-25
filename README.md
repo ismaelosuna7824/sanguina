@@ -84,10 +84,12 @@ although the card takes no more power. Next to the clock, without a wallpaper, t
 
 ## Storage
 
-| | Sanguina 1.0.0 | frame-rust for Mac 3.2.0 |
+| | Sanguina 1.1.0 | frame-rust 3.2.0 |
 |---|---:|---:|
-| App on disk | **9.2 MB** | 43.9 MB |
-| Download (DMG) | **4.6 MB** | 23.0 MB |
+| macOS, app on disk | **8.6 MB** | 43.9 MB |
+| macOS, download (DMG) | **4.5 MB** | 23.0 MB |
+| Windows, app on disk | **10.8 MB** | 125.4 MB |
+| Windows, installer | **5.6 MB** | 43.9 MB |
 
 ## Features
 
@@ -134,7 +136,7 @@ Later versions arrive from inside the app: **Settings > About**.
 
 For Windows 10 or 11, x86-64. It was tested on Windows 11 only.
 
-1. Download the `-setup.exe` from [1.1.0](https://github.com/ismaelosuna7824/sanguina/releases/tag/v1.1.0). It installs for
+1. Download the `-setup.exe` from [latest release](https://github.com/ismaelosuna7824/sanguina/releases/latest). It installs for
    you alone and does not ask for an administrator.
 2. It has no certificate, so SmartScreen may stop it the first time: **More info > Run anyway**.
 

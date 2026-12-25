@@ -72,16 +72,19 @@ is touched, and what changes is written down in the list kept outside of the rep
 
 ## `gestor`
 
-- It is installed in `%LOCALAPPDATA%\Programs\Sanguina\app` and what uninstalls it is one folder up: an update changes the files of `app` one by one,
-  because Windows renames a program that runs but not its folder, and undoes every step when one fails. A power cut in those milliseconds can leave
-  files of two versions; the installer repairs that.
+- It is installed in `%LOCALAPPDATA%\Programs\Sanguina`. There is no program to uninstall it: the list of programs starts `sanguina.exe
+  --desinstalar` (`host_remove_win.c`), or `--desinstalar-callado`, which asks nothing and keeps the wallpapers.
+- An update changes the files one by one, because Windows renames a program that runs but not its folder. A marker beside them says that it goes
+  on, `sanguina.exe` is the last and takes its place in one step, and the next start undoes a change that did not get there
+  (`host_update_win.c`). `scripts/windows/try-swap.c` ends it at every step, and the repair too; CI runs it.
 - The updater downloads `Sanguina-<version>-windows-x86_64.zip`, which `update-windows.json` describes: like the one of macOS, with `minimum_windows`
   (`MINIMUM` in `ventanas_gestor/update.blood`, which the scripts read too). `scripts/package-windows.ps1` makes and signs it.
 - Data is in `%LOCALAPPDATA%\Sanguina`, and in another folder with `--raiz`. Such a run keeps its hands off everything else: no hotkeys, and
   starting with the session is only written in its own folder.
 - A page of the interface for tests: start it with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` and drive it from outside with
   the protocol of the browser's tools, also through SSH. That is how every screen was looked at.
-- Three seconds after the window closes, the heap and the working set go back to Windows.
+- The window is painted by the processor, and its lists are layers of their own (`windows.css`): without that a scroll paints everything again.
+- `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` names another WebView2, or none, to see the message.
 - The page is the one of macOS: `empaquetar.ps1` puts the texts of `windows/i18n` over its own, hides what Windows has not (`windows.css`) and changes the
   keys and the command for yt-dlp. It stops when a text that it changes is no longer there.
 - Not there: the lock screen (a feature of macOS); a signature of the programs, so SmartScreen warns; Windows on ARM.

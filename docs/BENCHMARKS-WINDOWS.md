@@ -43,18 +43,24 @@ Sanguina / frame-rust, medians of three rounds.
 
 ## The manager
 
-One run each on the same PC, 30 seconds at rest without a wallpaper (20 for Sanguina), with every process of the web view. A single run, so
-small differences mean nothing.
+Both with the same 96 wallpapers, the same page and the same size of the window, 100 % scale, no wallpaper playing. Every process of the
+web view is counted. Sanguina does not touch its working sets; frame-rust empties its own and those of the browser, three seconds after its
+window opens and later. So only the private commit compares like with like.
 
-| Sanguina / frame-rust | Private commit, MB | Working set, MB | Private working set, MB | CPU, Mcycles/s | Switches/s |
+| Sanguina / frame-rust 3.2.0 | Private commit, MB | Private working set, MB | Working set, MB | GPU memory, MB | CPU, Mcycles/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Started next to the clock | 4.6 / 3.3 | 0.8 / 15.9 | 0.2 / 1.8 | 0.11 / 0.25 | 0 / 1.0 |
-| Window open | 226 / 201 | 375 / 108 | 96 / 39 | 7.2 / 21.4 | 13 / 77 |
-| Window closed again | 6.2 / 4.9 | 1.5 / 3.5 | 0.6 / 1.1 | 0.11 / 0.18 | 0 / 2.0 |
+| Window in front, at rest | 120-129 / 256-289 | 84-92 / 26-31 | 350-365 / 62-73 | 0 / 89-124 | 0.3-6 / 1-12 |
+| Window, scrolling without a pause | 130 / 288 | 96 / 73 | 440 / 165 | 0 / 101 | 1378 / 1030 |
+| Window behind another one | 121-132 / 250-255 | 57-66 / 62-67 | 278-295 / 157-161 | 0 / 70-78 | 7-8 / 24-32 |
+| Started next to the clock | 4.7 / 2.3-3.3 | 1.7 / 0.3-1.8 | 12.6 / 0.8-15.9 | | 0.05 / 0.14-0.25 |
+| Window closed again | 6.5 / 4.0-4.9 | 3.1 / 1.0-1.1 | 26.0 / 3.4-3.5 | | 0.02 / 0.18 |
 
-frame-rust has less private commit in every state, and less memory with its window open, where it empties working sets. The two windows did not
-show the same screen. Sanguina empties its own working set once, three seconds after it starts or its window closes, so its two small working
-sets are the result of that and not of needing less.
+Two or three rounds, except for scrolling and the tray: one. **frame-rust needs less next to the clock, and less processor while its list is
+scrolled.** Sanguina paints its window with the processor (`--disable-gpu`), because the driver of the graphics card kept 80 to 160 MB of
+private commit for it.
+
+Next to the clock, 2 MB of the 4.7 are two blocks that the runtime of Blood takes at the start and hardly uses (a slab chunk and an arena,
+1 MiB each): `VirtualAlloc` commits them whole. After the window the browser's library stays in the process.
 
 ## How
 

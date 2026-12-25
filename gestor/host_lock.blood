@@ -1,0 +1,87 @@
+/// The lock screen of macOS, on the package `bloqueo` and `host_lock.m`.
+namespace gestor
+
+pub extern service LockBridge {
+    priv fn lock_saves_power() -> i32 = "gestor_lock_saves_power"
+    priv fn lock_refresh(root: [u8]) -> i32 = "gestor_lock_refresh"
+}
+
+/// Why the lock screen could not be changed: `code` has a text `lock.error.<code>`, `detail` is its `{detail}`.
+@derive(Eq, Show, std.Json)
+pub struct LockError { pub code: str, pub detail: str = "" }
+
+@derive(Eq, Show)
+pub enum LockState {
+    /// macOS has no aerial of its own yet, and ours has to be a copy of one.
+    NoAerial
+    /// Ours can be installed.
+    Ready
+    /// It is there; `chosen` is how many places show it.
+    Ours { chosen: u64, whole: bool }
+    /// The files of macOS are not as they are known.
+    Strange { why: str }
+}
+
+/// The tests put a stand-in here, so that none of them reaches the wallpaper of whoever runs them.
+pub service LockScreen default LockScreen.Live {
+    fn state(p: bloqueo.Place) -> LockState fails { LockError }
+    /// Adds the movie, or changes it, and chooses it.
+    fn install(p: bloqueo.Place, video: str, thumb: str) fails { LockError }
+    /// Puts back what macOS took away; false when nothing was missing.
+    fn repair(p: bloqueo.Place, video: str) -> bool fails { LockError }
+    /// Takes everything of ours away and gives the user's own choice back.
+    fn remove(p: bloqueo.Place) fails { LockError }
+    /// Makes macOS read `p` again. Does nothing for any folder but the user's real one.
+    fn refresh(p: bloqueo.Place)
+    /// On battery or in Low Power Mode.
+    fn saves_power() -> bool
+}
+
+pub layer LockScreen.Live: LockScreen needs { LockBridge, bloqueo.Marks, std.sys.Clock, std.sys.Fs } {
+    fn state(p: bloqueo.Place) -> LockState fails { LockError } {
+        let s = try { bloqueo.state(p)? } catch { e => fail disk_error(e) }
+        match s.phase {
+            .NoList | .NoAerial => .NoAerial,
+            .Strange { why } => .Strange { why: why.clone() },
+            .Ready => .Ready,
+            .Installed => .Ours { chosen: s.chosen, whole: true },
+            .Damaged { .. } | .Replaced => .Ours { chosen: s.chosen, whole: false },
+        }
+    }
+    fn install(p: bloqueo.Place, video: str, thumb: str) fails { LockError } {
+        if parent_dir(p.backup) is .Some(d) { let _ = try std.sys.Fs.make_dir_all(d) }
+        try { bloqueo.install(p, video, thumb, std.sys.Clock.wall().ns)? } catch {
+            bloqueo.MacError { why } => fail LockError { code: "disk", detail: why },
+            std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }),
+            e => fail store_error(e),
+        }
+    }
+    fn repair(p: bloqueo.Place, video: str) -> bool fails { LockError } {
+        try { bloqueo.repair(p, .Some(video.clone()), std.sys.Clock.wall().ns)? } catch {
+            bloqueo.MacError { why } => fail LockError { code: "disk", detail: why },
+            std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }),
+            e => fail store_error(e),
+        }
+    }
+    fn remove(p: bloqueo.Place) fails { LockError } {
+        try { bloqueo.remove(p, std.sys.Clock.wall().ns)? } catch {
+            std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }),
+            e => fail store_error(e),
+        }
+    }
+    fn refresh(p: bloqueo.Place) { let _ = LockBridge.lock_refresh(std.bytes.of_str(p.root)) }
+    fn saves_power() -> bool { LockBridge.lock_saves_power() != 0 }
+}
+
+/// Another program at the same files is worth a second try.
+priv fn disk_error(e: std.sys.IoError) -> LockError { if e.kind is .WouldBlock { LockError { code: "busy" } } else { LockError { code: "disk", detail: "$e" } } }
+
+priv fn store_error(e: bloqueo.StoreError) -> LockError {
+    match e {
+        .NoList | .NoAerial => LockError { code: "no_aerial" },
+        .Strange { why } => LockError { code: "strange", detail: why.clone() },
+        .BadVideo { why } => LockError { code: "movie", detail: why.clone() },
+        .BadStill | .NoVideo => LockError { code: "movie" },
+        .Changed { .. } => LockError { code: "busy" },
+    }
+}

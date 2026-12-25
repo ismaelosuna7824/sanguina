@@ -1,0 +1,262 @@
+/// Binary property lists, read from files that anybody may have written: every place in them is checked, and what is not
+/// understood is refused. Values that this package does not touch are written as they were read.
+namespace bloqueo
+
+@derive(Copy, Eq, Show)
+priv enum PlistKind { Null, False, True, Int, Real, Date, Data, Text, Uid, List, Dict }
+
+/// One value. Which fields count depends on the kind.
+@derive(Eq, Show)
+struct Plist {
+    kind: PlistKind
+    /// `Int`, `Real`, `Date`, `Uid`: the bytes of the number as the file has them. `Data`: its bytes.
+    bytes: Vec<u8> = []
+    text: str = ""
+    /// `Dict`: the names of `items`.
+    keys: Vec<str> = []
+    items: Vec<Plist> = []
+}
+
+/// The largest list that is read; those of macOS have a few kilobytes.
+priv const MAX_PLIST: u64 = 16_777_216
+/// Limits of what a list may become once every reference is followed.
+priv const MAX_PLIST_VALUES: u64 = 200_000
+priv const MAX_PLIST_DEPTH: u64 = 48
+
+fn Plist.of_text(s: str) -> Plist { Plist { kind: .Text, text: s.clone() } }
+fn Plist.of_data(b: [u8]) -> Plist { Plist { kind: .Data, bytes: b.to_vec() } }
+fn Plist.list(move items: Vec<Plist>) -> Plist { Plist { kind: .List, items: move items } }
+fn Plist.dict() -> Plist { Plist { kind: .Dict } }
+
+/// A date from nanoseconds since 1970.
+fn Plist.of_time(ns: i64) -> Plist {
+    let seconds = ns.to_f64() / 1_000_000_000.0 - 978_307_200.0
+    let b: Vec<u8> = []
+    b.push_u64_be(seconds.to_bits())
+    Plist { kind: .Date, bytes: move b }
+}
+
+/// Where `key` is among the items of a dictionary.
+fn Plist.find(p: Plist, key: str) -> Option<u64> {
+    if !(p.kind is .Dict) { return .None }
+    p.keys.find_index({ k => k == key })
+}
+
+fn Plist.get(p: Plist, key: str) -> Option<view Plist> {
+    if p.find(key) is .Some(i) { .Some(p.items[i]) } else { .None }
+}
+
+fn Plist.set(mut p: Plist, key: str, move value: Plist) {
+    if p.find(key) is .Some(i) { p.items[i] = move value } else {
+        p.keys.push(key.clone())
+        p.items.push(move value)
+    }
+}
+
+// ---- reading ------------------------------------------------------------------------------------
+
+priv struct PlistReader { b: [u8], places: Vec<u64>, wide: u64, left: u64 = MAX_PLIST_VALUES, room: u64 = MAX_PLIST }
+
+priv fn bad_plist(why: str) -> Damaged { Damaged { why: "the property list $why" } }
+
+/// A number of `n` bytes, 8 at most.
+priv fn be_number(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | b[at + i].to_u64() }
+    v
+}
+
+fn Plist.read(b: [u8]) -> Plist fails { Damaged } {
+    if b.len() < 41 || b.len() > MAX_PLIST || b[0..8] != b"bplist00"[0..8] { fail bad_plist("is not a binary one") }
+    let end = b.len() - 32
+    let size = b[end + 6].to_u64()
+    let wide = b[end + 7].to_u64()
+    let count = be_number(b, end + 8, 8)
+    let top = be_number(b, end + 16, 8)
+    let table = be_number(b, end + 24, 8)
+    if size == 0 || size > 8 || wide == 0 || wide > 8 || table < 9 || table > end || count > end || count * size > end - table || top >= count { fail bad_plist("has a broken end") }
+    let places: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = be_number(b, table + i * size, size)
+        if at < 8 || at >= table { fail bad_plist("names a place outside of it") }
+        places.push(at)
+    }
+    // Nothing that is read may reach into the table.
+    let r = PlistReader { b: b[..table], places: move places, wide }
+    r.value(top, 0)?
+}
+
+fn PlistReader.value(mut r: PlistReader, index: u64, depth: u64) -> Plist fails { Damaged } {
+    if depth > MAX_PLIST_DEPTH || r.left == 0 { fail bad_plist("has too much in it") }
+    r.left -= 1
+    let at = r.places[index]
+    let mark = r.b[at]
+    let low = (mark & 15).to_u64()
+    match mark >> 4 {
+        0 => match low { 0 => Plist { kind: .Null }, 8 => Plist { kind: .False }, 9 => Plist { kind: .True }, _ => fail bad_plist("has a value of an unknown kind") },
+        1 => if low <= 4 { Plist { kind: .Int, bytes: r.take(at + 1, 1u64 << low)?.to_vec() } } else { fail bad_plist("has a number of an unknown size") },
+        2 => if low == 2 || low == 3 { Plist { kind: .Real, bytes: r.take(at + 1, 1u64 << low)?.to_vec() } } else { fail bad_plist("has a number of an unknown size") },
+        3 => if low == 3 { Plist { kind: .Date, bytes: r.take(at + 1, 8)?.to_vec() } } else { fail bad_plist("has a date of an unknown kind") },
+        4 => {
+            let (from, n) = r.length(at, low)?
+            Plist { kind: .Data, bytes: r.take(from, n)?.to_vec() }
+        }
+        5 | 7 => {
+            let (from, n) = r.length(at, low)?
+            Plist { kind: .Text, text: std.text.from_utf8_slice(r.take(from, n)?) ?? fail bad_plist("has a text that is not one") }
+        }
+        6 => {
+            let (from, n) = r.length(at, low)?
+            Plist { kind: .Text, text: read_utf16(r.take(from, n * 2)?)? }
+        }
+        8 => Plist { kind: .Uid, bytes: r.take(at + 1, low + 1)?.to_vec() },
+        10 => {
+            let (from, n) = r.length(at, low)?
+            Plist { kind: .List, items: r.items(from, n, depth)? }
+        }
+        13 => {
+            let (from, n) = r.length(at, low)?
+            let keys: Vec<str> = []
+            for k in r.items(from, n, depth)? {
+                if !(k.kind is .Text) || keys.contains(k.text) { fail bad_plist("has a name that is not one") }
+                keys.push(k.text.clone())
+            }
+            Plist { kind: .Dict, keys: move keys, items: r.items(from + n * r.wide, n, depth)? }
+        }
+        _ => fail bad_plist("has a value of an unknown kind"),
+    }
+}
+
+fn PlistReader.items(mut r: PlistReader, from: u64, n: u64, depth: u64) -> Vec<Plist> fails { Damaged } {
+    let _ = r.take(from, n * r.wide)?
+    let out: Vec<Plist> = []
+    for i in 0..n {
+        let index = be_number(r.b, from + i * r.wide, r.wide)
+        if index >= r.places.len() { fail bad_plist("names a value that it does not have") }
+        out.push(r.value(index, depth + 1)?)
+    }
+    out
+}
+
+/// Bytes of a value. They are counted, because a small file can name the same ones many times.
+fn PlistReader.take(mut r: PlistReader, from: u64, n: u64) -> [u8] fails { Damaged } {
+    if from > r.b.len() || n > r.b.len() - from { fail bad_plist("is cut") }
+    if n > r.room { fail bad_plist("has too much in it") }
+    r.room -= n
+    r.b[from..from + n]
+}
+
+/// Where the contents start and how many there are.
+fn PlistReader.length(r: PlistReader, at: u64, low: u64) -> (u64, u64) fails { Damaged } {
+    if low < 15 { return (at + 1, low) }
+    if at + 2 > r.b.len() || r.b[at + 1] >> 4 != 1 || r.b[at + 1] & 15 > 3 { fail bad_plist("has a length that is not one") }
+    let size = 1u64 << (r.b[at + 1] & 15).to_u64()
+    if size > r.b.len() - at - 2 { fail bad_plist("is cut") }
+    let n = be_number(r.b, at + 2, size)
+    if n > r.b.len() { fail bad_plist("is cut") }
+    (at + 2 + size, n)
+}
+
+priv fn read_utf16(b: [u8]) -> str fails { Damaged } {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let c = be_number(b, i, 2)
+        i += 2
+        if c >= 0xd800 && c < 0xe000 {
+            if c >= 0xdc00 || i + 1 >= b.len() { fail bad_plist("has a text that is not one") }
+            let d = be_number(b, i, 2)
+            if d < 0xdc00 || d >= 0xe000 { fail bad_plist("has a text that is not one") }
+            i += 2
+            c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00)
+        }
+        let _ = out.push_scalar(c.to_u32())
+    }
+    out.to_str() ?? fail bad_plist("has a text that is not one")
+}
+
+// ---- writing ------------------------------------------------------------------------------------
+
+/// The whole file.
+fn Plist.write(p: Plist) -> Vec<u8> {
+    let count = p.count()
+    let wide: u64 = if count < 0x100 { 1 } else if count < 0x10000 { 2 } else { 4 }
+    let b: Vec<u8> = b"bplist00".to_vec()
+    let places: Vec<u64> = []
+    let _ = p.append(mut b, mut places, wide)
+    let table = b.len()
+    for at in places { b.push_u32_be(at.to_u32()) }
+    b.push_bytes([0u8, 0, 0, 0, 0, 0, 4, wide.to_u8()])
+    b.push_u64_be(places.len())
+    b.push_u64_be(places.len() - 1)
+    b.push_u64_be(table)
+    b
+}
+
+/// How many values the file has, names included.
+fn Plist.count(p: Plist) -> u64 {
+    let n: u64 = 1 + p.keys.len()
+    for x in p.items { n += x.count() }
+    n
+}
+
+/// Writes what is inside first, then the value, and answers its number.
+fn Plist.append(p: Plist, mut b: Vec<u8>, mut places: Vec<u64>, wide: u64) -> u64 {
+    let inside: Vec<u64> = []
+    for k in p.keys {
+        inside.push(places.len())
+        places.push(b.len())
+        push_text(mut b, k)
+    }
+    for x in p.items { inside.push(x.append(mut b, mut places, wide)) }
+    places.push(b.len())
+    match p.kind {
+        .Null => b.push(0u8),
+        .False => b.push(8u8),
+        .True => b.push(9u8),
+        .Int | .Real | .Date => {
+            let size: u8 = match p.bytes.len() { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => 4 }
+            b.push(match p.kind { .Int => 0x10u8, .Real => 0x20, _ => 0x30 } | size)
+            b.push_bytes(p.bytes)
+        }
+        .Uid => {
+            b.push(0x80u8 | (p.bytes.len() - 1).to_u8())
+            b.push_bytes(p.bytes)
+        }
+        .Data => {
+            push_length(mut b, 0x40, p.bytes.len())
+            b.push_bytes(p.bytes)
+        }
+        .Text => push_text(mut b, p.text),
+        .List => push_length(mut b, 0xa0, p.items.len()),
+        .Dict => push_length(mut b, 0xd0, p.items.len()),
+    }
+    for i in inside { for k in 0..wide { b.push((i >> ((wide - 1 - k) * 8) & 0xff).to_u8()) } }
+    places.len() - 1
+}
+
+priv fn push_length(mut b: Vec<u8>, mark: u8, n: u64) {
+    if n < 15 { b.push(mark | n.to_u8()) } else {
+        b.push(mark | 15)
+        b.push(0x12u8)
+        b.push_u32_be(n.to_u32())
+    }
+}
+
+priv fn push_text(mut b: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    if raw.all({ c => c < 128 }) {
+        push_length(mut b, 0x50, raw.len())
+        b.push_bytes(raw)
+        return
+    }
+    let units: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000 { units.push(c.to_u16()) } else {
+            units.push((0xd800 + ((c - 0x10000) >> 10)).to_u16())
+            units.push((0xdc00 + ((c - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+    push_length(mut b, 0x60, units.len())
+    for u in units { b.push_u16_be(u) }
+}

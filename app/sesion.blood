@@ -123,8 +123,8 @@ fn Session.settle(mut x: Session, so_far: Changes) -> Changes needs {
 } {
     let c = so_far
     let rests = x.is_asleep()
-    c.displays = (x.s.flags & S_DISPLAYS) != 0
     c.paused = x.w.update(x.s, x.now.policy(), c.policy || x.was_resting != rests, rests, x.now.language)
+    c.displays = x.w.has_moved
     x.was_resting = rests
     x.w.reveal(x.s.now)
     if !x.is_announced && x.w.all_shown() {

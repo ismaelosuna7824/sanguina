@@ -6,6 +6,8 @@ pub struct Options {
     pub settings: Settings = Settings {}
     /// Values for the parameters of a shader.
     pub given: Vec<shader.Setting> = []
+    /// Record it for the lock screen instead of playing it.
+    pub recording: Option<Recording> = .None
 }
 
 priv fn number(arg: str, value: str, min: f64, max: f64) -> f64 fails { Failure } {
@@ -24,6 +26,11 @@ priv fn language_of(args: [str]) -> Language {
 pub fn parse_args(args: [str]) -> Options fails { Failure } {
     let o = Options {}
     let s = Settings {}
+    // Without `bloqueo` its other names can be parameters of a shader.
+    let records = false
+    for a in args { records = records || a.starts_with("bloqueo=") }
+    let what = Recording { folder: "" }
+    let (wide, high): (u32, u32) = (0, 0)
     for a in args {
         let eq = a.find("=") catch { NotFound => {
             if !o.path.is_empty() { fail failure(.BadArgument, a) }
@@ -48,8 +55,20 @@ pub fn parse_args(args: [str]) -> Options fails { Failure } {
             "pausa" => { s.never_pause = !yes_or_no(a, value)? }
             "escuchar" => { s.listen = yes_or_no(a, value)? }
             "idioma" => { s.language = Language.parse(value) ?? fail failure(.BadArgument, a) }
+            "bloqueo" => {
+                if value.is_empty() { fail failure(.BadArgument, a) }
+                what.folder = value
+            }
+            "segundos" if records => { what.seconds = number(a, value, 1.0, 60.0)? }
+            "ancho" if records => { wide = number(a, value, 128.0, 16384.0)?.to_u32() }
+            "alto" if records => { high = number(a, value, 128.0, 16384.0)?.to_u32() }
             _ => o.given.push(shader.Setting { name: key, value })
         }
+    }
+    if records {
+        if (wide == 0) != (high == 0) { fail failure(.BadArgument, if wide == 0 { "ancho" } else { "alto" }) }
+        if wide != 0 { what.size = .Some((wide, high)) }
+        o.recording = .Some(what)
     }
     o.settings = s
     o
@@ -61,8 +80,8 @@ priv fn yes_or_no(arg: str, value: str) -> bool fails { Failure } {
     fail failure(.BadArgument, arg)
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    provide { Host, audio.Bridge, audio.Live, grafica.Metal, guion.Js } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { Host, Tape, bloqueo.Mac, audio.Bridge, audio.Live, grafica.Metal, guion.Js } {
         Host.lean()
         let args = std.os.args()
         let l = language_of(args)
@@ -75,6 +94,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         if o.path.is_empty() {
             std.sys.Stdio.eprintln(Note.Usage.say(l, []))
             return 2
+        }
+        // Only macOS has a lock screen that plays our movies.
+        if std.os.target() is .Windows && o.recording is .Some(_) {
+            std.sys.Stdio.eprintln("fondo: ${failure(.BadArgument, "bloqueo").say(l)}")
+            return 2
+        }
+        if o.recording is .Some(what) {
+            try { let _ = record(o, what)? } catch {
+                Cancelled {} => { return 1 }
+                Failure { cause, detail } => {
+                    let why = failure(cause, detail)
+                    say_event(why.event())
+                    std.sys.Stdio.eprintln("fondo: ${why.say(l)}")
+                    return 1
+                }
+            }
+            return 0
         }
         let x = Session.start(o.settings)
         let ended = try play(mut x, o)

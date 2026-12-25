@@ -118,7 +118,11 @@ priv fn sound_volume(o: biblioteca.SceneObject, props: std.BTreeMap<str, std.jso
 fn Scene.ensure_scripts(mut s: Scene, d: Doc) -> bool needs { guion.Js } {
     if !s.scripts.is_empty() { return true }
     if s.scripts_failed { return false }
-    let opened = try guion.Engine.open(d.canvas.0, d.canvas.1, d.props.clone())
+    let opened = if s.steady is .Some(steady) {
+        try guion.Engine.open_steady(d.canvas.0, d.canvas.1, d.props.clone(), steady)
+    } else {
+        try guion.Engine.open(d.canvas.0, d.canvas.1, d.props.clone())
+    }
     match move opened {
         .Ok(e) => s.scripts.push_linear(move e)
         .Err(e) => {

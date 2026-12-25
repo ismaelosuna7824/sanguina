@@ -59,6 +59,8 @@ pub fn Scene.frame(mut s: Scene, mut g: grafica.Gpu, to: grafica.Texture, input:
         let video = s.textures.videos[i]
         if !g.video_has_started(video) || s.is_texture_shown(g.video_texture(video)) { g.request_video(video, time.to_f64()) }
     }
+    // The submit shows what is decoded by then.
+    if s.steady is .Some(_) && !s.textures.videos.is_empty() { g.wait_videos() }
     if !s.scripts.is_empty() && !is_repeat { s.run_scripts(pointer, input.audio) }
     s.update_transforms(time, s.camera.parallax_shift)
 

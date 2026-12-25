@@ -1,0 +1,202 @@
+/// Which frames of a video file go where among the 240 per second. After `RealFramePlan` of Mayfly's Wallpaper Lab (MIT,
+/// see NOTICE).
+///
+/// When the screen is unlocked the player slows down and stops on a frame of level 0 or 1. Every eighth frame is a real
+/// one, and those between them are made:
+/// - 30 per second: every frame at 8k. 60: at 4k. 15, 120 and 240 fit too. A file of 30.00 plays 0.1 % slower.
+/// - Faster ones (50, 144): each eighth frame is the real one nearest in time.
+/// - Slower ones (24, 10): each real frame is at the nearest 8k, and none comes twice.
+namespace bloqueo
+
+/// A real frame and its place among the 240 per second.
+@derive(Copy, Eq, Show)
+priv struct Anchor { index: u64, frame: u64 }
+
+struct FramePlan {
+    /// The first is at 0.
+    anchors: Vec<Anchor>
+    /// How long the file is, up to where its first frame would come again.
+    frames: u64
+}
+
+/// The times at which the frames of a file are shown, in order. `segments`: the pieces of the file that are shown, four
+/// numbers each (where it starts and how long it is, in the file and on the screen).
+priv fn shown_times(times: [f64], segments: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for t in times {
+        if segments.len() < 4 {
+            out.push(t)
+            continue
+        }
+        for s in 0..segments.len() / 4 {
+            let from = segments[s * 4]
+            let length = segments[s * 4 + 1]
+            if t < from - 0.0001 || t >= from + length - 0.0001 { continue }
+            let rate = if length > 0.0 { segments[s * 4 + 3] / length } else { 1.0 }
+            out.push(segments[s * 4 + 2] + (t - from) * rate)
+        }
+    }
+    out.sort_by({ (a: f64, b: f64) -> std.Ordering => f64_order(a, b) })
+    out
+}
+
+/// The usual time between two frames.
+priv fn usual_gap(times: [f64]) -> f64 {
+    let gaps: Vec<f64> = []
+    for i in 1..std.num.max(times.len(), 1) {
+        let g = times[i] - times[i - 1]
+        if g > 0.001 { gaps.push(g) }
+    }
+    gaps.sort_by({ (a: f64, b: f64) -> std.Ordering => f64_order(a, b) })
+    if gaps.is_empty() { 1.0 / 30.0 } else { gaps[gaps.len() / 2] }
+}
+
+/// Every eighth frame.
+priv const STOP: u64 = 8
+
+priv fn plan_frames(times: [f64]) -> FramePlan fails { Damaged } {
+    let n = times.len()
+    if n < 2 { fail Damaged { why: "the video has fewer than two frames" } }
+    let slot = seconds_of(STOP)
+    let gap = usual_gap(times)
+    for spacing in [8u64, 4, 2, 1, 16] {
+        if std.f64.abs(seconds_of(spacing) / gap - 1.0) < 0.012 {
+            if n * spacing > MAX_FRAMES { fail Damaged { why: "the video is too long" } }
+            return FramePlan { anchors: [Anchor { index: i * spacing, frame: i } for i in 0..n], frames: n * spacing }
+        }
+    }
+    let slots = std.f64.round((times[n - 1] - times[0] + gap) / slot)
+    if !(slots < (MAX_FRAMES / STOP).to_f64()) { fail Damaged { why: "the video is too long" } }
+    let frames = std.num.max(slots.to_u64(), 1) * STOP
+    let anchors: Vec<Anchor> = []
+    if gap > slot {
+        for i in 0..n {
+            let index = std.f64.round((times[i] - times[0]) / slot).to_u64() * STOP
+            let is_new = if anchors.get_view(anchors.len() - std.num.min(anchors.len(), 1)) is .Some(last) { index > last.index } else { true }
+            if is_new && index < frames { anchors.push(Anchor { index, frame: i }) }
+        }
+    } else {
+        let k: u64 = 0
+        for s in 0..frames / STOP {
+            let wanted = times[0] + s.to_f64() * slot
+            while k + 1 < n && std.f64.abs(times[k + 1] - wanted) <= std.f64.abs(times[k] - wanted) { k += 1 }
+            anchors.push(Anchor { index: s * STOP, frame: k })
+        }
+    }
+    FramePlan { anchors: move anchors, frames }
+}
+
+/// The last real frame at or before `index`.
+fn FramePlan.before(p: FramePlan, index: u64) -> u64 {
+    let k: u64 = 0
+    while k + 1 < p.anchors.len() && p.anchors[k + 1].index <= index { k += 1 }
+    k
+}
+
+/// Where the real frame `k` is; for the one after the last, the end.
+fn FramePlan.place(p: FramePlan, k: u64) -> u64 { if k < p.anchors.len() { p.anchors[k].index } else { p.frames } }
+
+/// Which part of a file becomes the loop.
+@derive(Copy, Eq, Show)
+priv struct Cut {
+    /// Where the loop starts in the file.
+    start: u64
+    frames: u64
+    /// Frames at the end that turn into those before `start`.
+    blend: u64
+    repeats: u64
+}
+
+/// What a cut starts at and lasts, so that real frames stay where the player stops, in both files of a blend.
+priv const EVEN: u64 = 16
+
+/// `length`: the file's. `last`: where its last real frame is. `is_loop`: its end goes on with its beginning. `wanted`: how long the loop should be. A file that
+/// is a loop stays whole up to half as long again; a shorter one repeats until it is long enough.
+priv fn cut_loop(length: u64, last: u64, is_loop: bool, wanted: u64) -> Cut {
+    // Every loop starts anew at a keyframe, so it can have any length that has whole groups of its real frames.
+    let whole = length / 4 * 4
+    if is_loop && whole <= wanted + wanted / 2 && whole > 0 { return Cut { start: 0, frames: whole, blend: 0, repeats: times_to_fill(whole, wanted) } }
+    // After the last real frame there is nothing to go to.
+    let blend = std.num.min(BLEND, last / 4) / EVEN * EVEN
+    let frames = std.num.min(last - blend, wanted) / EVEN * EVEN
+    if frames <= blend { return Cut { start: 0, frames: std.num.max(whole, 4), blend: 0, repeats: times_to_fill(std.num.max(whole, 4), wanted) } }
+    Cut { start: blend, frames, blend, repeats: times_to_fill(frames, wanted) }
+}
+
+/// How many loops come nearest to `wanted`.
+priv fn times_to_fill(frames: u64, wanted: u64) -> u64 { std.num.max((wanted + frames / 2) / frames, 1) }
+
+/// Whether a step from the last frame to the first is like the steps on both sides of it: how different the pictures are.
+priv fn is_seamless(jump: f64, before: f64, after: f64) -> bool { jump <= std.num.max(before, after) * 1.5 + 0.5 }
+
+/// The mean difference of two pictures of the same size, from 0 to 255.
+priv fn difference(a: [u8], b: [u8]) -> f64 {
+    let sum: u64 = 0
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { sum += if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }.to_u64() }
+    sum.to_f64() / std.num.max(n, 1).to_f64()
+}
+
+/// How a file fills a video of another shape.
+@derive(Copy, Eq, Show)
+pub enum Fit {
+    /// Cut to the shape.
+    Fill
+    /// Whole, with black around it.
+    Fit
+    /// Whole, without its own shape.
+    Stretch
+    /// Its own pixels, in the middle.
+    Center
+}
+
+/// How a file is drawn: on a canvas of this size, through this transform (a, b, c, d, x, y).
+@derive(Copy)
+priv struct Canvas { width: u32, height: u32, fit: [f64; 6] }
+
+/// Upright, and never larger than the file is: the canvas is enlarged at the end, when it costs little. `about`: width,
+/// height and transform of the file.
+priv fn canvas_for(about: [f64], width: u32, height: u32, fit: Fit, flip_x: bool, flip_y: bool) -> Canvas fails { Damaged } {
+    let w = about[0]
+    let h = about[1]
+    let (a, b, c, d) = (about[2], about[3], about[4], about[5])
+    let left = std.num.min(a * w, 0.0) + std.num.min(c * h, 0.0)
+    let top = std.num.min(b * w, 0.0) + std.num.min(d * h, 0.0)
+    let shown_w = std.f64.abs(a * w) + std.f64.abs(c * h)
+    let shown_h = std.f64.abs(b * w) + std.f64.abs(d * h)
+    if !(shown_w >= 1.0 && shown_h >= 1.0 && shown_w <= 16384.0 && shown_h <= 16384.0) { fail Damaged { why: "the video has no size" } }
+    let across = width.to_f64() / shown_w
+    let down = height.to_f64() / shown_h
+    // How much the canvas is enlarged at the end.
+    let (grow_x, grow_y) = match fit {
+        .Fill => (std.num.max(across, down), std.num.max(across, down)),
+        .Fit => (std.num.min(across, down), std.num.min(across, down)),
+        .Stretch => (across, down),
+        .Center => (1.0f64, 1.0f64),
+    }
+    let cw = canvas_side(width, grow_x)
+    let ch = canvas_side(height, grow_y)
+    let sx = std.num.min(grow_x, 1.0)
+    let sy = std.num.min(grow_y, 1.0)
+    // The side that was rounded fills its canvas again.
+    if fit is .Fill {
+        let s = std.num.max(cw.to_f64() / shown_w, ch.to_f64() / shown_h)
+        sx = s
+        sy = s
+    }
+    if fit is .Stretch {
+        sx = cw.to_f64() / shown_w
+        sy = ch.to_f64() / shown_h
+    }
+    let x = (cw.to_f64() - shown_w * sx) / 2.0 - left * sx
+    let y = (ch.to_f64() - shown_h * sy) / 2.0 - top * sy
+    let out: [f64; 6] = [a * sx, b * sy, c * sx, d * sy, x, y]
+    if flip_x { for i in [0u64, 2, 4] { out[i] = if i == 4 { cw.to_f64() - out[i] } else { 0.0 - out[i] } } }
+    if flip_y { for i in [1u64, 3, 5] { out[i] = if i == 5 { ch.to_f64() - out[i] } else { 0.0 - out[i] } } }
+    Canvas { width: cw, height: ch, fit: out }
+}
+
+/// Even, and what grows by `grow` into `side`, if it grows.
+priv fn canvas_side(side: u32, grow: f64) -> u32 { std.num.max((side.to_f64() / std.num.max(grow, 1.0) / 2.0 + 0.5).to_u32() * 2, 64) }
+
+priv fn f64_order(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

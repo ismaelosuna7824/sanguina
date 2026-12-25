@@ -450,6 +450,16 @@ pub fn Gpu.read_rgba(mut g: Gpu, t: Texture) -> Vec<u8> needs { Metal } fails { 
     out
 }
 
+/// The `id<MTLTexture>` behind a texture, for other code that reads it in a queue of its own on the
+/// default device. Waits until the GPU has finished every frame. The pointer is borrowed: it is good
+/// until [[Gpu.free_texture]], and the reading has to end before a frame that draws to `t` is submitted.
+/// 0 for a layer, for a video, whose texture changes with each frame, and for a dead handle.
+pub fn Gpu.native_texture(mut g: Gpu, t: Texture) -> u64 needs { Metal } {
+    if g.info(t).is_none() { return 0 }
+    for v in g.videos { if v.texture == t { return 0 } }
+    Metal.native(g.host, t.id)
+}
+
 // ---- layers ------------------------------------------------------------------------------------
 
 pub const Gpu.LAYER_FORMAT: Format = .Bgra8

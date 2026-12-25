@@ -1101,6 +1101,40 @@
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-single-decode" /><span class="win-toggle-track"></span></label>
             </div>
+
+            <div class="win-setting-card is-column" id="lock-card">
+              <div class="setting-row-top">
+                <div>
+                  <div class="setting-title"><span id="lock-title" data-i18n="lock.title"></span> <span class="meta-chip is-accent" data-i18n="lock.experimental"></span></div>
+                  <div class="setting-desc" id="lock-desc" data-i18n="lock.desc"></div>
+                </div>
+                <label class="win-toggle"><input type="checkbox" id="lock-enabled" aria-labelledby="lock-title" aria-describedby="lock-desc" /><span class="win-toggle-track"></span></label>
+              </div>
+              <div class="setting-desc" id="lock-note"></div>
+              <div class="setting-row-top" id="lock-status-row">
+                <div class="setting-title" id="lock-status" role="status"></div>
+                <div class="header-actions">
+                  <button type="button" class="win-btn goes-out" id="lock-aerials" data-i18n="lock.openSettings"></button>
+                  <button type="button" class="win-btn" id="lock-now"></button>
+                  <button type="button" class="win-btn" id="lock-cancel" data-i18n="common.cancel"></button>
+                </div>
+              </div>
+              <div class="setting-desc" id="lock-reason"></div>
+              <div class="ws-dl-track" id="lock-progress" role="progressbar" aria-labelledby="lock-status" aria-valuemin="0" aria-valuemax="100"><div class="ws-dl-fill" id="lock-fill"></div></div>
+              <div class="upd-error-box" id="lock-error" role="alert"></div>
+              <div class="setting-row-top" id="lock-space">
+                <div class="setting-desc" id="lock-used"></div>
+                <div class="header-actions">
+                  <button type="button" class="win-btn" id="lock-clear" data-i18n="lock.clear"></button>
+                  <select id="lock-limit" class="win-select" data-i18n-aria-label="lock.limitAria">
+                    <option value="250">250 MB</option>
+                    <option value="500">500 MB</option>
+                    <option value="1000">1 GB</option>
+                    <option value="2000">2 GB</option>
+                  </select>
+                </div>
+              </div>
+            </div>
           </div>
           </section>
 

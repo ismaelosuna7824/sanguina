@@ -1,0 +1,492 @@
+/// The lock screen from the switch to the removal, with a stand-in for macOS and for the recorder.
+namespace gestor
+
+priv const LOCK_FORM: str = "\"target_fps\":30,\"master_volume\":100,\"muted\":false,\"pause_on_fullscreen\":true,\"pause_on_maximized\":true,\"pause_on_battery_saver\":true,\"extra_library_dirs\":[]"
+
+/// An application that shows `a`, as child 1, with the switch on. macOS is as [[LockControl]] says.
+priv fn lock_app(root: str, isolated: bool) -> App needs { Stage } fails { std.sys.IoError, biblioteca.SettingsError } {
+    for name in ["a", "b", "c"] { write_file("$root/downloads/$name.png", name)? }
+    let l = launch_in(root)
+    l.isolated = isolated
+    let app = App.start(l)?
+    app.request("{\"cmd\":\"bootstrap\"}")
+    app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+    play(mut app, 1)
+    app.request("{\"cmd\":\"setLockScreen\",\"enabled\":true}")
+    app
+}
+
+/// Lets `ms` pass, a look at a time.
+priv fn live(mut app: App, ms: u64) needs { Stage } {
+    let left = ms
+    while left > 0 {
+        let step = std.num.min(left, 2000)
+        pass_ms(step)
+        app.tick()
+        left -= step
+    }
+}
+
+/// The folder that the recorder `child` writes to; empty when it is no recorder.
+priv fn target_of(child: u64) -> str needs { ChildrenControl } {
+    for a in ChildrenControl.argv(child) { if a.starts_with("bloqueo=") { return a[8..].clone() } }
+    ""
+}
+
+/// The recorder `child` does its work.
+priv fn record(mut app: App, child: u64, bytes: u64) needs { Stage } fails { std.sys.IoError } {
+    let dir = target_of(child)
+    std.sys.write_text("$dir/loop.mov", "m".repeat(bytes))?
+    std.sys.write_text("$dir/still.png", "s")?
+    std.sys.write_text("$dir/thumb.png", "t")?
+    ChildrenControl.say(child, "{\"evento\":\"listo\",\"quieto\":false,\"segundos\":15.0,\"bytes\":$bytes}")
+    ChildrenControl.finish(child, true, "")
+    app.tick()
+}
+
+/// The recorder `child` ends with a still.
+priv fn record_still(mut app: App, child: u64, code: str) needs { Stage } fails { std.sys.IoError } {
+    let dir = target_of(child)
+    for name in ["loop.mov", "still.png", "thumb.png"] { std.sys.write_text("$dir/$name", "s")? }
+    ChildrenControl.say(child, "{\"evento\":\"listo\",\"quieto\":true,\"segundos\":15.0,\"bytes\":1,\"codigo\":\"$code\"}")
+    ChildrenControl.finish(child, true, "")
+    app.tick()
+}
+
+/// `a` is recorded and on the lock screen.
+priv fn locked(root: str, isolated: bool) -> App needs { Stage } fails { std.sys.IoError, biblioteca.SettingsError } {
+    let app = lock_app(root, isolated)?
+    live(mut app, 34_000)
+    record(mut app, 2, 10)?
+    live(mut app, 12_000)
+    assert app.lock_phase() == "on"
+    app
+}
+
+test "off until it is asked for, and then recorded once, shown and taken away" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = lock_app(root, false)?
+        assert app.lock_phase() == "waiting" && saved(root)?.unknown_fields.contains("lock_screen")
+        live(mut app, 28_000)
+        assert ChildrenControl.started() == 1
+        live(mut app, 6000)
+        assert ChildrenControl.started() == 2 && app.lock_phase() == "recording"
+        let dir = target_of(2)
+        assert dir.starts_with("$root/lockscreen/") && is_dir(dir)
+        let args = ChildrenControl.argv(2)
+        assert args.contains("segundos=15") && args[1] == "$root/downloads/a.png"
+        assert std.text.join(args, " ").contains(" ancho=") && std.text.join(args, " ").contains(" alto=")
+        let first = ChildrenControl.sent(2)[0]
+        assert first.contains("\"silencio\":true") && first.contains("\"escuchar\":false") && first.contains("\"pausado\":false")
+        let _ = DesktopControl.take_scripts()
+        ChildrenControl.say(2, "{\"evento\":\"progreso\",\"valor\":0.42}")
+        app.tick()
+        assert told(app, "\"percent\":42")
+        assert LockControl.lock_calls().is_empty()
+        record(mut app, 2, 10)?
+        live(mut app, 2000)
+        assert LockControl.lock_calls() == ["install $dir/loop.mov"] && LockControl.refreshed() == 1 && app.lock_phase() == "placing"
+        live(mut app, 10_000)
+        assert app.lock_phase() == "on" && app.lock.index.confirmed
+        // Nothing is made or given again.
+        live(mut app, 1_300_000)
+        assert ChildrenControl.started() == 2 && LockControl.lock_calls().is_empty() && LockControl.refreshed() == 1
+        // Every folder that was named is of this home.
+        for r in LockControl.lock_roots() { assert r == "$root/home/Library/Application Support/com.apple.wallpaper" }
+
+        app.request("{\"cmd\":\"setLockScreen\",\"enabled\":false}")
+        assert LockControl.lock_calls() == ["remove"] && LockControl.refreshed() == 2 && app.lock_phase() == "off"
+        assert app.lock.index.installed is .None && is_file("$dir/loop.mov")
+        live(mut app, 1_300_000)
+        assert LockControl.lock_calls().is_empty() && ChildrenControl.started() == 2
+        // The recording is still good.
+        app.request("{\"cmd\":\"setLockScreen\",\"enabled\":true}")
+        live(mut app, 2000)
+        assert LockControl.lock_calls() == ["install $dir/loop.mov"] && ChildrenControl.started() == 2
+    }
+}
+
+test "an isolated run keeps to its folder and never wakes macOS" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = locked(root, true)?
+        app.request("{\"cmd\":\"setLockScreen\",\"enabled\":false}")
+        assert LockControl.lock_calls().contains("remove") && LockControl.refreshed() == 0
+        for r in LockControl.lock_roots() { assert r.starts_with("$root/") }
+    }
+}
+
+test "the real layer leaves macOS alone for any other folder" {
+    provide { LockBridge, bloqueo.Mac, bloqueo.Marks.Live, std.sys.Clock.Live, std.sys.SystemFs, LockScreen.Live } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        for folder in ["$root/nothing", root.clone(), "", "/"] { assert LockBridge.lock_refresh(std.bytes.of_str(folder)) == 0 }
+        let p = bloqueo.Place { root: "$root/macos", backup: "$root/before.plist" }
+        assert LockScreen.state(p)? is .NoAerial
+        assert (try LockScreen.install(p, "$root/loop.mov", "$root/thumb.png")) is .Err(e) && e.code == "no_aerial"
+        assert !exists("$root/macos") && !exists("$root/before.plist")
+    }
+}
+
+test "wallpapers that only pass by are not recorded, but those that are recorded are used" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = locked(root, false)?
+        let first = LockControl.lock_calls()
+        for name in ["b", "c", "b", "c"] {
+            app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/$name.png\"}")
+            draw(ChildrenControl.started())
+            live(mut app, 20_000)
+        }
+        assert ChildrenControl.started() == 6 && LockControl.lock_calls().is_empty() && app.lock_phase() == "waiting"
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        draw(ChildrenControl.started())
+        live(mut app, 4000)
+        // It is still there, so it is not given again.
+        assert LockControl.lock_calls().is_empty() && app.lock_phase() == "on"
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/b.png\"}")
+        draw(ChildrenControl.started())
+        live(mut app, 34_000)
+        let recorder = ChildrenControl.started()
+        assert target_of(recorder) != "" && target_of(recorder) != target_of(2)
+        // Only one at a time, and one that is not wanted any more ends.
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        draw(ChildrenControl.started())
+        live(mut app, 8000)
+        assert ChildrenControl.stopped(recorder) && !exists(target_of(recorder)) && app.lock.index.making is .None
+        assert first.len() == 1
+    }
+}
+
+test "what is not seen makes no other recording, and what is does" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/a.png"
+        write_file(path, "x")?
+        let s = biblioteca.AppSettings {}
+        let first = recipe_for(s, path, .None, 100, 50).key
+        s.master_volume = 3
+        s.muted = true
+        s.target_fps = 60
+        s.pause_on_battery = true
+        s.language = "es"
+        set_listen(mut s, true)
+        assert recipe_for(s, path, .None, 100, 50).key == first
+        assert recipe_for(s, path, .None, 100, 51).key != first
+        assert recipe_for(s, path, .Some("/we"), 100, 50).key != first
+        let look = s.display_override_for_path(path)
+        look.hue = 20.0
+        s.set_full_display_override_for_path(path, move look)
+        let tinted = recipe_for(s, path, .None, 100, 50).key
+        assert tinted != first
+        s.set_property_overrides_for_path(path, object_members(std.json.decode<std.json.Value>("{\"speed\":2}")?) ?? std.BTreeMap.new())
+        let faster = recipe_for(s, path, .None, 100, 50).key
+        assert faster != tinted
+        write_file(path, "longer")?
+        assert recipe_for(s, path, .None, 100, 50).key != faster
+    }
+}
+
+test "on battery it waits, unless the user does not want to" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        LockControl.power(true)
+        let app = lock_app(tmp.path(), false)?
+        live(mut app, 120_000)
+        assert ChildrenControl.started() == 1 && app.lock_phase() == "power"
+        app.request("{\"cmd\":\"recordLockScreen\"}")
+        app.tick()
+        assert ChildrenControl.started() == 2 && app.lock_phase() == "recording"
+        app.request("{\"cmd\":\"cancelLockScreen\"}")
+        assert ChildrenControl.stopped(2) && app.lock_phase() == "cancelled"
+        LockControl.power(false)
+        live(mut app, 120_000)
+        assert ChildrenControl.started() == 2 && !exists(target_of(2))
+        app.request("{\"cmd\":\"recordLockScreen\"}")
+        app.tick()
+        assert ChildrenControl.started() == 3
+        // Turning it off in the middle leaves nothing.
+        app.request("{\"cmd\":\"setLockScreen\",\"enabled\":false}")
+        live(mut app, 8000)
+        assert ChildrenControl.stopped(3) && !exists(target_of(3)) && LockControl.lock_calls().is_empty()
+    }
+}
+
+test "a recording that fails is told and not repeated" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = lock_app(tmp.path(), false)?
+        live(mut app, 34_000)
+        let _ = DesktopControl.take_scripts()
+        ChildrenControl.say(2, "{\"evento\":\"error\",\"codigo\":\"nobody_knows\",\"mensaje\":\"no space\"}")
+        ChildrenControl.finish(2, false, "no space")
+        app.tick()
+        assert app.lock_phase() == "failed" && told(app, "could not be recorded: no space")
+        live(mut app, 300_000)
+        assert ChildrenControl.started() == 2 && !exists(target_of(2)) && LockControl.lock_calls().is_empty()
+        app.request("{\"cmd\":\"recordLockScreen\"}")
+        app.tick()
+        assert ChildrenControl.started() == 3
+        // It says that it is done, but there is nothing.
+        ChildrenControl.say(3, "{\"evento\":\"listo\"}")
+        ChildrenControl.finish(3, true, "")
+        app.tick()
+        assert app.lock_phase() == "failed" && app.lock.index.kept.is_empty()
+    }
+}
+
+test "the user's own choice turns it off, and macOS losing ours does not" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = locked(root, false)?
+        let installed = LockControl.lock_calls()
+        LockControl.lock_becomes(.Ours { chosen: 1, whole: false })
+        live(mut app, 604_000)
+        let movie = "${target_of(2)}/loop.mov"
+        assert installed == ["install $movie"] && LockControl.lock_calls() == ["repair $movie"] && LockControl.refreshed() == 2
+        // One display fewer is not a change of mind.
+        assert app.lock_phase() == "on"
+        LockControl.lock_becomes(.Ours { chosen: 0, whole: true })
+        let _ = DesktopControl.take_scripts()
+        live(mut app, 604_000)
+        assert LockControl.lock_calls() == ["remove"] && app.lock_phase() == "off" && !lock_wanted(saved(root)?)
+        assert told(app, "another wallpaper was chosen")
+        // The reason is still there after a restart, and goes with the next use.
+        let again = App.start(launch_in(root))?
+        again.request("{\"cmd\":\"bootstrap\"}")
+        again.tick()
+        assert again.lock.index.note == .Some("changed")
+        again.request("{\"cmd\":\"setLockScreen\",\"enabled\":true}")
+        assert again.lock.index.note is .None
+    }
+}
+
+test "files that cannot be read are not the user's choice" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = locked(tmp.path(), false)?
+        let _ = LockControl.lock_calls()
+        LockControl.lock_becomes(.Strange { why: "new kind" })
+        live(mut app, 604_000)
+        assert lock_wanted(app.settings) && app.lock_phase() == "failed" && LockControl.lock_calls().is_empty()
+        LockControl.lock_becomes(.Ours { chosen: 1, whole: true })
+        live(mut app, 604_000)
+        assert app.lock_phase() == "on"
+    }
+}
+
+test "without an aerial of Apple's it explains, and goes on once there is one" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        LockControl.lock_becomes(.NoAerial)
+        let app = lock_app(tmp.path(), false)?
+        live(mut app, 100_000)
+        assert ChildrenControl.started() == 1 && app.lock_phase() == "aerial"
+        app.request("{\"cmd\":\"openWallpaperSettings\"}")
+        assert DesktopControl.opened() == ["x-apple.systempreferences:com.apple.Wallpaper-Settings.extension"]
+        LockControl.lock_becomes(.Ready)
+        live(mut app, 14_000)
+        assert ChildrenControl.started() == 2
+    }
+}
+
+test "a choice that macOS writes back is given again, and then given up" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        LockControl.lock_forgets()
+        let app = lock_app(tmp.path(), false)?
+        live(mut app, 34_000)
+        record(mut app, 2, 10)?
+        live(mut app, 60_000)
+        let calls = LockControl.lock_calls()
+        assert calls.len() == 4 && calls[2].starts_with("install") && calls[3] == "remove"
+        assert app.lock_phase() == "failed" && lock_wanted(app.settings)
+        live(mut app, 1_300_000)
+        assert LockControl.lock_calls().is_empty()
+    }
+}
+
+test "an installation that is refused changes nothing, and a busy one is repeated" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = lock_app(tmp.path(), false)?
+        LockControl.lock_fails(.Some(LockError { code: "busy" }))
+        live(mut app, 34_000)
+        record(mut app, 2, 10)?
+        live(mut app, 20_000)
+        assert LockControl.lock_calls().len() == 1
+        LockControl.lock_fails(.Some(LockError { code: "movie", detail: "short" }))
+        live(mut app, 20_000)
+        assert LockControl.lock_calls().len() == 1 && app.lock_phase() == "failed" && LockControl.refreshed() == 0
+        live(mut app, 100_000)
+        assert LockControl.lock_calls().is_empty()
+        // One that cannot be taken away stays known, and is tried again.
+        LockControl.lock_fails(.None)
+        app.request("{\"cmd\":\"recordLockScreen\"}")
+        live(mut app, 12_000)
+        assert app.lock_phase() == "on"
+        let _ = LockControl.lock_calls()
+        LockControl.lock_fails(.Some(LockError { code: "busy" }))
+        app.request("{\"cmd\":\"setLockScreen\",\"enabled\":false}")
+        assert app.lock.index.installed.is_some() && app.lock_phase() == "failed"
+        LockControl.lock_fails(.None)
+        live(mut app, 34_000)
+        assert LockControl.lock_calls() == ["remove", "remove"] && app.lock.index.installed is .None && app.lock_phase() == "off"
+    }
+}
+
+test "the oldest recordings go first, and never one in use" {
+    let i = LockIndex {}
+    for (key, bytes, used) in [("aaaaaaaaaaaaaaaa", 100u64, 3u64), ("bbbbbbbbbbbbbbbb", 100, 1), ("cccccccccccccccc", 100, 2)] { i.kept.push(Recording { key: key.clone(), bytes, used }) }
+    assert i.excess(300, []).is_empty()
+    assert i.excess(250, []) == ["bbbbbbbbbbbbbbbb"]
+    assert i.excess(100, ["bbbbbbbbbbbbbbbb"]) == ["cccccccccccccccc", "aaaaaaaaaaaaaaaa"]
+    assert i.excess(0, ["bbbbbbbbbbbbbbbb"]) == ["cccccccccccccccc", "aaaaaaaaaaaaaaaa"]
+    let s = biblioteca.AppSettings {}
+    assert lock_limit(s) == 500 && !lock_wanted(s)
+    set_lock_limit(mut s, 7)
+    assert lock_limit(s) == 500
+    set_lock_limit(mut s, 250)
+    assert lock_limit(s) == 250
+}
+
+test "clearing deletes only what this application recorded" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let old = "0123456789abcdef"
+        write_file("$root/lockscreen/$old/loop.mov", "old")?
+        write_file("$root/lockscreen/fedcba9876543210/loop.mov", "cut short")?
+        write_file("$root/lockscreen/mine/keep.txt", "not ours")?
+        write_file("$root/precious/keep.txt", "not ours")?
+        write_file("$root/lockscreen/index.json", "{\"kept\":[{\"key\":\"$old\",\"bytes\":3,\"used\":1},{\"key\":\"../precious\",\"bytes\":9,\"used\":0}],\"making\":\"fedcba9876543210\",\"installed\":\"../../x\",\"confirmed\":false}")?
+        let app = locked(root, false)?
+        assert !exists("$root/lockscreen/fedcba9876543210") && app.lock.index.kept.len() == 2
+        app.request("{\"cmd\":\"clearLockScreen\"}")
+        assert !exists("$root/lockscreen/$old") && is_file("${target_of(2)}/loop.mov") && app.lock.index.kept.len() == 1
+        assert is_file("$root/lockscreen/mine/keep.txt") && is_file("$root/precious/keep.txt")
+    }
+}
+
+test "saving the settings page keeps the switch" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = locked(tmp.path(), false)?
+        app.request("{\"cmd\":\"saveSettings\",$LOCK_FORM}")
+        app.request("{\"cmd\":\"setLockScreenLimit\",\"megabytes\":1000}")
+        assert lock_wanted(saved(tmp.path())?) && lock_limit(saved(tmp.path())?) == 1000 && app.lock_phase() == "on"
+    }
+}
+
+/// The page wallpaper `path` is recorded as a still by child 3, and on the lock screen.
+priv fn still_page(root: str, code: str) -> App needs { Stage } fails { std.sys.IoError, biblioteca.SettingsError } {
+    let app = lock_app(root, false)?
+    write_file("$root/downloads/page/project.json", "{\"title\":\"Page\",\"type\":\"web\",\"file\":\"index.html\"}")?
+    write_file("$root/downloads/page/index.html", "<html></html>")?
+    app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/page\"}")
+    draw(2)
+    live(mut app, 38_000)
+    record_still(mut app, 3, code)?
+    live(mut app, 12_000)
+    app
+}
+
+test "a still says so, and why" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = still_page(tmp.path(), "page_not_captured")?
+        assert app.lock_phase() == "still" && told(app, "cannot be recorded in motion")
+        app.request("{\"cmd\":\"setLanguage\",\"language\":\"es\"}")
+        assert told(app, "no se puede grabar en movimiento")
+        // This version would not do better.
+        live(mut app, 200_000)
+        assert ChildrenControl.started() == 3
+    }
+}
+
+test "a code that is not known is none, and a picture is no news" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app = still_page(tmp.path(), "../new")?
+        assert app.lock_phase() == "still" && app.still_text() == "The recording has no motion."
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"${tmp.path()}/downloads/a.png\"}")
+        draw(4)
+        live(mut app, 38_000)
+        record_still(mut app, 5, "")?
+        live(mut app, 12_000)
+        assert app.lock_phase() == "on"
+    }
+}
+
+test "a still of another version is recorded again, and serves until then" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = still_page(root, "page_not_captured")?
+        // As if an older version had made it, in a folder named after its recipe.
+        let i = app.lock.index.clone()
+        let old = i.kept[0].recipe.clone()
+        std.sys.Fs.rename("$root/lockscreen/${i.kept[0].key}", "$root/lockscreen/$old")?
+        i.kept = [Recording { key: old.clone(), bytes: 3, used: 5 }]
+        i.installed = .Some(old.clone())
+        app.shut_down()
+        i.save("$root/lockscreen")?
+        let _ = LockControl.lock_calls()
+        LockControl.power(true)
+
+        let again = App.start(launch_in(root))?
+        again.request("{\"cmd\":\"bootstrap\"}")
+        draw(ChildrenControl.started())
+        let before = ChildrenControl.started()
+        live(mut again, 60_000)
+        assert ChildrenControl.started() == before && again.lock_phase() == "on"
+        LockControl.power(false)
+        live(mut again, 34_000)
+        let recorder = ChildrenControl.started()
+        assert recorder == before + 1 && target_of(recorder) != "$root/lockscreen/$old" && is_file("$root/lockscreen/$old/loop.mov")
+        // One that fails changes nothing, and is not repeated in this run.
+        ChildrenControl.finish(recorder, false, "x")
+        live(mut again, 100_000)
+        assert ChildrenControl.started() == recorder && again.lock_phase() == "on" && LockControl.lock_calls().is_empty()
+        again.request("{\"cmd\":\"recordLockScreen\"}")
+        again.tick()
+        let next = ChildrenControl.started()
+        assert next == recorder + 1
+        record(mut again, next, 9)?
+        live(mut again, 12_000)
+        assert LockControl.lock_calls() == ["install ${target_of(next)}/loop.mov"] && again.lock_phase() == "on"
+        assert !exists("$root/lockscreen/$old") && again.lock.index.kept.len() == 1 && again.lock.index.kept[0].by == VERSION
+        live(mut again, 100_000)
+        assert ChildrenControl.started() == next
+    }
+}
+
+test "movies and pictures of another version stay" {
+    let movie = Recording { key: "a", bytes: 1, by: "1.0.9" }
+    assert !movie.is_outdated()
+    assert Recording { key: "a", bytes: 1, still: true, by: "1.0.9" }.is_outdated()
+    assert !Recording { key: "a", bytes: 1, still: true, by: VERSION }.is_outdated()
+    assert Recording { key: "a", bytes: 1 }.is_outdated()
+}

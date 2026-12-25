@@ -54,7 +54,7 @@ jobs:
       # they have to pass.
       - name: Test
         run: |
-          blood test || {
+          blood test --show-output || {
             echo "::warning::some tests failed and run once more"
-            blood test --failed
+            blood test --failed --show-output
           }

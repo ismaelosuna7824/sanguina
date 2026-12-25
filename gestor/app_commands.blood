@@ -22,6 +22,17 @@ pub fn App.handle(mut a: App, request: UiRequest) needs { System } {
         .InstallUpdate => a.install_update(),
         .CancelUpdate => a.cancel_update(),
         .OpenReleasePage => { let _ = Desktop.open_url(release_page(if a.updates.offer is .Some(o) { o.version.clone() } else { "" })) }
+        .SetLockScreen { enabled } => a.set_lock(enabled),
+        .RecordLockScreen => a.record_now(),
+        .CancelLockScreen => a.cancel_recording(),
+        .ClearLockScreen => a.clear_recordings(),
+        .SetLockScreenLimit { megabytes } => {
+            set_lock_limit(mut a.settings, megabytes)
+            a.save()
+            a.trim_recordings()
+            a.push_lock()
+        }
+        .OpenWallpaperSettings => { let _ = Desktop.open_url("x-apple.systempreferences:com.apple.Wallpaper-Settings.extension") }
         .RefreshLibrary => {
             a.rescan()
             a.say_ok("toast.libraryRefreshed", [("count", "${a.library.len()}")])

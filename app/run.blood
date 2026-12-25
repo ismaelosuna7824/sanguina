@@ -115,13 +115,21 @@ pub fn shader_settings(schema: shader.Schema, given: [shader.Setting], chosen: s
     out
 }
 
+priv struct ShaderCode { msl: str, schema: shader.Schema }
+
+/// Translates a shader and checks the names of the parameters that the arguments give it.
+priv fn compile_shader(path: str, given: [shader.Setting]) -> ShaderCode needs { std.sys.Fs } fails { Failure } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail failure(.UnreadableFile, path) }
+    let code = try { ShaderCode { msl: shader.load_source("fondo", text)?.msl()?, schema: schema_of(text)? } } catch { shader.Error { msg, line } => fail failure(.ShaderFailed, "$line: $msg") }
+    for g in given { if code.schema.find(g.name) is .None { fail failure(.UnknownParameter, g.name) } }
+    code
+}
+
 priv fn run_shader(mut x: Session, path: str, given: [shader.Setting]) needs {
     Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
 } fails { Failure } {
     if std.os.target() is .Windows { fail failure(.UnsupportedType, ".wgsl") }
-    let text = std.sys.Fs.read_text(path) catch { _ => fail failure(.UnreadableFile, path) }
-    let (msl, schema) = try { (shader.load_source("fondo", text)?.msl()?, schema_of(text)?) } catch { shader.Error { msg, line } => fail failure(.ShaderFailed, "$line: $msg") }
-    for g in given { if schema.find(g.name) is .None { fail failure(.UnknownParameter, g.name) } }
+    let ShaderCode { msl, schema } = move compile_shader(path, given)?
     let log: Vec<u8> = Vec.filled(2048, 0u8)
     let status = Host.shader(std.bytes.of_str(msl), x.now.fps, mut log)
     check(status, c_text(log))?

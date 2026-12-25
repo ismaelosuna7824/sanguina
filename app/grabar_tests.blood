@@ -1,0 +1,123 @@
+namespace fondo
+
+priv fn is_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-9 }
+
+test "the arguments of a recording" {
+    let o = parse_args(["w", "bloqueo=/tmp/x", "segundos=20", "ancho=3024", "alto=1964", "speed=2"])?
+    assert o.recording == .Some(Recording { folder: "/tmp/x", seconds: 20.0, size: .Some((3024, 1964)) })
+    assert o.given.len() == 1 && o.given[0].name == "speed"
+    assert parse_args(["w", "bloqueo=/tmp/x"])?.recording == .Some(Recording { folder: "/tmp/x" })
+    // Without a recording they are a shader's.
+    let plain = parse_args(["w", "segundos=x", "ancho=1"])?
+    assert plain.recording is .None && plain.given.len() == 2
+    for bad in ["segundos=0.5", "segundos=61", "segundos=nan", "ancho=100", "alto=99999", "ancho=3024", "alto=1964", "bloqueo="] {
+        let r = try parse_args(["w", "bloqueo=/tmp/x", bad.clone()])
+        assert r is .Err(e) && e.cause == .BadArgument
+    }
+}
+
+test "both ends of the join go through the same moments" {
+    for rate in [0.25f64, 0.4, 1.0, 1.7, 2.0] {
+        for steps in [true, false] {
+            let frames = bloqueo.frames_for(15.0)
+            let p = Pace.new(rate, bloqueo.BLEND, steps)
+            // The second instance ends one frame before the first of the loop, which the first one drew at the same moment.
+            let before: Vec<f64> = [p.moment(p.lead + n - frames) for n in frames - bloqueo.BLEND..frames]
+            let first: Vec<f64> = [p.moment(n) for n in p.lead - bloqueo.BLEND..p.lead]
+            assert before == first && before[before.len() - 1] <= p.moment(p.lead)
+            assert p.lead % p.hold == 0 && p.lead >= bloqueo.BLEND + SETTLE
+            assert p.moment(0) > warm_moments()[warm_moments().len() - 1]
+            let last = -1.0
+            for n in 0..p.lead + frames {
+                let at = p.moment(n)
+                // Scenes cannot take a shorter step.
+                if at != last && n > 0 { assert !steps || at - last >= LEAST_STEP - 1e-9 }
+                assert at >= last
+                last = at
+            }
+            // It lasts what it should at its speed.
+            assert std.f64.abs(p.moment(p.lead + frames) - p.moment(p.lead) - 15.0 * rate) < 0.05
+        }
+    }
+}
+
+test "a still loop is one stretch between keyframes" {
+    assert still_frames(15.0) == (1200, 3)
+    assert still_frames(5.0).1 == 1
+    let (frames, repeats) = still_frames(1.0)
+    assert frames == bloqueo.frames_for(1.0) && repeats == 1
+}
+
+test "the frames of an animated picture" {
+    let lasts: Vec<f64> = [0.1, 0.3, 0.1]
+    assert frame_at(lasts, 0.0) == 0 && frame_at(lasts, 0.0999) == 0 && frame_at(lasts, 0.1) == 1 && frame_at(lasts, 0.45) == 2
+    assert frame_at(lasts, 9.0) == 2 && frame_at([], 1.0) == 0
+    // A short one repeats whole, without a blend; a long one is cut.
+    let (frames, blend, repeats) = picture_loop(1.0, 15.0)
+    assert is_near(bloqueo.seconds_of(frames), bloqueo.seconds_of(bloqueo.frames_for(1.0))) && blend == 0 && repeats == 15
+    assert picture_loop(22.0, 15.0).1 == 0 && picture_loop(22.0, 15.0).2 == 1
+    assert picture_loop(40.0, 15.0) == (bloqueo.frames_for(15.0), bloqueo.BLEND, 1)
+}
+
+test "the events of a recording" {
+    assert progress_event(0.0) == "{\"evento\":\"progreso\",\"valor\":0.0}"
+    assert progress_event(0.33366) == "{\"evento\":\"progreso\",\"valor\":0.333}"
+    assert progress_event(7.0) == "{\"evento\":\"progreso\",\"valor\":1.0}"
+    let done = std.json.Value.parse_bytes(std.bytes.of_str(done_event(Loop { is_still: true, seconds: 15.015, bytes: 123 })))?
+    assert done.get_view("evento") is .Some(e) && e.as_str() == .Some("listo")
+    assert done.get_view("quieto") is .Some(q) && q.as_bool() == .Some(true)
+    assert done.get_view("segundos") is .Some(s) && s.as_f64() == .Some(15.015)
+    assert done.get_view("bytes") is .Some(b) && b.as_u64() == .Some(123)
+}
+
+test "a picture is mirrored and coloured as on the desktop" {
+    let plain = paint_job([0.0, 0.25, 1.0, 0.5], true, false, Colors {})
+    assert plain.len() == 20 && plain[1] == 0.25 && plain[4] == 1.0 && plain[5] == 0.0 && plain[6] == 0.0
+    let c = Colors { brightness: 1.5, contrast: 0.5, gamma: 2.0 }
+    let m = c.matrix()
+    let job = paint_job([0.0, 0.0, 1.0, 1.0], false, true, c)
+    assert job[5] == 1.0 && job[6] == 1.0 && job[7] == m[0]
+    // Each row of the matrix, and after it what is added.
+    assert job[8] == m[1] && job[10] == m[3] && job[11] == m[10] && job[12] == m[4] && job[19] == m[10]
+}
+
+test "how many frames of a page are real" {
+    // It follows the clock: all of them, unless they cost too much.
+    assert page_rate(1.0, 30.0, 0.018) == EVERY && page_rate(1.02, 60.0, 0.028) == EVERY
+    assert page_rate(1.0, 30.0, 0.03) == FAST && page_rate(1.0, 30.0, 0.2) == SLOW
+    // It moves a little with every frame: as many as on the desktop.
+    assert page_rate(3.0, 30.0, 0.01) == SLOW && page_rate(8.0, 60.0, 0.01) == FAST
+    // Both are whole parts of the 240, which is what the frames between them need.
+    assert is_near(EVERY / FAST, 4.0) && is_near(EVERY / SLOW, 8.0)
+}
+
+test "a clip is filmed whole if it is not much longer than the loop" {
+    assert clip_seconds(10.0, 15.0) == 10.0 && clip_seconds(22.5, 15.0) == 22.5
+    assert clip_seconds(60.0, 15.0) == film_seconds(15.0) && clip_seconds(-1.0, 15.0) == film_seconds(15.0)
+    // Room for the loop and for what its end turns into.
+    assert film_seconds(15.0) > 15.0 + bloqueo.seconds_of(bloqueo.BLEND)
+}
+
+test "why a page is a still picture" {
+    let l = Loop { is_still: true, seconds: 5.0, bytes: 1, why: .Some(.Still) }
+    assert done_event(l).ends_with(",\"codigo\":\"still_page\"}")
+    assert done_event(Loop { why: .Some(.NotCaptured), ..l }).ends_with(",\"codigo\":\"page_not_captured\"}")
+    assert !done_event(Loop { why: .None, ..l }).contains("codigo")
+}
+
+test "the clock of a page is complete" {
+    let code = web_clock(1_700_000_000.5, 7)
+    for mark in ["__WALL__", "__SEED__", "__SOURCE__"] { assert !code.contains(mark) }
+    // Inside of a page, nothing in it may end the script.
+    assert code.contains("wall=1700000000500,seed=7") && !code.contains("</script")
+}
+
+test "the film of a clip is not larger than the clip" {
+    // 1080 rows fill 1964 of them: the film has as many rows as the clip.
+    assert film_size(.Fill, 1920, 1080, (3024, 1964)) == (1662, 1080)
+    assert film_size(.Fit, 1920, 1080, (3024, 1964)) == (1920, 1246) || film_size(.Fit, 1920, 1080, (3024, 1964)) == (1920, 1248)
+    assert film_size(.Fill, 3840, 2160, (3024, 1964)) == (3024, 1964) && film_size(.Center, 640, 360, (3024, 1964)) == (3024, 1964)
+    assert film_size(.Fill, 0, 0, (3024, 1964)) == (3024, 1964)
+    let tiny = film_size(.Fill, 16, 9, (3024, 1964))
+    assert tiny.0 >= 256 && tiny.1 >= 256
+}

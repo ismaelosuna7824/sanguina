@@ -69,9 +69,9 @@ fn App.task_said(mut a: App, child: u64, job: Job, e: TaskEvent) needs { System 
             w.begin_object()
             w.field_str("id", id.clone())
             w.field_str("stage", stage.clone())
-            w.field_u64("percent", percent.clone())
-            w.field_u64("downloadedBytes", downloaded.clone())
-            w.field_u64("totalBytes", total.clone())
+            w.field_u64("percent", percent)
+            w.field_u64("downloadedBytes", downloaded)
+            w.field_u64("totalBytes", total)
             w.field_str("message", "")
             w.end_object()
             a.push("__frameExternalDownloadProgress", w.finish())
@@ -177,7 +177,7 @@ fn App.push_external(a: App, source: str, page: Option<fuentes.Page>, error: str
     }
     w.field("items", items)
     w.field_opt("error", if error.is_empty() { .None } else { .Some(a.texts.explain(error)) })
-    w.field_u64("request", request.clone())
+    w.field_u64("request", request)
     w.end_object()
     a.push("__frameReceiveExternal", w.finish())
 }

@@ -1,0 +1,65 @@
+/// Fields of any number of bits, as the headers of HEVC keep them.
+namespace bloqueo
+
+/// Bytes from outside that do not say what they should.
+@derive(Eq, Show)
+pub struct Damaged { pub why: str }
+
+@derive(Copy)
+struct BitReader { bytes: [u8], at: u64 = 0 }
+
+fn BitReader.left(r: BitReader) -> u64 { r.bytes.len() * 8 - r.at }
+
+/// The next `n` bits, at most 32.
+fn BitReader.take(mut r: BitReader, n: u64) -> u64 fails { Damaged } {
+    if r.left() < n { fail Damaged { why: "a header of the video ends too soon" } }
+    let v: u64 = 0
+    for _ in 0..n {
+        v = v << 1 | (r.bytes[r.at >> 3] >> (7 - (r.at & 7)).to_u8() & 1).to_u64()
+        r.at += 1
+    }
+    v
+}
+
+/// An Exp-Golomb number.
+fn BitReader.golomb(mut r: BitReader) -> u64 fails { Damaged } {
+    let zeros: u64 = 0
+    while r.take(1)? == 0 {
+        zeros += 1
+        if zeros > 32 { fail Damaged { why: "a number of the video's header is too large" } }
+    }
+    (1u64 << zeros) - 1 + r.take(zeros)?
+}
+
+struct BitWriter { bytes: Vec<u8> = [], used: u64 = 0 }
+
+fn BitWriter.put(mut w: BitWriter, n: u64, value: u64) {
+    for i in 0..n {
+        if w.used & 7 == 0 { w.bytes.push(0u8) }
+        let bit = (value >> (n - 1 - i) & 1).to_u8()
+        w.bytes[w.used >> 3] = w.bytes[w.used >> 3] | bit << (7 - (w.used & 7)).to_u8()
+        w.used += 1
+    }
+}
+
+fn BitWriter.golomb(mut w: BitWriter, value: u64) {
+    let n: u64 = 0
+    while (value + 1) >> n > 1 { n += 1 }
+    w.put(n, 0)
+    w.put(n + 1, value + 1)
+}
+
+priv fn copy_bits(mut r: BitReader, mut w: BitWriter, n: u64) fails { Damaged } {
+    let left = n
+    while left > 0 {
+        let step = std.num.min(left, 32)
+        w.put(step, r.take(step)?)
+        left -= step
+    }
+}
+
+priv fn copy_golomb(mut r: BitReader, mut w: BitWriter) -> u64 fails { Damaged } {
+    let v = r.golomb()?
+    w.golomb(v)
+    v
+}

@@ -1,0 +1,199 @@
+/// The recordings for the lock screen: which one a wallpaper needs, and which are kept.
+namespace gestor
+
+/// Recordings of an earlier kind are not used any more.
+priv const RECORDING: str = "1"
+priv const LOOP_SECONDS: u64 = 15
+/// The names that `fondo` gives.
+priv const MOVIE: str = "loop.mov"
+priv const THUMB: str = "thumb.png"
+
+pub const LOCK_LIMITS: [u64; 4] = [250, 500, 1000, 2000]
+priv const DEFAULT_LIMIT: u64 = 500
+
+priv const LOCK_ON: str = "lock_screen"
+priv const LOCK_LIMIT: str = "lock_screen_limit_mb"
+
+/// Off until the user asks for it.
+pub fn lock_wanted(s: biblioteca.AppSettings) -> bool { s.unknown_fields.get_view(LOCK_ON) is .Some(.Bool(true)) }
+
+pub fn set_lock_wanted(mut s: biblioteca.AppSettings, on: bool) { let _ = s.unknown_fields.insert(LOCK_ON.clone(), .Bool(on)) }
+
+priv fn is_lock_limit(megabytes: u64) -> bool {
+    for l in LOCK_LIMITS { if l == megabytes { return true } }
+    false
+}
+
+/// How much the recordings may take, in megabytes.
+pub fn lock_limit(s: biblioteca.AppSettings) -> u64 {
+    if s.unknown_fields.get_view(LOCK_LIMIT) is .Some(v) && v.as_u64() is .Some(n) && is_lock_limit(n) { n } else { DEFAULT_LIMIT }
+}
+
+pub fn set_lock_limit(mut s: biblioteca.AppSettings, megabytes: u64) {
+    if is_lock_limit(megabytes) { let _ = s.unknown_fields.insert(LOCK_LIMIT.clone(), std.json.Value.from_i64(megabytes.to_i64())) }
+}
+
+/// Why a recording does not move, as `fondo` names it.
+priv const STILL_REASONS: [str; 2] = ["still_page", "page_not_captured"]
+
+/// `code` when there is a text for it.
+priv fn still_reason(code: str) -> str {
+    for r in STILL_REASONS { if r == code { return code.clone() } }
+    ""
+}
+
+/// A finished recording, in the folder with the name `key`.
+@derive(Eq, Show, std.Json)
+pub struct Recording {
+    pub key: str
+    /// The [[Recipe]] that it was made from; empty when that has the same name.
+    pub recipe: str = ""
+    pub bytes: u64
+    /// It does not move, and why: one of [[STILL_REASONS]] or nothing.
+    pub still: bool = false
+    pub reason: str = ""
+    /// The version of this application that recorded it; empty before 1.1.0 was finished.
+    pub by: str = ""
+    /// Seconds since 1970 at which it was last wanted.
+    pub used: u64 = 0
+}
+
+fn Recording.is_of(r: Recording, recipe: str) -> bool { if r.recipe.is_empty() { r.key == recipe } else { r.recipe == recipe } }
+
+/// Whether this version may do better: later ones learn to record in motion what stood still.
+fn Recording.is_outdated(r: Recording) -> bool { r.by != VERSION && (r.still || r.by.is_empty()) }
+
+/// `lockscreen/index.json`: what this application made, by exact names, because nothing else is ever deleted.
+@derive(Eq, Show, std.Json)
+pub struct LockIndex {
+    pub kept: Vec<Recording> = []
+    /// Being recorded. After a crash its folder goes.
+    pub making: Option<str> = .None
+    /// The one that macOS was given, or is about to be.
+    pub installed: Option<str> = .None
+    /// macOS did show it. Only then a missing choice is one that the user changed.
+    pub confirmed: bool = false
+    /// Why it went off by itself: a text `lock.note.<note>`.
+    pub note: Option<str> = .None
+}
+
+/// Reads the index; anything in it that this application cannot have written is left out.
+pub fn LockIndex.load(folder: str) -> LockIndex needs { std.sys.Fs } {
+    let i = try { std.json.decode<LockIndex>(std.sys.Fs.read_text(std.path.join(folder, "index.json"))?)? } catch { _ => return LockIndex {} }
+    i.kept.retain { r => is_recording_key(r.key) }
+    for n in 0..i.kept.len() { i.kept[n].reason = still_reason(i.kept[n].reason) }
+    if i.making is .Some(k) && !is_recording_key(k) { i.making = .None }
+    if i.installed is .Some(k) && !is_recording_key(k) { i.installed = .None }
+    if i.note is .Some(n) && n != "changed" { i.note = .None }
+    i
+}
+
+pub fn LockIndex.save(i: LockIndex, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(std.path.join(folder, "index.json"), std.json.encode(i))?
+}
+
+pub fn LockIndex.bytes(i: LockIndex) -> u64 {
+    let sum: u64 = 0
+    for r in i.kept { sum += std.num.min(r.bytes, 1_099_511_627_776) }
+    sum
+}
+
+/// The newest recording made from `recipe`.
+pub fn LockIndex.find(i: LockIndex, recipe: str) -> Option<Recording> {
+    let n = i.kept.len()
+    while n > 0 {
+        n -= 1
+        if i.kept[n].is_of(recipe) { return .Some(i.kept[n].clone()) }
+    }
+    .None
+}
+
+/// The recordings that the newest one of the same recipe replaces.
+pub fn LockIndex.replaced(i: LockIndex, recipe: str) -> Vec<str> {
+    let .Some(newest) = i.find(recipe) else { return [] }
+    [r.key.clone() for r in i.kept if r.is_of(recipe) && r.key != newest.key]
+}
+
+pub fn LockIndex.touch(mut i: LockIndex, key: str, now: u64) { for n in 0..i.kept.len() { if i.kept[n].key == key { i.kept[n].used = now } } }
+
+/// The recordings that have to go for the rest to fit in `most` bytes: the ones unused for longest, and never one of `needed`.
+pub fn LockIndex.excess(i: LockIndex, most: u64, needed: Vec<str>) -> Vec<str> {
+    let left = i.bytes()
+    let gone: Vec<str> = []
+    while left > most {
+        let oldest: Option<(str, u64, u64)> = .None
+        for r in i.kept {
+            if needed.contains(r.key) || gone.contains(r.key) { continue }
+            if oldest is .Some(o) && o.1 <= r.used { continue }
+            oldest = .Some((r.key.clone(), r.used, r.bytes))
+        }
+        let .Some(o) = oldest else { break }
+        gone.push(o.0.clone())
+        left -= std.num.min(o.2, left)
+    }
+    gone
+}
+
+priv fn is_recording_key(key: str) -> bool {
+    if key.len() != 16 { return false }
+    for b in std.bytes.of_str(key) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+/// What `fondo` is told to record a wallpaper.
+@derive(Eq, Show)
+pub struct Recipe {
+    /// Its name: it changes with everything that changes the picture.
+    pub key: str
+    pub args: Vec<str>
+    /// The first line of its input.
+    pub line: str
+    /// It stands still by nature.
+    pub is_picture: bool
+}
+
+/// The folder of a recording: one of another version does not get in the way of the one in use.
+pub fn Recipe.folder(r: Recipe) -> str { hex16(fnv1a("${r.key} $VERSION")) }
+
+/// How to record the wallpaper at `path` for a display of this size in pixels.
+pub fn recipe_for(settings: biblioteca.AppSettings, path: str, we_assets: Option<str>, width: u32, height: u32) -> Recipe needs { std.sys.Fs } {
+    // Only what is seen: no change of volume, pauses or speed of drawing makes another recording.
+    let s = biblioteca.AppSettings {}
+    s.quality_preset = settings.quality_preset.clone()
+    s.particle_density_percent = settings.particle_density_percent
+    s.bloom_enabled = settings.bloom_enabled
+    s.shadow_quality = settings.shadow_quality.clone()
+    s.reflections_enabled = settings.reflections_enabled
+    s.ssao_enabled = settings.ssao_enabled
+    s.set_property_overrides_for_path(path, settings.property_overrides_for_path(path))
+    s.set_full_display_override_for_path(path, settings.display_override_for_path(path))
+    let place = WorkerPlace { display: "default", quiet: true, paused: false, we_assets: we_assets.clone() }
+    let line = worker_config(s, path, place).full_line()
+    let args = worker_args(s, path, place)
+    let what: Vec<str> = [RECORDING.clone(), "$LOOP_SECONDS", "${width}x$height", content_stamp(path), std.text.join(args, "\u{0}"), line.clone()]
+    Recipe { key: hex16(fnv1a(std.text.join(what, "\u{0}\u{0}"))), args, line, is_picture: is_image(path) && extension(path) != "gif" }
+}
+
+/// Changes when the wallpaper's files do.
+priv fn content_stamp(path: str) -> str needs { std.sys.Fs } {
+    if !is_dir(path) { return file_stamp(path) ?? "" }
+    let out = file_stamp(std.path.join(path, "project.json")) ?? ""
+    for name in ["scene.pkg", "scene.json"] { out = "$out ${file_stamp(std.path.join(path, name)) ?? ""}" }
+    if biblioteca.WallpaperProject.load_or_infer_from_dir(path) is .Some(p) {
+        let entry = try p.resolve_entry_path(path)
+        if entry is .Ok(e) { out = "$out ${file_stamp(e) ?? ""}" }
+    }
+    out
+}
+
+/// What `fondo` says while it records.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "evento", rename_all: "snake_case")
+pub enum RecordEvent {
+    /// From 0 to 1.
+    Progreso { valor: f64 = 0.0 }
+    /// The files are there.
+    Listo { quieto: bool = false, segundos: f64 = 0.0, bytes: u64 = 0, codigo: str = "" }
+    Error { codigo: str = "", mensaje: str = "", detalle: str = "" }
+}

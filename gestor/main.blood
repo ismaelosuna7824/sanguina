@@ -63,7 +63,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    provide { Bridge, UpdateBridge, Live } {
+    provide { Bridge, UpdateBridge, LockBridge, bloqueo.Mac, bloqueo.Marks.Live, Live } {
         if o.task { run_task() } else if o.probe_only { check_itself(o) } else { run_app(o) }
     }
 }

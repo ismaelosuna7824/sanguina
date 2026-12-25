@@ -153,6 +153,8 @@ pub struct Watch {
     /// A rule of the app in front asks for silence.
     is_muted: bool = false
     sampled: f64 = -1000.0
+    /// The last update found other displays, or in other places.
+    has_moved: bool = false
     /// No pixel of any wallpaper window is on screen.
     hidden: bool = false
 }
@@ -217,12 +219,28 @@ fn Watch.apply_pauses(w: Watch) needs { Host } {
     for i in 0..w.count { Host.pause(w.raw[i].id, int(w.reasons[i].paused() && !w.is_due(i))) }
 }
 
+/// Whether two lists have the same displays in the same places. What covers them does not count.
+priv fn same_displays(a: [FondoDisplayInfo], b: [FondoDisplayInfo]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let (x, y) = (screen_of(a[i]), screen_of(b[i]))
+        if a[i].id != b[i].id || x.bounds != y.bounds || x.work != y.work || x.safe_top != y.safe_top { return false }
+        if a[i].px_width != b[i].px_width || a[i].px_height != b[i].px_height || a[i].scale != b[i].scale { return false }
+    }
+    true
+}
+
 /// Reads the signals when something happened or the poll is due, and pauses or resumes displays.
 /// While the wallpaper `rests` only the displays themselves matter. Returns whether one changed.
 pub fn Watch.update(mut w: Watch, s: FondoState, p: Policy, is_forced: bool, rests: bool, l: Language) -> bool needs { Host, std.sys.Stdio } {
-    let moved = (s.flags & S_DISPLAYS) != 0
-    if !moved && !is_forced && (rests || ((s.flags & S_CHANGED) == 0 && s.now - w.sampled < w.poll())) { return false }
+    w.has_moved = false
+    let is_told = (s.flags & S_DISPLAYS) != 0
+    if !is_told && !is_forced && (rests || ((s.flags & S_CHANGED) == 0 && s.now - w.sampled < w.poll())) { return false }
+    let old = w.raw[0..w.count].to_vec()
     w.count = Host.displays(mut w.raw)
+    // macOS also tells when nothing changed, sometimes hundreds of times in a row.
+    let moved = !same_displays(old, w.raw[0..w.count])
+    w.has_moved = moved
     let seen: Vec<Seen> = []
     w.hidden = true
     for i in 0..w.count {

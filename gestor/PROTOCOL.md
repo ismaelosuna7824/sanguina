@@ -78,6 +78,25 @@ change version separately.
 
 Any other line is ignored.
 
+## Recording for the lock screen
+
+```
+fondo <file or folder> <the usual arguments> bloqueo=<folder> [segundos=1..60] [ancho=<px> alto=<px>]
+```
+
+This `fondo` shows no window and makes no sound: it records a loop of the wallpaper (15 s unless `segundos` says otherwise) for a
+display of that size, and ends. The first line of its input is a complete `ajustes` message, as always; later ones are ignored, and so
+are the pause rules, `fps` and `escala`. `<folder>` exists and is empty.
+
+| Message | When |
+|---|---|
+| `{"evento":"progreso","valor":0..1}` | While it records. |
+| `{"evento":"listo","quieto":bool,"segundos":n,"bytes":n}` | `loop.mov`, `still.png` and `thumb.png` are complete in the folder, and it ends with 0. `quieto`: the picture does not move. Then an optional `codigo` says why, for pages and WebM: `still_page` (nothing in the page moved) or `page_not_captured` (it could not be recorded in motion). A code that is not known counts as none. |
+| `{"evento":"error", ...}` | As above, and it ends with 1. `recording_failed`: the movie could not be made or written. |
+
+Closing its input or `SIGTERM` cancels the recording: it removes what it wrote and ends without a message. The manager deletes the folder
+too, by its exact name.
+
 ## Failures
 
 If the process ends before `listo` and the previous one is still alive, the manager returns to the

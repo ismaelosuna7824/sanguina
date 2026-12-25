@@ -1551,9 +1551,13 @@ globalThis.console = {
     debug() {},
 };
 
+// Seconds of the scene, out of reach of the scripts.
+let sceneTime = 0;
+
 globalThis.__weTickFrame = function(frametime, runtime, cx, cy, cz) {
     globalThis.engine.frametime = frametime;
     globalThis.engine.runtime = runtime;
+    sceneTime = runtime;
     globalThis.input.cursorWorldPosition.x = cx;
     globalThis.input.cursorWorldPosition.y = cy;
     globalThis.input.cursorWorldPosition.z = cz;
@@ -1819,6 +1823,46 @@ const describeError = (e) => {
     return 'unknown exception';
 };
 
+// Two scenes that are told the same do the same: the clock is the one of the scene, starting at
+// `wall`, chance comes from a seed of two halves, and nothing tells when garbage is collected.
+const makeSteady = (wall, high, low) => {
+    const SystemDate = Date;
+    const now = () => Math.floor((wall + sceneTime) * 1000);
+    const SceneDate = new Proxy(SystemDate, {
+        construct: (target, args, made) => Reflect.construct(target, args.length === 0 ? [now()] : args, made),
+        apply: () => new SystemDate(now()).toString(),
+    });
+    const define = (object, name, value) => Object.defineProperty(object, name,
+        { value, writable: true, enumerable: false, configurable: true });
+    define(SystemDate, 'now', () => new SystemDate(now()).getTime());
+    define(SystemDate.prototype, 'constructor', SceneDate);
+    define(globalThis, 'Date', SceneDate);
+
+    // The generator `sfc32`.
+    let [a, b, c, count] = [high, low, 0x9e3779b9, 1];
+    const next = () => {
+        const out = (a + b + count) | 0;
+        count = (count + 1) | 0;
+        a = b ^ (b >>> 9);
+        b = (c + (c << 3)) | 0;
+        c = (((c << 21) | (c >>> 11)) + out) | 0;
+        return out >>> 0;
+    };
+    for (let i = 0; i < 16; i++) next();
+    // 53 bits, the ones that a number holds.
+    define(Math, 'random', () => ((next() >>> 5) * 67108864 + (next() >>> 6)) / 9007199254740992);
+
+    define(globalThis, 'WeakRef', class WeakRef {
+        #target;
+        constructor(target) { this.#target = target; }
+        deref() { return this.#target; }
+    });
+    define(globalThis, 'FinalizationRegistry', class FinalizationRegistry {
+        register() {}
+        unregister() { return false; }
+    });
+};
+
 // Scripts that ran for too long, and what `init()` returned in this request.
 const deadScripts = new Set();
 let started = new Map();
@@ -1832,9 +1876,11 @@ const commands = {
     // For a process that takes the place of another one.
     resume(runtime, dead, nextDynId) {
         globalThis.engine.runtime = runtime;
+        sceneTime = runtime;
         globalThis.__weNextDynId = nextDynId;
         for (const id of dead) deadScripts.add(id);
     },
+    steady: makeSteady,
     layer(info) { globalThis.__weRegisterLayer(info); },
     order(names) { globalThis.__weLayerOrder = names; },
     values: globalThis.__weSetLayerValues,

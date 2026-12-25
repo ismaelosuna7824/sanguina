@@ -1,0 +1,281 @@
+/// Makes the movie of the lock screen from a video file or a picture.
+namespace bloqueo
+
+@derive(Copy, Eq)
+pub struct Conversion {
+    pub width: u32 = 3840
+    pub height: u32 = 2160
+    /// How long the loop should be. The display sleeps 30 s after locking, so few see more than two rounds.
+    pub seconds: f64 = 15.0
+    /// How many times more the movie shows it. macOS starts it again by itself.
+    pub repeats: u64 = 1
+    /// Bits per second; 0 for what the size needs.
+    pub bit_rate: u32 = 0
+    // The rest is for videos.
+    pub fit: Fit = .Fill
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+    /// How much faster the file plays, 0.1 to 10.
+    pub rate: f64 = 1.0
+    /// See [[Options.look]]. It works on the numbers of sRGB, as on the desktop.
+    pub look: Option<[f32; 11]> = .None
+}
+
+/// What a conversion leaves in its folder.
+pub struct Made {
+    pub video: str
+    /// The first frame, whole.
+    pub still: str
+    /// The same, 640 pixels wide.
+    pub thumb: str
+    pub report: Report
+    /// The frames between the real ones were made, and not repeated.
+    pub is_interpolated: bool
+    /// The end was blended into the beginning.
+    pub is_blended: bool
+}
+
+/// The files of a folder: the movie, its first frame and the small one.
+priv fn made_paths(folder: str) -> (str, str, str) { (std.path.join(folder, "loop.mov"), std.path.join(folder, "still.png"), std.path.join(folder, "thumb.png")) }
+
+/// A picture: the same frame for one stretch between keyframes, shown as often as the length needs.
+pub fn convert_picture(path: str, folder: str, c: Conversion) -> Made needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    let side = std.num.max(c.width, c.height) * 2
+    let picture = check_handle(Mac.load(std.bytes.of_str(path), side))?
+    defer Mac.drop(picture)
+    std.sys.Fs.make_dir_all(folder)?
+    let source: Source = .Pixels { at: picture }
+    let (video, still, thumb) = made_paths(folder)
+    let frames = std.num.min(frames_for(c.seconds), KEY_EVERY)
+    let o = Options { width: c.width, height: c.height, frames, repeats: times_to_fill(frames, frames_for(c.seconds)) * c.repeats, bit_rate: c.bit_rate }
+    let r = Recorder.open(video, o)?
+    defer Recorder.close(move r)
+    while r.wanted() is .Some(_) { r.add(source, .None)? }
+    let report = r.finish()?
+    r.write_stills(source, folder)?
+    Made { video, still, thumb, report: move report, is_interpolated: false, is_blended: false }
+}
+
+/// Makes frames between others. One serves several strands.
+struct Maker {
+    /// 0 when this Mac cannot, or could not once: then the real frames are repeated.
+    between: u64
+    /// Whose pictures the last ones were made of, and at which real frame: the next to them cost less.
+    strand: u64 = 0
+    gap: u64 = 0
+}
+
+/// Frames that are made at once. At 3840x2160 each takes 66 MB.
+priv const BATCH: u64 = 4
+
+/// The frames of a file, one after the other, 240 per second.
+linear struct Strand {
+    run: u64
+    /// The number in the file of the last picture read; -1 before the first.
+    last: i64
+    /// The real frame that `from` is, or will be.
+    gap: u64
+    /// The real frame to read next.
+    next: u64
+    from: u64 = 0
+    to: u64 = 0
+    /// Those made between the two, from `made_at` steps on.
+    made: Vec<u64> = []
+    made_at: u64 = 0
+}
+
+/// Reads from the last real frame at or before `index` on.
+fn Strand.open(reel: u64, times: [f64], plan: FramePlan, index: u64, canvas: Canvas, is_srgb: bool) -> Strand needs { Mac } fails { MacError } {
+    let k = plan.before(index)
+    let frame = plan.anchors[k].frame
+    // A little after the frame starts, so that it is the first one on the screen.
+    let run = check_handle(Mac.run(reel, std.num.max(times[frame], 0.0) + 2.0 / SCALE.to_f64(), canvas.fit, canvas.width, canvas.height, int(is_srgb)))?
+    Strand { run, last: frame.to_i64() - 1, gap: k, next: k }
+}
+
+fn Strand.drop_made(mut s: Strand) needs { Mac } {
+    for p in s.made { Mac.drop(p) }
+    s.made.clear()
+}
+
+fn Strand.close(move s: Strand) needs { Mac } {
+    s.drop_made()
+    let Strand { run, from, to, .. } = move s
+    if from != 0 { Mac.drop(from) }
+    if to != 0 { Mac.drop(to) }
+    if run != 0 { Mac.run_close(run) }
+}
+
+/// The picture of a frame of the file, not before the last one, for the caller to drop. A file that ends too soon stays
+/// on its last picture.
+fn Strand.read(mut s: Strand, frame: u64) -> u64 needs { Mac } fails { MacError } {
+    if s.last == frame.to_i64() && s.to != 0 { return Mac.keep(s.to) }
+    loop {
+        let picture: u64 = 0
+        let at: f64 = 0.0
+        let status = Mac.run_next(s.run, mut picture, mut at)
+        check(status)?
+        if status == 0 {
+            if s.to == 0 { fail MacError { why: "the video has no pictures" } }
+            break Mac.keep(s.to)
+        }
+        s.last += 1
+        if s.last == frame.to_i64() { break picture }
+        Mac.drop(picture)
+    }
+}
+
+/// Goes on until `from` and `to` are the real frames around `index`. After the last one comes `beginning`.
+fn Strand.reach(mut s: Strand, plan: FramePlan, index: u64, beginning: u64) needs { Mac } fails { MacError } {
+    while index >= plan.place(s.gap + 1) && s.gap + 1 < plan.anchors.len() { s.gap += 1 }
+    while s.next <= s.gap + 1 {
+        let picture = if s.next < plan.anchors.len() { s.read(plan.anchors[s.next].frame)? } else if beginning != 0 { Mac.keep(beginning) } else { Mac.keep(s.to) }
+        s.drop_made()
+        if s.from != 0 { Mac.drop(s.from) }
+        s.from = s.to
+        s.to = picture
+        s.next += 1
+    }
+}
+
+/// The frame at `index`, not before the last one. It lives until the next is asked for.
+fn Strand.frame(mut s: Strand, plan: FramePlan, index: u64, beginning: u64, mut m: Maker) -> Source needs { Mac } fails { MacError } {
+    s.reach(plan, index, beginning)?
+    let step = plan.place(s.gap + 1) - plan.place(s.gap)
+    let at = index - plan.place(s.gap)
+    if at == 0 || s.from == s.to || m.between == 0 { return .Pixels { at: s.from } }
+    if at < s.made_at || at >= s.made_at + s.made.len() {
+        s.drop_made()
+        let out: Vec<u64> = Vec.filled(std.num.min(BATCH, step - at), 0u64)
+        let mode = if m.strand != s.run { 1 } else if m.gap == s.gap { 3 } else if m.gap + 1 == s.gap { 2 } else { 1 }
+        if Mac.between_make(m.between, s.from, s.to, at, step, mode, mut out) < 0 {
+            // Go on with the real frames alone.
+            Mac.between_close(m.between)
+            m.between = 0
+            return .Pixels { at: s.from }
+        }
+        m.strand = s.run
+        m.gap = s.gap
+        s.made = move out
+        s.made_at = at
+    }
+    .Pixels { at: s.made[at - s.made_at] }
+}
+
+/// Whether the end of the file goes on with its beginning.
+priv fn check_seam(easel: u64, reel: u64, times: [f64], canvas: Canvas) -> bool needs { Mac } fails { MacError } {
+    let n = times.len()
+    if n < 4 { return false }
+    let shots: Vec<Vec<u8>> = []
+    for at in [0u64, n - 2] {
+        let two = FramePlan { anchors: [Anchor { index: 0, frame: at }, Anchor { index: 1, frame: at + 1 }], frames: 2 }
+        let s = Strand.open(reel, times, two, 0, canvas, false)?
+        defer s.close()
+        s.reach(two, 0, 0)?
+        for p in [s.from, s.to] { shots.push(read_rows(easel, .Pixels { at: p }, [], 64, 36)?) }
+    }
+    is_seamless(difference(shots[3], shots[0]), difference(shots[2], shots[3]), difference(shots[0], shots[1]))
+}
+
+/// The conversion of a video in small steps, for a caller that has other things to do or may change its mind.
+///
+/// ```blood
+/// let job = bloqueo.VideoJob.open("/a.mp4", "/folder", bloqueo.Conversion {})?
+/// defer bloqueo.VideoJob.close(move job)
+/// while job.step()? is .Some(done) { }
+/// let made = job.finish()?
+/// ```
+pub linear struct VideoJob {
+    priv reel: u64
+    priv recorder: Recorder
+    priv folder: str
+    priv plan: FramePlan
+    priv cut: Cut
+    priv main: Strand
+    /// What the end of the loop turns into: the frames before its start.
+    priv lead: Strand
+    priv maker: Maker
+    /// The first picture.
+    priv beginning: u64
+}
+
+/// Opens the file and starts the movie. The first video of a size takes some seconds here, while macOS prepares to make
+/// frames of that size.
+pub fn VideoJob.open(path: str, folder: str, c: Conversion) -> VideoJob needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    if !(c.rate >= 0.1 && c.rate <= 10.0) { fail Damaged { why: "a video cannot play at this rate" } }
+    let about: Vec<f64> = Vec.filled(11, 0.0f64)
+    let reel = check_handle(Mac.reel(std.bytes.of_str(path), mut about))?
+    errdefer Mac.reel_close(reel)
+    let times: Vec<f64> = Vec.filled(about[9].to_u64(), 0.0f64)
+    let segments: Vec<f64> = Vec.filled(about[10].to_u64() * 4, 0.0f64)
+    Mac.reel_times(reel, mut times, mut segments)
+    times = shown_times(times, segments)
+    let plan = plan_frames([t / c.rate for t in times])?
+    let canvas = canvas_for(about, c.width, c.height, c.fit, c.flip_x, c.flip_y)?
+    let is_loop = {
+        let easel = check_handle(Mac.easel(SHADERS))?
+        defer Mac.easel_close(easel)
+        check_seam(easel, reel, times, canvas)?
+    }
+    let cut = cut_loop(plan.frames, plan.anchors[plan.anchors.len() - 1].index, is_loop, frames_for(c.seconds))
+
+    std.sys.Fs.make_dir_all(folder)?
+    // The user's colours work on the numbers of sRGB.
+    let is_srgb = c.look is .Some(_)
+    let (video, _, _) = made_paths(folder)
+    let o = Options { width: c.width, height: c.height, frames: cut.frames, blend: cut.blend, repeats: cut.repeats * c.repeats, bit_rate: c.bit_rate, is_srgb, look: c.look }
+    let recorder = Recorder.open(video, o)?
+    errdefer Recorder.close(move recorder)
+    let main = Strand.open(reel, times, plan, cut.start, canvas, is_srgb)?
+    errdefer main.close()
+    let lead = if cut.blend > 0 { Strand.open(reel, times, plan, 0, canvas, is_srgb)? } else { Strand { run: 0, last: -1, gap: 0, next: 0 } }
+    errdefer lead.close()
+    main.reach(plan, cut.start, 0)?
+    let beginning = Mac.keep(main.from)
+    let between = if plan.anchors.len() < plan.frames { Mac.between(canvas.width, canvas.height) } else { 0 }
+    VideoJob { reel, recorder: move recorder, folder: folder.clone(), plan: move plan, cut, main: move main, lead: move lead, maker: Maker { between }, beginning }
+}
+
+/// Frames in a step.
+priv const STEP: u64 = 8
+
+/// Makes a few frames more. How much is done, from 0 to 1; `.None` when nothing is left but [[VideoJob.finish]].
+pub fn VideoJob.step(mut j: VideoJob) -> Option<f64> needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    // The canvas has the shape of the video already, or was made to be stretched into it.
+    let parts: [f32; 8] = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]
+    for i in 0..STEP {
+        let .Some(w) = j.recorder.wanted() else { return if i == 0 { .None } else { .Some(1.0) } }
+        let first = j.main.frame(j.plan, j.cut.start + w.index, j.beginning, mut j.maker)?
+        let second: Option<Source> = .None
+        if w.second is .Some(_) { second = .Some(j.lead.frame(j.plan, j.cut.start + w.index - j.cut.frames, 0, mut j.maker)?) }
+        j.recorder.add_parts(first, second, parts)?
+    }
+    .Some(j.recorder.added.to_f64() / j.cut.frames.to_f64())
+}
+
+/// Puts the movie and its stills in the folder.
+pub fn VideoJob.finish(mut j: VideoJob) -> Made needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    let report = j.recorder.finish()?
+    j.recorder.write_stills(.Pixels { at: j.beginning }, j.folder)?
+    let (video, still, thumb) = made_paths(j.folder)
+    Made { video, still, thumb, report: move report, is_interpolated: j.maker.between != 0, is_blended: j.cut.blend > 0 }
+}
+
+/// Gives everything back. Before [[VideoJob.finish]] it leaves the folder as it was.
+pub fn VideoJob.close(move j: VideoJob) needs { Mac, std.sys.Fs } {
+    let VideoJob { reel, recorder, main, lead, maker, beginning, .. } = move j
+    main.close()
+    lead.close()
+    Mac.drop(beginning)
+    if maker.between != 0 { Mac.between_close(maker.between) }
+    Recorder.close(move recorder)
+    Mac.reel_close(reel)
+}
+
+/// A video, all at once.
+pub fn convert_video(path: str, folder: str, c: Conversion) -> Made needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    let job = VideoJob.open(path, folder, c)?
+    defer VideoJob.close(move job)
+    while job.step()? is .Some(_) {}
+    job.finish()?
+}

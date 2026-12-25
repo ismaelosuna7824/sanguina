@@ -1,0 +1,87 @@
+/// The bridge to macOS: `pictures_mac.m` and `video_mac.m` carry things over, and every decision is taken on this side.
+namespace bloqueo
+
+pub extern service Mac {
+    priv fn message(mut out: [u8]) -> u64 = "bloqueo_message"
+    priv fn easel(msl: [u8]) -> u64 = "bloqueo_easel"
+    priv fn easel_close(easel: u64) = "bloqueo_easel_close"
+    priv fn rows(width: u32, height: u32, rgba: [u8]) -> u64 = "bloqueo_rows"
+    priv fn load(path: [u8], side: u32) -> u64 = "bloqueo_load"
+    priv fn keep(picture: u64) -> u64 = "bloqueo_keep"
+    priv fn drop(picture: u64) = "bloqueo_drop"
+    priv fn size(is_texture: i32, from: u64, mut width: u32, mut height: u32) = "bloqueo_size"
+    priv fn frame(easel: u64, is_texture: i32, first: u64, second: u64, weight: f32, parts: [f32], look: [f32], width: u32, height: u32, srgb: i32) -> u64 = "bloqueo_frame"
+    priv fn read(easel: u64, is_texture: i32, from: u64, part: [f32], look: [f32], width: u32, height: u32, mut rgba: [u8]) -> i32 = "bloqueo_read"
+    priv fn png(path: [u8], width: u32, height: u32, rgba: [u8], srgb: i32) -> i32 = "bloqueo_png"
+    priv fn mark(path: [u8], name: [u8], value: [u8]) -> i32 = "bloqueo_mark"
+    priv fn marked(path: [u8], name: [u8], mut out: [u8]) -> i64 = "bloqueo_marked"
+    priv fn press(width: u32, height: u32, tick: u32, scale: u32, bits: u32, most: u32, srgb: i32) -> u64 = "bloqueo_press"
+    priv fn press_add(press: u64, picture: u64, index: u64, key: i32) -> i32 = "bloqueo_press_add"
+    priv fn press_end(press: u64) -> i32 = "bloqueo_press_end"
+    priv fn press_next(press: u64, mut index: u64) -> i64 = "bloqueo_press_next"
+    priv fn press_take(press: u64, mut out: [u8]) = "bloqueo_press_take"
+    priv fn press_header(press: u64, mut out: [u8]) -> u64 = "bloqueo_press_header"
+    priv fn press_close(press: u64) = "bloqueo_press_close"
+    priv fn reel(path: [u8], mut about: [f64]) -> u64 = "bloqueo_reel"
+    priv fn reel_times(reel: u64, mut times: [f64], mut segments: [f64]) = "bloqueo_reel_times"
+    priv fn reel_close(reel: u64) = "bloqueo_reel_close"
+    priv fn run(reel: u64, from: f64, fit: [f64], width: u32, height: u32, srgb: i32) -> u64 = "bloqueo_run"
+    priv fn run_next(run: u64, mut picture: u64, mut at: f64) -> i32 = "bloqueo_run_next"
+    priv fn run_close(run: u64) = "bloqueo_run_close"
+    priv fn between(width: u32, height: u32) -> u64 = "bloqueo_between"
+    priv fn between_make(between: u64, a: u64, b: u64, first: u64, step: u64, mode: i32, mut out: [u64]) -> i32 = "bloqueo_between_make"
+    priv fn between_close(between: u64) = "bloqueo_between_close"
+}
+
+/// Why macOS could not do something.
+@derive(Eq, Show)
+pub struct MacError { pub why: str }
+
+priv fn mac_error() -> MacError needs { Mac } {
+    let out = Vec.zeroed_u8(1024)
+    out.truncate(Mac.message(mut out))
+    MacError { why: std.text.from_utf8_lossy(out) }
+}
+
+priv fn check(status: i32) needs { Mac } fails { MacError } { if status < 0 { fail mac_error() } }
+priv fn check_handle(handle: u64) -> u64 needs { Mac } fails { MacError } { if handle == 0 { fail mac_error() } else { handle } }
+
+priv fn int(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+/// Something with pixels that somebody else keeps: it is read during a call and never after it.
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// An `id<MTLTexture>`: flat, readable by shaders, of the system's device, and with its drawing finished.
+    Texture { at: u64 }
+    /// A `CVPixelBufferRef` of BGRA or half floats, backed by an IOSurface.
+    Pixels { at: u64 }
+}
+
+fn Source.parts(s: Source) -> (i32, u64) { match s { .Texture { at } => (1, at), .Pixels { at } => (0, at) } }
+
+fn Source.size(s: Source) -> (u32, u32) needs { Mac } {
+    let (kind, at) = s.parts()
+    let w: u32 = 0
+    let h: u32 = 0
+    Mac.size(kind, at, mut w, mut h)
+    (w, h)
+}
+
+/// The middle of a `w` by `h` picture that fills `to_w` by `to_h`: x, y, width and height, from 0 to 1.
+priv fn middle_part(w: u32, h: u32, to_w: u32, to_h: u32) -> [f32; 4] {
+    let wide = w.to_f64() * to_h.to_f64()
+    let tall = h.to_f64() * to_w.to_f64()
+    if wide <= 0.0 || tall <= 0.0 { return [0.0, 0.0, 1.0, 1.0] }
+    let x = std.num.min(tall / wide, 1.0)
+    let y = std.num.min(wide / tall, 1.0)
+    [((1.0 - x) / 2.0).to_f32(), ((1.0 - y) / 2.0).to_f32(), x.to_f32(), y.to_f32()]
+}
+
+/// `source` as RGBA8 rows of another size, cut to its shape, with the colours of `look`.
+priv fn read_rows(easel: u64, source: Source, look: [f32], width: u32, height: u32) -> Vec<u8> needs { Mac } fails { MacError } {
+    let (kind, at) = source.parts()
+    let (w, h) = source.size()
+    let out = Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4)
+    check(Mac.read(easel, kind, at, middle_part(w, h, width, height), look, width, height, mut out))?
+    out
+}

@@ -15,14 +15,14 @@ pub enum Cause {
     BadArgument, MissingFile, UnreadableFile, BadProject, MissingEntry, MissingPresetTarget
     WindowsApplication, UnsupportedType, UnsupportedVideo, BrokenVideo, UnsupportedImage
     MissingAssets, SceneFailed, ModelFailed, MusicFailed, ShaderFailed, UnknownParameter
-    NoDisplay, NoMetal, GpuFailed
+    NoDisplay, NoMetal, GpuFailed, RecordingFailed
 }
 
-pub const CAUSES: [Cause; 20] = [
+pub const CAUSES: [Cause; 21] = [
     .BadArgument, .MissingFile, .UnreadableFile, .BadProject, .MissingEntry, .MissingPresetTarget
     .WindowsApplication, .UnsupportedType, .UnsupportedVideo, .BrokenVideo, .UnsupportedImage
     .MissingAssets, .SceneFailed, .ModelFailed, .MusicFailed, .ShaderFailed, .UnknownParameter
-    .NoDisplay, .NoMetal, .GpuFailed
+    .NoDisplay, .NoMetal, .GpuFailed, .RecordingFailed
 ]
 
 /// Never change a code: the manager knows them.
@@ -48,6 +48,7 @@ pub fn Cause.code(c: Cause) -> str {
         .NoDisplay => "no_display"
         .NoMetal => "no_metal"
         .GpuFailed => "gpu_failed"
+        .RecordingFailed => "recording_failed"
     }
 }
 
@@ -71,10 +72,11 @@ pub fn Cause.texts(c: Cause) -> (str, str) {
         .ModelFailed => ("the Live2D model cannot be shown: {}", "no se puede mostrar el modelo Live2D: {}")
         .MusicFailed => ("the music wallpaper cannot be shown: {}", "no se puede mostrar el fondo de música: {}")
         .ShaderFailed => ("the shader does not compile: {}", "el shader no compila: {}")
-        .UnknownParameter => ("only shaders have parameters, and this one is not known: {}", "solo los shaders tienen parámetros, y este no se conoce: {}")
+        .UnknownParameter => ("this wallpaper has no such parameter: {}", "este fondo no tiene ese parámetro: {}")
         .NoDisplay => ("no display is connected", "no hay ninguna pantalla conectada")
         .NoMetal => ("this Mac has no Metal GPU available", "este Mac no tiene una GPU con Metal disponible")
         .GpuFailed => ("the GPU cannot draw: {}", "la GPU no puede dibujar: {}")
+        .RecordingFailed => ("the video for the lock screen could not be made: {}", "no se pudo crear el video para la pantalla de bloqueo: {}")
     }
 }
 
@@ -82,12 +84,12 @@ pub fn Cause.texts(c: Cause) -> (str, str) {
 @derive(Copy, Eq, Show)
 pub enum Note {
     Usage, Display, Active, ByUser, Locked, LowPower, Battery, AppRule, Fullscreen, Maximized, Hidden
-    Warning, Script, NeedsListening, NeedsAssets, NoMusicFile, Sound, Muted, NotReopened, GpuTime, TextureMemory
+    Warning, Script, NeedsListening, NeedsAssets, NoMusicFile, Sound, Muted, NotReopened, GpuTime, TextureMemory, PageLive, PageRate, ClipRate
 }
 
-pub const NOTES: [Note; 21] = [
+pub const NOTES: [Note; 24] = [
     .Usage, .Display, .Active, .ByUser, .Locked, .LowPower, .Battery, .AppRule, .Fullscreen, .Maximized, .Hidden
-    .Warning, .Script, .NeedsListening, .NeedsAssets, .NoMusicFile, .Sound, .Muted, .NotReopened, .GpuTime, .TextureMemory
+    .Warning, .Script, .NeedsListening, .NeedsAssets, .NoMusicFile, .Sound, .Muted, .NotReopened, .GpuTime, .TextureMemory, .PageLive, .PageRate, .ClipRate
 ]
 
 pub fn Note.texts(n: Note) -> (str, str) {
@@ -112,12 +114,15 @@ pub fn Note.texts(n: Note) -> (str, str) {
         .Muted => ("muted", "en silencio")
         .NotReopened => ("the wallpaper cannot be opened again: {}", "el fondo no se puede volver a abrir: {}")
         .GpuTime => ("{} frames, {} s of GPU", "{} cuadros, {} s de GPU")
+        .PageLive => ("the page cannot be moved step by step; recording it in real time", "la página no se puede mover paso a paso; se graba en tiempo real")
+        .PageRate => ("{} real frames per second (changes {} times as much with eight times the frames, {} ms each)", "{} cuadros reales por segundo (cambia {} veces más con ocho veces más cuadros, {} ms cada uno)")
+        .ClipRate => ("a video of {} frames per second", "un video de {} cuadros por segundo")
         .TextureMemory => ("{} MB of textures", "{} MB de texturas")
     }
 }
 
-priv const USAGE_EN: str = "usage: fondo <video|image|shader.wgsl|page.html|folder> [modo=fill|fit|stretch|center] [fps=30] [escala=1] [recursos=folder] [volumen=0] [velocidad=1] [espejo=x|y|xy] [tapado=95] [pausa=no] [escuchar=si] [idioma=en|es] [parameter=value ...]"
-priv const USAGE_ES: str = "uso: fondo <video|imagen|shader.wgsl|página.html|carpeta> [modo=fill|fit|stretch|center] [fps=30] [escala=1] [recursos=carpeta] [volumen=0] [velocidad=1] [espejo=x|y|xy] [tapado=95] [pausa=no] [escuchar=si] [idioma=en|es] [parámetro=valor ...]"
+priv const USAGE_EN: str = "usage: fondo <video|image|shader.wgsl|page.html|folder> [modo=fill|fit|stretch|center] [fps=30] [escala=1] [recursos=folder] [volumen=0] [velocidad=1] [espejo=x|y|xy] [tapado=95] [pausa=no] [escuchar=si] [idioma=en|es] [parameter=value ...]\n       fondo <wallpaper> bloqueo=<folder> [segundos=15] [ancho=<px> alto=<px>] [...]   records it for the lock screen"
+priv const USAGE_ES: str = "uso: fondo <video|imagen|shader.wgsl|página.html|carpeta> [modo=fill|fit|stretch|center] [fps=30] [escala=1] [recursos=carpeta] [volumen=0] [velocidad=1] [espejo=x|y|xy] [tapado=95] [pausa=no] [escuchar=si] [idioma=en|es] [parámetro=valor ...]\n     fondo <fondo> bloqueo=<carpeta> [segundos=15] [ancho=<px> alto=<px>] [...]   lo graba para la pantalla de bloqueo"
 
 priv fn chosen(both: (str, str), l: Language) -> str { if l == .Spanish { both.1.clone() } else { both.0.clone() } }
 

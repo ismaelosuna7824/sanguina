@@ -1,0 +1,262 @@
+/// The recorder: finished pictures go in, in order and at exact times, and a movie for the lock screen comes out.
+///
+/// ```blood
+/// let r = bloqueo.Recorder.open("/folder/loop.mov", bloqueo.Options { frames: 3600, blend: bloqueo.BLEND })?
+/// defer bloqueo.Recorder.close(move r)
+/// while r.wanted() is .Some(w) {
+///     // Draw the scene as it is at `start + w.seconds`, and a second copy of it at `start + w.second`.
+///     r.add(.Texture { at: scene }, .Some(.Texture { at: earlier }))?
+/// }
+/// let report = r.finish()?
+/// ```
+///
+/// The end of the loop turns into what came before its beginning, so the second copy starts [[Options.blend]] frames
+/// before the loop does. Pictures are copied before `add` returns, and `add` waits while the encoder has [[INSIDE]]
+/// frames, so the memory does not grow with the length.
+namespace bloqueo
+
+/// Frames between keyframes: 5 s, as in Apple's.
+pub const KEY_EVERY: u64 = 1200
+/// About 1.5 s of frames, the usual time in which the end of a loop turns into its beginning.
+pub const BLEND: u64 = 352
+/// The first picture is encoded this many times before the loop, and thrown away: the encoder starts with few bits, and
+/// a poor first keyframe shows as a jump where the loop joins.
+priv const WARM_UP: u64 = 240
+/// Uncompressed frames that wait in the encoder at most. At 3840x2160 each takes 25 MB.
+pub const INSIDE: u32 = 12
+
+@derive(Copy)
+pub struct Options {
+    pub width: u32 = 3840
+    pub height: u32 = 2160
+    /// Of the loop; see [[frames_for]].
+    pub frames: u64 = 3600
+    /// How many of them, at the end, have a second source.
+    pub blend: u64 = 0
+    /// How many times the movie shows the loop, whose bytes are stored once.
+    pub repeats: u64 = 1
+    /// Bits per second; 0 for what the size needs, 12 million at 3840x2160.
+    pub bit_rate: u32 = 0
+    /// The numbers of the colours follow the curve of sRGB, as everything that is drawn on a Mac, and not that of BT.709,
+    /// as video does.
+    pub is_srgb: bool = true
+    /// Changes every colour c, on its numbers as they are, to `M * pow(c, look[0]) + look[10]`, kept between 0 and 1.
+    /// `M` is the matrix of `look[1]` to `look[9]`, by rows.
+    pub look: Option<[f32; 11]> = .None
+}
+
+/// The numbers of a look, none for no look.
+priv fn look_numbers(look: Option<[f32; 11]>) -> Vec<f32> { if look is .Some(all) { all.to_vec() } else { [] } }
+
+/// The next frame that a recorder wants.
+@derive(Copy, Show)
+pub struct Wanted {
+    pub index: u64
+    /// From the beginning of the loop.
+    pub seconds: f64
+    /// The time of the second source: before the beginning, so less than 0.
+    pub second: Option<f64>
+    /// How much of the second source is seen, from 0 to 1.
+    pub weight: f64
+}
+
+/// The number of frames nearest to `seconds` that a loop can have.
+pub fn frames_for(seconds: f64) -> u64 {
+    let patterns = std.f64.round(seconds * SCALE.to_f64() / TICK.to_f64() / PATTERN.to_f64())
+    std.num.clamp(patterns, 1.0, (MAX_FRAMES / PATTERN).to_f64()).to_u64() * PATTERN
+}
+
+pub fn seconds_of(frames: u64) -> f64 { (frames * TICK).to_f64() / SCALE.to_f64() }
+
+/// The size for a display of `width` by `height` pixels: its shape, with no more pixels than 3840x2160.
+pub fn size_for(width: u32, height: u32) -> (u32, u32) {
+    let w = std.num.clamp(width, 128, 16384).to_f64()
+    let h = std.num.clamp(height, 128, 16384).to_f64()
+    let shrink = std.num.min(std.f64.sqrt(3840.0 * 2160.0 / (w * h)), 1.0)
+    ((w * shrink / 2.0).to_u32() * 2, (h * shrink / 2.0).to_u32() * 2)
+}
+
+/// Whether this Mac can make the movies of a [[Recorder]] at this size: it has the hardware encoder, with its levels, and
+/// a GPU. Virtual machines often have not. It makes a few small frames to know, in less than a second.
+pub fn can_encode(width: u32, height: u32) -> bool needs { Mac } {
+    can_encode_with(width, height, { => Mac.press(width, height, TICK.to_u32(), SCALE.to_u32(), 1_000_000, INSIDE, 1) })
+}
+
+/// `open` starts the encoder, or answers 0 when there is none.
+priv fn can_encode_with(width: u32, height: u32, open: () -> u64) -> bool needs { Mac } {
+    let press = open()
+    if press == 0 { return false }
+    defer Mac.press_close(press)
+    try {
+        Mac.easel_close(check_handle(Mac.easel(SHADERS))?)
+        probe(press, width, height)?
+        true
+    } catch { MacError { .. } | Damaged { .. } => false }
+}
+
+/// Encodes a few patterns of a grey picture and labels them.
+priv fn probe(press: u64, width: u32, height: u32) needs { Mac } fails { MacError, Damaged } {
+    let grey = check_handle(Mac.rows(width, height, Vec.filled(width.to_u64() * height.to_u64() * 4, 128u8)))?
+    defer Mac.drop(grey)
+    let frames = PATTERN * 2
+    for i in 0..frames { check(Mac.press_add(press, grey, i, int(i == 0)))? }
+    check(Mac.press_end(press))?
+    let has = [false, false, false, false, false]
+    for _ in 0..frames {
+        let index: u64 = 0
+        let n = Mac.press_next(press, mut index)
+        if n < 0 { fail Damaged { why: "the encoder lost a frame" } }
+        let frame = Vec.zeroed_u8(n.to_u64())
+        Mac.press_take(press, mut frame)
+        has[relabel(mut frame, index)?.level] = true
+    }
+    for h in has { if !h { fail Damaged { why: "the encoder does not make enough levels" } } }
+    let header = Vec.zeroed_u8(4096)
+    let n = Mac.press_header(press, mut header)
+    let _ = with_five_levels(header[0..std.num.min(n, header.len())])?
+}
+
+pub linear struct Recorder {
+    priv easel: u64
+    priv press: u64
+    priv file: std.os.Fd
+    priv path: str
+    priv options: Options
+    priv samples: Vec<Sample>
+    priv added: u64 = 0
+    /// Where the next compressed frame goes.
+    priv end: u64 = HEADING
+    priv frame: std.bytes.Bytes
+}
+
+priv fn unfinished(path: str) -> str { "$path.part" }
+
+/// Starts the movie at `path`. Nothing is there until [[Recorder.finish]]; [[Recorder.close]] ends it in any case.
+pub fn Recorder.open(path: str, options: Options) -> Recorder needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    let o = options
+    if o.width % 2 != 0 || o.height % 2 != 0 || o.width < 128 || o.height < 128 || o.width > 8192 || o.height > 4320 { fail Damaged { why: "a video of ${o.width}x${o.height} cannot be made" } }
+    if o.frames == 0 || o.repeats == 0 || o.frames > MAX_FRAMES || o.repeats > MAX_FRAMES || o.frames * o.repeats > MAX_FRAMES || o.blend >= o.frames { fail Damaged { why: "a loop of ${o.frames} frames cannot be made" } }
+    if o.bit_rate == 0 { o.bit_rate = std.num.max(o.width.to_u64() * o.height.to_u64() * 12_000_000 / 8_294_400, 1_000_000).to_u32() }
+    let easel = check_handle(Mac.easel(SHADERS))?
+    errdefer Mac.easel_close(easel)
+    let press = check_handle(Mac.press(o.width, o.height, TICK.to_u32(), SCALE.to_u32(), o.bit_rate, INSIDE, int(o.is_srgb)))?
+    errdefer Mac.press_close(press)
+    let file = std.sys.Fs.open(unfinished(path), .ReadWriteCreateTrunc)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, heading(0))?
+    Recorder { easel, press, file: move file, path: path.clone(), options: o, samples: [], frame: std.bytes.Bytes.new() }
+}
+
+/// What to draw now; `.None` when the loop is complete.
+pub fn Recorder.wanted(r: Recorder) -> Option<Wanted> {
+    let o = r.options
+    if r.added == o.frames { return .None }
+    let first = o.frames - o.blend
+    let w = Wanted { index: r.added, seconds: seconds_of(r.added), second: .None, weight: 0.0 }
+    if r.added >= first {
+        let x = (r.added - first + 1).to_f64() / (o.blend + 1).to_f64()
+        w.second = .Some(0.0 - seconds_of(o.frames - r.added))
+        w.weight = x * x * (3.0 - 2.0 * x)
+    }
+    .Some(w)
+}
+
+/// Adds the frame that [[Recorder.wanted]] asks for. Any size does: the middle that has the shape of the video is used.
+/// Without the second source that was asked for, the frame is the first alone.
+pub fn Recorder.add(mut r: Recorder, first: Source, second: Option<Source>) needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    let (w, h) = first.size()
+    let parts = middle_part(w, h, r.options.width, r.options.height).to_vec()
+    if second is .Some(s) {
+        let (w, h) = s.size()
+        for v in middle_part(w, h, r.options.width, r.options.height) { parts.push(v) }
+    } else { for _ in 0..4 { parts.push(0.0f32) } }
+    r.add_parts(first, second, parts)?
+}
+
+/// [[Recorder.add]] with the parts of both sources that fill the frame.
+fn Recorder.add_parts(mut r: Recorder, first: Source, second: Option<Source>, parts: [f32]) needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    let .Some(w) = r.wanted() else { fail Damaged { why: "the loop is complete already" } }
+    let o = r.options
+    let (kind, a) = first.parts()
+    let other: u64 = 0
+    if second is .Some(s) && w.weight > 0.0 {
+        let (kind2, b) = s.parts()
+        if kind2 != kind { fail Damaged { why: "the two sources of a frame are of different kinds" } }
+        other = b
+    }
+    let frame = check_handle(Mac.frame(r.easel, kind, a, other, w.weight.to_f32(), parts, look_numbers(o.look), o.width, o.height, int(o.is_srgb)))?
+    defer Mac.drop(frame)
+    if r.added == 0 {
+        for i in 0..WARM_UP {
+            check(Mac.press_add(r.press, frame, i, int(i == 0)))?
+            r.store_ready()?
+        }
+    }
+    check(Mac.press_add(r.press, frame, WARM_UP + r.added, int(r.added % KEY_EVERY == 0)))?
+    r.added += 1
+    r.store_ready()?
+}
+
+/// Writes `still.png`, a picture as the video shows it, and `thumb.png`, the same 640 pixels wide, for [[install]].
+pub fn Recorder.write_stills(r: Recorder, source: Source, folder: str) needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError } {
+    let o = r.options
+    let (_, still, thumb) = made_paths(folder)
+    let small = std.num.min(o.width, 640)
+    for (path, w, h) in [(still, o.width, o.height), (thumb, small, (o.height.to_u64() * small.to_u64() / o.width.to_u64()).to_u32())] {
+        let new = unfinished(path)
+        let rows = read_rows(r.easel, source, look_numbers(o.look), w, h)?
+        check(Mac.png(std.bytes.of_str(new), w, h, rows, int(o.is_srgb)))?
+        std.sys.Fs.rename(new, path)?
+    }
+}
+
+/// Labels and writes the frames that the encoder has finished.
+fn Recorder.store_ready(mut r: Recorder) needs { Mac, std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    loop {
+        let index: u64 = 0
+        let n = Mac.press_next(r.press, mut index)
+        if n < 0 { break }
+        let size = n.to_u64()
+        if index >= WARM_UP + r.options.frames || size > std.u32.MAX.to_u64() { fail Damaged { why: "the encoder made a frame that nobody asked for" } }
+        r.frame.resize(size, 0)
+        Mac.press_take(r.press, mut r.frame.slice_mut(0, size))
+        if index < WARM_UP { continue }
+        index -= WARM_UP
+        let label = relabel(mut r.frame.slice_mut(0, size), index)?
+        std.sys.Fs.write_all(r.file, r.frame)?
+        r.samples.push(Sample { offset: r.end, size: size.to_u32(), index: index.to_u32(), label })
+        r.end += size
+    }
+}
+
+/// Gives everything back, and leaves no file unless the movie was finished.
+pub fn Recorder.close(move r: Recorder) needs { Mac, std.sys.Fs } {
+    let Recorder { easel, press, file, path, .. } = move r
+    Mac.press_close(press)
+    Mac.easel_close(easel)
+    std.sys.Fs.close_quiet(move file)
+    // Not there after `finish`.
+    let _ = try std.sys.Fs.remove(unfinished(path))
+}
+
+/// Writes the tables, reads the movie back to check it, and puts it in its place.
+pub fn Recorder.finish(mut r: Recorder) -> Report needs { Mac, std.sys.Fs } fails { MacError, std.sys.IoError, Damaged } {
+    if r.added != r.options.frames { fail Damaged { why: "the loop has ${r.added} of ${r.options.frames} frames" } }
+    check(Mac.press_end(r.press))?
+    r.store_ready()?
+    if r.samples.len() != r.added { fail Damaged { why: "the encoder lost a frame" } }
+    let header = Vec.zeroed_u8(4096)
+    let n = Mac.press_header(r.press, mut header)
+    if n > header.len() { fail Damaged { why: "the header of the video is too large" } }
+    let movie = Movie {
+        width: r.options.width, height: r.options.height, is_srgb: r.options.is_srgb
+        hvcc: with_five_levels(header[0..n])?, samples: std.mem.take(mut r.samples), repeats: r.options.repeats
+    }
+    std.sys.Fs.write_all(r.file, movie.tables()?)?
+    let _ = std.sys.Fs.write_at(r.file, 0, heading(r.end - HEADING))?
+    std.sys.Fs.sync(r.file, .Stable)?
+    let report = inspect(unfinished(r.path))?
+    if report.problems.get_view(0) is .Some(why) { fail Damaged { why: why.to_owned() } }
+    std.sys.Fs.rename(unfinished(r.path), r.path)?
+    report
+}

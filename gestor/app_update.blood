@@ -127,6 +127,7 @@ fn App.hand_over(mut a: App) needs { System } {
     a.save()
     let _ = try std.sys.Fs.remove(a.start_sign())
     a.updates.had_window = Desktop.window_open()
+    a.stop_recording()
     // From here on the interface's files belong to the other version.
     Desktop.close_window()
     a.page_ready = false

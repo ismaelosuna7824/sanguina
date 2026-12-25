@@ -245,3 +245,14 @@ test "pages that ask for nothing cost nothing" {
     assert feed_interval(WebState { wants_media: true }, 30.0) == .Some(0.25)
     assert feed_interval(WebState { wants_audio: true, wants_media: true }, 25.0) == .Some(0.04)
 }
+
+test "a notice without a change is no change" {
+    let a = FondoDisplayInfo {
+        id: 1, flags: 0, left: 0, top: 0, right: 1512, bottom: 982, work_left: 0, work_top: 38, work_right: 1512, work_bottom: 906
+        safe_top: 38, px_width: 3024, px_height: 1964, scale: 2.0
+    }
+    assert same_displays([a], [a]) && same_displays([], []) && !same_displays([a], []) && !same_displays([a], [a, a])
+    // Covered or asleep, it is the same display.
+    assert same_displays([a], [FondoDisplayInfo { flags: D_OCCLUDED | D_ASLEEP, ..a }])
+    for b in [FondoDisplayInfo { id: 2, ..a }, FondoDisplayInfo { left: -5, ..a }, FondoDisplayInfo { work_bottom: 982, ..a }, FondoDisplayInfo { px_width: 1512, ..a }, FondoDisplayInfo { scale: 1.0, ..a }] { assert !same_displays([a], [b]) }
+}

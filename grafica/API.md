@@ -99,6 +99,10 @@ pub fn Gpu.target(mut g: Gpu, d: TargetDesc) -> Texture needs { Metal } fails { 
 
 /// Waits for the GPU and returns RGBA8 rows, the slices of a 3D texture one after the other. Any 8-bit colour format.
 pub fn Gpu.read_rgba(mut g: Gpu, t: Texture) -> Vec<u8> needs { Metal } fails { Error }
+/// The `id<MTLTexture>` as a number, for code that reads it from its own queue on the system's default device. Waits for
+/// every submitted frame. Borrowed: valid until `free_texture`; finish reading before you submit a frame that draws to
+/// `t`. 0 for a layer, a video texture or a dead handle.
+pub fn Gpu.native_texture(mut g: Gpu, t: Texture) -> u64 needs { Metal }
 
 @derive(Copy, Eq) pub struct SamplerDesc { pub linear: bool = true, pub mip_linear: bool = true, pub repeat: bool = false }
 SamplerDesc.CLAMP, .REPEAT, .NEAREST_CLAMP, .TEXT (linear, nearest mip, clamp)

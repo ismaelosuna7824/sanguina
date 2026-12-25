@@ -82,6 +82,19 @@ also give the memory back while paused: the scenes above drop from 231–408 MB 
 
 ![Settings](docs/images/settings.png)
 
+## On the lock screen (experimental)
+
+macOS lets no other app draw on the lock screen, but it plays its own aerial wallpapers there. **Settings > Display & Performance >
+Lock screen** records a loop of about 15 seconds of the wallpaper on your main display and adds it to them. It is off by default.
+
+- It is a loop: no sound and no interaction. Scenes, shaders, Live2D, videos and most pages move; Now Playing is not recorded.
+- It is recorded once, when a wallpaper has stayed for half a minute, and not on battery unless you ask for it. The recordings take
+  at most 500 MB, or the limit that you choose.
+- macOS needs one aerial of its own as a model: choose any in **System Settings > Wallpaper** once and let it download.
+- The loop also becomes the wallpaper of macOS, under the one that Sanguina draws. Turning the switch off removes it and brings back
+  what you had. If you choose another wallpaper in the settings of macOS, yours stays and the switch goes off.
+- **Turn it off before you delete Sanguina**: once the app is gone, nothing can clean up after it.
+
 ## Install
 
 For Apple silicon, macOS 15 or later. It was tested by hand on macOS 27.2 only.
@@ -100,6 +113,7 @@ Wallpaper Engine scenes also need the shared files that come with Wallpaper Engi
 - Tested with one real display; layouts for several were only checked by splitting one.
 - H.264 inside MKV or AVI does not play, because macOS cannot open it.
 - The memory figure in the app is hidden for web pages and WebM, because WebKit runs them in processes of its own.
+- The lock screen relies on files of macOS that Apple does not document. An update of macOS can break it; it was tried on 27.2.1 only.
 - Wallsflow stops automatic downloads, so its wallpapers may have to be downloaded in the browser.
 
 ## Build it
@@ -109,7 +123,7 @@ With [Blood](https://github.com/anomalyco/blood) 0.0.22 and the Xcode command li
 ```sh
 blood pkg fetch
 blood check && blood test
-scripts/package.sh 1.0.0   # out/release: the app as DMG and ZIP
+scripts/package.sh 1.1.0   # out/release: the app as DMG and ZIP
 ```
 
 | Folder | What it is |
@@ -120,6 +134,7 @@ scripts/package.sh 1.0.0   # out/release: the app as DMG and ZIP
 | `live2d`, `sonando` | Live2D models and Now Playing |
 | `grafica`, `audio` | The bridges to Metal and to the sound of macOS |
 | `formatos`, `biblioteca`, `fuentes` | File formats, library and settings, download sources |
+| `bloqueo` | The loop for the lock screen: its video format, and adding it to the aerials of macOS |
 | `trailer` | The program that renders the video above |
 
 The logic is in Blood. Objective-C and C are only the bridge to macOS.

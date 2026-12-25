@@ -316,5 +316,5 @@ priv fn parse_displays(text: str) -> Vec<Display> {
     out
 }
 
-/// Everything above on the real system. Provide it next to `Bridge` and `UpdateBridge`.
-pub bundle Live = { Children.Live, Desktop.Live, Platform.Live }
+/// Everything above on the real system. Provide it next to `Bridge`, `UpdateBridge`, `LockBridge` and those of `bloqueo`.
+pub bundle Live = { Children.Live, Desktop.Live, Platform.Live, LockScreen.Live }

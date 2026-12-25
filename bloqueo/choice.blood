@@ -1,0 +1,222 @@
+/// Which wallpaper is chosen where: `Store/Index.plist`.
+///
+/// The file has a node for every display and Space (`AllSpacesAndDisplays`), one for the system (`SystemDefault`), and
+/// others for each display (`Displays`) and each Space (`Spaces`, whose `Default` and `Displays` have nodes of their
+/// own). A node says in `Type` which sections count: `individual` has `Desktop` and `Idle`, the screen saver; `linked` has
+/// `Linked` for both; `desktop` and `idle` have one of them. The lock screen shows what the desktop shows. All this is
+/// known from macOS 14 to 27; what is not like this is refused.
+namespace bloqueo
+
+/// How ours is told from any other; not that of Mayfly's Wallpaper Lab.
+pub const ENTRY_ID: str = "5A960144-B100-4D1A-9E57-0F0D05A96014"
+
+priv const AERIALS: str = "com.apple.wallpaper.choice.aerials"
+priv const SECTIONS: [str; 3] = ["Desktop", "Idle", "Linked"]
+/// Where to look for the user's choice for a display that is newer than the copy.
+priv const SHARED: [str; 2] = ["AllSpacesAndDisplays", "SystemDefault"]
+
+priv fn strange(why: str) -> Damaged { Damaged { why: "the choice of wallpaper $why" } }
+
+priv fn is_node(p: Plist) -> bool {
+    for name in SECTIONS { if p.find(name) is .Some(_) { return true } }
+    p.find("Type") is .Some(_)
+}
+
+/// The section that the desktop and the lock screen show; `.None` in a node of the screen saver alone.
+priv fn desktop_section(node: Plist) -> Option<str> fails { Damaged } {
+    let kind = if node.get("Type") is .Some(t) { t.text.clone() } else if node.find("Linked") is .Some(_) { "linked" } else { "desktop" }
+    match kind {
+        "linked" => .Some("Linked"),
+        "individual" | "desktop" => .Some("Desktop"),
+        "idle" => .None,
+        _ => fail strange("is of a kind that is not known: $kind"),
+    }
+}
+
+/// Checks that a section has a list of choices.
+priv fn check_section(s: Plist) fails { Damaged } {
+    let .Some(content) = s.get("Content") else { fail strange("has a part without contents") }
+    let .Some(choices) = content.get("Choices") else { fail strange("has a part without choices") }
+    if !(choices.kind is .List) { fail strange("has a part without choices") }
+    for c in choices.items {
+        let .Some(p) = c.get("Provider") else { fail strange("does not say whose it is") }
+        if !(p.kind is .Text) { fail strange("does not say whose it is") }
+    }
+}
+
+priv fn check_node(node: Plist) fails { Damaged } {
+    if !(node.kind is .Dict) || !is_node(node) { fail strange("has a part that is not known") }
+    if desktop_section(node)? is .Some(name) { if node.find(name) is .None { fail strange("has no $name where it should") } }
+    for name in SECTIONS { if node.get(name) is .Some(s) { check_section(s)? } }
+}
+
+/// Calls `f` with every node, and with the names that lead to it. Fails, after no more calls, at the first thing that
+/// is not known.
+priv fn each_node(mut root: Plist, f: (mut Plist, [str]) -> () fails E) fails { Damaged, E } {
+    if !(root.kind is .Dict) { fail strange("is not a list of places") }
+    for i in 0..root.items.len() {
+        let key = root.keys[i].clone()
+        match key {
+            "AllSpacesAndDisplays" | "SystemDefault" => {
+                check_node(root.items[i])?
+                f(mut root.items[i], [key.clone()])?
+            }
+            "Displays" => each_in(mut root.items[i], [key.clone()], f)?,
+            "Spaces" => {
+                if !(root.items[i].kind is .Dict) { fail strange("has Spaces that are not known") }
+                for k in 0..root.items[i].items.len() {
+                    let space = root.items[i].keys[k].clone()
+                    if is_node(root.items[i].items[k]) {
+                        check_node(root.items[i].items[k])?
+                        f(mut root.items[i].items[k], [key.clone(), space])?
+                    } else { each_in_space(mut root.items[i].items[k], space, f)? }
+                }
+            }
+            // A number or a text cannot choose a wallpaper.
+            _ => if root.items[i].kind is .Dict || root.items[i].kind is .List { fail strange("has a part that is not known: $key") },
+        }
+    }
+}
+
+priv fn each_in(mut group: Plist, path: [str], f: (mut Plist, [str]) -> () fails E) fails { Damaged, E } {
+    if !(group.kind is .Dict) { fail strange("has displays that are not known") }
+    for i in 0..group.items.len() {
+        check_node(group.items[i])?
+        let full: Vec<str> = [p.clone() for p in path]
+        full.push(group.keys[i].clone())
+        f(mut group.items[i], full)?
+    }
+}
+
+priv fn each_in_space(mut space: Plist, id: str, f: (mut Plist, [str]) -> () fails E) fails { Damaged, E } {
+    if !(space.kind is .Dict) { fail strange("has a Space that is not known") }
+    for i in 0..space.items.len() {
+        match space.keys[i] {
+            "Default" => {
+                check_node(space.items[i])?
+                f(mut space.items[i], ["Spaces", id.clone(), "Default"])?
+            }
+            "Displays" => each_in(mut space.items[i], ["Spaces", id.clone(), "Displays"], f)?,
+            _ => if space.items[i].kind is .Dict || space.items[i].kind is .List { fail strange("has a Space with a part that is not known") },
+        }
+    }
+}
+
+/// Whether a section shows our aerial.
+priv fn is_ours(section: Plist) -> bool {
+    let .Some(content) = section.get("Content") else { return false }
+    let .Some(choices) = content.get("Choices") else { return false }
+    for c in choices.items {
+        if c.get("Provider") is .Some(p) && p.text == AERIALS && c.get("Configuration") is .Some(raw) {
+            let asset = try Plist.read(raw.bytes)
+            if asset is .Ok(a) && a.get("assetID") is .Some(id) && id.text == ENTRY_ID { return true }
+        }
+    }
+    false
+}
+
+/// How many sections show our aerial. Fails for a file that is not known.
+priv fn count_ours(root: Plist) -> u64 fails { Damaged } {
+    let copy = root.clone()
+    let n: u64 = 0
+    each_node(mut copy, { mut node, _path =>
+        for name in SECTIONS { if node.get(name) is .Some(s) { if is_ours(s) { n += 1 } } }
+    })?
+    n
+}
+
+/// Chooses our aerial for the desktop of every display and Space, and leaves the screen savers alone.
+priv fn choose_ours(root: Plist, now_ns: i64) -> Plist fails { Damaged } {
+    let out = root.clone()
+    let asset = Plist.dict()
+    asset.set("assetID", Plist.of_text(ENTRY_ID))
+    let choice = Plist.dict()
+    choice.set("Provider", Plist.of_text(AERIALS))
+    choice.set("Files", Plist.list([]))
+    choice.set("Configuration", Plist.of_data(asset.write()))
+    let n: u64 = 0
+    each_node(mut out, { mut node, _path =>
+        if desktop_section(node)? is .Some(name) {
+            if node.find(name) is .Some(i) {
+                if node.items[i].find("Content") is .Some(k) {
+                    node.items[i].items[k].set("Choices", Plist.list([choice.clone()]))
+                    node.items[i].items[k].set("Shuffle", Plist.of_text("$$null"))
+                }
+                node.items[i].set("LastSet", Plist.of_time(now_ns))
+                n += 1
+            }
+        }
+    })?
+    if n == 0 { fail strange("has no place for one") }
+    out
+}
+
+/// The node of `root` at `path`.
+priv fn node_at(root: Plist, path: [str]) -> Option<view Plist> {
+    let here: view Plist = root
+    for name in path {
+        let .Some(next) = here.get(name) else { return .None }
+        here = next
+    }
+    .Some(here)
+}
+
+/// What `saved` has where ours is now in a node: the same section, or that which counted for the same thing.
+priv fn saved_section(saved: Plist, path: [str], name: str) -> Option<Plist> {
+    let places: Vec<Vec<str>> = [[p.clone() for p in path]]
+    for s in SHARED { places.push([s.clone()]) }
+    for place in places {
+        let .Some(node) = node_at(saved, place) else { continue }
+        for other in [name.clone(), if name == "Linked" { "Desktop" } else { "Linked" }] {
+            if node.get(other) is .Some(s) { if !is_ours(s) { return .Some(s.to_owned()) } }
+        }
+    }
+    .None
+}
+
+/// macOS's own choice, for when nobody knows what the user had.
+priv fn default_section(now_ns: i64) -> Plist {
+    let choice = Plist.dict()
+    choice.set("Provider", Plist.of_text("default"))
+    choice.set("Files", Plist.list([]))
+    choice.set("Configuration", Plist.of_data([]))
+    let content = Plist.dict()
+    content.set("Choices", Plist.list([move choice]))
+    content.set("Shuffle", Plist.of_text("$$null"))
+    let out = Plist.dict()
+    out.set("Content", move content)
+    out.set("LastSet", Plist.of_time(now_ns))
+    out.set("LastUse", Plist.of_time(now_ns))
+    out
+}
+
+/// `root` with the user's own choice wherever ours is. What the user chose after us stays.
+priv fn without_ours(root: Plist, saved: Option<Plist>, now_ns: i64) -> Plist fails { Damaged } {
+    let out = root.clone()
+    let before = saved ?? Plist.dict()
+    each_node(mut out, { mut node, path =>
+        let sections: u64 = 0
+        let ours: u64 = 0
+        for name in SECTIONS {
+            if node.get(name) is .Some(s) {
+                sections += 1
+                if is_ours(s) { ours += 1 }
+            }
+        }
+        if ours > 0 {
+            // With nothing of the user's in it, the node goes back whole, with its kind.
+            let whole = if ours == sections { node_at(before, path) } else { Option<view Plist>.None }
+            if whole is .Some(w) && !has_ours(w) { node = w.to_owned() } else {
+                for name in SECTIONS {
+                    if node.find(name) is .Some(i) { if is_ours(node.items[i]) { node.items[i] = saved_section(before, path, name) ?? default_section(now_ns) } }
+                }
+            }
+        }
+    })?
+    out
+}
+
+priv fn has_ours(node: Plist) -> bool {
+    for name in SECTIONS { if node.get(name) is .Some(s) { if is_ours(s) { return true } } }
+    false
+}

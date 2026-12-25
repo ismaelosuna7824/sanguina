@@ -10,6 +10,7 @@ pub linear struct Scene {
     priv report: LoadReport = LoadReport {}
     priv format: grafica.Format
     priv quality: Quality
+    priv steady: Option<guion.Steady>
     priv canvas: [f32; 2]
     /// From bottom to top.
     priv nodes: Vec<Node> = []

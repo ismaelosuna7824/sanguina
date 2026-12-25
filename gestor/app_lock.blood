@@ -1,0 +1,496 @@
+/// The wallpaper on the lock screen. macOS plays no program of ours there, but it plays its aerials: a short
+/// loop of the main display's wallpaper is recorded once, and `bloqueo` adds it to them.
+///
+/// The user's own choice counts more than ours: when macOS shows something else that we did not put there,
+/// the switch goes off.
+namespace gestor
+
+/// A wallpaper that stays this long gets a recording. Those that only pass by, as in a playlist, do not.
+priv const SETTLE_NS: u64 = 30_000_000_000
+priv const LOOK_NS: u64 = 2_000_000_000
+priv const CHECK_NS: u64 = 600_000_000_000
+/// Until macOS has read its files again, and has written them if it wants to.
+priv const VERIFY_NS: u64 = 8_000_000_000
+/// Until another try when macOS is at the same files.
+priv const BUSY_NS: u64 = 30_000_000_000
+/// A process that was told to end is gone after this.
+priv const ENDING_NS: u64 = 4_000_000_000
+
+priv struct Making { child: u64, key: str, recipe: str, percent: u64 = 0, done: bool = false, still: bool = false, reason: str = "", complaint: Complaint = Complaint {} }
+
+pub struct Lock {
+    pub index: LockIndex = LockIndex {},
+    priv is_loaded: bool = false,
+    /// What the main display shows, and since when.
+    priv wanted: Option<Recipe> = .None,
+    priv title: str = "",
+    priv since: u64 = 0,
+    /// The user does not want to wait.
+    priv is_forced: bool = false,
+    priv making: Option<Making> = .None,
+    /// The recipe whose recording failed or was cancelled; it waits for the user.
+    priv stopped: str = "",
+    priv problem: Option<LockError> = .None,
+    /// Installed in this run, though not seen on macOS yet.
+    priv placed: str = "",
+    priv refusals: u64 = 0,
+    priv has_no_aerial: bool = false,
+    /// Now Playing follows the music, and a recording of it would not.
+    priv is_music: bool = false,
+    priv saves_power: bool = false,
+    priv look_at: u64 = 0,
+    priv check_at: u64 = 0,
+    /// 0 for nothing to verify.
+    priv verify_at: u64 = 0,
+    /// Until then a cancelled recorder may still write.
+    priv free_at: u64 = 0,
+    /// What the page has.
+    priv shown: str = "",
+}
+
+fn App.lock_folder(a: App) -> str { std.path.join(a.launch.root, "lockscreen") }
+
+/// The wallpaper files of macOS below the home folder. A run on a data folder of its own has its home there, so
+/// that it never reaches the real ones.
+fn App.lock_place(a: App) -> bloqueo.Place {
+    bloqueo.Place { root: std.path.join(a.launch.home, "Library/Application Support/com.apple.wallpaper"), backup: std.path.join(a.lock_folder(), "before.plist") }
+}
+
+/// Tells macOS that its files changed.
+fn App.refresh_lock(a: App) needs { LockScreen } { if !a.launch.isolated { LockScreen.refresh(a.lock_place()) } }
+
+fn App.save_index(mut a: App) -> bool needs { std.sys.Fs } {
+    try {
+        a.lock.index.save(a.lock_folder())?
+        true
+    } catch { e => {
+        a.lock.problem = .Some(LockError { code: "disk", detail: "$e" })
+        false
+    } }
+}
+
+/// What is due about the lock screen.
+fn App.tick_lock(mut a: App, now: u64) needs { System } {
+    // Its files are the new version's by then.
+    if a.updates.phase is .Restarting { return }
+    a.hear_recorder(now)
+    if now >= a.lock.look_at {
+        a.lock.look_at = now + LOOK_NS
+        a.look_at_lock(now)
+    }
+    a.push_lock()
+}
+
+fn App.look_at_lock(mut a: App, now: u64) needs { System } {
+    a.load_lock()
+    if a.lock.making is .None && now >= a.lock.free_at && a.lock.index.making is .Some(left) {
+        // Cancelled, failed, or left by a crash.
+        remove_quietly(std.path.join(a.lock_folder(), left))
+        a.lock.index.making = .None
+        let _ = a.save_index()
+    }
+    if !lock_wanted(a.settings) {
+        if a.lock.index.installed.is_some() && now >= a.lock.check_at { a.leave_lock(now) }
+        return
+    }
+    if a.trial.is_some() { return }
+    if a.lock.verify_at != 0 && now >= a.lock.verify_at { a.verify_lock(now) }
+    if now >= a.lock.check_at { a.check_lock(now) }
+    if !lock_wanted(a.settings) || !a.find_wanted(now) { return }
+    let .Some(recipe) = a.lock.wanted else { return }
+    let key = recipe.key.clone()
+    if a.lock.index.find(key) is .Some(kept) {
+        let is_there = a.lock.index.installed == .Some(kept.key.clone()) && (a.lock.index.confirmed || a.lock.placed == kept.key)
+        if !is_there && a.lock.stopped != key && !a.lock.has_no_aerial { a.put_on_lock(key, kept.key, now) }
+        // The old one stays in use until there is a better one.
+        if recipe.is_picture || !kept.is_outdated() { return }
+    }
+    if a.lock.making.is_some() || a.lock.index.making.is_some() || a.lock.stopped == key || a.lock.has_no_aerial { return }
+    a.lock.saves_power = LockScreen.saves_power()
+    if !a.lock.is_forced && (now < a.lock.since + SETTLE_NS || a.lock.saves_power) { return }
+    a.start_recording(recipe)
+}
+
+fn App.load_lock(mut a: App) needs { std.sys.Fs } {
+    if a.lock.is_loaded { return }
+    a.lock.is_loaded = true
+    a.lock.index = LockIndex.load(a.lock_folder())
+}
+
+/// Finds out what the main display shows; false when there is nothing to record.
+fn App.find_wanted(mut a: App, now: u64) -> bool needs { System } {
+    let found: Option<(str, u32, u32)> = .None
+    for d in a.displays {
+        if !d.primary { continue }
+        let path = a.sup.path_of(d.id)
+        if path is .None { path = a.sup.path_of(ALL_DISPLAYS) }
+        if path is .Some(p) { found = .Some((p.clone(), d.pixel_width, d.pixel_height)) }
+    }
+    let next: Option<Recipe> = .None
+    a.lock.is_music = false
+    if found is .Some(f) {
+        a.lock.is_music = biblioteca.is_music_wallpaper_dir(f.0)
+        if !a.lock.is_music { next = .Some(recipe_for(a.settings, f.0, a.sup.we_assets, f.1, f.2)) }
+        a.lock.title = a.title_of(f.0)
+    }
+    let key = if next is .Some(r) { r.key.clone() } else { "" }
+    let before = if a.lock.wanted is .Some(r) { r.key.clone() } else { "" }
+    if key != before {
+        a.lock.wanted = next
+        a.lock.since = now
+        a.lock.is_forced = false
+        a.lock.stopped = ""
+        a.lock.problem = .None
+        if a.lock.making is .Some(m) && m.recipe != key { a.stop_recording() }
+    }
+    !key.is_empty()
+}
+
+// ---- recording ---------------------------------------------------------------------------------------
+
+fn App.start_recording(mut a: App, recipe: Recipe) needs { System } {
+    let folder = recipe.folder()
+    let dir = std.path.join(a.lock_folder(), folder)
+    // Written down first, so that a crash leaves nothing without a name.
+    a.lock.index.making = .Some(folder.clone())
+    if !a.save_index() { return a.recording_failed(recipe.key, LockError { code: "disk", detail: a.lock_folder() }) }
+    remove_quietly(dir)
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => return a.recording_failed(recipe.key, LockError { code: "disk", detail: "$e" }) }
+    let argv: Vec<str> = [a.launch.player.clone()]
+    for x in recipe.args { argv.push(x.clone()) }
+    argv.push("bloqueo=$dir")
+    argv.push("segundos=$LOOP_SECONDS")
+    for d in a.displays { if d.primary {
+        argv.push("ancho=${d.pixel_width}")
+        argv.push("alto=${d.pixel_height}")
+    } }
+    let child = try { Children.start(argv, std.path.join(a.launch.root, "logs/fondo.log"))? } catch { CannotStart { program } => return a.recording_failed(recipe.key, LockError { code: "recording", detail: program }) }
+    Children.send(child, recipe.line)
+    a.lock.problem = .None
+    a.lock.making = .Some(Making { child, key: folder, recipe: recipe.key.clone() })
+}
+
+/// Nothing is tried again until the user asks or the wallpaper changes.
+fn App.recording_failed(mut a: App, key: str, why: LockError) needs { std.sys.Fs, std.sys.Clock } {
+    a.log("lock screen: ${why.code} ${why.detail}")
+    a.lock.stopped = key.clone()
+    a.lock.problem = .Some(why.clone())
+}
+
+fn App.hear_recorder(mut a: App, now: u64) needs { System } {
+    let .Some(m) = std.mem.replace(mut a.lock.making, .None) else { return }
+    while Children.line(m.child) is .Some(l) {
+        let e = try { std.json.decode<RecordEvent>(l)? } catch { _ => continue }
+        match e {
+            .Progreso { valor } => if valor >= 0.0 && valor <= 1.0 { m.percent = (valor * 100.0).to_u64() },
+            .Listo { quieto, codigo, .. } => {
+                m.done = true
+                m.still = quieto
+                m.reason = still_reason(codigo)
+            }
+            .Error { codigo, mensaje, detalle } => m.complaint = Complaint { code: codigo.clone(), message: one_line(mensaje, 160), detail: one_line(detalle, 160) },
+        }
+    }
+    let .Some(end) = Children.ended(m.child) else {
+        a.lock.making = .Some(move m)
+        return
+    }
+    Children.stop(m.child)
+    a.lock.look_at = 0
+    let dir = std.path.join(a.lock_folder(), m.key)
+    let movie = bytes_in(std.path.join(dir, MOVIE))
+    if end.ok && m.done && movie > 0 && is_file(std.path.join(dir, THUMB)) {
+        a.lock.index.making = .None
+        a.lock.index.kept.push(Recording { key: m.key.clone(), recipe: m.recipe.clone(), bytes: folder_bytes(dir), still: m.still, reason: m.reason.clone(), by: VERSION.clone(), used: wall_seconds() })
+        let _ = a.save_index()
+        a.trim_recordings()
+        return
+    }
+    if m.complaint.message.is_empty() { m.complaint.message = if end.why.is_empty() { "the task ended unexpectedly" } else { end.why } }
+    a.lock.free_at = now
+    a.recording_failed(m.recipe, LockError { code: "recording", detail: a.texts.complaint(m.complaint) })
+}
+
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+priv fn folder_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0 }
+    let sum: u64 = 0
+    for e in entries { sum += bytes_in(std.path.join(dir, e.name)) }
+    sum
+}
+
+/// Ends the recorder. Its folder goes when it cannot write any more, or at the next start.
+fn App.stop_recording(mut a: App) needs { Children, std.sys.Clock } {
+    if std.mem.replace(mut a.lock.making, .None) is .Some(m) {
+        Children.stop(m.child)
+        a.lock.free_at = std.sys.Clock.now() + ENDING_NS
+    }
+}
+
+/// The user does not want this recording.
+fn App.cancel_recording(mut a: App) needs { System } {
+    if a.lock.making is .Some(m) { a.lock.stopped = m.recipe.clone() }
+    a.stop_recording()
+    a.push_lock()
+}
+
+/// The user does not want to wait, or wants another try.
+fn App.record_now(mut a: App) needs { System } {
+    if !lock_wanted(a.settings) { return }
+    a.lock.is_forced = true
+    a.lock.stopped = ""
+    a.lock.problem = .None
+    a.lock.refusals = 0
+    a.lock.look_at = 0
+    a.lock.check_at = 0
+    a.push_lock()
+}
+
+/// Deletes the recordings `keys`.
+fn App.drop_recordings(mut a: App, keys: [str]) needs { std.sys.Fs } {
+    if keys.is_empty() { return }
+    for k in keys { remove_quietly(std.path.join(a.lock_folder(), k)) }
+    let kept: Vec<Recording> = []
+    for r in move std.mem.take(mut a.lock.index.kept) {
+        let goes = false
+        for k in keys { if k == r.key { goes = true } }
+        if !goes { kept.push(r) }
+    }
+    a.lock.index.kept = kept
+    let _ = a.save_index()
+}
+
+/// The recordings that something needs.
+fn App.needed_recordings(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.lock.index.installed is .Some(k) { out.push(k.clone()) }
+    if lock_wanted(a.settings) && a.lock.wanted is .Some(r) && a.lock.index.find(r.key) is .Some(kept) { out.push(kept.key.clone()) }
+    out
+}
+
+fn App.trim_recordings(mut a: App) needs { std.sys.Fs } {
+    a.drop_recordings(a.lock.index.excess(lock_limit(a.settings) * 1_000_000, a.needed_recordings()))
+}
+
+fn App.clear_recordings(mut a: App) needs { System } {
+    a.drop_recordings(a.lock.index.excess(0, a.needed_recordings()))
+    a.push_lock()
+}
+
+// ---- on macOS ----------------------------------------------------------------------------------------
+
+/// The switch of the page.
+fn App.set_lock(mut a: App, on: bool) needs { System } {
+    if on == lock_wanted(a.settings) { return a.push_lock() }
+    set_lock_wanted(mut a.settings, on)
+    a.save()
+    let now = std.sys.Clock.now()
+    a.load_lock()
+    a.lock.problem = .None
+    a.lock.stopped = ""
+    a.lock.refusals = 0
+    a.lock.wanted = .None
+    if on { a.lock.index.note = .None }
+    a.lock.check_at = 0
+    a.lock.look_at = 0
+    if on { a.look_at_lock(now) } else { a.leave_lock(now) }
+    a.push_lock()
+}
+
+/// Takes everything of ours away from macOS. What fails is tried again later, also in another run.
+fn App.leave_lock(mut a: App, now: u64) needs { System } {
+    a.stop_recording()
+    a.lock.verify_at = 0
+    a.lock.placed = ""
+    if a.lock.index.installed is .None { return }
+    let place = a.lock_place()
+    try {
+        let s = LockScreen.state(place)?
+        // Without a list there is nothing of ours, only what an installation that was cut short may have left.
+        if s is .NoAerial | .Ready { let _ = try LockScreen.remove(place) } else {
+            LockScreen.remove(place)?
+            a.refresh_lock()
+        }
+        a.lock.index.installed = .None
+        a.lock.index.confirmed = false
+        a.lock.problem = .None
+        let _ = a.save_index()
+    } catch { e => {
+        a.log("lock screen: cannot remove: ${e.code} ${e.detail}")
+        a.lock.problem = .Some(LockError { code: "remove", detail: a.lock_reason(e) })
+        a.lock.check_at = now + BUSY_NS
+    } }
+}
+
+/// The user chose something else in the settings of macOS.
+fn App.give_way(mut a: App, now: u64) needs { System } {
+    a.lock.index.note = .Some("changed")
+    set_lock_wanted(mut a.settings, false)
+    a.save()
+    let _ = a.save_index()
+    a.leave_lock(now)
+    a.say_info("lock.note.changed", [])
+}
+
+/// Looks whether macOS still has ours, and puts back what is missing.
+fn App.check_lock(mut a: App, now: u64) needs { System } {
+    a.lock.check_at = now + CHECK_NS
+    let place = a.lock_place()
+    let s = try { LockScreen.state(place)? } catch { e => {
+        if e.code == "busy" { a.lock.check_at = now + BUSY_NS } else { a.lock.problem = .Some(e.clone()) }
+        return
+    } }
+    a.lock.has_no_aerial = s is .NoAerial
+    if a.lock.problem is .Some(e) && e.code == "strange" { a.lock.problem = .None }
+    let was_there = a.lock.index.installed.is_some() && a.lock.index.confirmed
+    match s {
+        .Ours { chosen, whole } => {
+            if chosen == 0 {
+                if was_there { a.give_way(now) }
+            } else if !whole && a.lock.index.installed is .Some(key) {
+                let video = std.path.join(std.path.join(a.lock_folder(), key), MOVIE)
+                try { if LockScreen.repair(place, video)? { a.refresh_lock() } } catch { e => a.lock_refused(e, now) }
+            }
+        }
+        // Not even in the list: without our choice there, too, it is the user who chose.
+        .Ready | .NoAerial => if was_there { a.give_way(now) },
+        .Strange { why } => a.lock.problem = .Some(LockError { code: "strange", detail: why.clone() }),
+    }
+    // Somebody who reads that an aerial is missing may be downloading one.
+    if a.lock.has_no_aerial { a.lock.check_at = now + 10_000_000_000 }
+}
+
+fn App.lock_refused(mut a: App, e: LockError, now: u64) {
+    if e.code == "busy" { a.lock.check_at = now + BUSY_NS; return }
+    if e.code == "no_aerial" { a.lock.has_no_aerial = true; return }
+    a.lock.problem = .Some(e.clone())
+}
+
+/// Gives macOS the recording `key` of `recipe`.
+fn App.put_on_lock(mut a: App, recipe: str, key: str, now: u64) needs { System } {
+    let dir = std.path.join(a.lock_folder(), key)
+    let movie = std.path.join(dir, MOVIE)
+    if !is_file(movie) || !is_file(std.path.join(dir, THUMB)) {
+        a.drop_recordings([key.clone()])
+        return
+    }
+    // Something else may have been chosen since the last look.
+    if a.lock.index.confirmed {
+        a.check_lock(now)
+        if !lock_wanted(a.settings) || a.lock.has_no_aerial { return }
+    }
+    let before = (a.lock.index.installed.clone(), a.lock.index.confirmed)
+    a.lock.index.installed = .Some(key.clone())
+    a.lock.index.confirmed = false
+    a.lock.index.touch(key, wall_seconds())
+    if !a.save_index() {
+        a.lock.stopped = recipe.clone()
+        return
+    }
+    try { LockScreen.install(a.lock_place(), movie, std.path.join(dir, THUMB))? } catch { e => {
+        a.log("lock screen: cannot install: ${e.code} ${e.detail}")
+        if e.code == "busy" {
+            // It may be half done; the same again finishes it.
+            a.lock.look_at = now + BUSY_NS
+            return
+        }
+        a.lock.index.installed = before.0.clone()
+        a.lock.index.confirmed = before.1
+        let _ = a.save_index()
+        a.lock_refused(e, now)
+        if e.code != "no_aerial" { a.lock.stopped = recipe.clone() }
+        return
+    } }
+    a.refresh_lock()
+    a.lock.placed = key.clone()
+    a.lock.problem = .None
+    a.lock.verify_at = now + VERIFY_NS
+    a.drop_recordings(a.lock.index.replaced(recipe))
+    a.trim_recordings()
+}
+
+/// Whether macOS kept our choice. One that it had in memory can come back over it.
+fn App.verify_lock(mut a: App, now: u64) needs { System } {
+    a.lock.verify_at = 0
+    let s = try { LockScreen.state(a.lock_place())? } catch { _ => {
+        a.lock.verify_at = now + VERIFY_NS
+        return
+    } }
+    if s is .Ours { chosen, .. } && chosen > 0 {
+        a.lock.refusals = 0
+        a.lock.index.confirmed = true
+        let _ = a.save_index()
+        return
+    }
+    a.lock.refusals += 1
+    a.lock.placed = ""
+    if a.lock.refusals < 3 { return }
+    if a.lock.wanted is .Some(r) { a.lock.stopped = r.key.clone() }
+    a.leave_lock(now)
+    if a.lock.problem is .None { a.lock.problem = .Some(LockError { code: "not_shown" }) }
+}
+
+/// Whether `r` has no recording that will do.
+fn App.is_due(a: App, r: Recipe) -> bool { if a.lock.index.find(r.key) is .Some(kept) { !r.is_picture && kept.is_outdated() } else { true } }
+
+/// How long nothing about the lock screen is due, in seconds.
+fn App.lock_patience(a: App, now: u64) -> f64 {
+    if !lock_wanted(a.settings) { return if a.lock.index.installed.is_some() || a.lock.index.making.is_some() { 5.0 } else { 60.0 } }
+    let at = a.lock.check_at
+    if a.lock.verify_at != 0 { at = std.num.min(at, a.lock.verify_at) }
+    if a.lock.wanted is .Some(r) && a.is_due(r) && a.lock.making is .None && a.lock.stopped != r.key {
+        at = std.num.min(at, if a.lock.saves_power { now + BUSY_NS } else { std.num.max(a.lock.since + SETTLE_NS, a.lock.look_at) })
+    }
+    if at > now { std.num.min((at - now).to_f64() / 1.0e9 + 0.01, 60.0) } else { 1.0 }
+}
+
+// ---- the page ----------------------------------------------------------------------------------------
+
+fn App.lock_reason(a: App, e: LockError) -> str { a.texts.with("lock.error.${e.code}", [("detail", e.detail.clone())]) }
+
+/// Why the recording on the lock screen does not move.
+fn App.still_text(a: App) -> str {
+    if a.lock.wanted is .Some(r) && a.lock.index.find(r.key) is .Some(kept) && !kept.reason.is_empty() { return a.texts.get("lock.still.${kept.reason}") }
+    a.texts.get("lock.still.other")
+}
+
+/// What the page shows under the switch.
+fn App.lock_phase(a: App) -> str {
+    if !lock_wanted(a.settings) { return if a.lock.problem.is_some() { "failed" } else { "off" } }
+    if a.lock.has_no_aerial { return "aerial" }
+    if a.lock.is_music { return "music" }
+    let .Some(r) = a.lock.wanted else { return "nothing" }
+    if a.lock.making.is_some() { return "recording" }
+    if a.lock.problem is .Some(e) && e.code != "recording" { return "failed" }
+    let kept = a.lock.index.find(r.key)
+    // One that could not be made anew is still there.
+    if kept is .Some(k) && a.lock.index.confirmed && a.lock.index.installed == .Some(k.key.clone()) { return if k.still && !r.is_picture { "still" } else { "on" } }
+    if a.lock.problem.is_some() { return "failed" }
+    if a.lock.stopped == r.key { return "cancelled" }
+    if kept.is_some() { return "placing" }
+    if a.lock.saves_power { "power" } else { "waiting" }
+}
+
+fn App.push_lock(mut a: App) needs { Desktop } {
+    if !a.page_ready { return }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", lock_wanted(a.settings))
+    w.field_str("phase", a.lock_phase())
+    w.field_str("title", a.lock.title)
+    w.field_u64("percent", if a.lock.making is .Some(m) { m.percent } else { 0 })
+    let phase = a.lock_phase()
+    w.field_opt("reason", if phase == "still" { .Some(a.still_text()) } else { .None })
+    w.field_opt("error", if a.lock.problem is .Some(e) && (phase == "failed" || e.code != "recording") { .Some(a.lock_reason(e)) } else { .None })
+    w.field_opt("note", if a.lock.index.note is .Some(n) { .Some(a.texts.get("lock.note.$n")) } else { .None })
+    w.field_u64("usedBytes", a.lock.index.bytes())
+    w.field_u64("recordings", a.lock.index.kept.len())
+    w.field_bool("canClear", !a.lock.index.excess(0, a.needed_recordings()).is_empty())
+    w.field_u64("limitMb", lock_limit(a.settings))
+    w.end_object()
+    let now = w.finish()
+    if now == a.lock.shown { return }
+    a.push("__frameReceiveLockScreen", now.clone())
+    a.lock.shown = now
+}

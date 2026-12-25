@@ -13,7 +13,8 @@ manager, which talks to it through its standard input (`gestor/PROTOCOL.md`, ver
 - `disposicion.blood` layouts, `lienzos.blood` the layers and the picture that several displays share, `color.blood`
   colours, `abrir.blood` what a path is (presets too), `textos.blood` every text in English and Spanish and the codes
   of the failures, `web.blood`, `medios.blood` and `web_shim.blood` the scripts of pages.
-- `host_mac.m` and `host_web.m` are the bridge: they decide nothing.
+- `grabar.blood` records a wallpaper for the lock screen (`bloqueo=folder`) through the package `bloqueo`.
+- `host_mac.m`, `host_web.m` and `host_record.m` are the bridge: they decide nothing.
 
 ## Facts that are not obvious
 
@@ -38,13 +39,46 @@ manager, which talks to it through its standard input (`gestor/PROTOCOL.md`, ver
 - Pages answer `no_aplicado` to another resolution, to another layout on several displays, and to a change of the
   redirect rule after they went, or tried to go, to another site.
 
+## Recording for the lock screen
+
+`fondo <wallpaper> bloqueo=<folder> [segundos=15] [ancho=<px> alto=<px>]` leaves `loop.mov`, `still.png` and `thumb.png` in
+the folder. It takes the usual arguments, `property=value` for what `project.json` declares, and the manager's first
+`ajustes`. `fps` and `escala` change nothing.
+
+- Output: `{"evento":"progreso","valor":0..1}`, then `{"evento":"listo","quieto":bool,"segundos":n,"bytes":n}` or an error.
+  The end of the input, SIGINT and SIGTERM cancel: exit 1, no event. Everything is made in `<folder>/.part`; a second
+  after a cancel `fondo_watch` ends whatever macOS call is still going on.
+- Scenes, shaders and models draw every one of the 240 frames per second. The end turns into a second instance that ends
+  where the first began. Both go through the same moments (`Pace`), and a scene is opened `steady`, so that its scripts'
+  clock and chance are the same in both. Scenes refuse steps under 1/240 s, so slower speeds hold frames.
+- A clock in a scene shows the time of the recording. Effects that advance with every frame run as on a 240 Hz display.
+- Now Playing gives a still picture.
+
+### Pages
+
+`grabar_web.blood` moves a page with the clock of `reloj_web.blood`, which goes into every frame of the page before its own
+scripts: `performance.now`, `Date`, timers, `requestAnimationFrame`, a seeded `Math.random`, the animations of CSS and of
+scripts, `<video>` (by seeking), iframes and classic workers. One step, one picture (`WKSnapshot`, 15 to 20 ms at 3024x1964).
+
+- Before recording, the page goes the same time in one step and in eight. If it changes the same, it follows the clock, and
+  every one of the 240 frames per second is real. If it changes more, it moves a little with every frame: it is filmed at
+  the desktop's rate and `bloqueo` makes the frames between. The same is done when a picture costs too much.
+- `.webm` and `.mkv`: one picture for each frame of the file, by the times that the file gives them.
+- A page that does not answer is filmed in real time. One that does not move even then is a still, and `listo` says why:
+  `"codigo":"still_page"`, or `page_not_captured` if no film was possible.
+- WebKit asks the window whether anybody sees the page; if not, it draws no frames, loads no media, and after half a minute
+  the page's process gets the lowest priority. `FondoUnshown` says yes and is never put on the screen.
+- A promise that nothing holds can be collected while `callAsyncJavaScript` waits for it: keep it in `window`.
+- A snapshot has no `backdrop-filter`, and flattens 3D perspective. Module workers and `OffscreenCanvas` keep the real clock.
+
 ## Trying it
 
 - `FONDO_DIVIDIR=2` splits every screen into two displays; then `SIGUSR1` adds one and `SIGUSR2` takes one away.
+- `FONDO_VENTANAS=<program>` counts only the windows of that program, to try the pause rules on a Mac in use.
 - `pausa=no` draws also where nobody sees it.
 - `../out/app/aislar.sh [test|build]` works on a copy with the dependencies only. `../out/app/conducir.py` drives
   `fondo` through a pipe with every kind of wallpaper, `../out/app/pantallas.py` tries the layouts,
-  `../out/app/liberar.py` measures `liberar_en_pausa`, and `../out/app/eficiencia.py` compares it with the Rust port (`../out/eficiencia.md`).
+  `../out/app/liberar.py` measures `liberar_en_pausa`, `../out/app/graba.py` and `cancela.py` try the recording, and `../out/app/eficiencia.py` compares it with the Rust port (`../out/eficiencia.md`).
 
 ## Never exercised
 

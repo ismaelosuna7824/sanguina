@@ -258,7 +258,7 @@ static void update_playback(void) {
 }
 
 // Seconds that a frame of an animated image lasts. Very short ones mean "as usual", as in browsers.
-static double frame_seconds(CGImageSourceRef src, size_t i) {
+double fondo_frame_seconds(CGImageSourceRef src, size_t i) {
     NSDictionary *all = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, i, NULL));
     for (id key in @[(id)kCGImagePropertyGIFDictionary, (id)kCGImagePropertyPNGDictionary, (id)kCGImagePropertyWebPDictionary, (id)kCGImagePropertyHEICSDictionary]) {
         NSDictionary *one = all[key];
@@ -280,7 +280,7 @@ static void next_image(void) {
         still_content(for (FondoDisplay *d in H.displays) if (!d.paused) d.content.contents = H.image);
     }
     H.frameIndex = (i + 1) % H.frameCount;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(frame_seconds(src, i) / H.rate * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ next_image(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fondo_frame_seconds(src, i) / H.rate * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ next_image(); });
 }
 
 // ---- displays --------------------------------------------------------------------------------
@@ -644,13 +644,14 @@ void fondo_rate(double rate) {
 }
 
 void fondo_show_web(void) {
+    if (!H) return;
     H.kind = K_WEB;
     sync_displays();
 }
 
 NSView *fondo_view(uint32_t ident) {
     for (FondoDisplay *d in H.displays) if (d.ident == ident) return d.web;
-    return nil;
+    return H ? nil : fondo_page_shot_view();
 }
 
 uint32_t fondo_display_of(NSView *web) {
@@ -708,7 +709,10 @@ size_t fondo_windows(FondoWindowInfo *out, size_t cap) {
     @autoreleasepool {
         NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
         size_t n = 0;
+        // For trying the rules about windows while somebody uses the Mac: only this program's count.
+        const char *only = getenv("FONDO_VENTANAS");
         for (NSDictionary *w in list) {
+            if (only && ![w[(id)kCGWindowOwnerName] isEqual:@(only)]) continue;
             if (n == cap) break;
             int pid = [w[(id)kCGWindowOwnerPID] intValue];
             if ([w[(id)kCGWindowLayer] intValue] != 0 || pid == getpid() || [w[(id)kCGWindowAlpha] doubleValue] < 0.06) continue;

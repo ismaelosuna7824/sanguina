@@ -243,7 +243,7 @@ priv fn asked_of(child: u64) -> str needs { ChildrenControl } { std.text.join(Ch
 priv const OFFER: str = "{\"event\":\"update_checked\",\"offer\":{\"version\":\"1.0.1\",\"notes\":\"<b>hi</b>\",\"size\":5}}"
 
 test "GitHub is asked by itself once a day, and quietly" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -287,7 +287,7 @@ test "GitHub is asked by itself once a day, and quietly" {
 }
 
 test "with the switch off only the user asks, and hears of a failure" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -326,7 +326,7 @@ priv fn restarting(root: str) -> App needs { Stage } fails { biblioteca.Settings
 }
 
 test "the old version leaves only once the new one works" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -357,7 +357,7 @@ priv fn goes_back(root: str, next: Relaunch, ms: u64) needs { Stage } fails { st
 }
 
 test "a new version that ends gives its place back" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         goes_back(tmp.path(), .Ended, 0)?
@@ -365,7 +365,7 @@ test "a new version that ends gives its place back" {
 }
 
 test "a new version that hangs gives its place back" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         goes_back(tmp.path(), .Running, 61_000)?
@@ -373,7 +373,7 @@ test "a new version that hangs gives its place back" {
 }
 
 test "when the change of places fails nothing is started" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         PlatformControl.break_swaps()
@@ -383,7 +383,7 @@ test "when the change of places fails nothing is started" {
 }
 
 test "a version that was just installed says so and cleans up later" {
-    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()

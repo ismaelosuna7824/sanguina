@@ -1,0 +1,200 @@
+/// Turns the levels that the hardware encoder makes into the five that the player of the lock screen needs, by new
+/// labels alone. Translated from `Layers.swift` of Mayfly's Wallpaper Lab (MIT, see NOTICE).
+///
+/// The player starts with level 0 alone, goes on with level 1, and when the screen is unlocked it adds the levels one by
+/// one while it slows down. It may add a level only at a switch point (a TSA frame), and it takes the number of levels
+/// from `hvcC`. The encoder makes four levels, 0 3 2 3 1 3 2 3 in the order of display, says one, and marks no frame of
+/// level 1 as a switch point although it is one. No frame uses those of level 3, so they can be two levels.
+namespace bloqueo
+
+pub const LEVELS: u64 = 5
+
+priv const VPS: u8 = 32
+priv const SPS: u8 = 33
+priv const PPS: u8 = 34
+
+/// What the tables say of a frame.
+@derive(Copy, Eq, Show)
+struct Label { level: u8, is_switch: bool, is_key: bool }
+
+/// The level in five of a frame of the encoder's level `made`, at `index` in the order of display.
+priv fn level_of(made: u8, index: u64) -> u8 { if made < 3 { made } else if index % 4 == 1 { 3 } else { 4 } }
+
+/// The parts of a frame, each a header of two bytes and more: where they start and how long they are.
+priv fn next_part(frame: [u8], at: u64) -> (u64, u64) fails { Damaged } {
+    let r = std.bytes.Reader.new(frame)
+    let _ = r.skip(at)
+    let .Some(n) = r.u32_be() else { fail Damaged { why: "a frame of the video ends too soon" } }
+    if n < 2 || n.to_u64() > r.remaining() { fail Damaged { why: "a part of a frame does not fit in it" } }
+    (at + 4, n.to_u64())
+}
+
+priv fn part_kind(first: u8) -> u8 { first >> 1 & 63 }
+
+/// The label that a frame has, from its first part with a picture.
+priv fn read_label(frame: [u8]) -> Label fails { Damaged } {
+    let at: u64 = 0
+    while at < frame.len() {
+        let (from, n) = next_part(frame, at)?
+        let kind = part_kind(frame[from])
+        if kind < 32 { return label_of(kind, frame[from + 1])? }
+        at = from + n
+    }
+    fail Damaged { why: "a frame of the video has no picture" }
+}
+
+priv fn label_of(kind: u8, second: u8) -> Label fails { Damaged } {
+    let plus = second & 7
+    if plus == 0 { fail Damaged { why: "a frame of the video has no level" } }
+    Label { level: plus - 1, is_switch: kind == 2 || kind == 3, is_key: kind >= 16 && kind <= 21 }
+}
+
+/// Writes the new level of a compressed frame into it. `index`: its place in the order of display.
+priv fn relabel(mut frame: [u8], index: u64) -> Label fails { Damaged } {
+    let made = read_label(frame)?.level
+    if made > 3 { fail Damaged { why: "the encoder made levels of another kind" } }
+    let level = level_of(made, index)
+    let at: u64 = 0
+    while at < frame.len() {
+        let (from, n) = next_part(frame, at)?
+        let kind = part_kind(frame[from])
+        if kind != VPS && kind != SPS && kind != PPS {
+            // TRAIL_N and TRAIL_R become TSA_N and TSA_R.
+            let now = if level > 0 && kind < 2 { kind + 2 } else { kind }
+            frame[from] = frame[from] & 0x81 | now << 1
+            frame[from + 1] = frame[from + 1] & 0xf8 | level + 1
+        }
+        at = from + n
+    }
+    let l = read_label(frame)?
+    if l.level > 0 && !l.is_switch { fail Damaged { why: "the encoder made a frame that cannot be a switch point" } }
+    l
+}
+
+/// `hvcC` with five levels, there and in the parameter sets.
+priv fn with_five_levels(hvcc: [u8]) -> Vec<u8> fails { Damaged } {
+    let short = Damaged { why: "the header of the video ends too soon" }
+    if hvcc.len() < 23 { fail short }
+    if hvcc[0] != 1 || hvcc[21] & 3 != 3 { fail Damaged { why: "the header of the video is of another kind" } }
+    let r = std.bytes.Reader.new(hvcc)
+    let out = (r.take(23) ?? hvcc[0..0]).to_vec()
+    out[21] = out[21] & 0b1100_0011 | LEVELS.to_u8() << 3
+    for _ in 0..hvcc[22] {
+        let .Some(head) = r.take(3) else { fail short }
+        out.push_bytes(head)
+        let kind = head[0] & 63
+        let count = head[1].to_u64() << 8 | head[2].to_u64()
+        for _ in 0..count {
+            let .Some(n) = r.u16_be() else { fail short }
+            let .Some(set) = r.take(n.to_u64()) else { fail short }
+            let now = match kind {
+                VPS => five_in_vps(set)?,
+                SPS => five_in_sps(set)?,
+                _ => set.to_vec(),
+            }
+            if now.len() > 0xffff { fail Damaged { why: "a header of the video is too large" } }
+            out.push_u16_be(now.len().to_u16())
+            out.push_bytes(now)
+        }
+    }
+    out
+}
+
+priv const HIGHEST: u64 = LEVELS - 1
+
+priv fn five_in_vps(set: [u8]) -> Vec<u8> fails { Damaged } {
+    let raw = unescape(set)
+    let r = BitReader { bytes: raw }
+    let w = BitWriter {}
+    copy_bits(mut r, mut w, 16 + 12)?   // heading, id, base layer, how many layers
+    let old = r.take(3)?
+    w.put(3, HIGHEST)
+    copy_bits(mut r, mut w, 17)?        // nesting, reserved
+    profile_and_level(mut r, mut w, old)?
+    ordering(mut r, mut w, old)?
+    finish_set(mut r, mut w)?
+    escape(w.bytes)
+}
+
+priv fn five_in_sps(set: [u8]) -> Vec<u8> fails { Damaged } {
+    let raw = unescape(set)
+    let r = BitReader { bytes: raw }
+    let w = BitWriter {}
+    copy_bits(mut r, mut w, 16 + 4)?    // heading, id of the VPS
+    let old = r.take(3)?
+    w.put(3, HIGHEST)
+    copy_bits(mut r, mut w, 1)?         // nesting
+    profile_and_level(mut r, mut w, old)?
+    let _ = copy_golomb(mut r, mut w)?  // id
+    if copy_golomb(mut r, mut w)? == 3 { copy_bits(mut r, mut w, 1)? }  // chroma
+    for _ in 0..2 { let _ = copy_golomb(mut r, mut w)? }                // width, height
+    let has_window = r.take(1)?
+    w.put(1, has_window)
+    for _ in 0..has_window * 4 { let _ = copy_golomb(mut r, mut w)? }
+    for _ in 0..3 { let _ = copy_golomb(mut r, mut w)? }                // depths, size of the picture counter
+    ordering(mut r, mut w, old)?
+    finish_set(mut r, mut w)?
+    escape(w.bytes)
+}
+
+priv fn profile_and_level(mut r: BitReader, mut w: BitWriter, old: u64) fails { Damaged } {
+    if old > HIGHEST { fail Damaged { why: "the video has more levels than five" } }
+    copy_bits(mut r, mut w, 96)?
+    let given: Vec<u64> = []
+    for _ in 0..old { given.push(r.take(2)?) }
+    if old > 0 { let _ = r.take(2 * (8 - old))? }
+    for i in 0..HIGHEST { w.put(2, if i < old { given[i] } else { 0 }) }
+    w.put(2 * (8 - HIGHEST), 0)
+    for g in given {
+        if g & 2 != 0 { copy_bits(mut r, mut w, 88)? }
+        if g & 1 != 0 { copy_bits(mut r, mut w, 8)? }
+    }
+}
+
+/// How many frames each level keeps and reorders. A new level needs what the highest one did.
+priv fn ordering(mut r: BitReader, mut w: BitWriter, old: u64) fails { Damaged } {
+    let is_each = r.take(1)?
+    w.put(1, is_each)
+    let rows = if is_each == 1 { old + 1 } else { 1 }
+    let last: [u64; 3] = [0, 0, 0]
+    for _ in 0..rows { for i in 0..3 { last[i] = copy_golomb(mut r, mut w)? } }
+    if is_each == 1 { for _ in old..HIGHEST { for v in last { w.golomb(v) } } }
+}
+
+/// The other fields, up to the bit that ends them, and an end of our own.
+priv fn finish_set(mut r: BitReader, mut w: BitWriter) fails { Damaged } {
+    let last = r.bytes.len() * 8
+    while last > r.at && r.bytes[(last - 1) >> 3] >> (7 - ((last - 1) & 7)).to_u8() & 1 == 0 { last -= 1 }
+    if last <= r.at { fail Damaged { why: "a header of the video has no end" } }
+    copy_bits(mut r, mut w, last - 1 - r.at)?
+    w.put(1, 1)
+}
+
+/// Takes out the bytes that keep a header from looking like the start of another.
+priv fn unescape(set: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(set.len())
+    let zeros: u64 = 0
+    for b in set {
+        if zeros >= 2 && b == 3 {
+            zeros = 0
+            continue
+        }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}
+
+priv fn escape(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + 8)
+    let zeros: u64 = 0
+    for b in raw {
+        if zeros >= 2 && b <= 3 {
+            out.push(3u8)
+            zeros = 0
+        }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}

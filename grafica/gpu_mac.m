@@ -996,6 +996,24 @@ int32_t grafica_submit(uint64_t host, const uint8_t *cmds, size_t n, const uint8
     }
 }
 
+// The Metal texture, borrowed, once the GPU has finished everything asked so far. 0 for a layer.
+uint64_t grafica_native(uint64_t host, uint32_t ident) {
+    @autoreleasepool {
+        GGpu *g = G(host);
+        GTexture *t = find(g, ident, K_TEXTURE);
+        if (!t || t->layer) return 0;
+        // Uploads and the zeros of new targets wait for the next frame, which may never come.
+        if (g->pending.count) {
+            g->serial++;
+            id<MTLCommandBuffer> cb = start(g);
+            do_pending(g, cb);
+            commit(g, cb, nil, nil);
+        }
+        idle(g);
+        return (uint64_t)(__bridge void *)t->tex;
+    }
+}
+
 // Rows of level 0 without padding, after everything submitted so far.
 int32_t grafica_read(uint64_t host, uint32_t ident, uint8_t *out, size_t n) {
     @autoreleasepool {

@@ -1,0 +1,627 @@
+/// Records a wallpaper as the loop that macOS plays on the lock screen: the same engines, without a window, drawing the
+/// moments that the recorder asks for however long each one takes.
+namespace fondo
+
+/// What to record, and where.
+@derive(Eq, Show)
+pub struct Recording {
+    pub folder: str
+    pub seconds: f64 = 15.0
+    /// Pixels of the display; the main one's by default.
+    pub size: Option<(u32, u32)> = .None
+}
+
+/// The user, or the manager, does not want it any more.
+@derive(Copy, Show)
+pub struct Cancelled {}
+
+/// Why a page, which should move, became a still picture.
+@derive(Copy, Eq, Show)
+pub enum Reluctance {
+    /// Nothing in it moves.
+    Still
+    NotCaptured
+}
+
+/// What was made.
+@derive(Copy, Show)
+pub struct Loop { pub is_still: bool, pub seconds: f64, pub bytes: u64, pub why: Option<Reluctance> = .None }
+
+priv extern service Tape {
+    fn modest() = "fondo_modest"
+    fn stopped() -> i32 = "fondo_stopped"
+    fn watch(folder: [u8]) = "fondo_watch"
+    fn main_display(mut w: u32, mut h: u32, mut scale: f32) = "fondo_main_display"
+    fn start(msl: [u8]) -> i32 = "fondo_record"
+    fn sheet(w: u32, h: u32) -> u64 = "fondo_sheet"
+    fn sheet_drop(sheet: u64) = "fondo_sheet_drop"
+    fn sheet_size(sheet: u64, mut w: u32, mut h: u32) = "fondo_sheet_size"
+    fn paint(from: u64, to: u64, job: [f32]) -> i32 = "fondo_paint"
+    fn shader(msl: [u8], mut log: [u8]) -> i32 = "fondo_record_shader"
+    fn shade(to: u64, frame: [u8], params: [u8]) -> i32 = "fondo_shade"
+    fn pictures(path: [u8], mut w: u32, mut h: u32, mut frames: u32) -> i32 = "fondo_pictures"
+    fn picture_seconds(i: u32) -> f64 = "fondo_picture_seconds"
+    fn picture(i: u32, side: u32) -> u64 = "fondo_picture"
+    fn page_open(w: f64, h: f64, clock: [u8]) = "fondo_page_open"
+    fn page_ask(js: [u8], seconds: f64, mut answer: f64) -> i32 = "fondo_page_ask"
+    fn page_draws() -> i32 = "fondo_page_draws"
+    fn film(path: [u8], w: u32, h: u32) -> i32 = "fondo_film"
+    fn film_add(picture: u64, seconds: f64) -> i32 = "fondo_film_add"
+    fn film_open(path: [u8]) -> i32 = "fondo_film_open"
+    fn film_next() -> u64 = "fondo_film_next"
+    fn film_close() = "fondo_film_close"
+    fn page_size(w: u32, h: u32) = "fondo_page_size"
+    fn page_picture(mut change: f64) -> u64 = "fondo_page_picture"
+    fn picture_drop(picture: u64) = "fondo_picture_drop"
+    fn film_end(seconds: f64) -> i32 = "fondo_film_end"
+    fn page_wait(seconds: f64) = "fondo_page_wait"
+    fn page_shot(wide: u32) -> u64 = "fondo_page_shot"
+    fn page_close() = "fondo_page_close"
+}
+
+/// Puts a picture on a rectangle of another, mirrored and with the user's colours.
+priv const PAINT_MSL: str = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Job { float4 at; float2 flip; float has_colors, gamma; float3x4 rows; };
+    struct Out { float4 at [[position]]; float2 uv; };
+    vertex Out paint_vs(uint i [[vertex_id]], constant Job &job [[buffer(0)]]) {
+        float2 p = float2(i & 1, i >> 1), s = job.at.xy + p * job.at.zw;
+        return Out { float4(s.x * 2 - 1, 1 - s.y * 2, 0, 1), mix(p, 1 - p, job.flip) };
+    }
+    fragment float4 paint_fs(Out in [[stage_in]], constant Job &job [[buffer(0)]], texture2d<float> t [[texture(0)]]) {
+        constexpr sampler s(address::clamp_to_edge, filter::linear);
+        float3 c = t.sample(s, in.uv).rgb;
+        if (job.has_colors > 0) {
+            float4 v = float4(pow(max(c, 0.0), job.gamma), 1);
+            c = saturate(float3(dot(job.rows[0], v), dot(job.rows[1], v), dot(job.rows[2], v)));
+        }
+        return float4(c, 1);
+    }
+    """
+
+/// The numbers of a [[PAINT_MSL]] job. `at`: x, y, width and height, from 0 to 1.
+pub fn paint_job(at: [f64; 4], flip_x: bool, flip_y: bool, colors: Colors) -> Vec<f32> {
+    let out: Vec<f32> = [v.to_f32() for v in at]
+    out.push(if flip_x { 1.0 } else { 0.0 })
+    out.push(if flip_y { 1.0 } else { 0.0 })
+    let m = colors.matrix()
+    out.push(if m.is_empty() { 0.0 } else { 1.0 })
+    out.push(if m.is_empty() { 1.0 } else { m[0] })
+    for i in 0u64..3 {
+        for j in 0u64..3 { out.push(if m.is_empty() { 0.0 } else { m[1 + i * 3 + j] }) }
+        out.push(if m.is_empty() { 0.0 } else { m[10] })
+    }
+    out
+}
+
+// ---- time --------------------------------------------------------------------------------------
+
+/// Seconds that a scene runs before the loop, so that its particles are everywhere and its openings are over.
+priv const WARM: f64 = 8.0
+/// Frames drawn before the loop and its blend at the pace of the loop, for effects that move with every frame.
+priv const SETTLE: u64 = 480
+/// The shortest step of a scene.
+priv const LEAST_STEP: f64 = 1.0 / 240.0
+
+/// The moments of a wallpaper that moves by steps. Two instances that go through the same ones end up the same, which is
+/// what hides the join: the second one ends where the first one began.
+@derive(Copy, Eq, Show)
+pub struct Pace {
+    pub rate: f64 = 1.0
+    /// Frames of the loop that show the same moment, when it is slowed down too much for the steps of a scene.
+    pub hold: u64 = 1
+    /// Frames before the loop.
+    pub lead: u64 = 0
+}
+
+pub fn Pace.new(rate: f64, blend: u64, has_least_step: bool) -> Pace {
+    let hold = if has_least_step { std.num.max(std.f64.ceil(1.0 / rate - 1e-9).to_u64(), 1) } else { 1 }
+    Pace { rate, hold, lead: (blend + SETTLE + hold - 1) / hold * hold }
+}
+
+/// The moment of frame `n`, counted from the first one of the lead.
+pub fn Pace.moment(p: Pace, n: u64) -> f64 { WARM + bloqueo.seconds_of(n / p.hold * p.hold) * p.rate }
+
+/// The moments before the lead, at the usual pace.
+pub fn warm_moments() -> Vec<f64> { [i.to_f64() / 30.0 for i in 0u64..240] }
+
+/// The frames of a still loop, and how often it repeats to last about `seconds`.
+pub fn still_frames(seconds: f64) -> (u64, u64) {
+    let all = bloqueo.frames_for(seconds)
+    let frames = std.num.min(all, bloqueo.KEY_EVERY)
+    (frames, std.num.max((all + frames / 2) / frames, 1))
+}
+
+/// The frame of an animated picture at `at` seconds of its round, given how long each one lasts.
+pub fn frame_at(lasts: [f64], at: f64) -> u64 {
+    let end = 0.0
+    for i in 0..lasts.len() {
+        end += lasts[i]
+        if at < end { return i }
+    }
+    std.num.max(lasts.len(), 1) - 1
+}
+
+/// How an animated picture of `round` seconds becomes a loop: its frames, those that blend, and its repeats. One not much
+/// longer than `seconds` stays whole.
+pub fn picture_loop(round: f64, seconds: f64) -> (u64, u64, u64) {
+    let whole = bloqueo.frames_for(round)
+    if round <= seconds * 1.5 { return (whole, 0, std.num.max(std.f64.round(seconds / round).to_u64(), 1)) }
+    (bloqueo.frames_for(seconds), bloqueo.BLEND, 1)
+}
+
+// ---- progress ----------------------------------------------------------------------------------
+
+/// Seconds between two progress events.
+priv const TELL_EVERY: f64 = 0.25
+
+pub fn progress_event(part: f64) -> str { "{\"evento\":\"progreso\",\"valor\":${std.text.show(std.f64.floor(std.f64.clamp(part, 0.0, 1.0) * 1000.0) / 1000.0)}}" }
+
+pub fn done_event(l: Loop) -> str { "{\"evento\":\"listo\",\"quieto\":${l.is_still},\"segundos\":${std.text.show(l.seconds)},\"bytes\":${l.bytes}${why_text(l.why)}}" }
+
+/// Never change a code: the manager knows them.
+priv fn why_text(why: Option<Reluctance>) -> str {
+    match why {
+        .None => ""
+        .Some(.Still) => ",\"codigo\":\"still_page\""
+        .Some(.NotCaptured) => ",\"codigo\":\"page_not_captured\""
+    }
+}
+
+priv fn say_event(event: str) needs { std.sys.Stdio } {
+    // Whoever reads them may be gone; the end of the input tells.
+    std.sys.Stdio.write_out(std.bytes.of_str("$event\n")) catch { std.sys.IoError { .. } => {} }
+}
+
+/// One recording while it is made.
+struct Take {
+    now: Settings
+    base: Settings
+    link: Link
+    /// Pixels of the display and of the loop.
+    display: (u32, u32)
+    size: (u32, u32)
+    density: f64
+    seconds: f64
+    /// Where everything goes until it is complete.
+    folder: str
+    told: f64 = -1.0
+    /// Pieces of work done, and all of them.
+    done: u64 = 0
+    all: u64 = 1
+}
+
+/// Counts a piece of work, and ends the recording if nobody wants it any more.
+fn Take.step(mut t: Take, pieces: u64) needs { Host, Tape, std.sys.Stdio } fails { Cancelled } {
+    t.done += pieces
+    let ignored = t.now.clone()
+    t.link.read(0.0, t.base, mut ignored)
+    if t.link.has_ended || Tape.stopped() != 0 { fail Cancelled {} }
+    let now = Host.clock()
+    if now - t.told < TELL_EVERY { return }
+    t.told = now
+    say_event(progress_event(t.done.to_f64() / t.all.to_f64()))
+}
+
+priv fn broken(why: str) -> Failure { failure(.RecordingFailed, why) }
+priv fn io_text(path: str, kind: std.sys.IoKind) -> str { "$path: $kind" }
+
+fn Take.tape(t: Take, frames: u64, blend: u64, repeats: u64) -> bloqueo.Recorder needs { bloqueo.Mac, std.sys.Fs } fails { Failure } {
+    let o = bloqueo.Options { width: t.size.0, height: t.size.1, frames, blend, repeats }
+    try { bloqueo.Recorder.open(std.path.join(t.folder, "loop.mov"), o)? } catch {
+        bloqueo.MacError { why } | bloqueo.Damaged { why } => fail broken(why)
+        std.sys.IoError { path, kind } => fail broken(io_text(path, kind))
+    }
+}
+
+priv fn add(mut r: bloqueo.Recorder, first: u64, second: Option<u64>) needs { bloqueo.Mac, std.sys.Fs } fails { Failure } {
+    add_source(mut r, .Texture { at: first }, if second is .Some(at) { .Some(.Texture { at }) } else { .None })?
+}
+
+priv fn add_source(mut r: bloqueo.Recorder, first: bloqueo.Source, second: Option<bloqueo.Source>) needs { bloqueo.Mac, std.sys.Fs } fails { Failure } {
+    try { r.add(first, second)? } catch {
+        bloqueo.MacError { why } | bloqueo.Damaged { why } => fail broken(why)
+        std.sys.IoError { path, kind } => fail broken(io_text(path, kind))
+    }
+}
+
+fn Take.stills(t: Take, mut r: bloqueo.Recorder, sheet: u64) needs { bloqueo.Mac, std.sys.Fs } fails { Failure } { t.write_stills(mut r, .Texture { at: sheet })? }
+
+fn Take.write_stills(t: Take, mut r: bloqueo.Recorder, source: bloqueo.Source) needs { bloqueo.Mac, std.sys.Fs } fails { Failure } {
+    try { r.write_stills(source, t.folder)? } catch {
+        bloqueo.MacError { why } => fail broken(why)
+        std.sys.IoError { path, kind } => fail broken(io_text(path, kind))
+    }
+}
+
+priv fn finish(mut r: bloqueo.Recorder, is_still: bool) -> Loop needs { bloqueo.Mac, std.sys.Fs } fails { Failure } {
+    let made = try { r.finish()? } catch {
+        bloqueo.MacError { why } | bloqueo.Damaged { why } => fail broken(why)
+        std.sys.IoError { path, kind } => fail broken(io_text(path, kind))
+    }
+    Loop { is_still, seconds: made.seconds, bytes: made.bytes }
+}
+
+/// A finished picture as a loop.
+fn Take.still(mut t: Take, sheet: u64) -> Loop needs { Host, Tape, bloqueo.Mac, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    let (frames, repeats) = still_frames(t.seconds)
+    t.all = t.done + frames
+    let r = t.tape(frames, 0, repeats)?
+    defer bloqueo.Recorder.close(move r)
+    t.stills(mut r, sheet)?
+    while r.wanted() is .Some(_) {
+        add(mut r, sheet, .None)?
+        t.step(1)?
+    }
+    finish(mut r, true)?
+}
+
+/// A sheet of the size of the loop, over which `from` is mirrored and coloured as on the desktop.
+priv struct Look { sheet: u64 = 0, job: Vec<f32> = [] }
+
+fn Take.look(t: Take, at: [f64; 4]) -> Look needs { Tape } {
+    Look { sheet: Tape.sheet(t.size.0, t.size.1), job: paint_job(at, t.now.flip_x, t.now.flip_y, t.now.colors) }
+}
+
+/// For something that fills the loop, which often needs none.
+fn Take.whole_look(t: Take) -> Look needs { Tape } {
+    if !t.now.flip_x && !t.now.flip_y && t.now.colors.neutral() { Look {} } else { t.look(WHOLE) }
+}
+
+priv fn Look.drop(k: Look) needs { Tape } { if k.sheet != 0 { Tape.sheet_drop(k.sheet) } }
+
+priv fn Look.apply(k: Look, from: u64) -> u64 needs { Tape } fails { Failure } {
+    if k.sheet == 0 { return from }
+    if Tape.paint(from, k.sheet, k.job) != 0 { fail failure(.GpuFailed, "") }
+    k.sheet
+}
+
+/// The same numbers as [[Colors.matrix]].
+priv fn Colors.look(c: Colors) -> Option<[f32; 11]> {
+    let m = c.matrix()
+    if m.is_empty() { return .None }
+    .Some([m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10]])
+}
+
+priv const WHOLE: [f64; 4] = [0.0, 0.0, 1.0, 1.0]
+
+// ---- the kinds ---------------------------------------------------------------------------------
+
+/// The wall time that scripts start from.
+priv fn wall_seconds() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1e9 }
+
+priv fn draw_scene(mut s: escena.Scene, mut g: grafica.Gpu, to: grafica.Texture, time: f64) needs { grafica.Metal, guion.Js } fails { Failure } {
+    s.frame(mut g, to, escena.Input { time: time.to_f32() }) catch { e => fail failure(.SceneFailed, "$e") }
+}
+
+priv fn open_scene(mut g: grafica.Gpu, o: escena.OpenOptions, has_assets: bool) -> escena.Scene needs { std.sys.Fs, grafica.Metal, guion.Js } fails { Failure } {
+    escena.Scene.open(mut g, o) catch { e => fail failure(if has_assets { .SceneFailed } else { .MissingAssets }, "$e") }
+}
+
+/// Takes a scene to the beginning of the loop's blend: through its warming up and `frames` frames.
+fn Take.warm_scene(mut t: Take, mut s: escena.Scene, mut g: grafica.Gpu, to: grafica.Texture, pace: Pace, frames: u64) needs { Host, Tape, grafica.Metal, guion.Js, std.sys.Stdio } fails { Failure, Cancelled } {
+    for m in warm_moments() {
+        draw_scene(mut s, mut g, to, m)?
+        t.step(1)?
+    }
+    for n in 0..frames {
+        if n % pace.hold == 0 { draw_scene(mut s, mut g, to, pace.moment(n))? }
+        t.step(1)?
+    }
+}
+
+fn Take.scene(mut t: Take, src: Source, steam: [str]) -> Loop needs {
+    Host, Tape, bloqueo.Mac, grafica.Metal, guion.Js, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
+} fails { Failure, Cancelled } {
+    let chosen: Option<str> = if t.now.assets.is_empty() { .None } else { .Some(t.now.assets.clone()) }
+    let assets = biblioteca.resolve_we_assets_dir(chosen, steam)
+    let g = grafica.Gpu.open() catch { _ => fail failure(.NoMetal, "") }
+    defer g.close()
+    let o = escena.OpenOptions {
+        path: src.path.clone(), assets: assets.clone(), properties: src.choices(t.now.properties), viewport: .Some(t.size)
+        quality: scene_quality(t.now, t.size, t.density, authored_size(src.path)), steady: .Some(guion.Steady { wall: wall_seconds(), seed: 1 })
+    }
+    let desc = grafica.TargetDesc { width: t.size.0, height: t.size.1, format: .Bgra8 }
+    let to = g.target(desc) catch { e => fail failure(.GpuFailed, "$e") }
+    let a = open_scene(mut g, o, assets is .Some(_))?
+    defer a.close(mut g)
+    if a.is_strictly_static() {
+        for n in 0..STILL_FRAMES { draw_scene(mut a, mut g, to, n.to_f64() / 30.0)? }
+        return t.still(g.native_texture(to))?
+    }
+    let frames = bloqueo.frames_for(t.seconds)
+    let blend = std.num.min(bloqueo.BLEND, frames / 4)
+    let pace = Pace.new(t.now.rate, blend, true)
+    let warm = warm_moments().len() + pace.lead
+    t.all = 2 * warm + frames
+    t.warm_scene(mut a, mut g, to, pace, pace.lead)?
+
+    let r = t.tape(frames, blend, 1)?
+    defer bloqueo.Recorder.close(move r)
+    while r.wanted() is .Some(w) {
+        if w.second is .Some(_) { break }
+        if (pace.lead + w.index) % pace.hold == 0 { draw_scene(mut a, mut g, to, pace.moment(pace.lead + w.index))? }
+        let sheet = g.native_texture(to)
+        if w.index == 0 { t.stills(mut r, sheet)? }
+        add(mut r, sheet, .None)?
+        t.step(1)?
+    }
+    // Only the end needs the other one.
+    let from = g.target(desc) catch { e => fail failure(.GpuFailed, "$e") }
+    let b = open_scene(mut g, o, assets is .Some(_))?
+    defer b.close(mut g)
+    t.warm_scene(mut b, mut g, from, pace, pace.lead - blend)?
+    while r.wanted() is .Some(w) {
+        let n = pace.lead + w.index
+        let m = n - frames
+        if n % pace.hold == 0 { draw_scene(mut a, mut g, to, pace.moment(n))? }
+        if m % pace.hold == 0 { draw_scene(mut b, mut g, from, pace.moment(m))? }
+        let sheet = g.native_texture(to)
+        add(mut r, sheet, .Some(g.native_texture(from)))?
+        t.step(1)?
+    }
+    for line in a.take_script_reports() { std.sys.Stdio.eprintln("fondo: ${Note.Script.say(t.now.language, [line.clone()])}") }
+    finish(mut r, false)?
+}
+
+priv fn draw_model(mut p: live2d.Player, mut g: grafica.Gpu, to: grafica.Texture, time: f64) needs { grafica.Metal } fails { Failure } {
+    let _ = p.frame(mut g, to, time, live2d.Input {}) catch { e => fail failure(.ModelFailed, "$e") }
+}
+
+fn Take.warm_model(mut t: Take, mut p: live2d.Player, mut g: grafica.Gpu, to: grafica.Texture, pace: Pace, frames: u64) needs { Host, Tape, grafica.Metal, std.sys.Stdio } fails { Failure, Cancelled } {
+    for m in warm_moments() {
+        draw_model(mut p, mut g, to, m)?
+        t.step(1)?
+    }
+    for n in 0..frames {
+        draw_model(mut p, mut g, to, pace.moment(n))?
+        t.step(1)?
+    }
+}
+
+fn Take.model(mut t: Take, src: Source) -> Loop needs { Host, Tape, bloqueo.Mac, grafica.Metal, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    let g = grafica.Gpu.open() catch { _ => fail failure(.NoMetal, "") }
+    defer g.close()
+    let o = live2d.Options { properties: src.choices(t.now.properties), alignment: model_alignment(t.now.fit), format: .Bgra8 }
+    let desc = grafica.TargetDesc { width: t.size.0, height: t.size.1, format: .Bgra8 }
+    let to = g.target(desc) catch { e => fail failure(.GpuFailed, "$e") }
+    let a = live2d.Player.open(mut g, src.path, t.size.0, t.size.1, o) catch { e => fail failure(.ModelFailed, "$e") }
+    defer a.close(mut g)
+    g.wait_pipelines()
+    let look = t.whole_look()
+    defer look.drop()
+    let look2 = t.whole_look()
+    defer look2.drop()
+    let frames = bloqueo.frames_for(t.seconds)
+    let blend = std.num.min(bloqueo.BLEND, frames / 4)
+    let pace = Pace.new(t.now.rate, blend, false)
+    t.all = 2 * (warm_moments().len() + pace.lead) + frames
+    t.warm_model(mut a, mut g, to, pace, pace.lead)?
+    let r = t.tape(frames, blend, 1)?
+    defer bloqueo.Recorder.close(move r)
+    while r.wanted() is .Some(w) {
+        if w.second is .Some(_) { break }
+        draw_model(mut a, mut g, to, pace.moment(pace.lead + w.index))?
+        let sheet = look.apply(g.native_texture(to))?
+        if w.index == 0 { t.stills(mut r, sheet)? }
+        add(mut r, sheet, .None)?
+        t.step(1)?
+    }
+    let from = g.target(desc) catch { e => fail failure(.GpuFailed, "$e") }
+    let b = live2d.Player.open(mut g, src.path, t.size.0, t.size.1, o) catch { e => fail failure(.ModelFailed, "$e") }
+    defer b.close(mut g)
+    g.wait_pipelines()
+    t.warm_model(mut b, mut g, from, pace, pace.lead - blend)?
+    while r.wanted() is .Some(w) {
+        let n = pace.lead + w.index
+        draw_model(mut a, mut g, to, pace.moment(n))?
+        draw_model(mut b, mut g, from, pace.moment(n - frames))?
+        let first = look.apply(g.native_texture(to))?
+        add(mut r, first, .Some(look2.apply(g.native_texture(from))?))?
+        t.step(1)?
+    }
+    finish(mut r, false)?
+}
+
+fn Take.shade(t: Take, to: u64, k: Look, params: [u8], seconds: f64) -> u64 needs { Tape } fails { Failure } {
+    let frame = shader.pack_frame(shader.frame_values(t.size.0.to_u64(), t.size.1.to_u64(), (WARM + seconds * t.now.rate).to_f32(), t.density.to_f32(), 0.5, 0.5, 0.0))
+    if Tape.shade(to, frame, params) != 0 { fail failure(.GpuFailed, "") }
+    k.apply(to)?
+}
+
+fn Take.shader(mut t: Take, src: Source, given: [shader.Setting]) -> Loop needs { Host, Tape, bloqueo.Mac, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    let code = compile_shader(src.path, given)?
+    let log: Vec<u8> = Vec.filled(2048, 0u8)
+    check(Tape.shader(std.bytes.of_str(code.msl), mut log), c_text(log))?
+    let values = shader.bind_values(code.schema, shader_settings(code.schema, given, t.now.properties), []) catch { e => fail failure(.ShaderFailed, e.msg) }
+    let params = shader.pack_params(code.schema, values)
+    let sheet = Tape.sheet(t.size.0, t.size.1)
+    defer Tape.sheet_drop(sheet)
+    let sheet2 = Tape.sheet(t.size.0, t.size.1)
+    defer Tape.sheet_drop(sheet2)
+    let look = t.whole_look()
+    defer look.drop()
+    let look2 = t.whole_look()
+    defer look2.drop()
+    let frames = bloqueo.frames_for(t.seconds)
+    let r = t.tape(frames, std.num.min(bloqueo.BLEND, frames / 4), 1)?
+    defer bloqueo.Recorder.close(move r)
+    t.all = frames
+    while r.wanted() is .Some(w) {
+        // The picture is only about the time, so any moment can be drawn at once.
+        let first = t.shade(sheet, look, params, w.seconds)?
+        let second: Option<u64> = if w.second is .Some(at) { .Some(t.shade(sheet2, look2, params, at)?) } else { .None }
+        if w.index == 0 { t.stills(mut r, first)? }
+        add(mut r, first, second)?
+        t.step(1)?
+    }
+    finish(mut r, false)?
+}
+
+/// Frame `i` of a picture as the desktop shows it.
+priv fn show_picture(i: u32, side: u32, k: Look, path: str) needs { Tape } fails { Failure } {
+    let picture = Tape.picture(i, side)
+    if picture == 0 { fail failure(.UnsupportedImage, path) }
+    defer Tape.sheet_drop(picture)
+    let _ = k.apply(picture)?
+}
+
+fn Take.picture(mut t: Take, path: str) -> Loop needs { Host, Tape, bloqueo.Mac, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    let (mw, mh): (u32, u32) = (0, 0)
+    let count: u32 = 0
+    check(Tape.pictures(std.bytes.of_str(path), mut mw, mut mh, mut count), path)?
+    let screen = Panel { bounds: Rect.new(0, 0, t.display.0.to_i32(), t.display.1.to_i32()), px: t.display }
+    let side = decode_plan(t.now.fit, mw, mh, [screen], .Each).side
+    let at = t.now.fit.place(mw, mh, t.display.0, t.display.1)
+    let (w, h) = (t.display.0.to_f64(), t.display.1.to_f64())
+    let part = [at.x.to_f64() / w, at.y.to_f64() / h, at.w.to_f64() / w, at.h.to_f64() / h]
+    let look = t.look(part)
+    defer look.drop()
+    let look2 = t.look(part)
+    defer look2.drop()
+    show_picture(0, side, look, path)?
+    if count < 2 { return t.still(look.sheet)? }
+
+    let lasts = [Tape.picture_seconds(i) / t.now.rate for i in 0..count]
+    let round = 0.0
+    for s in lasts { round += s }
+    let (frames, blend, repeats) = picture_loop(round, t.seconds)
+    let r = t.tape(frames, blend, repeats)?
+    defer bloqueo.Recorder.close(move r)
+    t.all = frames
+    // A round that stays whole ends with the loop, however its length was rounded.
+    let k = if blend == 0 { round / bloqueo.seconds_of(frames) } else { 1.0 }
+    let start = bloqueo.seconds_of(blend)
+    let shown: u64 = 0
+    let shown2 = count.to_u64()
+    while r.wanted() is .Some(f) {
+        let next = frame_at(lasts, start + f.seconds * k)
+        if next != shown { show_picture(next.to_u32(), side, look, path)? }
+        shown = next
+        if f.second is .Some(at) {
+            let next2 = frame_at(lasts, start + at * k)
+            if next2 != shown2 { show_picture(next2.to_u32(), side, look2, path)? }
+            shown2 = next2
+        }
+        if f.index == 0 { t.stills(mut r, look.sheet)? }
+        add(mut r, look.sheet, if f.second is .Some(_) { .Some(look2.sheet) } else { .None })?
+        t.step(1)?
+    }
+    finish(mut r, false)?
+}
+
+fn Take.video(mut t: Take, path: str) -> Loop needs { Host, Tape, bloqueo.Mac, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    let fit: bloqueo.Fit = match t.now.fit { .Fill => .Fill, .Fit => .Fit, .Stretch => .Stretch, .Center => .Center }
+    t.all = 1000
+    t.convert(path, 0, bloqueo.Conversion {
+        width: t.size.0, height: t.size.1, seconds: t.seconds, fit, flip_x: t.now.flip_x, flip_y: t.now.flip_y
+        rate: t.now.rate, look: t.now.colors.look()
+    }) catch { Failure { cause, detail } => fail failure(if cause == .RecordingFailed { .BrokenVideo } else { cause }, detail), Cancelled {} => fail Cancelled {} }
+}
+
+/// Makes the loop of a video file. It is the work from `from` thousandths on.
+fn Take.convert(mut t: Take, path: str, from: u64, c: bloqueo.Conversion) -> Loop needs { Host, Tape, bloqueo.Mac, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    let made = try {
+        let job = bloqueo.VideoJob.open(path, t.folder, c)?
+        defer bloqueo.VideoJob.close(move job)
+        while job.step()? is .Some(part) {
+            t.done = from + (part * (1000 - from).to_f64()).to_u64()
+            t.step(0)?
+        }
+        job.finish()?
+    } catch {
+        bloqueo.MacError { why } | bloqueo.Damaged { why } => fail broken(why)
+        std.sys.IoError { path: at, kind } => fail broken(io_text(at, kind))
+        Cancelled {} => fail Cancelled {}
+    }
+    Loop { is_still: false, seconds: made.report.seconds, bytes: made.report.bytes }
+}
+
+fn Take.music(mut t: Take) -> Loop needs { Host, Tape, bloqueo.Mac, grafica.Metal, std.sys.Fs, std.sys.Stdio } fails { Failure, Cancelled } {
+    let g = grafica.Gpu.open() catch { _ => fail failure(.NoMetal, "") }
+    defer g.close()
+    let to = g.target(grafica.TargetDesc { width: t.size.0, height: t.size.1, format: .Bgra8 }) catch { e => fail failure(.GpuFailed, "$e") }
+    let p = sonando.Player.open(mut g, t.size.0, t.size.1, music_options(t.now), .Bgra8) catch { e => fail failure(.MusicFailed, "$e") }
+    defer p.close(mut g)
+    g.wait_pipelines()
+    for m in warm_moments() { let _ = p.update(mut g, sonando.Input { time: m }, sonando.Track {}, .None) catch { e => fail failure(.MusicFailed, "$e") } }
+    let _ = p.draw(mut g, to, t.size.0, t.size.1) catch { e => fail failure(.MusicFailed, "$e") }
+    let k = t.whole_look()
+    defer k.drop()
+    let sheet = k.apply(g.native_texture(to))?
+    t.still(sheet)?
+}
+
+// ---- all of them -------------------------------------------------------------------------------
+
+/// Everything is made in this folder inside the one asked for, and moves out when it is complete.
+priv const UNFINISHED: str = ".part"
+priv const MADE: [str; 3] = ["loop.mov", "still.png", "thumb.png"]
+
+priv fn clean(folder: str) needs { std.sys.Fs } {
+    // What cannot be removed here is reported when the same place is used.
+    let _ = try std.sys.Fs.remove_tree(folder)
+}
+
+fn Take.make(mut t: Take, src: Source, steam: [str], given: [shader.Setting]) -> Loop needs {
+    Host, Tape, bloqueo.Mac, grafica.Metal, guion.Js, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
+} fails { Failure, Cancelled } {
+    match src.kind {
+        .Scene => t.scene(src, steam)?
+        .Model => t.model(src)?
+        .Shader => t.shader(src, given)?
+        .Image => t.picture(src.path)?
+        .Video => t.video(src.path)?
+        .Page | .PageVideo => t.page(src)?
+        .Music => t.music()?
+    }
+}
+
+/// Records what the arguments, and the first settings of the manager if there is one, ask for.
+pub fn record(o: Options, what: Recording) -> Loop needs {
+    Host, Tape, bloqueo.Mac, grafica.Metal, guion.Js, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
+} fails { Failure, Cancelled } {
+    let now = o.settings.clone()
+    let link = Link {}
+    link.greet(o.settings, mut now)
+    if link.has_ended { fail Cancelled {} }
+    // It is always whole.
+    now.scale = .None
+    Tape.modest()
+    let own: Option<str> = if biblioteca.DataPaths.for_user() is .Some(p) { .Some(p.steam()) } else { .None }
+    let steam = biblioteca.steam_roots_in(own)
+    let src = open_source(o.path, steam)?
+    if src.kind != .Shader { now.properties = given_properties(src, o.given, now.properties)? }
+    check(Tape.start(std.bytes.of_str(PAINT_MSL)), "")?
+    let (w, h): (u32, u32) = (0, 0)
+    let density: f32 = 1.0
+    Tape.main_display(mut w, mut h, mut density)
+    let display = what.size ?? if w == 0 || h == 0 { (3840u32, 2160u32) } else { (w, h) }
+    let folder = std.path.join(what.folder, UNFINISHED)
+    clean(folder)
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { path, kind } => fail broken(io_text(path, kind)) }
+    defer clean(folder)
+    Tape.watch(std.bytes.of_str(folder))
+    let t = Take { now: move now, base: o.settings.clone(), link: move link, display, size: bloqueo.size_for(display.0, display.1), density: density.to_f64(), seconds: what.seconds, folder: folder.clone() }
+    let made = t.make(src, steam, o.given)?
+    for name in MADE { std.sys.Fs.rename(std.path.join(folder, name), std.path.join(what.folder, name)) catch { std.sys.IoError { path, kind } => fail broken(io_text(path, kind)) } }
+    say_event(progress_event(1.0))
+    say_event(done_event(made))
+    made
+}
+
+/// Adds the properties of the arguments to the user's, if the wallpaper has them.
+pub fn given_properties(src: Source, given: [shader.Setting], chosen: std.BTreeMap<str, std.json.Value>) -> std.BTreeMap<str, std.json.Value> fails { Failure } {
+    let out = chosen.clone()
+    if given.is_empty() { return out }
+    let project = src.project.clone() ?? biblioteca.WallpaperProject {}
+    let known = project.all_properties()
+    for g in given {
+        if !known.contains(g.name) { fail failure(.UnknownParameter, g.name) }
+        // A number or a truth value as such; anything else is a text.
+        let value = std.json.Value.parse_bytes(std.bytes.of_str(g.value)) catch { std.json.Bad { .. } => std.json.Value.Str(g.value.clone()) }
+        out.insert(g.name.clone(), value)
+    }
+    out
+}

@@ -26,7 +26,7 @@ pub fn Gpu.font(mut g: Gpu, bytes: [u8]) -> Font needs { Metal } fails { Error }
 
 /// The system font whose file has the name at the end of `path`, or else Arial or Geneva.
 pub fn Gpu.system_font(mut g: Gpu, path: str) -> Font needs { Metal } fails { Error } {
-    if std.os.target() is .Windows { let asked = file_name(path).to_owned(); if ventanas.is_font_name(asked) && open_font(mut g, asked) is .Some(font) { return font }; for name in ventanas.FONTS { if open_font(mut g, name) is .Some(font) { return font } }; fail Error.Font { why: "neither `$path` nor a system font can be opened" } }; for name in [file_name(path), DEFAULT_FONTS[0], DEFAULT_FONTS[1]] {
+    for name in [file_name(path), DEFAULT_FONTS[0], DEFAULT_FONTS[1]] {
         if name.is_empty() || name == ".." { continue }
         for folder in FONT_FOLDERS {
             if open_font(mut g, "$folder$name") is .Some(font) { return font }
@@ -56,7 +56,7 @@ priv fn open_font(mut g: Gpu, path: str) -> Option<Font> needs { Metal } {
 /// The font for what others lack, opened the first time.
 priv fn fallback_font(mut g: Gpu) -> Option<Font> needs { Metal } {
     if g.fallback is .Some(f) { return if f.is_none() { .None } else { .Some(f) } }
-    let found = Font.NONE; if std.os.target() is .Windows { for name in ventanas.FALLBACK_FONTS { if found.is_none() && open_font(mut g, name) is .Some(f) { found = f } }; g.fallback = .Some(found); return if found.is_none() { .None } else { .Some(found) } }
+    let found = Font.NONE
     for path in FALLBACK_FONTS {
         if open_font(mut g, path) is .Some(f) {
             found = f

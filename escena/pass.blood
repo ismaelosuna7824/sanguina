@@ -83,6 +83,10 @@ struct Pass {
     is_stepped: bool = false
     /// Whether what it draws changes with time or with the pointer.
     is_live: bool = false
+    /// Whether it depends on the display that the frame is for.
+    is_per_display: bool = false
+    /// Whether nothing is left of what its target had wherever it draws.
+    replaces: bool = false
     /// Tells its shader apart, to recognize the ones that Metal does not compile.
     shader_key: u64 = 0
 }
@@ -162,6 +166,8 @@ fn Scene.build_pass(mut s: Scene, mut g: grafica.Gpu, l: Load, move spec: PassSp
     for u in spec.shader.fragment.uniforms { note_use(u.name, mut uses, mut is_live) }
     let layout = if spec.of_particles { particle_layout(spec.shader.vertex.attributes) } else { vertex_layout(spec.shader.vertex.attributes) }
     let spec_of_particles = spec.of_particles
+    let is_tested = if spec.depth is .Some(x) { x.compare != .Always } else { false }
+    let replaces = !is_tested && spec.blend == grafica.Blend.REPLACE && spec.write_mask == 15 && !spec.shader.msl.contains("discard")
     let PassSpec { shader, textures, pages, scripted: scripts, animated: tracks, format, blend, write_mask, depth, culls, geometry, target, copies, .. } = move spec
     let traductor.Shader { msl, .. } = move shader
     let pipeline = g.pipeline(grafica.PipelineDesc {
@@ -169,9 +175,11 @@ fn Scene.build_pass(mut s: Scene, mut g: grafica.Gpu, l: Load, move spec: PassSp
         layout: move layout, format, blend, write_mask, depth, cull_back: culls
     })
     s.pipelines.push(pipeline)
+    let is_per_display = vertex.is_per_display() || fragment.is_per_display()
     let p = Pass {
         pipeline, vertex, fragment, bindings, textures: move textures, pages: if pages.len() > 1 { pages } else { [] }
         scripted: move scripts, animated: move tracks, geometry, target, copies: move copies, uses, is_live, shader_key
+        is_per_display, replaces
     }
     p.measure_textures(g)
     if spec_of_particles && !p.textures.is_empty() {

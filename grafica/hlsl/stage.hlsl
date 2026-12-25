@@ -1,9 +1,4 @@
-/// The shaders of `sonando` in HLSL. They say the same as the ones in its `shaders.blood`: a change goes
-/// in both, and the tests draw either. A matrix that Blood writes by columns is `row_major` here: its rows
-/// are the columns, so a vector goes on its left.
-namespace ventanas
-
-pub const STAGE_HLSL: str = r#"
+// The wallpaper of the current track.
 struct Stage {
     float4 view;        // width, height, seconds, fade of the backdrop
     float4 cover;       // x, y, side, radius
@@ -313,20 +308,3 @@ float4 stage_fragment(Out v) : SV_Target0 {
     }
     return float4(saturate(c), 1.0);
 }
-"#
-
-pub const MUSIC_TEXT_HLSL: str = r#"
-cbuffer Place : register(b0) { float4 rect; float4 view; };
-Texture2D<float4> t : register(t0);
-SamplerState s : register(s0);
-struct Out { float4 at : SV_Position; float2 uv : UV; };
-Out text_vertex(uint i : SV_VertexID) {
-    const float2 corners[6] = {float2(0, 0), float2(1, 0), float2(0, 1), float2(0, 1), float2(1, 0), float2(1, 1)};
-    float2 at = (rect.xy + corners[i] * rect.zw) / view.xy;
-    Out o;
-    o.at = float4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0, 1);
-    o.uv = corners[i];
-    return o;
-}
-float4 text_fragment(Out v) : SV_Target0 { return t.Sample(s, v.uv); }
-"#

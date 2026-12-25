@@ -95,7 +95,7 @@ fn Scene.float_target(mut s: Scene, mut g: grafica.Gpu, size: (u32, u32), sample
 /// The pipeline that writes the depth of meshes.
 fn Scene.depth_pipeline(mut s: Scene, mut g: grafica.Gpu, fragment: str, bias: f32) -> grafica.Pipeline needs { grafica.Metal } {
     let p = g.pipeline(grafica.PipelineDesc {
-        msl: if std.os.target() is .Windows { ventanas.DEPTH_HLSL } else { DEPTH_MSL }, vertex: "mesh", fragment: fragment.clone()
+        msl: DEPTH_MSL, vertex: "mesh", fragment: fragment.clone()
         layout: grafica.VertexLayout { attributes: [grafica.Attribute { location: 0, format: .Float3, offset: 0 }], stride: VERTEX_STRIDE }
         format: .Rgba16f, depth: .Some(grafica.Depth { compare: .LessEqual, write: true, bias, bias_slope: bias }), cull_back: true
     })
@@ -105,7 +105,7 @@ fn Scene.depth_pipeline(mut s: Scene, mut g: grafica.Gpu, fragment: str, bias: f
 
 /// A pipeline that covers its target with one fragment shader.
 fn Scene.full_pipeline(mut s: Scene, mut g: grafica.Gpu, source: str, fragment: str, format: grafica.Format, blend: grafica.Blend) -> grafica.Pipeline needs { grafica.Metal } {
-    let p = g.pipeline(grafica.PipelineDesc { msl: if std.os.target() is .Windows { "${ventanas.FULLSCREEN_HLSL}$source" } else { "$FULLSCREEN_MSL$source" }, vertex: "fullscreen", fragment: fragment.clone(), format, blend })
+    let p = g.pipeline(grafica.PipelineDesc { msl: "$FULLSCREEN_MSL$source", vertex: "fullscreen", fragment: fragment.clone(), format, blend })
     s.pipelines.push(p)
     p
 }
@@ -123,7 +123,7 @@ fn Scene.open_ssao(mut s: Scene, mut g: grafica.Gpu, size: (u32, u32), strength:
     SsaoPass {
         size, distance: s.float_target(mut g, size, grafica.SamplerDesc.NEAREST_CLAMP)?, depth: s.depth_target(mut g, size)?
         image: s.float_target(mut g, size, grafica.SamplerDesc.TEXT)?, distance_pipeline: s.depth_pipeline(mut g, "scene_depth", 0.0)
-        pipeline: s.full_pipeline(mut g, if std.os.target() is .Windows { ventanas.SSAO_HLSL } else { SSAO_MSL }, "occlusion", .Rgba16f, grafica.Blend.REPLACE)
+        pipeline: s.full_pipeline(mut g, SSAO_MSL, "occlusion", .Rgba16f, grafica.Blend.REPLACE)
         uniforms: [1.0 / size.0.to_f32(), 1.0 / size.1.to_f32(), strength, radius, bias, 0.0, 0.0, 0.0]
     }
 }
@@ -134,8 +134,7 @@ fn Scene.open_bloom(mut s: Scene, mut g: grafica.Gpu, threshold: f32, strength: 
     let k = std.f32.clamp(strength * 0.45, 0.0, 2.0)
     BloomPass {
         image: s.textures.target(mut g, compact_desc(TargetSize.of(size)))?
-        extract: s.full_pipeline(mut g, if std.os.target() is .Windows { ventanas.BLOOM_HLSL } else { BLOOM_MSL }, "extract", .Rgba8, grafica.Blend.REPLACE)
-        blur: s.full_pipeline(mut g, if std.os.target() is .Windows { ventanas.BLOOM_HLSL } else { BLOOM_MSL }, "blur", s.format, grafica.Blend.ADD_KEEP_ALPHA)
+        extract: s.full_pipeline(mut g, BLOOM_MSL, "extract", .Rgba8, grafica.Blend.REPLACE)
         extract_uniforms: [1.5 / size.0.to_f32(), 0.0, threshold, k, tint[0], tint[1], tint[2], 1.0]
         blur_uniforms: [0.0, 1.5 / size.1.to_f32(), threshold, k, tint[0], tint[1], tint[2], 1.0]
     }
@@ -144,7 +143,9 @@ fn Scene.open_bloom(mut s: Scene, mut g: grafica.Gpu, threshold: f32, strength: 
 /// Prepares the last copy to the target, unless the last layer draws straight to it.
 fn Scene.finish_stage(mut s: Scene, mut g: grafica.Gpu, l: Load) needs { grafica.Metal } {
     if s.stage.image.is_none() || l.draws_to_final { return }
-    s.stage.blit = .Some(BlitPass { pipeline: s.full_pipeline(mut g, if std.os.target() is .Windows { ventanas.BLIT_HLSL } else { BLIT_MSL }, "blit", s.format, grafica.Blend.REPLACE), uniforms: s.quality.color.uniforms() })
+    let has_bloom = s.stage.bloom.is_some()
+    let source = if has_bloom { "$BLIT_MSL$BLOOM_MSL$GLOWING_MSL" } else { BLIT_MSL }
+    s.stage.blit = .Some(BlitPass { pipeline: s.full_pipeline(mut g, source, if has_bloom { "glowing" } else { "blit" }, s.format, grafica.Blend.REPLACE), uniforms: s.quality.color.uniforms() })
 }
 
 // ---- drawing -----------------------------------------------------------------------------------
@@ -165,11 +166,22 @@ fn Scene.draw_full(mut s: Scene, to: grafica.Texture, load: grafica.Load, p: gra
 
 /// Copies the finished scene to the target of the frame, with its colors and its bloom.
 fn Scene.draw_post(mut s: Scene, to: grafica.Texture) {
-    if s.stage.blit is .Some(b) { s.draw_full(to, .DontCare, b.pipeline, s.stage.image, b.uniforms) }
-    if s.stage.bloom is .Some(b) {
-        s.draw_full(b.image, .DontCare, b.extract, s.stage.image, b.extract_uniforms)
-        s.draw_full(to, .Keep, b.blur, b.image, b.blur_uniforms)
+    let .Some(b) = s.stage.blit else { return }
+    let .Some(x) = s.stage.bloom else {
+        s.draw_full(to, .DontCare, b.pipeline, s.stage.image, b.uniforms)
+        return
     }
+    s.draw_full(x.image, .DontCare, x.extract, s.stage.image, x.extract_uniforms)
+    s.run.block.clear()
+    put_f32s(mut s.run.block, b.uniforms)
+    put_f32s(mut s.run.block, x.blur_uniforms)
+    s.run.commands.begin_pass(grafica.Pass { color: to, load: .DontCare })
+    s.run.commands.set_pipeline(b.pipeline)
+    s.run.commands.set_uniforms(.Fragment, s.run.block)
+    s.run.commands.set_texture(.Fragment, 0, s.stage.image)
+    s.run.commands.set_texture(.Fragment, 1, x.image)
+    s.run.commands.draw(3, 1)
+    s.run.commands.end_pass()
 }
 
 /// Meshes that a pass of depth draws for all its lights.

@@ -1,28 +1,4 @@
-/// The shaders of `live2d` in HLSL. They say the same as the ones in its `shaders.blood`: a change goes
-/// in both, and the tests draw either. A matrix that Blood writes by columns is `row_major` here: its rows
-/// are the columns, so a vector goes on its left.
-namespace ventanas
-
-pub const BACKDROP_HLSL: str = r"
-cbuffer Backdrop : register(b0) { float4 center; float4 edge; float4 crop; float4 flags; };
-Texture2D<float4> picture : register(t0);
-SamplerState s : register(s0);
-struct Out { float4 position : SV_Position; float2 uv : UV; };
-Out backdrop_vertex(uint i : SV_VertexID) {
-    const float2 corners[3] = { float2(-1, -3), float2(-1, 1), float2(3, 1) };
-    Out o;
-    o.position = float4(corners[i], 0, 1);
-    o.uv = float2((corners[i].x + 1) * 0.5, (1 - corners[i].y) * 0.5);
-    return o;
-}
-float4 backdrop_fragment(Out v) : SV_Target0 {
-    if (flags.x > 0.5) return float4(picture.Sample(s, v.uv * crop.xy + crop.zw).rgb, 1);
-    float t = clamp(length((v.uv - float2(0.5, 0.48)) * float2(1.25, 1.1)), 0.0, 1.0);
-    return float4(lerp(center.rgb, edge.rgb, t * t), 1);
-}
-"
-
-pub const MESH_HLSL: str = r"
+// The meshes of a Live2D model, and the masks that they make.
 #ifdef STAGE_VERTEX
 // Scale and offset from the model to the target, and to the texture of the masks.
 cbuffer Place : register(b0) { float4 target; float4 mask; };
@@ -63,4 +39,3 @@ float4 masked_fragment(Out v) : SV_Target0 {
 // `at` is the position in the target here, so that a mask stays in its tile.
 float4 mask_fragment(Out v) : SV_Target0 { return channel * (t.Sample(s, v.uv).a * inside(v.at, bounds)); }
 #endif
-"

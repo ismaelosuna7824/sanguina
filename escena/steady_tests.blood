@@ -63,8 +63,6 @@ test "steady scenes with the same seed draw the same" {
 }
 
 test "a frame of a steady scene shows its videos at its own time" {
-    // Windows has no videos inside a scene yet.
-    if std.os.target() is .Windows { return }
     provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
         let g = grafica.Gpu.open()?
         defer grafica.Gpu.close(move g)
@@ -76,7 +74,7 @@ test "a frame of a steady scene shows its videos at its own time" {
         let to = g.target(grafica.TargetDesc { width: 64, height: 64, format: .Rgba8 })?
         for (time, channel) in [(0.1f32, 0u64), (0.5, 1), (0.9, 2), (0.4, 1), (1.05, 0), (7.8, 2)] {
             let c = s.shoot(mut g, to, time)?.at(32, 32)
-            for k in 0u64..3 { assert if k == channel { c[k] > 150 } else { c[k] < 100 } }
+            for k in 0u64..3 { std.test.assert_eq("at $time: ${c[0]} ${c[1]} ${c[2]}", if k == channel { c[k] > 150 } else { c[k] < 100 }, true) }
         }
     }
 }

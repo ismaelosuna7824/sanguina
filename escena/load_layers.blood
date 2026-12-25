@@ -445,7 +445,7 @@ fn Scene.particle_texture(mut s: Scene, mut g: grafica.Gpu, a: Assets, m: biblio
 fn Scene.particle_pipeline(mut s: Scene, mut g: grafica.Gpu, l: Load, m: biblioteca.MaterialPass, refracts: bool) -> grafica.Pipeline needs { grafica.Metal } {
     let attributes: Vec<grafica.Attribute> = [grafica.Attribute { location: k, format: .Float4, offset: k * 16, stream: .Instance } for k in 0u32..4]
     let p = g.pipeline(grafica.PipelineDesc {
-        msl: if std.os.target() is .Windows { ventanas.PARTICLE_HLSL } else { PARTICLE_MSL }, vertex: if refracts { "particle_refract" } else { "particle" }, fragment: if refracts { "particle_refraction" } else { "particle_color" }
+        msl: PARTICLE_MSL, vertex: if refracts { "particle_refract" } else { "particle" }, fragment: if refracts { "particle_refraction" } else { "particle_color" }
         layout: grafica.VertexLayout { attributes, instance_stride: simulacion.INSTANCE_BYTES.to_u32() }
         format: l.scene_format, blend: grafica.Blend.from_particle(m.blending ?? "translucent"), depth: s.depth_test(.LessEqual)
     })

@@ -44,6 +44,8 @@ pub fn Scene.frame(mut s: Scene, mut g: grafica.Gpu, to: grafica.Texture, input:
     let is_repeat = input.is_repeat && s.run.last_time == .Some(time)
     let target = target_size(g, to).drawn
     let pointer = input.pointer ?? [0.5, 0.5]
+    // What the effects of a layer draw also depends on the pointer.
+    s.run.is_repeat = is_repeat && s.run.last_pointer == .Some(pointer)
     s.start_values(input, pointer, is_repeat)
     let shot = s.frame_shot(to, target, input.pointer)
 
@@ -180,6 +182,7 @@ fn Scene.fit_targets(mut s: Scene, mut g: grafica.Gpu, time: f32) needs { grafic
                 changed.push(ImageCopy { from: old, to: new })
             }
             s.images[at].replace_target(g, old, new)
+            s.images[at].drawn_at = .None
         }
     }
     for c in changed { if !s.is_target_used(c.from) { s.textures.drop_target(mut g, c.from) } }
@@ -278,7 +281,7 @@ fn ParticleDraw.reads(d: ParticleDraw, t: grafica.Texture) -> bool {
 /// Starts drawing to the scene, unless the last draw already did.
 fn Scene.batch(mut s: Scene, f: Shot) {
     if s.run.batch.is_open { return }
-    let load: grafica.Load = if s.run.batch.is_cleared || !s.stage.clears { .Keep } else { load_of(s.stage.clear_color) }
+    let load: grafica.Load = if s.run.batch.is_overdrawn { .DontCare } else if s.run.batch.is_cleared || !s.stage.clears { .Keep } else { load_of(s.stage.clear_color) }
     s.run.commands.begin_pass(grafica.Pass {
         color: f.scene, load, depth: s.stage.depth
         depth_load: if s.run.batch.is_depth_cleared { grafica.DepthLoad.Keep } else { grafica.DepthLoad.Clear { depth: 1.0 } }
@@ -405,6 +408,9 @@ fn Scene.draw_image(mut s: Scene, mut g: grafica.Gpu, f: Shot, node: u64, at: u6
         s.run.commands.end_pass()
     }
     s.pose_image(mut g, node, at)?
+    let time = s.run.values.time
+    if s.run.is_repeat && s.images[at].reuse is .Unknown { s.find_reuse(mut g, at)? }
+    let first: u64 = if s.run.is_repeat && s.images[at].drawn_at == .Some(time) && s.images[at].reuse is .Passes { count } { count } else { 0 }
 
     let model = s.image_matrix(f, node, at)
     let world = f.vp.mul(model)
@@ -413,7 +419,7 @@ fn Scene.draw_image(mut s: Scene, mut g: grafica.Gpu, f: Shot, node: u64, at: u6
         mvp: world, effect_mvp: world, model, vp: f.vp, ortho: .Some(s.images[at].ortho), color: state.color, brightness: state.brightness
         alpha: state.alpha, viewport: f.size, texel_viewport: f.size
     }
-    for k in 0..s.images[at].passes.len() {
+    for k in first..s.images[at].passes.len() {
         let l: view ImageLayer = s.images[at]
         let p: view Pass = l.passes[k]
         if !l.runs(p, is_tinted) { continue }
@@ -432,6 +438,9 @@ fn Scene.draw_image(mut s: Scene, mut g: grafica.Gpu, f: Shot, node: u64, at: u6
                 // camera must not move it again.
                 let is_flat_view = l.fullscreen && (l.is_compose || s.camera.projection is .Perspective { .. })
                 d.mvp = if p.geometry == .Full { IDENTITY } else if is_flat_view { l.ortho } else { world }
+                // What was there before does not matter to a pass that draws over all of it.
+                let covers = p.geometry == .Full || (is_flat_view && p.geometry == .WholeQuad)
+                if p.replaces && covers && !s.run.batch.is_open { s.run.batch.is_overdrawn = true }
                 s.batch(f)
                 s.run.set_pass(p, d, input, page)
                 s.run.draw_geometry(l, p.geometry, s.full_quad)
@@ -452,7 +461,8 @@ fn Scene.draw_image(mut s: Scene, mut g: grafica.Gpu, f: Shot, node: u64, at: u6
                 // It is always about the whole layer or scene, also in a smaller image.
                 d.texel_viewport = if l.fullscreen { f.size } else { l.image_size }
                 s.end_batch(f)
-                let load: grafica.Load = if p.geometry == .Full || p.geometry == .Capture { .DontCare } else { .Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+                let covers = p.geometry == .Full || p.geometry == .Capture || (p.replaces && p.geometry is .Quad | .WholeQuad)
+                let load: grafica.Load = if covers { .DontCare } else { .Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
                 s.run.commands.begin_pass(grafica.Pass { color: texture, load })
                 s.run.set_pass(p, d, input, page)
                 s.run.draw_geometry(l, p.geometry, s.full_quad)
@@ -461,10 +471,74 @@ fn Scene.draw_image(mut s: Scene, mut g: grafica.Gpu, f: Shot, node: u64, at: u6
             }
         }
     }
-    if s.images[at].composite is .Some(c) {
+    if s.images[at].composite is .Some(c) && first == 0 {
         s.end_batch(f)
         s.run.commands.copy_texture(c.from, c.to)
     }
+    s.images[at].drawn_at = .Some(time)
+}
+
+/// Works out which passes of a layer a second display does not need again, and gives the layer images of
+/// its own for their result: the shared ones get the next layer.
+fn Scene.find_reuse(mut s: Scene, mut g: grafica.Gpu, at: u64) needs { grafica.Metal } fails { Error } {
+    let count = s.same_passes(at)
+    s.images[at].reuse = .Passes { count }
+    if count == 0 { return }
+    let results: Vec<grafica.Texture> = []
+    for k in 0..count {
+        let .Image { texture } = s.images[at].passes[k].target else { continue }
+        let is_read = false
+        for p in s.images[at].passes[count..] { if p.reads(texture) { is_read = true } }
+        if is_read && !results.contains(texture) { results.push(texture) }
+    }
+    for old in results {
+        let is_shared = false
+        for i in 0..s.images.len() { if i != at && s.images[i].writes(old) { is_shared = true } }
+        if !is_shared { continue }
+        let new = s.textures.target(mut g, target_desc(target_size(g, old)))?
+        s.images[at].replace_target(g, old, new)
+        s.images[at].drawn_at = .None
+    }
+}
+
+/// How many passes, from the first one on, draw the same for every display. All of what they draw is only
+/// for the passes after them.
+fn Scene.same_passes(s: Scene, at: u64) -> u64 {
+    let l: view ImageLayer = s.images[at]
+    if l.is_compose || l.fullscreen || !l.capture_into.is_none() || !l.clear_first.is_none() { return 0 }
+    for c in l.channels { if c.pass.is_per_display { return 0 } }
+    let count: u64 = 0
+    for p in l.passes {
+        if !(p.target is .Image { .. }) { break }
+        if p.is_per_display || p.geometry == .Capture || s.reads_stage(p) { return 0 }
+        count += 1
+    }
+    for p in l.passes[count..] { if p.target is .Image { .. } { return 0 } }
+    count
+}
+
+/// Whether a pass reads an image of the whole scene, which is another one for each display.
+fn Scene.reads_stage(s: Scene, p: Pass) -> bool {
+    let all: Vec<grafica.Texture> = [s.stage.image, s.stage.below]
+    if s.stage.reflection is .Some(r) { all.push(r.image) }
+    if s.stage.ssao is .Some(x) { all.push(x.image) }
+    for t in all {
+        if t.is_none() { continue }
+        if p.reads(t) { return true }
+        for c in p.copies { if c.from == t { return true } }
+    }
+    false
+}
+
+/// Whether a layer draws or copies something to an image.
+fn ImageLayer.writes(l: ImageLayer, t: grafica.Texture) -> bool {
+    if l.capture_into == t || l.clear_first == t || (l.composite is .Some(c) && c.to == t) { return true }
+    for p in l.passes {
+        if p.target is .Image { texture } && texture == t { return true }
+        for c in p.copies { if c.to == t { return true } }
+    }
+    for c in l.channels { if c.pass.target is .Image { texture } && texture == t { return true } }
+    false
 }
 
 priv fn drawn_size(g: grafica.Gpu, t: grafica.Texture) -> [f32; 2] {

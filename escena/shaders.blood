@@ -231,13 +231,20 @@ fragment float4 extract(Out in [[stage_in]], constant Bloom &u [[buffer(0)]], te
     sum += (bright(t, s, in.uv + b, u.threshold) + bright(t, s, in.uv - b, u.threshold)) * 0.070270;
     return float4(sum, 1.0);
 }
+"#
 
-fragment float4 blur(Out in [[stage_in]], constant Bloom &u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
-    float2 a = u.step * 1.384615, b = u.step * 3.230769;
-    float3 sum = t.sample(s, in.uv).rgb * 0.227027;
-    sum += (t.sample(s, in.uv + a).rgb + t.sample(s, in.uv - a).rgb) * 0.316216;
-    sum += (t.sample(s, in.uv + b).rgb + t.sample(s, in.uv - b).rgb) * 0.070270;
-    return float4(sum * u.tint.rgb * u.strength, 0.0);
+/// [[BLIT_MSL]] with the glow of [[BLOOM_MSL]], blurred the other way, over it. The uniforms are those of both.
+priv const GLOWING_MSL: str = r#"
+struct Glowing { Blit blit; Bloom bloom; };
+
+fragment float4 glowing(Out in [[stage_in]], constant Glowing &u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],
+    texture2d<float> glow [[texture(1)]], sampler gs [[sampler(1)]]) {
+    float2 uv = select(in.uv, 1.0 - in.uv, u.blit.gp.zw > 0.5);
+    float2 a = u.bloom.step * 1.384615, b = u.bloom.step * 3.230769;
+    float3 sum = glow.sample(gs, in.uv).rgb * 0.227027;
+    sum += (glow.sample(gs, in.uv + a).rgb + glow.sample(gs, in.uv - a).rgb) * 0.316216;
+    sum += (glow.sample(gs, in.uv + b).rgb + glow.sample(gs, in.uv - b).rgb) * 0.070270;
+    return float4(graded(t.sample(s, uv).rgb, u.blit) + sum * u.bloom.tint.rgb * u.bloom.strength, 1.0);
 }
 "#
 

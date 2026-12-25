@@ -243,6 +243,12 @@ fn StageBlock.new(info: traductor.StageInfo, constants: std.BTreeMap<str, std.js
     out
 }
 
+/// Whether some value is about the display that a frame is for, and not only about its moment.
+fn StageBlock.is_per_display(b: StageBlock) -> bool {
+    for u in b.live { if u.source is .EffectMvp | .EffectMvpInverse | .TextureProjection | .TextureProjectionInverse | .ViewProjection | .SsaoTexel { return true } }
+    false
+}
+
 fn StageBlock.has_uniforms(b: StageBlock) -> bool { !b.base.is_empty() }
 
 /// Components of a vector; 1 for any other type.

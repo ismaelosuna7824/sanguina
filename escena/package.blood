@@ -6,7 +6,6 @@ Package {
     caps: [.Fs, .Env, .Stdio]
     test_caps: [.Fs, .Env]
     deps: [
-        Dep { name: "ventanas" }
         Dep { name: "formatos" }
         Dep { name: "biblioteca", caps: [.Fs, .Env], allow_ffi: true }
         Dep { name: "traductor" }

@@ -138,7 +138,7 @@ static void end_object(GObject *o) {
         RELEASE(t->srv); RELEASE(t->rtv); RELEASE(t->dsv); RELEASE(t->tex); RELEASE(t->chain);
         if (t->turn) CloseHandle(t->turn);
         // Whoever shows the swap chain has a reference of its own: the last picture stays.
-        if (t->layer) t->layer->content = NULL;
+        if (t->layer) { t->layer->content = NULL; t->layer->is_due = false; }
         free(t);
         break;
     }
@@ -266,8 +266,10 @@ static HRESULT open_device(GGpu *g) {
     HMODULE library = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     PFN_D3D11_CREATE_DEVICE create = library ? (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(library, "D3D11CreateDevice") : NULL;
     IDXGIAdapter1 *adapter = warp ? NULL : frugal_adapter();
-    for (int i = warp ? 1 : 0; i < 2 && create && FAILED(hr); i++)
-        hr = create(i ? NULL : (IDXGIAdapter *)adapter, i ? D3D_DRIVER_TYPE_WARP : adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, LEVELS, 2, D3D11_SDK_VERSION, &device, NULL, &ctx);
+    // First with what decodes the videos of a scene, which not every one has; then without; then the processor.
+    for (int i = warp ? 2 : 0; i < 3 && create && FAILED(hr); i++)
+        hr = create(i == 2 ? NULL : (IDXGIAdapter *)adapter, i == 2 ? D3D_DRIVER_TYPE_WARP : adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, NULL,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | (i ? 0 : D3D11_CREATE_DEVICE_VIDEO_SUPPORT), LEVELS, 2, D3D11_SDK_VERSION, &device, NULL, &ctx);
     RELEASE(adapter);
     if (SUCCEEDED(hr)) hr = ID3D11Device_QueryInterface(device, &IID_ID3D11Device5, (void **)&g->device);
     if (SUCCEEDED(hr)) hr = ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext4, (void **)&g->ctx);
@@ -318,6 +320,8 @@ static uint64_t completed(GGpu *g) { return MIN(ID3D11Fence_GetCompletedValue(g-
 
 // Waits until the GPU has finished frame `serial`.
 static void wait_for(GGpu *g, uint64_t serial) {
+    // What is held may not have been sent yet.
+    if (ID3D11Fence_GetCompletedValue(g->fence) < serial) ID3D11DeviceContext4_Flush(g->ctx);
     while (ID3D11Fence_GetCompletedValue(g->fence) < serial && !is_lost(g)) {
         if (FAILED(ID3D11Fence_SetEventOnCompletion(g->fence, serial, g->event))) return;
         WaitForSingleObject(g->event, 1000);
@@ -799,11 +803,85 @@ static HRESULT make_states(GGpu *g, GPipeline *p, const GraficaPipeline *c) {
     return ID3D11Device5_CreateRasterizerState(g->device, &rd, &p->raster);
 }
 
+// ---- shaders of ours ---------------------------------------------------------------------------
+
+// Blood hands on the Metal source of each shader, on both systems: these say the same in HLSL, and a change
+// goes in both. They are found by the names of their entry points.
+static const char HLSL_BLIT[] = {
+#embed "hlsl/fullscreen.hlsl"
+    ,
+#embed "hlsl/blit.hlsl"
+};
+static const char HLSL_BLOOM[] = {
+#embed "hlsl/fullscreen.hlsl"
+    ,
+#embed "hlsl/bloom.hlsl"
+};
+static const char HLSL_GLOWING[] = {
+#embed "hlsl/fullscreen.hlsl"
+    ,
+#embed "hlsl/glowing.hlsl"
+};
+static const char HLSL_OCCLUSION[] = {
+#embed "hlsl/fullscreen.hlsl"
+    ,
+#embed "hlsl/occlusion.hlsl"
+};
+static const char HLSL_DEPTH[] = {
+#embed "hlsl/depth.hlsl"
+};
+static const char HLSL_PARTICLE[] = {
+#embed "hlsl/particle.hlsl"
+};
+static const char HLSL_BACKDROP[] = {
+#embed "hlsl/backdrop.hlsl"
+};
+static const char HLSL_MESH[] = {
+#embed "hlsl/mesh.hlsl"
+};
+static const char HLSL_STAGE[] = {
+#embed "hlsl/stage.hlsl"
+};
+static const char HLSL_TRACK_TEXT[] = {
+#embed "hlsl/track_text.hlsl"
+};
+static const char HLSL_TEXT[] = {
+#embed "hlsl/text.hlsl"
+};
+static const char HLSL_PART[] = {
+#embed "hlsl/part.hlsl"
+};
+
+typedef struct { const char *vertex, *fragment, *mark, *text; size_t n; } Own;
+#define OWN(vertex, fragment, mark, text) {vertex, fragment, mark, text, sizeof text}
+static const Own OWNS[] = {
+    OWN("fullscreen", "blit", NULL, HLSL_BLIT), OWN("fullscreen", "extract", NULL, HLSL_BLOOM), OWN("fullscreen", "glowing", NULL, HLSL_GLOWING), OWN("fullscreen", "occlusion", NULL, HLSL_OCCLUSION),
+    OWN("mesh", NULL, NULL, HLSL_DEPTH), OWN("particle", NULL, NULL, HLSL_PARTICLE), OWN("particle_refract", NULL, NULL, HLSL_PARTICLE),
+    OWN("backdrop_vertex", NULL, NULL, HLSL_BACKDROP), OWN("mesh_vertex", NULL, NULL, HLSL_MESH), OWN("stage_vertex", NULL, NULL, HLSL_STAGE),
+    // Two packages have a shader for texts: only one takes a rectangle.
+    OWN("text_vertex", NULL, "struct Place", HLSL_TRACK_TEXT), OWN("text_vertex", NULL, NULL, HLSL_TEXT), OWN("part_vs", NULL, NULL, HLSL_PART)};
+
+static bool is_name(const uint8_t *s, size_t n, const char *name) { return !name || (strlen(name) == n && !memcmp(s, name, n)); }
+
+// The HLSL of a shader of ours, or NULL for one that already is.
+static const Own *own_shader(const uint8_t *source, size_t n, const uint8_t *vs, size_t vs_n, const uint8_t *fs, size_t fs_n) {
+    char head[4096];
+    size_t k = MIN(n, sizeof head - 1);
+    memcpy(head, source, k);
+    head[k] = 0;
+    if (!strstr(head, "metal_stdlib")) return NULL;
+    for (size_t i = 0; i < sizeof OWNS / sizeof *OWNS; i++)
+        if (is_name(vs, vs_n, OWNS[i].vertex) && is_name(fs, fs_n, OWNS[i].fragment) && (!OWNS[i].mark || strstr(head, OWNS[i].mark))) return &OWNS[i];
+    return NULL;
+}
+
 // Vertex inputs are `ATTRIBUTE<location>`: slot 0 has a step per vertex, and slot 1 per instance.
 uint32_t grafica_pipeline(uint64_t host, const uint8_t *source, size_t source_n, const uint8_t *vs, size_t vs_n, const uint8_t *fs, size_t fs_n,
                           const GraficaPipeline *c, const GraficaAttribute *attributes, size_t count) {
     static const DXGI_FORMAT FORMATS[] = {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT};
     GGpu *g = G(host);
+    const Own *own = own_shader(source, source_n, vs, vs_n, fs, fs_n);
+    if (own) { source = (const uint8_t *)own->text; source_n = own->n; }
     GPipeline *p = calloc(1, sizeof *p);
     Build *b = calloc(1, sizeof *b);
     D3D11_INPUT_ELEMENT_DESC *inputs = calloc(count + 1, sizeof *inputs);
@@ -1177,6 +1255,20 @@ static bool encode_begin(GGpu *g, const Bound *b, const uint32_t *w) {
     return true;
 }
 
+// Whether the pass after a copy leaves nothing of what was copied, so that the two can change places.
+static bool is_drawn_over(const GTexture *from, const GTexture *to, const uint8_t *next, size_t n) {
+    uint32_t w[3];
+    if (n < sizeof w) return false;
+    memcpy(w, next, sizeof w);
+    return w[0] == C_BEGIN && w[1] == from->o.ident && w[2] && from->rtv && to->rtv && from->width == to->width && from->height == to->height && from->levels == 1 && to->levels == 1;
+}
+
+static void swap_images(GTexture *a, GTexture *b) {
+    GTexture was = *a;
+    a->tex = b->tex; a->srv = b->srv; a->rtv = b->rtv;
+    b->tex = was.tex; b->srv = was.srv; b->rtv = was.rtv;
+}
+
 static void encode(GGpu *g, const uint8_t *cmds, size_t n, size_t data_n, GraficaResult *r) {
     ID3D11DeviceContext4 *c = g->ctx;
     Bound b = {0};
@@ -1217,6 +1309,7 @@ static void encode(GGpu *g, const uint8_t *cmds, size_t n, size_t data_n, Grafic
         case C_DRAW: case C_DRAW_INDEXED: if (is_drawing) encode_draw(g, &b, &was, w); break;
         case C_COPY: {
             GTexture *from = find(g, w[1], K_TEXTURE), *to = find(g, w[2], K_TEXTURE);
+            if (is_drawn_over(from, to, cmds + at, n - at)) { swap_images(from, to); break; }
             D3D11_BOX part = {0, 0, 0, MIN(from->width, to->width), MIN(from->height, to->height), 1};
             // Depth is only copied whole.
             ID3D11DeviceContext4_CopySubresourceRegion(c, to->tex, 0, 0, 0, 0, from->tex, 0, from->format == F_DEPTH32F ? NULL : &part);
@@ -1269,7 +1362,8 @@ int32_t grafica_submit(uint64_t host, const uint8_t *cmds, size_t n, const uint8
         if (!t || t->o.kind != K_TEXTURE || !t->is_open) continue;
         t->is_open = false;
         shown = true;
-        if (FAILED(IDXGISwapChain2_Present(t->chain, 1, 0))) r->presented = 0;
+        if (t->layer->is_held) t->layer->is_due = true;
+        else if (FAILED(IDXGISwapChain2_Present(t->chain, 1, 0))) r->presented = 0;
         else atomic_fetch_add(&t->layer->frames, 1);
     }
     // After the frame is shown, so that the driver wakes once for both.

@@ -80,6 +80,8 @@ struct FrameState {
     batch: Batch = Batch {}
     seed: u64 = 1
     is_paused: bool = false
+    /// This frame was already drawn for another display, at the same moment and with the same pointer.
+    is_repeat: bool = false
 }
 
 /// The layer that an object became.
@@ -216,6 +218,18 @@ struct ImageLayer {
     text: Option<u64> = .None
     passes: Vec<Pass> = []
     effects: Vec<SwitchedEffect> = []
+    reuse: Reuse = .Unknown
+    /// Moment that its images were last drawn for.
+    drawn_at: Option<f32> = .None
+}
+
+/// Whether a second display can show the images that a layer drew for the first one.
+@derive(Copy, Eq)
+priv enum Reuse {
+    /// No second display has asked yet.
+    Unknown
+    /// The first passes are the same for every display, and only the ones after them are not.
+    Passes { count: u64 }
 }
 
 @derive(Copy, Eq)
@@ -303,6 +317,8 @@ priv struct Batch {
     is_open: bool = false
     is_cleared: bool = false
     is_depth_cleared: bool = false
+    /// The next pass draws over everything.
+    is_overdrawn: bool = false
 }
 
 priv struct ScriptedVolume { name: str, script: guion.ScriptHandle, volume: f32 }
@@ -417,7 +433,6 @@ priv struct BlitPass { pipeline: grafica.Pipeline, uniforms: [f32; 8] }
 priv struct BloomPass {
     image: grafica.Texture
     extract: grafica.Pipeline
-    blur: grafica.Pipeline
     extract_uniforms: [f32; 8]
     blur_uniforms: [f32; 8]
 }

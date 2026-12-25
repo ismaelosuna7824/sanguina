@@ -317,7 +317,7 @@ priv fn blend_byte(over: u8, under: u8, k: f32) -> u32 { (over.to_f32() * k + un
 /// The pipeline of text quads for a kind of target. Release it like any other.
 pub fn Gpu.text_pipeline(mut g: Gpu, format: Format, depth: Option<Depth>) -> Pipeline needs { Metal } {
     g.pipeline(PipelineDesc {
-        msl: if std.os.target() is .Windows { ventanas.TEXT_HLSL } else { TEXT_MSL }, vertex: "text_vertex", fragment: "text_fragment"
+        msl: TEXT_MSL, vertex: "text_vertex", fragment: "text_fragment"
         layout: VertexLayout {
             attributes: [Attribute { location: 0, format: .Float3, offset: 0 }, Attribute { location: 1, format: .Float2, offset: 12 }]
             stride: TEXT_STRIDE

@@ -29,6 +29,9 @@ typedef struct { uint32_t ident; Kind kind; } GObject;
 typedef struct {
     IUnknown *content;                       // a swap chain for DirectComposition, or NULL
     _Atomic uint32_t frames;                 // presented so far
+    // Whoever shows it presents the frames by itself, those of all displays together: the GPU wakes
+    // once for all of them.
+    bool is_held, is_due;
 } GraficaLayer;
 
 typedef struct { GObject o; ID3D11SamplerState *state; } GSampler;

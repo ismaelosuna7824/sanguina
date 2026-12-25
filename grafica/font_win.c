@@ -110,16 +110,24 @@ uint32_t grafica_font(uint64_t host, const uint8_t *bytes, size_t n) {
     return add_font(g, file);
 }
 
-// A name without a folder is one of the fonts of Windows.
+// Blood asks for fonts where macOS has them. The name of the file is what counts here: a font that both
+// systems have is in the folder of Windows, and the ones that only macOS has are others there.
+static const WCHAR *const OTHERS[][2] = {{L"Geneva.ttf", L"segoeui.ttf"}, {L"Hiragino Sans GB.ttc", L"msyh.ttc"}, {L"STHeiti Medium.ttc", L"YuGothM.ttc"},
+    {L"AppleSDGothicNeo.ttc", L"malgun.ttf"}, {L"Arial Unicode.ttf", L"msgothic.ttc"}, {L"Songti.ttc", L"seguisym.ttf"}};
+
 uint32_t grafica_font_file(uint64_t host, const uint8_t *path, size_t n) {
     GGpu *g = G(host);
     WCHAR name[1024], full[1400];
     int len = n && n < 1024 ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)n, name, 1023) : 0;
     if (len <= 0) { grafica_failed(g, "no such font"); return 0; }
     name[len] = 0;
-    bool bare = !wcspbrk(name, L"\\/:");
-    UINT at = bare ? GetWindowsDirectoryW(full, MAX_PATH) : 0;
-    swprintf(full + at, 1400 - at, bare ? L"\\Fonts\\%ls" : L"%ls", name);
+    const WCHAR *file_name = wcsrchr(name, L'/');
+    file_name = file_name ? file_name + 1 : name;
+    // The same name in the other folders of macOS would be the same file.
+    if (!*file_name || wcspbrk(file_name, L"\\/:") || !wcsncmp(name, L"/Library/", 9)) { grafica_failed(g, "no such font"); return 0; }
+    for (size_t i = 0; i < sizeof OTHERS / sizeof *OTHERS; i++) if (!wcscmp(file_name, OTHERS[i][0])) file_name = OTHERS[i][1];
+    UINT at = GetWindowsDirectoryW(full, MAX_PATH);
+    swprintf(full + at, 1400 - at, L"\\Fonts\\%ls", file_name);
     DWORD kind = GetFileAttributesW(full);
     if (kind == INVALID_FILE_ATTRIBUTES || kind & FILE_ATTRIBUTE_DIRECTORY || !fonts(g)) { grafica_failed(g, "no such font"); return 0; }
     void *file = NULL;

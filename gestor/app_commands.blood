@@ -479,6 +479,19 @@ fn App.set_toggle(mut a: App, setting: ToggleSetting, value: bool) needs { Syste
 }
 
 fn App.delete_wallpaper(mut a: App, path: str) needs { System } {
+    if !exists(path) {
+        // Something else deleted it. There is nothing to protect, only what is remembered of it.
+        let key = biblioteca.normalize_wallpaper_key(path)
+        a.end_trial_using(key)
+        let _ = a.sup.stop_wallpaper(key, a.settings)
+        let _ = a.settings.remove_imported_wallpaper(path)
+        forget_wallpaper(mut a.settings, key)
+        a.save()
+        a.rescan()
+        a.sync_menu()
+        a.say_ok("toast.deletedFromDisk", [])
+        return
+    }
     if !DeletionRules.new(a.settings, a.data).allows(path) {
         a.say_error("toast.deleteNotAllowed", [])
         return

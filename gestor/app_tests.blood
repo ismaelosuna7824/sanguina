@@ -442,6 +442,42 @@ test "only what the application downloaded is deleted" {
     }
 }
 
+test "a wallpaper that something else deleted can be deleted here too" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        std.sys.Fs.remove("$root/downloads/a.png")?
+        app.request("{\"cmd\":\"deleteDownloadedWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        assert told(app, "Deleted wallpaper from disk")
+        assert app.library.len() == 2 && app.sup.keys().is_empty() && saved(root)?.monitors.is_empty()
+    }
+}
+
+test "wallpapers that disappear leave the library, and the choice stays" {
+    provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let app = staged(root)?
+        app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
+        std.sys.Fs.rename("$root/downloads", "$root/away")?
+        app.look_for_missing()
+        // Away for a moment is not gone.
+        assert app.library.len() == 3 && app.sup.keys() == ["default"]
+        std.sys.Fs.rename("$root/away", "$root/downloads")?
+        app.look_for_missing()
+        std.sys.Fs.rename("$root/downloads", "$root/away")?
+        app.look_for_missing()
+        assert app.library.len() == 3 && app.sup.keys() == ["default"]
+        app.look_for_missing()
+        assert told(app, "3 wallpapers are no longer") && app.library.is_empty() && app.sup.keys().is_empty()
+        assert shown_by_default(root)? == "$root/downloads/a.png"
+    }
+}
+
 test "Steam jobs show their code, end once and can be stopped" {
     provide { FakeChildren, FakeDesktop, FakePlatform, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-app")?

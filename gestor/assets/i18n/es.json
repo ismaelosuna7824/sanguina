@@ -837,6 +837,8 @@
   "toast.wallpaperReloaded": "Fondo recargado",
   "toast.wallpaperResumed": "Fondo reanudado",
   "toast.wallpaperStopped": "Fondo detenido",
+  "toast.wallpapersGone": "{count} fondos ya no están en el disco",
+  "toast.wallpapersGone.one": "Un fondo ya no está en el disco",
   "toast.workshopReadyCount": "{count} fondos nuevos de Workshop disponibles",
   "toast.workshopReadyTitle": "Fondo de Workshop disponible: {title}",
   "tray.exit": "Salir de {app}",

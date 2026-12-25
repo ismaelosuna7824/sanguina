@@ -837,6 +837,8 @@
   "toast.wallpaperReloaded": "Wallpaper reloaded",
   "toast.wallpaperResumed": "Wallpaper resumed",
   "toast.wallpaperStopped": "Wallpaper stopped",
+  "toast.wallpapersGone": "{count} wallpapers are no longer on the disk",
+  "toast.wallpapersGone.one": "A wallpaper is no longer on the disk",
   "toast.workshopReadyCount": "{count} new Workshop wallpapers ready",
   "toast.workshopReadyTitle": "Workshop wallpaper ready: {title}",
   "tray.exit": "Quit {app}",

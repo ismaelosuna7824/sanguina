@@ -95,6 +95,8 @@ pub struct App {
     priv page_ready: bool = false,
     priv last_status: str = "",
     priv status_at: u64 = 0,
+    /// A wallpaper of the library was not on the disk at the last look.
+    priv is_missing: bool = false,
     priv hotkeys_on: bool = false,
     priv started_at: u64 = 0,
 }
@@ -232,7 +234,22 @@ pub fn App.tick(mut a: App) needs { System } {
             a.push("__frameReceiveStatus", status.clone())
             a.last_status = status
         }
+        a.look_for_missing()
     }
+}
+
+/// Notices wallpapers that something else deleted. It takes two looks, because a disk can be away for
+/// a moment, and what is remembered of them stays for when the disk comes back.
+pub fn App.look_for_missing(mut a: App) needs { System } {
+    let missing: Vec<str> = []
+    for i in a.library { if !exists(i.path) { missing.push(i.norm_key.clone()) } }
+    let was_missing = std.mem.replace(mut a.is_missing, !missing.is_empty())
+    if missing.is_empty() || !was_missing { return }
+    a.is_missing = false
+    for key in missing { let _ = a.sup.stop_wallpaper(key, a.settings) }
+    a.rescan()
+    a.sync_menu()
+    a.say_info("toast.wallpapersGone", [("count", "${missing.len()}")])
 }
 
 /// Says that wallpapers started, or that one failed.

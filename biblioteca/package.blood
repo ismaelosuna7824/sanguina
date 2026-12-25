@@ -3,6 +3,7 @@ Package {
     name: "biblioteca"
     version: "0.1.0"
     caps: [.Fs, .Env]
+    test_caps: [.Process]
     // Where the Steam client is, on Windows.
     ffi: Ffi {
         symbols: ["RegGetValueW"]

@@ -30,7 +30,7 @@ test "reads regular files up to the limit" {
 }
 
 test "a file is opened only inside the folder" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("open-inside")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -39,9 +39,9 @@ test "a file is opened only inside the folder" {
         // Its name starts like the folder's.
         put("$root/item2/b.tex", "secret")?
         put("$dir/sub/a.tex", "inside")?
-        std.sys.Fs.symlink("$dir/sub/a.tex", "$dir/in.tex")?
-        std.sys.Fs.symlink("$root/secret.tex", "$dir/out.tex")?
-        std.sys.Fs.symlink(root, "$dir/up")?
+        put_link("$dir/sub/a.tex", "$dir/in.tex")?
+        put_link("$root/secret.tex", "$dir/out.tex")?
+        put_link(root, "$dir/up")?
 
         assert read_inside_dir(dir, "$dir/sub/a.tex", 100)?.to_str()? == "inside"
         assert read_inside_dir(dir, "$dir/in.tex", 100)?.to_str()? == "inside"
@@ -62,12 +62,12 @@ test "a file is opened only inside the folder" {
 }
 
 test "a root that cannot be resolved refuses only symlinks" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("open-unresolved")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
         put("$root/a.tex", "a")?
-        std.sys.Fs.symlink("$root/a.tex", "$root/link.tex")?
+        put_link("$root/a.tex", "$root/link.tex")?
         let gone = "$root/gone"
         let opened = std.sys.Fs.lstat("$root/a.tex")?
         assert (try check_opened(gone, "$root/a.tex", opened)).is_ok()

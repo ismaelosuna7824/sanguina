@@ -121,7 +121,7 @@ test "preview paths must stay in the wallpaper folder" {
         assert !is_inside_relative(bad)
     }
     for good in ["preview.jpg", "./preview.jpg", "art/a..b.png"] { assert is_inside_relative(good) }
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("preview")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = slashes(tmp.path())
@@ -130,7 +130,7 @@ test "preview paths must stay in the wallpaper folder" {
         put("$root/outside.jpg", "x")?
         assert resolve_preview_path(dir, .Some("$root/outside.jpg")) is .None
         assert resolve_preview_path(dir, .Some("../outside.jpg")) is .None
-        std.sys.Fs.symlink("$root/outside.jpg", "$dir/link.jpg")?
+        put_link("$root/outside.jpg", "$dir/link.jpg")?
         assert resolve_preview_path(dir, .Some("link.jpg")) is .None
         put("$dir/preview.gif", "x")?
         assert spelled(resolve_preview_path(dir, .Some("link.jpg"))) == .Some("$dir/preview.gif")
@@ -138,7 +138,7 @@ test "preview paths must stay in the wallpaper folder" {
 }
 
 test "broken and unsafe wallpapers do not stop the scan" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("unsafe")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = slashes(tmp.path())
@@ -148,13 +148,13 @@ test "broken and unsafe wallpapers do not stop the scan" {
         put("$root/broken/project.json", "{ nope")?
         put("$root/climbs/project.json", r#"{"title":"Climbs","type":"video","file":"../../secret.mp4"}"#)?
         put("$root/links/project.json", r#"{"title":" ","type":"video","file":"clip.mp4","workshopid":" "}"#)?
-        std.sys.Fs.symlink("$base/secret.mp4", "$root/links/clip.mp4")?
+        put_link("$base/secret.mp4", "$root/links/clip.mp4")?
         std.sys.Fs.make_dir_all("$root/stolen")?
-        std.sys.Fs.symlink("$base/other.json", "$root/stolen/project.json")?
-        std.sys.Fs.symlink("$root/climbs", "$root/twice")?
+        put_link("$base/other.json", "$root/stolen/project.json")?
+        put_link("$root/climbs", "$root/twice")?
         // Named to come last: the first path to a folder is the one that is listed.
-        std.sys.Fs.symlink(root, "$root/zloop")?
-        std.sys.Fs.symlink("$base/none", "$root/dangling")?
+        put_link(root, "$root/zloop")?
+        put_link("$base/none", "$root/dangling")?
 
         let r = scan_folder(root)
         // A blank title falls back to the id, and a blank id to the folder's name.

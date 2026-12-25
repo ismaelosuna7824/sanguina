@@ -70,7 +70,7 @@ test "on windows a prompt, silence and a cancellation end the program and its ch
 
         let child = std.path.join(base, "child")
         let parent = "$$p = Start-Process -PassThru -NoNewWindow ping.exe -ArgumentList '-n','60','127.0.0.1' -RedirectStandardOutput '$base\\ping.txt'
-            Set-Content -Encoding ascii -NoNewline '$child' $$p.Id
+            [IO.File]::WriteAllText('$child', [string]$$p.Id)
             Start-Sleep 60"
         let (_, again) = windows_script(base, parent)?
         assert run_program(bin, again, base, 8 * SECOND, "", || false, { _e => () })? == .Failed { line: "DepotDownloader stopped responding" }

@@ -72,7 +72,7 @@ priv struct DesktopState {
     picks: Vec<u64> = [],
     opened: Vec<str> = [],
     hotkeys: u64 = 0,
-    refuse_hotkeys: bool = false,
+    taken_hotkeys: u64 = 0,
 }
 
 priv service DesktopControl {
@@ -87,7 +87,8 @@ priv service DesktopControl {
     fn opened() -> Vec<str>
     /// How often hotkeys were turned on.
     fn hotkeys() -> u64
-    fn refuse_hotkeys()
+    /// The shortcuts of another application, one bit each.
+    fn take_hotkeys(which: u64)
 }
 
 priv layer FakeDesktop: Desktop, DesktopControl {
@@ -108,10 +109,10 @@ priv layer FakeDesktop: Desktop, DesktopControl {
         Shared.with_mutex(state, { mut s => s.menu = list.clone() })
     }
     fn set_main_menu(titles: [str]) { let _ = titles }
-    fn set_hotkeys(on: bool) -> bool {
+    fn set_hotkeys(on: bool) -> u64 {
         Shared.with_mutex(state, { mut s =>
             if on { s.hotkeys += 1 }
-            !on || !s.refuse_hotkeys
+            if on { s.taken_hotkeys } else { 0 }
         })
     }
     fn pick(tag: u64, kind: PickKind, title: str, button: str, extensions: [str]) {
@@ -137,7 +138,7 @@ priv layer FakeDesktop: Desktop, DesktopControl {
     fn last_pick() -> u64 { Shared.with_mutex(state, { mut s => if s.picks.is_empty() { 0 } else { s.picks[s.picks.len() - 1] } }) }
     fn opened() -> Vec<str> { Shared.with_mutex(state, { mut s => s.opened.clone() }) }
     fn hotkeys() -> u64 { Shared.with_mutex(state, { mut s => s.hotkeys }) }
-    fn refuse_hotkeys() { Shared.with_mutex(state, { mut s => s.refuse_hotkeys = true }) }
+    fn take_hotkeys(which: u64) { Shared.with_mutex(state, { mut s => s.taken_hotkeys = which }) }
 }
 
 priv struct PlatformState { swaps: Vec<str> = [], started: Vec<str> = [], next: Relaunch = .Starting, held: bool = true, stuck: bool = false }

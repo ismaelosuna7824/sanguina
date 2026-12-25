@@ -250,27 +250,26 @@ static OSStatus onHotkey(EventHandlerCallRef call, EventRef event, void *data) {
     return noErr;
 }
 
-// Control and Option with P, M and N, in the order of `HOTKEYS`. Needs no permission.
+// Control and Option with P, M and N, in the order of `HOTKEYS`. Needs no permission. One bit for each that
+// another application has; the others work.
 int32_t gestor_hotkeys_set(int32_t on) {
     static EventHandlerRef handler;
     for (int i = 0; i < 3; i++) {
         if (hotkeys[i]) UnregisterEventHotKey(hotkeys[i]);
         hotkeys[i] = NULL;
     }
-    if (!on) return 1;
+    if (!on) return 0;
     if (!handler) {
         EventTypeSpec pressed = {kEventClassKeyboard, kEventHotKeyPressed};
-        if (InstallApplicationEventHandler(onHotkey, 1, &pressed, NULL, &handler) != noErr) return 0;
+        if (InstallApplicationEventHandler(onHotkey, 1, &pressed, NULL, &handler) != noErr) return 7;
     }
+    int32_t taken = 0;
     UInt32 keys[3] = {kVK_ANSI_P, kVK_ANSI_M, kVK_ANSI_N};
     for (UInt32 i = 0; i < 3; i++) {
         EventHotKeyID which = {'Sang', i};
-        if (RegisterEventHotKey(keys[i], controlKey | optionKey, which, GetApplicationEventTarget(), 0, &hotkeys[i]) != noErr) {
-            gestor_hotkeys_set(0);
-            return 0;
-        }
+        if (RegisterEventHotKey(keys[i], controlKey | optionKey, which, GetApplicationEventTarget(), 0, &hotkeys[i]) != noErr) taken |= 1 << i;
     }
-    return 1;
+    return taken;
 }
 
 // ---- panels ----------------------------------------------------------------------------------------

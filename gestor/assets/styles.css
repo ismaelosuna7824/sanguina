@@ -568,6 +568,7 @@ summary::-webkit-details-marker { display: none; }
 .rule-badge { font-size: 13px; color: var(--red-text); white-space: nowrap; }
 .playlist-active-row, .hotkey-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; font-size: 14px; color: var(--text-secondary); }
 .hotkey-legend-card { flex-direction: column; align-items: stretch; }
+.hotkey-taken { margin-inline-start: auto; font-size: 13px; color: var(--red-text); }
 .kbd-badge { padding: 1px 8px; border: 1px solid var(--line); font-size: 13px; color: var(--text-primary); }
 
 /* ── Bottom of the window ─────────────────────────────────────────────────── */

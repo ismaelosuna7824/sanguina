@@ -319,10 +319,14 @@ static HMODULE open_runtime(void) {
     static const WCHAR KEY[] = L"SOFTWARE\\Microsoft\\EdgeUpdate\\ClientState\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
     static HMODULE m;
     HKEY roots[] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
-    for (int i = 0; i < 2 && !m; i++) {
+    // An administrator, or a test, may name one folder in its place.
+    WCHAR fixed[MAX_PATH] = L"";
+    bool is_fixed = GetEnvironmentVariableW(L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", fixed, MAX_PATH) - 1 < MAX_PATH - 1;
+    for (int i = 0; i < (is_fixed ? 1 : 2) && !m; i++) {
         WCHAR path[MAX_PATH + 64];
         DWORD n = MAX_PATH * sizeof *path;
-        if (RegGetValueW(roots[i], KEY, L"EBWebView", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, path, &n)) continue;
+        if (is_fixed) wcscpy(path, fixed);
+        else if (RegGetValueW(roots[i], KEY, L"EBWebView", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, path, &n)) continue;
         wcscat(path, L"\\EBWebView\\x64\\EmbeddedBrowserWebView.dll");
         m = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
@@ -387,7 +391,10 @@ static LRESULT CALLBACK on_window(HWND window, UINT message, WPARAM w, LPARAM l)
         UINT dpi = GetDpiForWindow(window);
         RECT r = {0, 0, MulDiv(MIN_WIDTH, (int)dpi, 96), MulDiv(MIN_HEIGHT, (int)dpi, 96)};
         AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
-        ((MINMAXINFO *)l)->ptMinTrackSize = (POINT){r.right - r.left, r.bottom - r.top};
+        // A small display with a large scale has less room than that.
+        MONITORINFO m = {.cbSize = sizeof m};
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &m);
+        ((MINMAXINFO *)l)->ptMinTrackSize = (POINT){MIN(r.right - r.left, m.rcWork.right - m.rcWork.left), MIN(r.bottom - r.top, m.rcWork.bottom - m.rcWork.top)};
         return 0;
     }
     default: return DefWindowProcW(window, message, w, l);

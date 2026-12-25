@@ -177,7 +177,7 @@ priv fn at_least_int(k: Kind) -> Kind { if k == .Bool { .Int } else { k } }
 
 priv fn is_compare(op: P) -> bool { op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge }
 
-priv fn op_text(op: P) -> str {
+pub fn op_text(op: P) -> str {
     for p in PUNCT { if p.1 == op { return p.0.clone() } }
     "?"
 }

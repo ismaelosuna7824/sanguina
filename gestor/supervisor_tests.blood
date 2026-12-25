@@ -416,7 +416,7 @@ test "memory is told only when it is all of it" {
     provide { FakeChildren, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-memory")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         for (name, kind, file) in [("web", "web", "index.html"), ("webm", "video", "a.WEBM"), ("mkv", "video", "a.mkv"), ("mp4", "video", "a.mp4"), ("scene", "scene", "scene.json")] {
             write_file("$root/$name/project.json", "{\"title\":\"x\",\"type\":\"$kind\",\"file\":\"$file\"}")?
             write_file("$root/$name/$file", "x")?

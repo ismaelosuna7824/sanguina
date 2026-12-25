@@ -14,7 +14,7 @@ pub const DISK_PROGRESS_CAP: f64 = 99.0
 priv const MAX_DEPTH: u64 = 16
 
 shareable extern service ProcSys {
-    fn proc_pid_rusage(pid: i32, flavor: i32, @ptr mut info: [u64]) -> i32 = "proc_pid_rusage"
+    fn proc_pid_rusage(pid: i32, flavor: i32, @ptr mut info: [u64]) -> i32 = "proc_pid_rusage"; @target(os: "windows") fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"; @target(os: "windows") fn close_handle(handle: u64) -> i32 = "CloseHandle"; @target(os: "windows") fn io_counters(process: u64, @ptr mut counts: [u64]) -> i32 = "GetProcessIoCounters"
 }
 
 /// What the kernel counts for a running process.
@@ -24,7 +24,7 @@ pub shareable service WriteCounter default WriteCounter.Live {
 }
 
 pub layer WriteCounter.Live: WriteCounter needs { ProcSys } {
-    fn written(pid: u32) -> Option<u64> {
+    fn written(pid: u32) -> Option<u64> { if std.os.target() is .Windows { let process = ProcSys.open_process(0x1000, 0, pid); let counts: [u64; 6] = [0; 6]; let ok = process != 0 && ProcSys.io_counters(process, mut counts) != 0; if process != 0 { let _ = ProcSys.close_handle(process) }; return if ok { .Some(counts[4]) } else { .None } }
         if pid > 0x7FFF_FFFF { return .None }
         // Larger than the 37 words of `rusage_info_v4`, so later fields never write past it.
         let info: [u64; 64] = [0; 64]

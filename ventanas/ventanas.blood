@@ -1,0 +1,43 @@
+/// Texts and the media sessions of Windows.
+namespace ventanas
+
+/// A text of `fondo` that is about macOS, as it is on Windows. The others stay as they are.
+pub fn spoken(text: str) -> str {
+    match text {
+        "application wallpapers are Windows programs and do not run on macOS" => "application wallpapers (.exe) are not supported: they are programs with a window of their own"
+        "los fondos de tipo aplicación son programas de Windows y no funcionan en macOS" => "los fondos de tipo aplicación (.exe) no se admiten: son programas con su propia ventana"
+        "macOS cannot play this video format; convert it to MP4 (H.264 or HEVC): {}" => "Windows cannot play this video format; convert it to MP4 (H.264): {}"
+        "macOS no puede reproducir este formato de video; conviértelo a MP4 (H.264 o HEVC): {}" => "Windows no puede reproducir este formato de video; conviértelo a MP4 (H.264): {}"
+        "this video is damaged or uses a codec that macOS does not have: {}" => "this video is damaged or uses a codec that Windows does not have: {}"
+        "este video está dañado o usa un códec que macOS no tiene: {}" => "este video está dañado o usa un códec que Windows no tiene: {}"
+        "macOS cannot read this image: {}" => "Windows cannot read this image: {}"
+        "macOS no puede leer esta imagen: {}" => "Windows no puede leer esta imagen: {}"
+        "this Mac has no Metal GPU available" => "this PC has no GPU for Direct3D 11.1"
+        "este Mac no tiene una GPU con Metal disponible" => "este PC no tiene una GPU con Direct3D 11.1"
+        _ => text.clone()
+    }
+}
+
+/// For any answer of the system about its players.
+pub const SESSIONS_TIMEOUT: f64 = 5.0
+
+priv fn has_any(app: str, names: str) -> bool {
+    let low = std.text.ascii_lower_str(app)
+    for n in names.split(",") { if low.contains(n) { return true } }
+    false
+}
+
+/// The session to show, from `app␟state␟title␟artist␟album␟album artist␟duration␟position␞` for each one:
+/// the first that plays, or else the first that is paused, of the applications with one of `names`, with
+/// commas between them, in theirs. Its fields, or nothing.
+pub fn best_session(output: str, no_browsers: bool, names: str) -> Vec<str> {
+    let best: Vec<str> = []
+    for row in output.split("\u{1e}") {
+        let f = row.split("\u{1f}")
+        if f.len() != 8 || f[2].trim().is_empty() || !(f[1] == "playing" || f[1] == "paused") { continue }
+        if !best.is_empty() && (best[1] == "playing" || f[1] != "playing") { continue }
+        if !has_any(f[0], names) || (no_browsers && has_any(f[0], "chrome,msedge,firefox,brave,opera,vivaldi,arc")) { continue }
+        best = f.clone()
+    }
+    best
+}

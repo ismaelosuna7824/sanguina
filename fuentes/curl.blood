@@ -2,8 +2,8 @@
 /// `https://` URLs are accepted, also across redirects.
 namespace fuentes.curl
 
-priv const CURL: str = "/usr/bin/curl"
-pub const USER_AGENT: str = "sanguina/0.1.0 (Macintosh)"
+priv const CURL: str = if std.os.target() is .Windows { "curl.exe" } else { "/usr/bin/curl" }
+pub const USER_AGENT: str = if std.os.target() is .Windows { "sanguina/0.1.0 (Windows)" } else { "sanguina/0.1.0 (Macintosh)" }
 /// Starts the line curl itself writes to stderr once a transfer ends.
 priv const TRAILER: str = "fuentes-final "
 /// How often a silent transfer looks at its cancellation.
@@ -17,8 +17,8 @@ pub fn args(url: str, timeout_s: u64, extra: Vec<str>) -> Vec<str> {
     let out: Vec<str> = [
         "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--fail", "--silent",
         "--show-error", "--location", "--max-redirs", "5", "--max-time",
-        "${std.num.max(timeout_s, 1u64)}", "--user-agent", USER_AGENT, "--globoff", "--dump-header",
-        "/dev/stderr", "--write-out", "%{stderr}\\n$TRAILER%{http_code} %{url_effective}\\n",
+        "${std.num.max(timeout_s, 1u64)}", "--user-agent", USER_AGENT, "--globoff", if std.os.target() is .Windows { "--verbose" } else { "--dump-header" },
+        if std.os.target() is .Windows { "--no-progress-meter" } else { "/dev/stderr" }, "--write-out", "%{stderr}\\n$TRAILER%{http_code} %{url_effective}\\n",
     ]
     for e in extra { out.push(e.clone()) }
     out.push("--")
@@ -177,7 +177,7 @@ priv fn Transfer.next(mut t: Transfer, mut into: std.bytes.Bytes) -> Step fails 
     if t.received == 0 {
         // Headers are flushed before the body starts.
         let _ = try t.child.read_stderr_within(mut t.notes, 0)
-        t.total = content_length(std.text.from_utf8_lossy(t.notes))
+        t.total = content_length(if std.os.target() is .Windows { ventanas_sistema.headers(std.text.from_utf8_lossy(t.notes)) } else { std.text.from_utf8_lossy(t.notes) })
     }
     t.received += n
     if t.received > t.max_bytes || t.total > t.max_bytes {

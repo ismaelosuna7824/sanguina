@@ -6,9 +6,9 @@
 namespace traductor
 
 /// Rounds a loop may run when nothing shows that it ends.
-priv const MAX_ROUNDS: str = "1048576u"
+pub const MAX_ROUNDS: str = "1048576u"
 
-priv struct Out { text: str = "", loops: u64 = 0 }
+pub struct Out { text: str = "", loops: u64 = 0 }
 
 priv fn space(u: Unit) -> str { if u.stage == .Vertex { "we_v" } else { "we_f" } }
 
@@ -36,7 +36,7 @@ priv fn sym_text(u: Unit, sym: u32) -> str {
     }
 }
 
-priv fn known_text(v: Known, ty: Ty) -> Option<str> {
+pub fn known_text(v: Known, ty: Ty) -> Option<str> {
     let .Num { k, n: 1 } = ty else { return .None }
     match v {
         .No => .None
@@ -257,7 +257,7 @@ priv fn put_expr(u: Unit, id: u32, mut o: Out) {
     }
 }
 
-priv fn put_line(mut o: Out, level: u64, s: str) {
+pub fn put_line(mut o: Out, level: u64, s: str) {
     for _ in 0..level { o.text.push("    ") }
     o.text.push(s)
     o.text.push("\n")
@@ -370,7 +370,7 @@ priv fn put_st(u: Unit, id: u32, level: u64, mut o: Out) {
 }
 
 /// Declares the round counter of a loop that needs one, and names it.
-priv fn put_guard(guard: bool, level: u64, mut o: Out) -> str {
+pub fn put_guard(guard: bool, level: u64, mut o: Out) -> str {
     if !guard { return "" }
     o.loops += 1
     let name = "_n${o.loops}"
@@ -505,7 +505,7 @@ priv fn put_stage(u: Unit, mut o: Out) {
 }
 
 /// Whether the shader touches a `gl_` variable.
-priv fn uses(u: Unit, name: str) -> bool {
+pub fn uses(u: Unit, name: str) -> bool {
     for s in u.syms { if s.place == .Builtin && s.used && name_text(u, s.name) == name { return true } }
     false
 }
@@ -524,10 +524,10 @@ priv fn library_head(link: Link) -> Out {
     o
 }
 
-priv const LANES: [str; 4] = ["x", "y", "z", "w"]
+pub const LANES: [str; 4] = ["x", "y", "z", "w"]
 
 /// Where vector `i` of a varying travels: `v3`, or `v3.zw` when slots are shared.
-priv fn slot_text(v: LinkVar, link: Link, i: u32) -> str {
+pub fn slot_text(v: LinkVar, link: Link, i: u32) -> str {
     let at = i * v.stride
     let slot = v.first + at / 4
     let out = "v$slot"

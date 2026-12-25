@@ -1,0 +1,21 @@
+/// What is only true on Windows.
+namespace biblioteca
+
+test "our files live under local application data" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Env.Test } {
+        assert DataPaths.for_user() is .None
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:\\Users\\me\\AppData\\Local")
+        assert slashes(default_settings_path()) == "C:/Users/me/AppData/Local/Sanguina/settings.json"
+        assert caches() == .Some("C:/Users/me/AppData/Local/Sanguina/cache")
+        assert logs() == .Some("C:/Users/me/AppData/Local/Sanguina/logs")
+        let .Some(d) = DataPaths.for_user() else { fail std.NotFound {} }
+        assert slashes(d.downloads()) == "C:/Users/me/AppData/Local/Sanguina/downloads"
+    }
+}
+
+test "names with a stream or a parent folder are refused" {
+    if !(std.os.target() is .Windows) { return }
+    for bad in ["a.jpg:hidden", "..\\a.jpg", "sub\\..\\..\\a.jpg"] { assert !is_inside_relative(bad) }
+    assert is_inside_relative("art\\a..b.png")
+}

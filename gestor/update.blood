@@ -9,8 +9,8 @@ priv const MAX_SIGNATURE_BYTES: u64 = 512
 pub const MAX_UPDATE_BYTES: u64 = 268_435_456
 priv const MAX_NOTES_CHARS: u64 = 4000
 
-pub const MANIFEST_NAME: str = "update.json"
-pub const SIGNATURE_NAME: str = "update.json.sig"
+pub const MANIFEST_NAME: str = if std.os.target() is .Windows { "update-windows.json" } else { "update.json" }
+pub const SIGNATURE_NAME: str = if std.os.target() is .Windows { "update-windows.json.sig" } else { "update.json.sig" }
 
 /// Why there is no update. `code` has a text `update.error.<code>`; `detail` is its `{detail}`.
 @derive(Eq, Show, std.Json)
@@ -182,7 +182,7 @@ pub fn pick_release(json: str, prereleases: bool, current: str) -> Option<Offer>
         let size: Option<u64> = .None
         let signed: u64 = 0
         for a in r.assets {
-            if a.name == update_file(name) { size = .Some(a.size) }
+            if (if std.os.target() is .Windows { a.name == ventanas_gestor.update_file(name) } else { a.name == update_file(name) }) { size = .Some(a.size) }
             if a.name == MANIFEST_NAME || a.name == SIGNATURE_NAME { signed += 1 }
         }
         let .Some(bytes) = size else { continue }
@@ -221,11 +221,11 @@ pub struct Manifest {
 pub fn accept_manifest(raw: [u8], signature: [u8], key: str, offered: str, current: str) -> Manifest needs { Platform } fails { UpdateError } {
     if signature.is_empty() { fail refused("unsigned", "") }
     if raw.len() > MAX_MANIFEST_BYTES || signature.len() > MAX_SIGNATURE_BYTES || !Platform.verified(key, raw, signature) { fail refused("signature", "") }
-    let m = try { std.json.decode<Manifest>(std.text.from_utf8_lossy(raw))? } catch { _ => fail refused("manifest", "") }
+    let m = if std.os.target() is .Windows { let .Some((version, minimum_macos, file, size, sha256)) = ventanas_gestor.read_manifest(std.text.from_utf8_lossy(raw)) else { fail refused("manifest", "") }; Manifest { version, minimum_macos, file, size, sha256 } } else { try { std.json.decode<Manifest>(std.text.from_utf8_lossy(raw))? } catch { _ => fail refused("manifest", "") } }
     let .Some(theirs) = Version.parse(m.version) else { fail refused("manifest", "") }
     let .Some(mine) = Version.parse(current) else { fail refused("manifest", "") }
     if !theirs.after(mine) { fail refused("older", m.version) }
-    if m.version != offered || m.file != update_file(m.version) { fail refused("file", m.file) }
+    if m.version != offered || (if std.os.target() is .Windows { m.file != ventanas_gestor.update_file(m.version) } else { m.file != update_file(m.version) }) { fail refused("file", m.file) }
     if m.size == 0 || m.size > MAX_UPDATE_BYTES { fail refused("too_large", "") }
     if m.sha256.len() != 64 || macos_parts(m.minimum_macos).is_empty() { fail refused("manifest", "") }
     if !macos_at_least(Platform.macos(), m.minimum_macos) { fail refused("macos", m.minimum_macos) }

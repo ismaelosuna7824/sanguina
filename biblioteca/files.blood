@@ -49,7 +49,7 @@ pub fn is_inside_dir(root: str, path: str) -> bool needs { std.sys.Fs } {
             return !is_link
         }
     }
-    try { is_within(canonical(path)?, real_root) } catch { std.sys.IoError { .. } => false }
+    if std.os.target() is .Windows { return ventanas_sistema.is_under(try { canonical(path)? } catch { std.sys.IoError { .. } => "" }, real_root) }; try { is_within(canonical(path)?, real_root) } catch { std.sys.IoError { .. } => false }
 }
 
 /// Opens `path` for reading only if the file that was opened is the one [[is_inside_dir]] would
@@ -80,7 +80,7 @@ priv fn check_opened(root: str, path: str, opened: std.sys.Stat) needs { std.sys
     // A symlink's own metadata never matches the file it leads to.
     let expected = if real_root is .Some(inside) {
         let real = std.sys.Fs.resolve(path)?
-        if !is_within(real, inside) { fail std.sys.io(.Denied, path) }
+        if if std.os.target() is .Windows { !ventanas_sistema.is_under(real, inside) } else { !is_within(real, inside) } { fail std.sys.io(.Denied, path) }
         std.sys.Fs.lstat(real)?
     } else {
         std.sys.Fs.lstat(path)?
@@ -94,12 +94,12 @@ priv fn check_opened(root: str, path: str, opened: std.sys.Stat) needs { std.sys
 /// too: the text may come from there.
 pub fn is_inside_relative(path: str) -> bool {
     let b: [u8] = path
-    if b.len() == 0 || b[0] == '/' || b[0] == '\\' { return false }
+    if b.len() == 0 || b[0] == '/' || b[0] == '\\' { return false }; if std.os.target() is .Windows && path.contains(":") { return false }
     if b.len() >= 2 && b[1] == ':' && std.text.is_ascii_alpha(b[0]) { return false }
     !has_parent_part(path)
 }
 
-priv fn has_parent_part(path: str) -> bool {
+priv fn has_parent_part(path: str) -> bool { if std.os.target() is .Windows && path.contains("\\") { return has_parent_part(path.replace("\\", "/")) }
     for part in std.text.split_views(path, "/") {
         if part == ".." { return true }
     }

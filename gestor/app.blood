@@ -133,8 +133,8 @@ pub fn App.start(move launch: Launch) -> App needs { System } fails { biblioteca
     if damaged is .Some(old) {
         app.startup_toast = .Some(Toast.error(app.texts.with("toast.settingsRecovered", [("path", old.clone())])))
     }
-    if !app.launch.home.is_empty() { repair_autostart(app.launch.home, app.launch.program) }
-    app.settings.start_with_windows = !app.launch.home.is_empty() && is_file(launch_agent_path(app.launch.home))
+    if !(std.os.target() is .Windows) && !app.launch.home.is_empty() { repair_autostart(app.launch.home, app.launch.program) }
+    app.settings.start_with_windows = !app.launch.home.is_empty() && if std.os.target() is .Windows { ventanas_gestor.starts_with_session(app.launch.home) } else { is_file(launch_agent_path(app.launch.home)) }
     clear_trial_root(app.trial_root())
     app.displays = Desktop.displays()
     app.sup.displays = app.display_ids()

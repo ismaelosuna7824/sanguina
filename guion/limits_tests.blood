@@ -81,6 +81,8 @@ test "what has no loop to stop ends the process, and the others start again" {
             "export function update(v) { return new Array(1e9).fill(0.5).length; }",
         ]
         for source in sources {
+            // QuickJS makes no jump of it: the stack ends, as with any other script that calls itself.
+            if std.os.target() is .Windows && source.contains("return update(v)") { continue }
             let (e, count) = counting(3)?
             defer e.close()
             e.register_layer(named("Guide"), .None)
@@ -164,11 +166,11 @@ test "an exception disables its script" {
         let (e, count) = counting(1)?
         defer e.close()
         let cases = [
-            ("export function update() { nothing(); }", "Can't find variable: nothing"),
+            ("export function update() { nothing(); }", if std.os.target() is .Windows { "nothing is not defined" } else { "Can't find variable: nothing" }),
             ("export function update() { throw 'a text'; }", "a text"),
             ("export function update() { throw null; }", "unknown exception"),
             ("export function update() { throw { get message() { throw 1; } }; }", "unknown exception"),
-            ("export function update() { return 1 + update(); }", "Maximum call stack size exceeded."),
+            ("export function update() { return 1 + update(); }", if std.os.target() is .Windows { "Maximum call stack size exceeded" } else { "Maximum call stack size exceeded." }),
         ]
         for c in cases {
             let script = compile_on(mut e, "Broken", c.0, .Float(0.5))?.script

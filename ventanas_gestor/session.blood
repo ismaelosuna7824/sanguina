@@ -1,0 +1,70 @@
+/// Starting with the session: a value of the user's `Run` key, written only when they turn it on and
+/// removed when they turn it off.
+///
+/// The application says at its start what the key holds, in [[STARTS]], and keeps the value pointing to
+/// itself after it moved: see `host_app_win.c`. A run on a data folder of its own has a file in the place of
+/// the key, so that it never reaches the real one.
+namespace ventanas_gestor
+
+/// The variable that is `1` when the user's session starts the application.
+pub const STARTS: str = "SANGUINA_STARTS_WITH_SESSION"
+priv const NAME: str = "Sanguina"
+priv const RUN: str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+/// Where the Task Manager notes what its user turned off.
+priv const APPROVED: str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+
+/// What stands for the key when `home` is not the real folder of the user.
+priv fn stand_in(home: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("USERPROFILE") is .Some(real) && real == home { .None } else { .Some("$home/run.txt") }
+}
+
+/// What the session runs: the program without a window.
+pub fn start_command(program: str) -> str { "\"${program.replace("/", "\\")}\" --minimizado" }
+
+pub fn starts_with_session(home: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if stand_in(home) is .Some(file) { is_file(file) } else { std.sys.Env.var(STARTS) == .Some("1") }
+}
+
+/// Turns it on or off for the user whose home is `home`; `now` becomes `on` unless the result is an error
+/// message.
+pub fn set_start_with_session(home: str, program: str, on: bool, mut now: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if home.is_empty() { return .Some("no home folder") }
+    // Nothing is written for a user who never wanted it.
+    if !on && !now { return .None }
+    let failed = ""
+    if stand_in(home) is .Some(file) {
+        try {
+            if on {
+                std.sys.Fs.make_dir_all(home)?
+                std.sys.write_text(file, start_command(program))?
+            } else if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
+        } catch { e => failed = "$e" }
+    } else if on {
+        // Otherwise the Task Manager keeps it off.
+        let _ = registry(["delete", APPROVED, "/v", NAME, "/f"])
+        failed = registry(["add", RUN, "/v", NAME, "/t", "REG_SZ", "/d", start_command(program), "/f"])
+    } else {
+        failed = registry(["delete", RUN, "/v", NAME, "/f"])
+        // Somebody else may have deleted it already.
+        if !failed.is_empty() && !registry(["query", RUN, "/v", NAME]).is_empty() { failed = "" }
+        let _ = registry(["delete", APPROVED, "/v", NAME, "/f"])
+    }
+    if !failed.is_empty() { return .Some(failed) }
+    now = on
+    .None
+}
+
+/// Runs `reg.exe`; the result is its complaint, empty when it worked.
+priv fn registry(args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("reg.exe")
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10_000_000_000
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => return "$e" }
+    if out.status == .Code(0) { return "" }
+    let why = std.text.trim_view(out.stderr).to_owned()
+    if why.is_empty() { "reg.exe failed" } else { why }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .File } catch { std.sys.IoError { .. } => false }
+}

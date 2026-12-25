@@ -1,0 +1,97 @@
+/// The shaders of the tests in HLSL.
+namespace grafica
+
+const FLAT_HLSL: str = r#"
+cbuffer U : register(b0) { float4 rect; float4 color; float depth; };
+float4 vs(uint i : SV_VertexID) : SV_Position {
+    float2 c = float2(i == 1 || i == 2 || i == 4, i == 2 || i == 4 || i == 5);
+    return float4(lerp(rect.xy, rect.zw, c), depth, 1);
+}
+float4 fs() : SV_Target0 { return color; }
+"#
+
+const PICTURE_HLSL: str = r#"
+cbuffer U : register(b0) { float level; float scale; };
+Texture2D<float4> t : register(t0);
+SamplerState s : register(s0);
+struct V { float4 at : SV_Position; float2 uv : UV; };
+V vs(uint i : SV_VertexID) {
+    V v;
+    v.uv = float2((i << 1) & 2, i & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+float4 fs(V v) : SV_Target0 { return t.SampleLevel(s, v.uv * scale, level); }
+"#
+
+const INSTANCED_HLSL: str = r#"
+struct In { float2 corner : ATTRIBUTE0; float2 at : ATTRIBUTE3; float4 color : ATTRIBUTE7; };
+struct V { float4 at : SV_Position; float4 color : COLOR; };
+V vs(In v) {
+    V o;
+    o.at = float4(v.corner * 0.25 + v.at, 0, 1);
+    o.color = v.color;
+    return o;
+}
+float4 fs(V v) : SV_Target0 { return v.color; }
+"#
+
+const EMPTY_SLOTS_HLSL: str = r#"
+Texture2D<float4> a : register(t2);
+SamplerState s : register(s2);
+TextureCube<float4> b : register(t3);
+SamplerState r : register(s3);
+float4 vs(uint i : SV_VertexID) : SV_Position { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }
+float4 fs() : SV_Target0 { return float4(a.Sample(s, float2(0.5, 0.5)).rg, b.Sample(r, float3(0, 1, 0)).ba); }
+"#
+
+const LOOKUP_HLSL: str = r#"
+cbuffer U : register(b0) { float4 at[8]; };
+Texture3D<float4> t : register(t0);
+SamplerState s : register(s0);
+float4 vs(uint i : SV_VertexID) : SV_Position { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }
+float4 fs(float4 p : SV_Position) : SV_Target0 {
+    float4 a = at[(int)p.x];
+    return t.SampleLevel(s, a.xyz, a.w);
+}
+"#
+
+/// The one of the two sources that the system takes.
+fn native(msl: str, hlsl: str) -> str { if std.os.target() is .Windows { hlsl.clone() } else { msl.clone() } }
+
+test "samples in a loop that does not unroll read their largest level" {
+    if !(std.os.target() is .Windows) { return }
+    provide { Metal } {
+        let g = Gpu.open()?
+        defer Gpu.close(move g)
+        let loop_of = r#"
+cbuffer U : register(b0) { float rounds; };
+Texture2D<float4> t : register(t0);
+SamplerState s : register(s0);
+#ifdef LOOPS_WITHOUT_GRADIENTS
+#define LOOK(uv) t.SampleLevel(s, uv, 0)
+#else
+#define LOOK(uv) t.Sample(s, uv)
+#endif
+float4 vs(uint i : SV_VertexID) : SV_Position { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }
+float4 fs(float4 p : SV_Position) : SV_Target0 {
+    float4 sum = 0;
+    float left = rounds;
+    while (left > 0) { sum += LOOK(p.xy * left) * 0.25; left -= 1; if (sum.a > 9) break; }
+    return sum;
+}
+"#
+        let t = canvas(mut g, 2)?
+        let p = ready(mut g, PipelineDesc { msl: loop_of, vertex: "vs", fragment: "fs" })
+        let still = g.solid([200, 100, 0, 255])?
+        let f = Frame.new()
+        f.begin_pass(cleared(t, [0.0, 0.0, 0.0, 0.0]))
+        f.set_pipeline(p)
+        f.set_uniforms(.Fragment, floats([2.0, 0.0, 0.0, 0.0]))
+        f.set_texture(.Fragment, 0, still)
+        f.draw(3, 1)
+        f.end_pass()
+        let _ = g.submit(mut f)?
+        assert gap(pixel(g.read_rgba(t)?, 2, 1, 1), [100, 50, 0, 128]) <= 1
+    }
+}

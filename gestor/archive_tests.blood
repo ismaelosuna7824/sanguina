@@ -7,7 +7,7 @@ test "a member cannot leave the folder" {
 
 /// Packs `dir` with the system's `bsdtar`.
 priv fn pack(dir: str, archive: str) needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("/usr/bin/bsdtar")
+    let cmd = std.sys.command(if std.os.target() is .Windows { "tar.exe" } else { "/usr/bin/bsdtar" })
     cmd.args = ["--no-xattrs", "--format", if archive.ends_with(".7z") { "7zip" } else { "zip" }, "-cf", archive.clone(), "-C", dir.clone(), "."]
     let out = std.sys.Process.run_status(cmd)?
     assert out.status == .Code(0)
@@ -17,12 +17,12 @@ test "a packed folder keeps its project file, from zip and 7z" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-pack")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let manifest = "{\"title\":\"Zipped Good\",\"type\":\"web\",\"file\":\"index.html\",\"tags\":[\"Abstract\"]}"
         write_file("$root/src/My Wallpaper/project.json", manifest)?
         write_file("$root/src/My Wallpaper/index.html", "<html></html>")?
         write_file("$root/src/My Wallpaper/media/a.js", "//")?
-        std.sys.Fs.symlink("/etc/passwd", "$root/src/My Wallpaper/leak.txt")?
+        put_link("/etc/passwd", "$root/src/My Wallpaper/leak.txt")?
         for name in ["folder.zip", "folder.7z"] {
             pack("$root/src", "$root/$name")?
             let got = import_archive("$root/$name", "$root/downloads")?
@@ -39,7 +39,7 @@ test "a model without a project file gets one" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-model")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         write_file("$root/src/Hiyori/runtime/Hiyori.model3.json", "{\"Version\":3}")?
         pack("$root/src", "$root/HiyoriSample.zip")?
         let got = import_archive("$root/HiyoriSample.zip", "$root/downloads")?
@@ -53,7 +53,7 @@ test "a damaged archive keeps what an earlier import made" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-again")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         write_file("$root/src/index.html", "<html>${"some text ".repeat(200)}</html>")?
         pack("$root/src", "$root/web.zip")?
         let first = import_archive("$root/web.zip", "$root/downloads")?
@@ -73,7 +73,7 @@ test "a broken project file is replaced, and programs alone are refused" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-broken")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         write_file("$root/src/project.json", "{nope")?
         write_file("$root/src/a.mp4", "video")?
         pack("$root/src", "$root/clip.zip")?

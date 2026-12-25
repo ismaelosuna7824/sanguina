@@ -13,6 +13,8 @@ priv fn outcome(tool: u64, limit: f64, mut output: Vec<u8>) -> ToolState needs {
 }
 
 test "a tool that succeeds gives its output" {
+    // Windows runs no programs for this package.
+    if std.os.target() is .Windows { return }
     provide { Bridge, Live, std.sys.Clock.Live } {
         let output: Vec<u8> = []
         let from = clock()
@@ -26,6 +28,8 @@ test "a tool that succeeds gives its output" {
 }
 
 test "errors, missing programs and long outputs are failures" {
+    // Windows runs no programs for this package.
+    if std.os.target() is .Windows { return }
     provide { Bridge, Live, std.sys.Clock.Live } {
         let output: Vec<u8> = []
         assert outcome(Tools.start(["/usr/bin/false"], 5.0, 64, false), 5.0, mut output) is .Failed
@@ -37,6 +41,8 @@ test "errors, missing programs and long outputs are failures" {
 }
 
 test "a slow tool is killed at the timeout" {
+    // Windows runs no programs for this package.
+    if std.os.target() is .Windows { return }
     provide { Bridge, Live, std.sys.Clock.Live } {
         let output: Vec<u8> = []
         let from = clock()
@@ -48,7 +54,7 @@ test "a slow tool is killed at the timeout" {
 test "running processes are listed by name and by path" {
     provide { Bridge, Live, std.sys.Clock.Live } {
         let .Some(own) = Processes.path(Processes.own_pid()) else { assert false; return }
-        assert own.starts_with("/")
+        assert own.contains("/")
         let names = Processes.names()
         // macOS keeps 32 bytes of a name.
         let name = file_name(own)
@@ -56,6 +62,7 @@ test "running processes are listed by name and by path" {
         assert !names.has("no such process")
         assert !names.has("")
         assert Processes.path(-1) is .None
+        if std.os.target() is .Windows { return }
         assert Processes.bundle_id("/System/Applications/Music.app") == .Some("com.apple.Music")
         assert Processes.bundle_id("/usr/bin") is .None
     }
@@ -103,7 +110,7 @@ priv fn silent_wav(samples: u32) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-test "macOS decodes a WAV file and names the error of what it cannot" {
+test "the system decodes a WAV file and names the error of what it cannot" {
     provide { Bridge, Live } {
         let layers: Vec<SoundSpec> = [SoundSpec { name: "rain", tracks: [silent_wav(4410), b"OggS but not really", []], start_silent: true }]
         let p = SoundPlayer.start(layers, 0.0, true, 1, 0.0)

@@ -12,7 +12,7 @@ pub fn play(mut x: Session, o: Options) needs {
     let src = open_source(o.path, steam)?
     if src.kind != .Shader && !o.given.is_empty() { fail failure(.UnknownParameter, o.given[0].name) }
     x.open()?
-    match src.kind {
+    if std.os.target() is .Windows { if src.kind == .PageVideo { let (mw, mh): (u32, u32) = (0, 0); if Host.video(std.bytes.of_str(src.path), mut mw, mut mh) == 0 { src.kind = .Video } } }; match src.kind {
         .Shader => run_shader(mut x, src.path, o.given)?
         .Image => run_image(mut x, src.path)?
         .Video => run_video(mut x, src.path)?
@@ -120,7 +120,7 @@ priv struct ShaderCode { msl: str, schema: shader.Schema }
 /// Translates a shader and checks the names of the parameters that the arguments give it.
 priv fn compile_shader(path: str, given: [shader.Setting]) -> ShaderCode needs { std.sys.Fs } fails { Failure } {
     let text = std.sys.Fs.read_text(path) catch { _ => fail failure(.UnreadableFile, path) }
-    let code = try { ShaderCode { msl: shader.load_source("fondo", text)?.msl()?, schema: schema_of(text)? } } catch { shader.Error { msg, line } => fail failure(.ShaderFailed, "$line: $msg") }
+    let code = try { ShaderCode { msl: if std.os.target() is .Windows { ventanas.shader_hlsl(shader.load_source("fondo", text)?.msl()?) } else { shader.load_source("fondo", text)?.msl()? }, schema: schema_of(text)? } } catch { shader.Error { msg, line } => fail failure(.ShaderFailed, "$line: $msg") }
     for g in given { if code.schema.find(g.name) is .None { fail failure(.UnknownParameter, g.name) } }
     code
 }

@@ -1,11 +1,11 @@
-/// `audio`: system audio spectrum, now-playing information and wallpaper sounds on macOS.
+/// `audio`: system audio spectrum, now-playing information and wallpaper sounds.
 Package {
     name: "audio"
     version: "0.1.0"
     entry: "audio.probe.main"
     caps: [.Fs, .Env, .Stdio]
     test_caps: [.Clock]
-    deps: [Dep { name: "image", source: .Blood }]
+    deps: [Dep { name: "ventanas" }, Dep { name: "image", source: .Blood }]
     ffi: Ffi {
         symbols: ["audio_*"]
         macos: Link {
@@ -13,6 +13,11 @@ Package {
             include_dirs: ["."]
             c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
             frameworks: ["Foundation", "AudioToolbox", "CoreAudio"]
+        }
+        windows: Link {
+            c_sources: ["audio_win.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DCOBJMACROS", "-D_CRT_SECURE_NO_WARNINGS"]
         }
     }
 }

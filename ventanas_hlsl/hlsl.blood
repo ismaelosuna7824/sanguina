@@ -1,0 +1,933 @@
+/// Writes checked units as HLSL for shader model 5, the counterpart of `emit.blood` of
+/// `traductor`. Only reached on Windows.
+///
+/// HLSL has mutable globals, so uniforms, textures, varyings and globals are just that. Names the
+/// shader chose end in `_` (local), `_g` (global), `_f` (functions) or `_s` (structs). Arrays travel
+/// in structs, because functions cannot return them. Each stage stands between `#ifdef`s: they are
+/// compiled one by one, with `STAGE_VERTEX` or `STAGE_FRAGMENT` defined.
+namespace ventanas_hlsl
+
+/// Statements that `switch` may repeat, as HLSL has no cases that fall into the next one.
+priv const MAX_REPEATED: u64 = 4096
+
+/// The text being written, and what it turned out to need.
+priv struct Hlsl {
+    o: traductor.Out = traductor.Out {}
+    /// Statements that have to run before the one being written.
+    before: str = ""
+    /// What the call being written has to do first.
+    before_call: str = ""
+    /// What `continue` sets inside of a `switch`, which cannot have one; empty out of them.
+    again: str = ""
+    /// Whether [[Hlsl.before]] has a place to go.
+    lifts: bool = true
+    /// Depth of the statement being written.
+    level: u64 = 0
+    names: u64 = 0
+    /// Names and texts of the functions that types and conversions need.
+    helpers: Vec<str> = []
+    helper_text: str = ""
+    /// Inside of the initializer of a constant.
+    is_constant: bool = false
+    repeated: u64 = 0
+}
+
+/// [[traductor.translate]] with HLSL for shader model 5 in the place of its MSL. `given` are its combos, each a
+/// `name=value`, with zeros between them: a map in the call would change the binaries for macOS.
+pub fn translate(
+    vertex: traductor.Source,
+    fragment: traductor.Source,
+    given: str,
+    resolve: str -> Option<str> fails E,
+) -> traductor.Shader fails { E, traductor.Error } {
+    let lines: Vec<str> = []
+    // The first one of each name counts.
+    for one in given.split("\0") {
+        let at = one.find("=") ?? continue
+        lines.push("// [COMBO] {\"combo\":${std.json.encode(one[0..at].clone())},\"default\":${one[at + 1..one.len()]}}")
+    }
+    lines.append_move(vertex.text.lines())
+    lines.append_move(fragment.text.lines())
+    let shared = traductor.combo_defaults(lines)
+    let vs = traductor.compile(.Vertex, vertex, shared, resolve)?
+    let fs = traductor.compile(.Fragment, fragment, shared, resolve)?
+    let link = traductor.link_varyings(vs)?
+    let text = hlsl_head(link)
+    text.push(hlsl_stage(vs, link)?)
+    text.push(hlsl_stage(fs, link)?)
+    traductor.Shader { msl: text, vertex: traductor.reflect(vs, link), fragment: traductor.reflect(fs, link) }
+}
+
+/// [[traductor.translate_stage]] with HLSL for shader model 5 in the place of its MSL.
+pub fn translate_stage(
+    stage: traductor.Stage,
+    source: traductor.Source,
+    combos: std.BTreeMap<str, i64>,
+    resolve: str -> Option<str> fails E,
+) -> traductor.StageShader fails { E, traductor.Error } {
+    let unit = traductor.compile(stage, source, combos, resolve)?
+    let link = traductor.link_varyings(unit)?
+    let text = hlsl_head(link)
+    text.push(hlsl_stage(unit, link)?)
+    traductor.StageShader { msl: text, info: traductor.reflect(unit, link) }
+}
+
+priv fn hlsl_type(u: traductor.Unit, ty: traductor.Ty) -> str {
+    match ty {
+        .Num { n: 1, .. } => traductor.type_text(u, ty)
+        .Num { k, n } => match k { .Bool => "bool$n", .Int => "int$n", .Uint => "uint$n", .Float => "float$n" }
+        .Mat { c, r } => "float${c}x$r"
+        .Array(i) => "we_a$i"
+        .Struct(i) => "${traductor.name_text(u, u.structs[i.to_u64()].name)}_s"
+        .Sampler(d) => match d { .Flat => "Texture2D<float4>", .Cube => "TextureCube<float4>", .Volume => "Texture3D<float4>" }
+        .Void => "void"
+    }
+}
+
+priv fn hlsl_sym(u: traductor.Unit, sym: u32) -> str {
+    let s = u.syms[sym.to_u64()]
+    let word = traductor.name_text(u, s.name)
+    match s.place {
+        .Local | .Param | .OutParam | .CaseLocal => if s.copy > 0 { "${word}_${s.copy}" } else { "${word}_" }
+        _ => "${word}_g"
+    }
+}
+
+priv fn hlsl_zero(u: traductor.Unit, ty: traductor.Ty) -> str { "(${hlsl_type(u, ty)})0" }
+
+// ---- helpers
+
+/// Whether `name` still has to be written, and remembers that it is.
+priv fn Hlsl.wants(mut h: Hlsl, name: str) -> bool {
+    if h.helpers.contains(name) { return false }
+    h.helpers.push(name.clone())
+    true
+}
+
+/// A function that builds a struct or an array from its parts, and its name.
+priv fn hlsl_maker(u: traductor.Unit, ty: traductor.Ty, mut h: Hlsl) -> str {
+    let kind = hlsl_type(u, ty)
+    let name = "we_make_$kind"
+    if !h.wants(name) { return name }
+    let params: Vec<str> = []
+    let body = ""
+    match ty {
+        .Array(i) => {
+            let a = u.arrays[i.to_u64()]
+            for k in 0..a.len {
+                params.push("${hlsl_type(u, a.of)} p$k")
+                body.push(" r.v[$k] = p$k;")
+            }
+        }
+        .Struct(i) => {
+            let members = u.structs[i.to_u64()].members.clone()
+            for k in 0..members.len() {
+                params.push("${hlsl_type(u, members[k].ty)} p$k")
+                body.push(" r.${traductor.name_text(u, members[k].name)}_ = p$k;")
+            }
+        }
+        _ => {}
+    }
+    h.helper_text.push("$kind $name(${std.text.join(params, ", ")}) { $kind r;$body return r; }\n")
+    name
+}
+
+/// Chooses between two structs or arrays, which `?:` does not take.
+priv fn hlsl_chooser(u: traductor.Unit, ty: traductor.Ty, mut h: Hlsl) -> str {
+    let kind = hlsl_type(u, ty)
+    let name = "we_pick_$kind"
+    if h.wants(name) { h.helper_text.push("$kind $name(bool c, $kind a, $kind b) { if (c) { return a; } return b; }\n") }
+    name
+}
+
+/// Grows a matrix with the identity.
+priv fn hlsl_grower(from: (u8, u8), to: (u8, u8), mut h: Hlsl) -> str {
+    let name = "we_grow_${from.0}${from.1}_${to.0}${to.1}"
+    if !h.wants(name) { return name }
+    let cells: Vec<str> = []
+    for c in 0..to.0 { for r in 0..to.1 {
+        cells.push(if c < from.0 && r < from.1 { "m[$c][$r]" } else if c == r { "1.0" } else { "0.0" })
+    } }
+    h.helper_text.push("float${to.0}x${to.1} $name(float${from.0}x${from.1} m) { return float${to.0}x${to.1}(${std.text.join(cells, ", ")}); }\n")
+    name
+}
+
+/// Whether a place is chosen at run time.
+priv fn is_chosen(u: traductor.Unit, id: u32) -> bool {
+    match traductor.node(u, id).ex {
+        .Swizzle { of, .. } | .Field { of, .. } => is_chosen(u, of)
+        .Index { of, at } => !(traductor.node(u, at).known is .Int(_)) || is_chosen(u, of)
+        _ => false
+    }
+}
+
+/// How a place is reached from its variable, which is `r`: the loops that look for the parts chosen
+/// at run time, their numbers as arguments, and the way to it.
+priv struct Way { root: u32 = 0, loops: str = "", params: str = "", args: str = "", place: str = "", n: u32 = 0 }
+
+priv fn hlsl_way(u: traductor.Unit, id: u32, mut w: Way, mut h: Hlsl) fails { traductor.Error } {
+    let e = traductor.node(u, id)
+    match e.ex {
+        .Swizzle { of, lanes } => {
+            hlsl_way(u, of, mut w, mut h)?
+            let .Num { n, .. } = e.ty else { return }
+            w.place.push(".")
+            for i in 0..n.to_u32() { w.place.push(traductor.LANES[((lanes >> (i * 2)) & 3).to_u64()]) }
+        }
+        .Field { of, member } => {
+            hlsl_way(u, of, mut w, mut h)?
+            if traductor.type_of(u, of) is .Struct(s) { w.place.push(".${traductor.name_text(u, u.structs[s.to_u64()].members[member.to_u64()].name)}_") }
+        }
+        .Index { of, at } => {
+            hlsl_way(u, of, mut w, mut h)?
+            let base = traductor.type_of(u, of)
+            let k = ""
+            if traductor.node(u, at).known is .Int(i) { k = "$i" } else {
+                let len: u32 = match base { .Array(i) => u.arrays[i.to_u64()].len, .Mat { c, .. } => c.to_u32(), .Num { n, .. } => n.to_u32(), _ => 1 }
+                k = "k${w.n}"
+                w.loops.push("[unroll] for (uint $k = 0u; $k < ${len}u; ++$k) if ($k == i${w.n}) ")
+                w.params.push(", uint i${w.n}")
+                w.args.push(", we_at(${hlsl_text(u, at, mut h)?}, ${len}u)")
+                w.n += 1
+            }
+            w.place.push(if base is .Array(_) { ".v[$k]" } else { "[$k]" })
+        }
+        .Var(sym) => w.root = sym
+        _ => {}
+    }
+}
+
+/// Direct3D only writes to places that are known when it compiles, once it has unrolled the loops.
+/// `change` is what happens to the place, `@`, and the function returns `result`.
+priv fn hlsl_writer(u: traductor.Unit, to: u32, value: Option<str>, change: str, result: str, mut h: Hlsl) -> str fails { traductor.Error } {
+    let w = Way {}
+    hlsl_way(u, to, mut w, mut h)?
+    let kind = hlsl_type(u, traductor.type_of(u, to))
+    let param = if value.is_some() { ", $kind x" } else { "" }
+    let text = "(inout ${hlsl_type(u, u.syms[w.root.to_u64()].ty)} r${w.params}$param) { $kind was = (${kind})0; ${w.loops}{ was = r${w.place}; r${w.place} = $change; } return $result; }\n"
+    let known = h.helpers.find_index({ t => t == text })
+    let at = known ?? h.helpers.len()
+    if known.is_none() {
+        h.helpers.push(text.clone())
+        h.helper_text.push("$kind we_set$at$text")
+    }
+    "we_set$at(${hlsl_sym(u, w.root)}${w.args}${if value is .Some(v) { ", $v" } else { "" }})"
+}
+
+/// The arguments of a call. A place that is chosen at run time travels in a variable of its own, and
+/// `after` writes it back.
+priv fn hlsl_arguments(u: traductor.Unit, f: u32, args: u32, n: u32, line: u32, mut after: Vec<str>, mut h: Hlsl) -> str fails { traductor.Error } {
+    let parts: Vec<str> = []
+    for i in 0..n {
+        let id = u.lists[(args + i).to_u64()]
+        let text = hlsl_text(u, id, mut h)?
+        if u.funcs[f.to_u64()].params[i.to_u64()].out && is_chosen(u, id) {
+            let name = h.new_temp(u, traductor.type_of(u, id), line)?
+            h.before_call.push("$name = $text, ")
+            after.push(hlsl_writer(u, id, .Some(name.clone()), "x", "x", mut h)?)
+            parts.push(name)
+        } else {
+            parts.push(text)
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+/// A variable declared before the statement being written.
+priv fn Hlsl.new_temp(mut h: Hlsl, u: traductor.Unit, ty: traductor.Ty, line: u32) -> str fails { traductor.Error } {
+    if !h.lifts { fail traductor.unit_error(u, line, .Unsupported, "Direct3D cannot do this in the step of a loop or the end of a `do`") }
+    h.names += 1
+    let name = "_t${h.names}"
+    h.before.push("${"    ".repeat(h.level)}${hlsl_type(u, ty)} $name = ${hlsl_zero(u, ty)};\n")
+    name
+}
+
+/// Copies a uniform array, which keeps one element per 16 bytes, into its own type.
+priv fn hlsl_loader(u: traductor.Unit, sym: u32, array: u32, mut h: Hlsl) -> str {
+    let name = "we_load_${hlsl_sym(u, sym)}"
+    if !h.wants(name) { return name }
+    let a = u.arrays[array.to_u64()]
+    let kind = hlsl_type(u, .Array(array))
+    h.helper_text.push("$kind $name() { $kind r; for (uint i = 0u; i < ${a.len}u; ++i) { r.v[i] = ${hlsl_element(u, sym, a.of, "i")}; } return r; }\n")
+    name
+}
+
+/// Element `at` of a uniform array.
+priv fn hlsl_element(u: traductor.Unit, sym: u32, of: traductor.Ty, at: str) -> str {
+    let lanes = match of { .Num { n: 1, .. } => ".x", .Num { n: 2, .. } => ".xy", .Num { n: 3, .. } => ".xyz", _ => "" }
+    "${hlsl_sym(u, sym)}[$at]$lanes"
+}
+
+// ---- expressions
+
+/// The text of an expression, whose statements to run before go to `h.before`.
+priv fn hlsl_text(u: traductor.Unit, id: u32, mut h: Hlsl) -> str fails { traductor.Error } {
+    let outer = std.mem.take(mut h.o.text)
+    h.put_expr(u, id)?
+    std.mem.replace(mut h.o.text, move outer)
+}
+
+priv fn hlsl_run(u: traductor.Unit, from: u32, n: u32, mut h: Hlsl) -> str fails { traductor.Error } {
+    let parts: Vec<str> = []
+    for i in 0..n { parts.push(hlsl_text(u, u.lists[(from + i).to_u64()], mut h)?) }
+    std.text.join(parts, ", ")
+}
+
+/// Whether evaluating an expression that GLSL would skip can be noticed.
+priv fn is_skipped(u: traductor.Unit, id: u32) -> bool { traductor.node(u, id).effect }
+
+/// Evaluates `y` only if `x` is `when`: HLSL evaluates both sides of `&&`, `||` and `?:`.
+priv fn Hlsl.lift(mut h: Hlsl, u: traductor.Unit, line: u32, ty: traductor.Ty, first: str, yes: Option<u32>, no: Option<u32>) -> str fails { traductor.Error } {
+    if !h.lifts { fail traductor.unit_error(u, line, .Unsupported, "Direct3D cannot do this in the step of a loop or the end of a `do`") }
+    h.names += 1
+    let name = "_t${h.names}"
+    let kind = hlsl_type(u, ty)
+    let start = "    ".repeat(h.level)
+    // `&&` and `||` keep the first side when the other one is skipped.
+    let keeps = yes.is_none() || no.is_none()
+    h.before.push(if keeps { "$start$kind $name = $first;\n" } else { "$start$kind $name = ${hlsl_zero(u, ty)};\n" })
+    let outer = std.mem.take(mut h.before)
+    h.level += 1
+    let sides: Vec<str> = []
+    for side in [yes, no] {
+        if side is .Some(id) {
+            let text = hlsl_text(u, id, mut h)?
+            let more = std.mem.take(mut h.before)
+            sides.push("$more$start    $name = $text;\n")
+        } else {
+            sides.push("")
+        }
+    }
+    h.level -= 1
+    let cond = if keeps { name.clone() } else { first.clone() }
+    if !sides[0].is_empty() {
+        outer.push("${start}if ($cond) {\n${sides[0]}$start}")
+        outer.push(if sides[1].is_empty() { "\n" } else { " else {\n${sides[1]}$start}\n" })
+    } else {
+        outer.push("${start}if (!$cond) {\n${sides[1]}$start}\n")
+    }
+    h.before = outer
+    name
+}
+
+priv fn Hlsl.put(mut h: Hlsl, s: str) { h.o.text.push(s) }
+
+priv fn Hlsl.put_binary(mut h: Hlsl, u: traductor.Unit, op: traductor.P, x: u32, y: u32, ty: traductor.Ty, line: u32) fails { traductor.Error } {
+    let tx = traductor.type_of(u, x)
+    let ty_y = traductor.type_of(u, y)
+    if op is .AndAnd | .OrOr && is_skipped(u, y) {
+        let first = hlsl_text(u, x, mut h)?
+        let name = if op == .AndAnd { h.lift(u, line, traductor.BOOL, first, .Some(y), .None)? } else { h.lift(u, line, traductor.BOOL, first, .None, .Some(y))? }
+        h.put(name)
+        return
+    }
+    let a = hlsl_text(u, x, mut h)?
+    let b = hlsl_text(u, y, mut h)?
+    let whole = tx is .Num { k: .Int | .Uint, .. }
+    if op == .Mul && (tx is .Mat { .. } || ty_y is .Mat { .. }) && !(tx is .Num { n: 1, .. }) && !(ty_y is .Num { n: 1, .. }) {
+        h.put("mul($b, $a)")
+        return
+    }
+    match op {
+        .Div if whole => h.put("we_div($a, $b)")
+        .Rem => h.put("we_left($a, $b)")
+        .Shl | .Shr => h.put("($a ${traductor.op_text(op)} ($b & 31))")
+        _ => {
+            // GLSL compares whole vectors; HLSL compares components.
+            let joined = ty == traductor.BOOL && tx is .Num { n, .. } && n > 1
+            if joined { h.put(if op == .Eq { "all" } else { "any" }) }
+            h.put("($a ${traductor.op_text(op)} $b)")
+        }
+    }
+}
+
+priv fn Hlsl.put_cast(mut h: Hlsl, u: traductor.Unit, x: u32, to: traductor.Ty) fails { traductor.Error } {
+    let from = traductor.type_of(u, x)
+    let text = hlsl_text(u, x, mut h)?
+    if to is .Mat { c, r } && from is .Mat { c: c2, r: r2 } {
+        h.put(if c <= c2 && r <= r2 { "((${hlsl_type(u, to)})$text)" } else { "${hlsl_grower((c2, r2), (c, r), mut h)}($text)" })
+        return
+    }
+    // Conversions from traductor.floats stop at the limits of the whole numbers, and NaN is 0.
+    h.put(if to is .Num { k: .Bool, .. } { "($text != ${hlsl_zero(u, from)})" } else { "((${hlsl_type(u, to)})($text))" })
+}
+
+priv fn Hlsl.put_native(mut h: Hlsl, u: traductor.Unit, name: str, args: u32, n: u32, ty: traductor.Ty) fails { traductor.Error } {
+    let op = match name { "we::mat_div" => "/", "we::mat_add" => "+", "we::mat_sub" => "-", _ => "" }
+    if !op.is_empty() {
+        let a = hlsl_text(u, u.lists[args.to_u64()], mut h)?
+        let b = hlsl_text(u, u.lists[(args + 1).to_u64()], mut h)?
+        h.put("($a $op $b)")
+        return
+    }
+    // The compiler rounds the halves of constants away from zero, and the GPU to the even neighbour.
+    if name == "metal::rint" && traductor.node(u, u.lists[args.to_u64()]).known is .Real(x) && traductor.known_text(.Real(std.f64.round_ties_even(x)), ty) is .Some(s) {
+        h.put(s)
+        return
+    }
+    let list = hlsl_run(u, args, n, mut h)?
+    if name.starts_with("we::mat_from") { h.put("${hlsl_type(u, ty)}($list)"); return }
+    if name.starts_with("we::tex") {
+        let suffix = match traductor.type_of(u, u.lists[args.to_u64()]) { .Sampler(.Cube) => "cube", .Sampler(.Volume) => "volume", _ => "flat" }
+        h.put("we_${name["we::".len()..name.len()]}_$suffix($list)")
+        return
+    }
+    if name.starts_with("as_type") {
+        h.put(match ty { .Num { k: .Int, .. } => "asint", .Num { k: .Uint, .. } => "asuint", _ => "asfloat" })
+    } else if name.starts_with("we::") {
+        h.put("we_${name["we::".len()..name.len()]}")
+    } else {
+        h.put(match name {
+            "metal::fract" => "frac"
+            "metal::mix" => "lerp"
+            "metal::rint" => "round"
+            "metal::dfdx" => "ddx"
+            "metal::dfdy" => "ddy"
+            "metal::fma" => "mad"
+            "metal::isnan" => "we_isnan"
+            "metal::isinf" => "we_isinf"
+            "metal::asinh" => "we_asinh"
+            "metal::acosh" => "we_acosh"
+            "metal::atanh" => "we_atanh"
+            _ => name["metal::".len()..name.len()]
+        })
+    }
+    h.put("($list)")
+}
+
+priv fn Hlsl.put_index(mut h: Hlsl, u: traductor.Unit, of: u32, at: u32) fails { traductor.Error } {
+    let base = traductor.node(u, of)
+    let len: u32 = match base.ty {
+        .Array(i) => u.arrays[i.to_u64()].len
+        .Mat { c, .. } => c.to_u32()
+        .Num { n, .. } => n.to_u32()
+        _ => 1
+    }
+    let place = if traductor.node(u, at).known is .Int(i) { "$i" } else { "we_at(${hlsl_text(u, at, mut h)?}, ${len}u)" }
+    if base.ex is .Var(sym) && u.syms[sym.to_u64()].place == .Uniform && base.ty is .Array(i) {
+        h.put(hlsl_element(u, sym, u.arrays[i.to_u64()].of, place))
+        return
+    }
+    h.put_expr(u, of)?
+    h.put(if base.ty is .Array(_) { ".v[$place]" } else { "[$place]" })
+}
+
+priv fn Hlsl.put_var(mut h: Hlsl, u: traductor.Unit, sym: u32, ty: traductor.Ty) {
+    let name = hlsl_sym(u, sym)
+    if ty is .Sampler(_) { h.put("${name}tx, ${name}sm"); return }
+    if u.syms[sym.to_u64()].place != .Uniform { h.put(name); return }
+    match ty {
+        .Num { k: .Bool, .. } => h.put("($name != 0u)")
+        .Mat { c, r: 2 } => {
+            let rows = ["${name}[$i].xy" for i in 0..c.to_u32()]
+            h.put("float${c}x2(${std.text.join(rows, ", ")})")
+        }
+        .Array(i) => h.put("${hlsl_loader(u, sym, i, mut h)}()")
+        _ => h.put(name)
+    }
+}
+
+priv fn Hlsl.put_build(mut h: Hlsl, u: traductor.Unit, ty: traductor.Ty, args: u32, n: u32) fails { traductor.Error } {
+    let list = hlsl_run(u, args, n, mut h)?
+    match ty {
+        .Array(_) | .Struct(_) => h.put(if h.is_constant { "{ $list }" } else { "${hlsl_maker(u, ty, mut h)}($list)" })
+        // One number fills a vector, and the diagonal of a matrix.
+        .Num { .. } if n == 1 => h.put("((${hlsl_type(u, ty)})($list))")
+        .Mat { c, r } if n == 1 => {
+            let cells: Vec<str> = []
+            for i in 0..c { for k in 0..r { cells.push(if i == k { "1.0" } else { "0.0" }) } }
+            h.put("($list * ${hlsl_type(u, ty)}(${std.text.join(cells, ", ")}))")
+        }
+        _ => h.put("${hlsl_type(u, ty)}($list)")
+    }
+}
+
+priv fn Hlsl.put_expr(mut h: Hlsl, u: traductor.Unit, id: u32) fails { traductor.Error } {
+    let e = traductor.node(u, id)
+    if !(e.ex is .Real(_)) && !e.effect && traductor.known_text(e.known, e.ty) is .Some(s) { h.put(s); return }
+    match e.ex {
+        .Real(text) => h.put(traductor.name_text(u, text))
+        .Int(_) | .Bool(_) => {}
+        .Var(sym) => h.put_var(u, sym, e.ty)
+        .Swizzle { of, lanes } => {
+            h.put_expr(u, of)?
+            h.put(".")
+            let .Num { n, .. } = e.ty else { return }
+            for i in 0..n.to_u32() { h.put(traductor.LANES[((lanes >> (i * 2)) & 3).to_u64()]) }
+        }
+        .Index { of, at } => h.put_index(u, of, at)?
+        .Field { of, member } => {
+            h.put_expr(u, of)?
+            if traductor.type_of(u, of) is .Struct(s) { h.put(".${traductor.name_text(u, u.structs[s.to_u64()].members[member.to_u64()].name)}_") }
+        }
+        .Unary { op, x } => {
+            let text = hlsl_text(u, x, mut h)?
+            h.put("(${traductor.op_text(op)}$text)")
+        }
+        .Binary { op, x, y } => h.put_binary(u, op, x, y, e.ty, e.line)?
+        .Cond { cond, yes, no } => {
+            let c = hlsl_text(u, cond, mut h)?
+            if is_skipped(u, yes) || is_skipped(u, no) {
+                let name = h.lift(u, e.line, e.ty, c, .Some(yes), .Some(no))?
+                h.put(name)
+                return
+            }
+            let a = hlsl_text(u, yes, mut h)?
+            let b = hlsl_text(u, no, mut h)?
+            h.put(if e.ty is .Array(_) | .Struct(_) { "${hlsl_chooser(u, e.ty, mut h)}($c, $a, $b)" } else { "($c ? $a : $b)" })
+        }
+        .Set { to, value } => {
+            let b = hlsl_text(u, value, mut h)?
+            h.put(if is_chosen(u, to) { hlsl_writer(u, to, .Some(b), "x", "x", mut h)? } else { "(${hlsl_text(u, to, mut h)?} = $b)" })
+        }
+        .Step { op, x, post } => {
+            if is_chosen(u, x) {
+                let change = if op == .Inc { "was + 1" } else { "was - 1" }
+                h.put(hlsl_writer(u, x, .None, change, if post { "was" } else { change }, mut h)?)
+                return
+            }
+            let text = hlsl_text(u, x, mut h)?
+            h.put(if post { "($text${traductor.op_text(op)})" } else { "(${traductor.op_text(op)}$text)" })
+        }
+        .Cast(x) => h.put_cast(u, x, e.ty)?
+        .Build { args, n } => h.put_build(u, e.ty, args, n)?
+        .Call { f, args, n } => {
+            let after: Vec<str> = []
+            let outer = std.mem.take(mut h.before_call)
+            let list = hlsl_arguments(u, f, args, n, e.line, mut after, mut h)?
+            let start = std.mem.replace(mut h.before_call, move outer)
+            let call = "${traductor.name_text(u, u.funcs[f.to_u64()].name)}_f($list)"
+            if after.is_empty() { h.put(call); return }
+            let last = std.text.join(after, ", ")
+            if e.ty == .Void { h.put("($start$call, $last)"); return }
+            let result = h.new_temp(u, e.ty, e.line)?
+            h.put("($start$result = $call, $last, $result)")
+        }
+        .Native { f, args, n } => h.put_native(u, traductor.name_text(u, f).to_owned(), args, n, e.ty)?
+        .Then { x, y } => {
+            let a = hlsl_text(u, x, mut h)?
+            let b = hlsl_text(u, y, mut h)?
+            h.put("($a, $b)")
+        }
+    }
+}
+
+// ---- statements
+
+/// The text of an expression for a statement at `level`, after writing what has to run before it.
+priv fn Hlsl.lead(mut h: Hlsl, u: traductor.Unit, id: u32, level: u64) -> str fails { traductor.Error } {
+    h.level = level
+    let text = if traductor.node(u, id).ex is .Set { to, value } && !is_chosen(u, to) {
+        let a = hlsl_text(u, to, mut h)?
+        "$a = ${hlsl_text(u, value, mut h)?}"
+    } else {
+        hlsl_text(u, id, mut h)?
+    }
+    let before = std.mem.take(mut h.before)
+    h.put(before)
+    text
+}
+
+/// [[Hlsl.lead]] where nothing can run before.
+priv fn Hlsl.alone(mut h: Hlsl, u: traductor.Unit, id: u32) -> str fails { traductor.Error } {
+    h.lifts = false
+    let text = hlsl_text(u, id, mut h)?
+    h.lifts = true
+    text
+}
+
+priv fn Hlsl.put_run(mut h: Hlsl, u: traductor.Unit, from: u32, n: u32, level: u64) fails { traductor.Error } {
+    for i in from..from + n { h.put_statement(u, u.lists[i.to_u64()], level)? }
+}
+
+priv fn Hlsl.put_inside(mut h: Hlsl, u: traductor.Unit, id: u32, level: u64) fails { traductor.Error } {
+    if u.stmts[id.to_u64()] is .Block { body, n } { h.put_run(u, body, n, level)? }
+}
+
+priv fn Hlsl.put_temps(mut h: Hlsl, u: traductor.Unit, temps: Vec<u32>, level: u64) {
+    for t in temps {
+        let ty = u.syms[t.to_u64()].ty
+        traductor.put_line(mut h.o, level, "${hlsl_type(u, ty)} ${hlsl_sym(u, t)} = ${hlsl_zero(u, ty)};")
+    }
+}
+
+priv fn Hlsl.put_statement(mut h: Hlsl, u: traductor.Unit, id: u32, level: u64) fails { traductor.Error } {
+    match u.stmts[id.to_u64()] {
+        .Do(e) => {
+            let text = h.lead(u, e, level)?
+            traductor.put_line(mut h.o, level, "$text;")
+        }
+        .Let { sym, init } => {
+            let s = u.syms[sym.to_u64()]
+            let kind = if s.place == .CaseLocal { "" } else { "${hlsl_type(u, s.ty)} " }
+            let value = if init is .Some(e) { h.lead(u, e, level)? } else { hlsl_zero(u, s.ty) }
+            traductor.put_line(mut h.o, level, "$kind${hlsl_sym(u, sym)} = $value;")
+        }
+        .Block { body, n } => {
+            traductor.put_line(mut h.o, level, "{")
+            h.put_run(u, body, n, level + 1)?
+            traductor.put_line(mut h.o, level, "}")
+        }
+        .If { cond, yes, no } => {
+            let text = h.lead(u, cond, level)?
+            traductor.put_line(mut h.o, level, "if ($text) {")
+            h.put_inside(u, yes, level + 1)?
+            if no is .Some(n) {
+                traductor.put_line(mut h.o, level, "} else {")
+                h.put_inside(u, n, level + 1)?
+            }
+            traductor.put_line(mut h.o, level, "}")
+        }
+        .Loop { init, n, cond, step, body, guard } => {
+            traductor.put_line(mut h.o, level, "{")
+            let rounds = traductor.put_guard(guard, level + 1, mut h.o)
+            h.put_run(u, init, n, level + 1)?
+            // The condition stays in the loop when it is only that: the compiler unrolls those.
+            let outer = std.mem.take(mut h.o.text)
+            let check = if cond is .Some(e) { h.lead(u, e, level + 2)? } else { "" }
+            let before = std.mem.replace(mut h.o.text, move outer)
+            let next = if step is .Some(e) { h.alone(u, e)? } else { "" }
+            traductor.put_line(mut h.o, level + 1, if before.is_empty() { "for (; $check; $next) {" } else { "for (; ; $next) {" })
+            if guard { traductor.put_line(mut h.o, level + 2, "if (++$rounds > ${traductor.MAX_ROUNDS}) { break; }") }
+            if !before.is_empty() {
+                h.put(before)
+                traductor.put_line(mut h.o, level + 2, "if (!($check)) { break; }")
+            }
+            h.put_round(u, body, level + 2)?
+            traductor.put_line(mut h.o, level + 1, "}")
+            traductor.put_line(mut h.o, level, "}")
+        }
+        .DoWhile { cond, body } => {
+            traductor.put_line(mut h.o, level, "{")
+            let rounds = traductor.put_guard(true, level + 1, mut h.o)
+            traductor.put_line(mut h.o, level + 1, "do {")
+            traductor.put_line(mut h.o, level + 2, "if (++$rounds > ${traductor.MAX_ROUNDS}) { break; }")
+            h.put_round(u, body, level + 2)?
+            let text = h.alone(u, cond)?
+            traductor.put_line(mut h.o, level + 1, "} while ($text);")
+            traductor.put_line(mut h.o, level, "}")
+        }
+        .Switch { on, body, n, vars, vars_n } => {
+            traductor.put_line(mut h.o, level, "{")
+            h.put_temps(u, u.lists.slice(vars.to_u64(), (vars + vars_n).to_u64()), level + 1)
+            let text = h.lead(u, on, level + 1)?
+            h.names += 1
+            let flag = "_t${h.names}"
+            let outer = std.mem.take(mut h.o.text)
+            let around = std.mem.replace(mut h.again, flag.clone())
+            h.put_cases(u, body, n, level + 1)?
+            h.again = around
+            let cases = std.mem.replace(mut h.o.text, move outer)
+            let continues = cases.contains("$flag = true;")
+            if continues { traductor.put_line(mut h.o, level + 1, "bool $flag = false;") }
+            traductor.put_line(mut h.o, level + 1, "switch ($text) {")
+            h.put(cases)
+            traductor.put_line(mut h.o, level + 1, "}")
+            if continues {
+                traductor.put_line(mut h.o, level + 1, "if ($flag) {")
+                h.put_continue(level + 2)
+                traductor.put_line(mut h.o, level + 1, "}")
+            }
+            traductor.put_line(mut h.o, level, "}")
+        }
+        // `put_cases` writes them.
+        .Case(_) | .Default => {}
+        .Return(value) => {
+            let text = if value is .Some(e) { " ${h.lead(u, e, level)?}" } else { "" }
+            traductor.put_line(mut h.o, level, "return$text;")
+        }
+        .Break => traductor.put_line(mut h.o, level, "break;")
+        .Continue => h.put_continue(level)
+        .Discard => traductor.put_line(mut h.o, level, "discard;")
+    }
+}
+
+priv fn Hlsl.put_continue(mut h: Hlsl, level: u64) {
+    if h.again.is_empty() { traductor.put_line(mut h.o, level, "continue;"); return }
+    traductor.put_line(mut h.o, level, "${h.again} = true;")
+    traductor.put_line(mut h.o, level, "break;")
+}
+
+/// The body of a loop.
+priv fn Hlsl.put_round(mut h: Hlsl, u: traductor.Unit, body: u32, level: u64) fails { traductor.Error } {
+    let around = std.mem.take(mut h.again)
+    h.put_inside(u, body, level)?
+    h.again = around
+}
+
+priv fn is_label(u: traductor.Unit, id: u32) -> bool { u.stmts[id.to_u64()] is .Case(_) | .Default }
+
+/// Whether nothing after this statement runs.
+priv fn ends_case(u: traductor.Unit, id: u32) -> bool {
+    match u.stmts[id.to_u64()] {
+        .Break | .Return(_) | .Continue => true
+        .Block { body, n } => n > 0 && ends_case(u, u.lists[(body + n - 1).to_u64()])
+        _ => false
+    }
+}
+
+/// The cases of a `switch`. One that falls into the next repeats its statements.
+priv fn Hlsl.put_cases(mut h: Hlsl, u: traductor.Unit, body: u32, n: u32, level: u64) fails { traductor.Error } {
+    let i = body
+    let end = body + n
+    // Without a label before them, statements never run.
+    while i < end && !is_label(u, u.lists[i.to_u64()]) { i += 1 }
+    while i < end {
+        while i < end && is_label(u, u.lists[i.to_u64()]) {
+            if u.stmts[u.lists[i.to_u64()].to_u64()] is .Case(k) { traductor.put_line(mut h.o, level, "case ${traductor.known_text(.Int(k), traductor.INT) ?? ""}:") } else { traductor.put_line(mut h.o, level, "default:") }
+            i += 1
+        }
+        traductor.put_line(mut h.o, level, "{")
+        let own = i
+        while own < end && !is_label(u, u.lists[own.to_u64()]) { own += 1 }
+        let ended = false
+        for k in i..end {
+            let st = u.lists[k.to_u64()]
+            if is_label(u, st) { continue }
+            if k >= own {
+                h.repeated += 1
+                if h.repeated > MAX_REPEATED { fail traductor.unit_error(u, 0, .TooLarge, "too many cases that fall into the next one") }
+            }
+            h.put_statement(u, st, level + 1)?
+            if ends_case(u, st) { ended = true; break }
+        }
+        if !ended { traductor.put_line(mut h.o, level + 1, "break;") }
+        traductor.put_line(mut h.o, level, "}")
+        i = own
+    }
+}
+
+// ---- a stage
+
+priv fn hlsl_signature(u: traductor.Unit, f: u32) -> str {
+    let i = f.to_u64()
+    let params: Vec<str> = []
+    for p in u.funcs[i].params {
+        let kind = hlsl_type(u, p.ty)
+        let name = hlsl_sym(u, p.sym)
+        params.push(if p.ty is .Sampler(_) { "$kind ${name}tx, SamplerState ${name}sm" } else if p.out { "inout $kind $name" } else { "$kind $name" })
+    }
+    "${hlsl_type(u, u.funcs[i].ret)} ${traductor.name_text(u, u.funcs[i].name)}_f(${std.text.join(params, ", ")})"
+}
+
+priv fn Hlsl.put_function(mut h: Hlsl, u: traductor.Unit, f: u32) fails { traductor.Error } {
+    let i = f.to_u64()
+    h.put("${hlsl_signature(u, f)} {\n")
+    h.put_temps(u, u.funcs[i].temps, 1)
+    let returns = false
+    if u.funcs[i].body is .Some(b) {
+        h.put_inside(u, b, 1)?
+        if u.stmts[b.to_u64()] is .Block { body, n } && n > 0 {
+            returns = u.stmts[u.lists[(body + n - 1).to_u64()].to_u64()] is .Return(_)
+        }
+    }
+    if !returns && u.funcs[i].ret != .Void { traductor.put_line(mut h.o, 1, "return ${hlsl_zero(u, u.funcs[i].ret)};") }
+    h.put("}\n\n")
+}
+
+/// The uniform block, with the place of each value in 16-byte registers.
+priv fn hlsl_uniforms(u: traductor.Unit) -> str {
+    if u.uniforms.is_empty() { return "" }
+    let out = "cbuffer Uniforms : register(b${traductor.UNIFORM_BUFFER}) {\n"
+    for d in u.uniforms {
+        let s = u.syms[d.sym.to_u64()]
+        let name = hlsl_sym(u, d.sym)
+        let place = "packoffset(c${d.offset / 16}.${traductor.LANES[(d.offset % 16 / 4).to_u64()]})"
+        let declared = match s.ty {
+            .Num { k: .Bool, .. } => "uint $name"
+            .Mat { c, r: 2 } => "float4 $name[$c]"
+            .Mat { .. } => "row_major ${hlsl_type(u, s.ty)} $name"
+            .Array(i) => {
+                let a = u.arrays[i.to_u64()]
+                match a.of {
+                    .Num { k, .. } => "${hlsl_type(u, .Num { k, n: 4 })} $name[${a.len}]"
+                    _ => "row_major ${hlsl_type(u, a.of)} $name[${a.len}]"
+                }
+            }
+            _ => "${hlsl_type(u, s.ty)} $name"
+        }
+        out.push("    $declared : $place;\n")
+    }
+    out.push("};\n\n")
+    out
+}
+
+/// Declares the arrays and structs that `ty` needs, and then `ty`.
+priv fn hlsl_declare(u: traductor.Unit, ty: traductor.Ty, mut done: Vec<traductor.Ty>, mut out: str) {
+    if done.contains(ty) { return }
+    match ty {
+        .Array(i) => {
+            let a = u.arrays[i.to_u64()]
+            hlsl_declare(u, a.of, mut done, mut out)
+            out.push("struct ${hlsl_type(u, ty)} { ${hlsl_type(u, a.of)} v[${a.len}]; };\n")
+        }
+        .Struct(i) => {
+            let members = u.structs[i.to_u64()].members.clone()
+            for m in members { hlsl_declare(u, m.ty, mut done, mut out) }
+            out.push("struct ${hlsl_type(u, ty)} {")
+            for m in members { out.push(" ${hlsl_type(u, m.ty)} ${traductor.name_text(u, m.name)}_;") }
+            out.push(" };\n")
+        }
+        _ => return
+    }
+    done.push(ty)
+}
+
+priv fn hlsl_head(link: traductor.Link) -> str {
+    let out = HLSL_RUNTIME.clone()
+    out.push("\nstruct we_varyings {\n    float4 position : SV_Position;\n")
+    for i in 0..link.slots.len() {
+        let s = link.slots[i]
+        let kind = match s.k { .Int => "int", .Uint => "uint", _ => "float" }
+        out.push("    ${if s.k == .Float { "" } else { "nointerpolation " }}$kind${if s.n == 1 { "" } else { "${s.n}" }} v$i : LOCN$i;\n")
+    }
+    out.push("};\n")
+    out
+}
+
+priv fn hlsl_stage(u: traductor.Unit, link: traductor.Link) -> str fails { traductor.Error } {
+    let is_vertex = u.stage == .Vertex
+    let out = if is_vertex { "\n#ifdef STAGE_VERTEX\n" } else { "\n#ifdef STAGE_FRAGMENT\n" }
+    let done: Vec<traductor.Ty> = []
+    for i in 0..u.structs.len() { hlsl_declare(u, .Struct(i.to_u32()), mut done, mut out) }
+    for i in 0..u.arrays.len() { hlsl_declare(u, .Array(i.to_u32()), mut done, mut out) }
+    out.push(hlsl_uniforms(u))
+    for i in 0..u.textures.len() {
+        let sym = u.textures[i].sym
+        let s = u.syms[sym.to_u64()]
+        if !s.used { continue }
+        let name = hlsl_sym(u, sym)
+        out.push("${hlsl_type(u, s.ty)} ${name}tx : register(t$i);\nSamplerState ${name}sm : register(s$i);\n")
+    }
+    for i in 0..u.syms.len() {
+        let s = u.syms[i]
+        if !s.used || !(s.place is .Attribute | .Varying | .Builtin | .Global) { continue }
+        out.push("static ${hlsl_type(u, s.ty)} ${hlsl_sym(u, i.to_u32())} = ${hlsl_zero(u, s.ty)};\n")
+    }
+
+    let h = Hlsl {}
+    for g in u.globals {
+        let s = u.syms[g.to_u64()]
+        if s.place != .Const || !s.used || !(s.known is .No) { continue }
+        let .Some(e) = s.init else { continue }
+        h.is_constant = true
+        let value = h.alone(u, e)?
+        h.is_constant = false
+        h.put("static const ${hlsl_type(u, s.ty)} ${hlsl_sym(u, g)} = $value;\n")
+    }
+    for f in u.reached { h.put("${hlsl_signature(u, f)};\n") }
+    h.put("\n")
+    for f in u.reached { h.put_function(u, f)? }
+
+    h.put("void we_start() {\n")
+    h.put_temps(u, u.temps, 1)
+    for g in u.globals {
+        let s = u.syms[g.to_u64()]
+        if s.place == .Const || !s.used { continue }
+        let .Some(e) = s.init else { continue }
+        let value = h.lead(u, e, 1)?
+        traductor.put_line(mut h.o, 1, "${hlsl_sym(u, g)} = $value;")
+    }
+    h.put("}\n")
+    h.put(if is_vertex { hlsl_vertex_entry(u, link) } else { hlsl_fragment_entry(u, link) })
+    out.push(h.helper_text)
+    out.push(h.o.text)
+    out.push("#endif\n")
+    out
+}
+
+priv fn hlsl_vertex_entry(u: traductor.Unit, link: traductor.Link) -> str {
+    let args: Vec<str> = []
+    let setup: Vec<str> = []
+    let out = "\n"
+    if !u.attributes.is_empty() {
+        out.push("struct we_in {\n")
+        for a in u.attributes {
+            let s = u.syms[a.sym.to_u64()]
+            out.push("    ${hlsl_type(u, s.ty)} ${traductor.name_text(u, s.name)}_ : ATTRIBUTE${a.location};\n")
+            if s.used { setup.push("${hlsl_sym(u, a.sym)} = _in.${traductor.name_text(u, s.name)}_;") }
+        }
+        out.push("};\n\n")
+        args.push("we_in _in")
+    }
+    for (names, arg) in [(["gl_VertexID", "gl_VertexIndex"], "_vertex : SV_VertexID"), (["gl_InstanceID", "gl_InstanceIndex"], "_instance : SV_InstanceID")] {
+        let asked = false
+        for name in names {
+            if !traductor.uses(u, name) { continue }
+            setup.push("${name}_g = (int)${arg.split(" ")[0]};")
+            asked = true
+        }
+        if asked { args.push("uint $arg") }
+    }
+    out.push("we_varyings ${traductor.VERTEX_ENTRY}(${std.text.join(args, ", ")}) {\n")
+    for s in setup { out.push("    $s\n") }
+    out.push("    we_start();\n    main_f();\n    we_varyings _out = (we_varyings)0;\n")
+    if traductor.uses(u, "gl_Position") { out.push("    _out.position = gl_Position_g;\n") }
+    for at in 0..u.varyings.len() {
+        let sym = u.varyings[at]
+        if !u.syms[sym.to_u64()].used { continue }
+        let v = link.vars[at].clone()
+        for i in 0..v.count { out.push("    _out.${traductor.slot_text(v, link, i)} = ${hlsl_vector(u, sym, v.columns, i)};\n") }
+    }
+    out.push("    return _out;\n}\n")
+    out
+}
+
+/// Vector `i` of a varying, seen as a variable of the shader.
+priv fn hlsl_vector(u: traductor.Unit, sym: u32, columns: u32, i: u32) -> str {
+    let out = hlsl_sym(u, sym)
+    if u.syms[sym.to_u64()].ty is .Array(_) { out.push(".v[${i / columns}]") }
+    if columns > 1 { out.push("[${i % columns}]") }
+    out
+}
+
+/// The same as `put_varyings_in`: cuts, fills with zeros, or leaves at zero.
+priv fn hlsl_varyings_in(u: traductor.Unit, link: traductor.Link, mut out: str) {
+    for sym in u.varyings {
+        let s = u.syms[sym.to_u64()]
+        let name = traductor.sym_name(u, sym)
+        if !s.used { continue }
+        let .Some(at) = link.vars.find_index({ v => v.name == name }) else { continue }
+        let v = link.vars[at].clone()
+        let elem = s.ty
+        let count: u32 = 1
+        if s.ty is .Array(i) { elem = u.arrays[i.to_u64()].of; count = u.arrays[i.to_u64()].len }
+        let columns: u32 = 1
+        if elem is .Mat { c, r } { columns = c.to_u32(); elem = traductor.floats(r) }
+        let .Num { k, n } = elem else { continue }
+        if columns != v.columns && columns > 1 { continue }
+        for i in 0..std.num.min(count * columns, v.count) {
+            let value = "_in.${traductor.slot_text(v, link, i)}"
+            if v.width > n {
+                value.push(".")
+                for l in 0..n.to_u64() { value.push(traductor.LANES[l]) }
+            }
+            if k != v.k { value = "(${hlsl_type(u, .Num { k, n: std.num.min(n, v.width) })})$value" }
+            if v.width < n {
+                value = "${hlsl_type(u, elem)}($value"
+                for _ in v.width..n { value.push(", 0") }
+                value.push(")")
+            }
+            out.push("    ${hlsl_vector(u, sym, columns, i)} = $value;\n")
+        }
+    }
+}
+
+priv fn hlsl_fragment_entry(u: traductor.Unit, link: traductor.Link) -> str {
+    let depth = traductor.uses(u, "gl_FragDepth")
+    let front = traductor.uses(u, "gl_FrontFacing")
+    let out = "\nstruct we_out {\n    float4 color : SV_Target0;\n"
+    if depth { out.push("    float depth : SV_Depth;\n") }
+    out.push("};\n\nwe_out ${traductor.FRAGMENT_ENTRY}(we_varyings _in${if front { ", bool _front : SV_IsFrontFace" } else { "" }}) {\n")
+    // Direct3D gives the depth in `w`, and GLSL its inverse.
+    if traductor.uses(u, "gl_FragCoord") { out.push("    gl_FragCoord_g = float4(_in.position.xyz, 1.0 / _in.position.w);\n") }
+    if front { out.push("    gl_FrontFacing_g = _front;\n") }
+    hlsl_varyings_in(u, link, mut out)
+    out.push("    we_start();\n    main_f();\n    we_out _out = (we_out)0;\n")
+    if traductor.uses(u, "gl_FragColor") { out.push("    _out.color = gl_FragColor_g;\n") }
+    if u.alpha_mode == 1 { out.push("    _out.color.rgb *= _out.color.a;\n") }
+    if u.alpha_mode == 2 { out.push("    _out.color.rgb = lerp((float3)1.0, _out.color.rgb, _out.color.a);\n") }
+    if depth { out.push("    _out.depth = gl_FragDepth_g;\n") }
+    out.push("    return _out;\n}\n")
+    out
+}

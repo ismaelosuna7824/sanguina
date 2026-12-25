@@ -63,7 +63,7 @@ test "both shaders compile" {
         defer grafica.Gpu.close(move g)
         let p = Player.open(mut g, W, H, Options {}, .Rgba8)?
         g.wait_pipelines()
-        assert g.pipeline_state(p.stage_pipeline) is .Ready && g.pipeline_state(p.text_pipeline) is .Ready
+        for of in [p.stage_pipeline, p.text_pipeline] { std.test.assert_eq("a pipeline", g.pipeline_state(of), grafica.PipelineState.Ready) }
         p.close(mut g)
     }
 }

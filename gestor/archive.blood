@@ -85,12 +85,12 @@ priv fn unpack(archive: str, dest: str) needs { std.sys.Fs, std.sys.Process } fa
 /// Unpacks the application in `archive` below `dest`. Unlike [[unpack]] it skips nothing: a link, a path
 /// that leads elsewhere or anything beside the application refuses the whole archive. Every file is on
 /// the disk when it returns.
-pub fn unpack_application(archive: str, dest: str) needs { std.sys.Fs, std.sys.Process } fails { ArchiveError, std.sys.IoError } {
+pub fn unpack_application(archive: str, dest: str) needs { std.sys.Fs, std.sys.Process } fails { ArchiveError, std.sys.IoError } { if std.os.target() is .Windows { unpack_with(archive, Unpacker { dest: dest.clone(), reader: tar.Reader.with_options(tar.Options.raw()), only: APP_NAME.clone() })?; return }
     unpack_with(archive, Unpacker { dest: dest.clone(), reader: tar.Reader.with_options(tar.Options.raw()), only: "$APP_NAME.app" })?
 }
 
 priv fn unpack_with(archive: str, move u: Unpacker) needs { std.sys.Fs, std.sys.Process } fails { ArchiveError, std.sys.IoError } {
-    let cmd = std.sys.command("/usr/bin/bsdtar")
+    let cmd = std.sys.command(if std.os.target() is .Windows { "tar.exe" } else { "/usr/bin/bsdtar" })
     // `@` reads the members of another archive.
     cmd.args = ["-cf", "-", "--format=pax", "@$archive"]
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?

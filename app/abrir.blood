@@ -46,8 +46,8 @@ pub fn source_of_file(path: str) -> Source fails { Failure } {
     if has_extension(path, [".pkg"]) { return Source { kind: .Scene, path: path.clone() } }
     if has_extension(path, [".html", ".htm"]) { return Source { kind: .Page, root: page.0, entry: page.1 } }
     // WebKit plays VP8, VP9 and AV1 in either container; other codecs in `.mkv` fail later.
-    if has_extension(path, [".webm", ".mkv"]) { return Source { kind: .PageVideo, root: page.0, entry: page.1 } }
-    if has_extension(path, CLOSED_FORMATS) { fail failure(.UnsupportedVideo, page.1) }
+    if std.os.target() is .Windows { if has_extension(path, [".webm", ".mkv"]) { return Source { kind: .PageVideo, path: path.clone(), root: page.0, entry: page.1 } } }; if has_extension(path, [".webm", ".mkv"]) { return Source { kind: .PageVideo, root: page.0, entry: page.1 } }
+    if std.os.target() is .Windows { if has_extension(path, CLOSED_FORMATS) { return Source { kind: .Video, path: path.clone() } } }; if has_extension(path, CLOSED_FORMATS) { fail failure(.UnsupportedVideo, page.1) }
     Source { kind: .Image, path: path.clone() }
 }
 

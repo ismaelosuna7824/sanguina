@@ -5,8 +5,9 @@ Package {
     entry: "fondo.main"
     caps: [.Fs, .Env, .Stdio, .Clock]
     deps: [
+        Dep { name: "ventanas" }
         Dep { name: "shader", source: .Blood }
-        Dep { name: "biblioteca", caps: [.Fs, .Env] }
+        Dep { name: "biblioteca", caps: [.Fs, .Env], allow_ffi: true }
         Dep { name: "escena", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
         Dep { name: "live2d", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
         Dep { name: "sonando", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
@@ -22,6 +23,14 @@ Package {
             include_dirs: ["."]
             c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
             frameworks: ["AppKit", "AVFoundation", "CoreImage", "CoreMedia", "ImageIO", "IOKit", "IOSurface", "Metal", "QuartzCore", "UniformTypeIdentifiers", "VideoToolbox", "WebKit"]
+        }
+        windows: Link {
+            c_sources: ["host_win.c", "image_win.c", "video_win.c", "shader_win.c", "host_web_win.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DCOBJMACROS", "-D_CRT_SECURE_NO_WARNINGS"]
+            // Only for the identifiers in them: every function is looked up by name.
+            // `libvcruntime`: the small runtime of the C compiler inside of the program, which Windows does not have.
+            libs: ["libvcruntime", "advapi32", "dxguid", "mfuuid", "uuid", "windowscodecs"]
         }
     }
 }

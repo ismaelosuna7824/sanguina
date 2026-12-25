@@ -70,7 +70,7 @@ fn App.save_index(mut a: App) -> bool needs { std.sys.Fs } {
 }
 
 /// What is due about the lock screen.
-fn App.tick_lock(mut a: App, now: u64) needs { System } {
+fn App.tick_lock(mut a: App, now: u64) needs { System } { if std.os.target() is .Windows { return }
     // Its files are the new version's by then.
     if a.updates.phase is .Restarting { return }
     a.hear_recorder(now)
@@ -435,7 +435,7 @@ fn App.verify_lock(mut a: App, now: u64) needs { System } {
 fn App.is_due(a: App, r: Recipe) -> bool { if a.lock.index.find(r.key) is .Some(kept) { !r.is_picture && kept.is_outdated() } else { true } }
 
 /// How long nothing about the lock screen is due, in seconds.
-fn App.lock_patience(a: App, now: u64) -> f64 {
+fn App.lock_patience(a: App, now: u64) -> f64 { if std.os.target() is .Windows { return 60.0 }
     if !lock_wanted(a.settings) { return if a.lock.index.installed.is_some() || a.lock.index.making.is_some() { 5.0 } else { 60.0 } }
     let at = a.lock.check_at
     if a.lock.verify_at != 0 { at = std.num.min(at, a.lock.verify_at) }

@@ -148,7 +148,7 @@ pub fn Blend.from_particle(name: str) -> Blend     // particle_blend_state
 pub struct VertexLayout { pub attributes: Vec<Attribute> = [], pub stride: u32 = 0, pub instance_stride: u32 = 0 }
 
 pub struct PipelineDesc {
-    pub msl: str
+    pub source: str                       // MSL, or HLSL on Windows
     pub vertex: str                       // entry points, such as traductor.VERTEX_ENTRY
     pub fragment: str
     pub layout: VertexLayout = VertexLayout {}      // empty: no vertex data, use [[vertex_id]]

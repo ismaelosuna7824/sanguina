@@ -1,4 +1,5 @@
-/// Compiles every sample with Metal and looks at what it draws.
+/// Compiles every sample with the GPU of the system and looks at what it draws: Metal here, and
+/// Direct3D with the runner of `hlsl_tests.blood` on Windows.
 namespace traductor
 
 /// Objective-C, built with clang into a temporary folder: the offline `metal` tool needs Xcode.
@@ -186,7 +187,13 @@ priv fn draw_job(name: str, s: Shader, path: str) -> str {
 }
 
 /// Builds the runner in `dir` and answers one line per job.
-priv fn run_jobs(dir: str, jobs: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn run_jobs(dir: str, jobs: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if std.os.target() is .Windows {
+        std.sys.write_text("$dir/jobs.txt", jobs)?
+        let run = hlsl_runner(dir)?
+        run.args = ["$dir/jobs.txt"]
+        return std.sys.Process.run(run)?.stdout.lines()
+    }
     std.sys.write_text("$dir/runner.m", RUNNER)?
     let build = std.sys.command("/usr/bin/clang")
     build.args = ["-fobjc-arc", "-framework", "Metal", "-framework", "Foundation", "$dir/runner.m", "-o", "$dir/runner"]
@@ -197,40 +204,49 @@ priv fn run_jobs(dir: str, jobs: str) -> Vec<str> needs { std.sys.Fs, std.sys.Pr
     std.sys.Process.run(run)?.stdout.lines()
 }
 
-test "every sample compiles with Metal and draws what it should" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("traductor")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = tmp.path()
-        let jobs: str = ""
-        let all = samples()
-        for s in all {
-            let shader = translate_sample(s)?
-            std.sys.write_text("$dir/${s.name}.metal", shader.msl)?
-            jobs.push(draw_job(s.name, shader, "$dir/${s.name}.metal"))
-        }
-        let lines = run_jobs(dir, jobs)?
-        assert lines.len() == all.len()
-        let wrong: Vec<str> = []
-        for i in 0..lines.len() {
-            let words = lines[i].split(" ")
-            assert words[0] == all[i].name
-            if words[1] != "ok" { wrong.push(lines[i].clone()); continue }
-            let want: Option<[f64; 4]> = .None
-            for w in WANT { if w.0 == all[i].name { want = .Some(w.1) } }
-            let .Some(want) = want else { wrong.push("${all[i].name} has no expected colour"); continue }
-            let near = true
-            for k in 0..4u64 {
-                let got = std.num.parse_f64(words[2 + LOOK * 4 + k])?
-                if (got - want[k]).abs() > 0.0005 * std.f64.max(1.0, want[k].abs()) { near = false }
-            }
-            if !near { wrong.push("${all[i].name} drew ${std.text.join(words.slice(2 + LOOK * 4, 6 + LOOK * 4), " ")}") }
-        }
-        assert std.text.join(wrong, "\n") == ""
-    }
+priv fn translate_one(stage: Stage, source: Source, combos: std.BTreeMap<str, i64>) -> StageShader fails { Error } {
+    if std.os.target() is .Windows { return ventanas_hlsl.translate_stage(stage, source, combos) { path => include_file(path) }? }
+    translate_stage(stage, source, combos) { path => include_file(path) }?
 }
 
-test "every stage compiles with Metal on its own" {
+/// Draws the samples and says which ones did not give the colour of `want`.
+priv fn wrong_colors(all: Vec<Sample>, wants: [(str, [f64; 4])]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let tmp = std.r#test.TempDir.with_prefix("traductor")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let jobs: str = ""
+    for s in all {
+        let shader = translate_sample_to(s, std.os.target() is .Windows)?
+        std.sys.write_text("$dir/${s.name}.metal", shader.msl)?
+        jobs.push(draw_job(s.name, shader, "$dir/${s.name}.metal"))
+    }
+    let lines = run_jobs(dir, jobs)?
+    if lines.len() != all.len() { return "${lines.len()} answers to ${all.len()} jobs" }
+    // WARP interpolates textures with less precision than the GPUs of Apple.
+    let tolerance: f64 = if std.os.target() is .Windows { 0.001 } else { 0.0005 }
+    let wrong: Vec<str> = []
+    for i in 0..lines.len() {
+        let words = lines[i].split(" ")
+        if words[0] != all[i].name { return "the answers are out of order" }
+        if words[1] != "ok" { wrong.push(lines[i].clone()); continue }
+        let want: Option<[f64; 4]> = .None
+        for w in wants { if w.0 == all[i].name { want = .Some(w.1) } }
+        let .Some(want) = want else { wrong.push("${all[i].name} has no expected colour"); continue }
+        let near = true
+        for k in 0..4u64 {
+            let got = std.num.parse_f64(words[2 + LOOK * 4 + k])?
+            if (got - want[k]).abs() > tolerance * std.f64.max(1.0, want[k].abs()) { near = false }
+        }
+        if !near { wrong.push("${all[i].name} drew ${std.text.join(words.slice(2 + LOOK * 4, 6 + LOOK * 4), " ")}") }
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "every sample compiles and draws what it should" {
+    provide { std.sys.Host } { assert wrong_colors(samples(), WANT)? == "" }
+}
+
+test "every stage compiles on its own" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("traductor")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -239,8 +255,8 @@ test "every stage compiles with Metal on its own" {
         let all = samples()
         for s in all {
             let combos = combo_map(s.combos)
-            let vs = translate_stage(.Vertex, Source { name: s.name.clone(), text: s.vertex.clone() }, combos) { path => include_file(path) }?
-            let fs = translate_stage(.Fragment, Source { name: s.name.clone(), text: s.fragment.clone() }, combos) { path => include_file(path) }?
+            let vs = translate_one(.Vertex, Source { name: s.name.clone(), text: s.vertex.clone() }, combos)?
+            let fs = translate_one(.Fragment, Source { name: s.name.clone(), text: s.fragment.clone() }, combos)?
             std.sys.write_text("$dir/${s.name}.v.metal", vs.msl)?
             std.sys.write_text("$dir/${s.name}.f.metal", fs.msl)?
             jobs.push("case ${s.name} 1\nvertex $dir/${s.name}.v.metal ${vs.info.entry}\nfragment $dir/${s.name}.f.metal ${fs.info.entry}\ncompile\n")

@@ -7,7 +7,7 @@ priv const MAX_NESTING: u32 = 200
 priv const MAX_UNIFORM_BYTES: u64 = 65_536
 priv const MAX_TEXTURES: u64 = 16
 
-priv fn compile(
+pub fn compile(
     stage: Stage,
     source: Source,
     combos: std.BTreeMap<str, i64>,

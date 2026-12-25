@@ -1,0 +1,84 @@
+/// The programs of Windows that take the place of the ones of macOS. They go by their name alone: `std`
+/// looks for them in the folders of `PATH`, where System32 comes first, and never in the current folder.
+namespace ventanas_sistema
+
+/// The command that opens a link with the application of its scheme.
+pub fn open_command(link: str) -> std.sys.Command {
+    let cmd = std.sys.command("rundll32.exe")
+    cmd.args = ["url.dll,FileProtocolHandler", link.clone()]
+    cmd
+}
+
+/// The command that ends a program with everything that it started. One of the console without a window has
+/// no gentler way to be asked.
+pub fn end_command(pid: u32) -> std.sys.Command {
+    let cmd = std.sys.command("taskkill.exe")
+    cmd.args = ["/f", "/t", "/pid", "$pid"]
+    cmd
+}
+
+/// The headers in what `curl --verbose` writes, as `--dump-header` writes them. Nothing names the stderr
+/// of a program there, where the headers have to go.
+pub fn headers(notes: str) -> str { notes.replace("\n< ", "\n") }
+
+/// The SHA-256 of a file in lower case hexadecimal, as `certutil` prints it on its second line in any
+/// language; empty when it could not.
+pub fn hash_line(output: str) -> str {
+    let lines = output.lines()
+    let hash = if lines.len() < 2 { "" } else { std.text.ascii_lower_str(lines[1].trim().replace(" ", "")) }
+    if hash.len() == 64 { hash } else { "" }
+}
+
+/// The address of DepotDownloader for Windows, the SHA-256 of that archive and the one of the program in it.
+pub fn depot_downloader() -> (str, str, str) {
+    (
+        "https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.4.0/DepotDownloader-windows-x64.zip",
+        "41c9e9f0df54b3ad02e67a11726756e5c73283bd7c2e1b04acfa5ae4c2ed3767",
+        "6281279efce8f1e20db9532a58e42382f81afb9e3827a8b965ffcb43fbe4531f",
+    )
+}
+
+/// What runs the tool that `cmd` runs through `env -u`, which Windows does not have: the names there are out of
+/// the environment of a helper already. `/tmp` is only for tools that write nothing: they stay in the folder
+/// for temporary files, where a helper starts.
+pub fn without_env(cmd: std.sys.Command) -> std.sys.Command {
+    let at: u64 = 0
+    while at + 1 < cmd.args.len() && cmd.args[at] == "-u" { at += 2 }
+    let out = std.sys.command(cmd.args[at])
+    out.args = cmd.args.slice(at + 1, cmd.args.len())
+    if cmd.cwd != "/tmp" { out.cwd = cmd.cwd.clone() }
+    out
+}
+
+/// Unpacks the archive `zip` into the folder `dest`, which is there: `tar` reads ZIP files too.
+pub fn unzip_args(zip: str, dest: str) -> Vec<str> { ["-xf", zip.clone(), "-C", dest.clone()] }
+
+// ---- DepotDownloader ------------------------------------------------------------------------------
+
+/// Where .NET keeps its sign-in: `place` is that folder on macOS, in the home of the same user. Any other
+/// folder stays as it is.
+pub fn isolated_storage(place: str) -> str {
+    let mac = "Library/Application Support/IsolatedStorage"
+    if !place.replace("\\", "/").ends_with(mac) { return place.clone() }
+    "${place[..place.len() - mac.len()]}AppData/Local/IsolatedStorage"
+}
+
+/// Moves the folder of a checked download to `install_dir`, with the file `note` of the one before; the
+/// result is an error message.
+pub fn move_tool(from: str, install_dir: str, note: str) -> str needs { std.sys.Fs } {
+    let kept = std.path.join(install_dir, note)
+    if is_file(kept) { let _ = try std.sys.Fs.copy_file(kept, std.path.join(from, note)) }
+    let _ = try std.sys.Fs.remove_tree(install_dir)
+    try { std.sys.Fs.rename(from, install_dir)?; "" } catch { e => "$e" }
+}
+
+/// Deletes the sign-in that the file `note` names, and only a file `name` inside of `storage`.
+pub fn sign_out(note: str, storage: str, name: str) needs { std.sys.Fs } {
+    let recorded = try { std.sys.Fs.read_text(note)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    try {
+        let root = std.sys.Fs.resolve(storage)?
+        let store = std.sys.Fs.resolve(std.text.trim_view(recorded).to_owned())?
+        if store.starts_with("$root\\") && store.ends_with("\\$name") { std.sys.Fs.remove(store)? }
+    } catch { std.sys.IoError { .. } => {} }
+    let _ = try std.sys.Fs.remove(note)
+}

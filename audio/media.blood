@@ -216,7 +216,7 @@ priv enum Command { Previous, Next, Play, Pause, Toggle }
 
 /// The app that takes commands for a source; tabs cannot be controlled.
 priv fn controlled_app(source: str) -> Option<str> {
-    if source == "AppleMusic" { return .Some("Music") }
+    if std.os.target() is .Windows { return if source.is_empty() { .None } else { .Some(source.clone()) } }; if source == "AppleMusic" { return .Some("Music") }
     if source == "Spotify" { return .Some("Spotify") }
     .None
 }

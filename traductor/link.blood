@@ -23,10 +23,10 @@ priv struct LinkVar {
     stride: u32
 }
 
-priv struct Link { vars: Vec<LinkVar> = [], slots: Vec<Slot> = [] }
+pub struct Link { vars: Vec<LinkVar> = [], slots: Vec<Slot> = [] }
 
 /// Assigns slots to the varyings of the stage that writes them.
-priv fn link_varyings(u: Unit) -> Link fails { Error } {
+pub fn link_varyings(u: Unit) -> Link fails { Error } {
     let link = Link {}
     let floats_only = true
     for sym in u.varyings {
@@ -65,7 +65,7 @@ priv fn varying_error(u: Unit, name: u32, kind: Error.Kind, why: str) -> Error {
     unit_error(u, last, kind, "the varying `${name_text(u, name)}` $why")
 }
 
-priv fn reflect(u: Unit, link: Link) -> StageInfo {
+pub fn reflect(u: Unit, link: Link) -> StageInfo {
     let uniforms: Vec<Uniform> = []
     for d in u.uniforms {
         let (ty, array_len) = flat_type(u, d.sym)
@@ -94,7 +94,7 @@ priv fn reflect(u: Unit, link: Link) -> StageInfo {
     }
 }
 
-priv fn sym_name(u: Unit, sym: u32) -> str { name_text(u, u.syms[sym.to_u64()].name).to_owned() }
+pub fn sym_name(u: Unit, sym: u32) -> str { name_text(u, u.syms[sym.to_u64()].name).to_owned() }
 
 /// Element type and element count, 0 for no array.
 priv fn flat_type(u: Unit, sym: u32) -> (str, u32) {

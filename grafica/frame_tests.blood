@@ -156,14 +156,14 @@ test "the write mask and back faces" {
 /// Corners per vertex, and place and color per instance.
 fn instanced() -> PipelineDesc {
     PipelineDesc {
-        msl: r#"
+        msl: native(r#"
 #include <metal_stdlib>
 using namespace metal;
 struct In { float2 corner [[attribute(0)]]; float2 at [[attribute(3)]]; float4 color [[attribute(7)]]; };
 struct V { float4 at [[position]]; float4 color; };
 vertex V vs(In in [[stage_in]]) { return {float4(in.corner * 0.25 + in.at, 0, 1), in.color}; }
 fragment float4 fs(V v [[stage_in]]) { return v.color; }
-"#
+"#, INSTANCED_HLSL)
         vertex: "vs", fragment: "fs"
         layout: VertexLayout {
             attributes: [
@@ -295,14 +295,14 @@ test "a slot that nobody set reads white, in cubes too" {
         defer Gpu.close(move g)
         let t = canvas(mut g, 2)?
         let p = ready(mut g, PipelineDesc {
-            msl: r#"
+            msl: native(r#"
 #include <metal_stdlib>
 using namespace metal;
 vertex float4 vs(uint i [[vertex_id]]) { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }
 fragment float4 fs(texture2d<float> a [[texture(2)]], sampler s [[sampler(2)]], texturecube<float> b [[texture(3)]], sampler r [[sampler(3)]]) {
     return float4(a.sample(s, float2(0.5)).rg, b.sample(r, float3(0, 1, 0)).ba);
 }
-"#
+"#, EMPTY_SLOTS_HLSL)
             vertex: "vs", fragment: "fs"
         })
         let f = Frame.new()
@@ -475,9 +475,9 @@ test "pipelines are shared, tell their errors and skip draws" {
         g.release_pipeline(a)
         assert g.pipeline_state(a) is .Failed { .. }
 
-        let wrong = g.pipeline(PipelineDesc { msl: "fragment float4 fs() { return nonsense; }", vertex: "vs", fragment: "fs" })
+        let wrong = g.pipeline(PipelineDesc { msl: native("fragment float4 fs() { return nonsense; }", "float4 vs() : SV_Position { return 0; }\nfloat4 fs() : SV_Target0 { return nonsense; }"), vertex: "vs", fragment: "fs" })
         let absent = g.pipeline(PipelineDesc { vertex: "elsewhere", ..flat(Blend.REPLACE, .None) })
-        let buffers = g.pipeline(PipelineDesc { msl: flat_msl().replace("buffer(0)", "buffer(5)"), ..flat(Blend.REPLACE, .None) })
+        let buffers = g.pipeline(PipelineDesc { msl: flat_source().replace(native("buffer(0)", "b0"), native("buffer(5)", "b5")), ..flat(Blend.REPLACE, .None) })
         let layout = g.pipeline(PipelineDesc { layout: VertexLayout { attributes: [Attribute { location: 0, format: .Float4, offset: 4 }], stride: 16 }, ..flat(Blend.REPLACE, .None) })
         g.wait_pipelines()
         assert g.pipeline_state(wrong) is .Failed { log } && log.contains("nonsense")

@@ -290,7 +290,7 @@ pub fn open_link(link: str) needs { std.sys.Process } fails { fuentes.Error } {
         fail .Refused { why: "refusing unsupported URI scheme `$uri`" }
     }
     let cmd = std.sys.command("/usr/bin/open")
-    std.sys.arg(mut cmd, uri)
+    std.sys.arg(mut cmd, uri); if std.os.target() is .Windows { cmd = ventanas_sistema.open_command(uri) }
     let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail fuentes.Error.local("cannot open `$uri`", e) }
     if out.status != .Code(0) { fail .Local { why: "cannot open `$uri`" } }
 }

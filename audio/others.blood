@@ -124,7 +124,7 @@ priv fn OtherAudio.counts(mut o: OtherAudio, pid: i32, now: f64) -> bool needs {
     let .Some(path) = Processes.path(pid) else { return true }
     let name = file_name(path)
     if name == WEBKIT_GPU { return o.is_foreign(pid, now) }
-    if o.ignored.contains(name.to_owned()) { return false }
+    if std.os.target() is .Windows { return !is_ignored(o.ignored, name) }; if o.ignored.contains(name.to_owned()) { return false }
     let .Some(app) = outermost_app(path) else { return true }
     let key = app.to_owned()
     if !o.bundles.contains(key) { o.bundles.insert(key.clone(), Processes.bundle_id(key)) }

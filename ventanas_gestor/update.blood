@@ -1,0 +1,45 @@
+/// What an update is on Windows: a folder with the programs and what they need, and a manifest of its own.
+namespace ventanas_gestor
+
+pub const PROGRAM: str = "sanguina.exe"
+pub const PLAYER: str = "fondo.exe"
+/// The least Windows, for the installer and the manifest; the scripts that package read this line.
+pub const MINIMUM: str = "10.0.17763"
+priv const CHECK_TIMEOUT_NS: u64 = 120_000_000_000
+
+/// The folder of the application that `program` belongs to, and the one next to it where the update `id` is
+/// prepared; `.None` for a program outside of one. The paths have `/`.
+pub fn place(program: str, id: str) -> Option<(str, str)> {
+    let at = std.path.parent_view(program)?
+    let app = at.to_owned()
+    let .Some(parent) = std.path.parent_view(app) else { return .None }
+    if program != "$app/$PROGRAM" || parent.is_empty() { return .None }
+    .Some((app, std.path.join(parent.to_owned(), ".$id.update")))
+}
+
+/// `update-windows.json`: what the signature covers.
+@derive(std.Json)
+priv struct Manifest { version: str, minimum_windows: str, file: str, size: u64, sha256: str }
+
+/// The version, the least Windows, the file, its size and its SHA-256; `.None` for any other text.
+pub fn read_manifest(json: str) -> Option<(str, str, str, u64, str)> {
+    let m = try { std.json.decode<Manifest>(json)? } catch { _ => return .None }
+    .Some((m.version.clone(), m.minimum_windows.clone(), m.file.clone(), m.size, m.sha256.clone()))
+}
+
+/// Why the folder `app` is not the application in `version`, whole and able to run here: the code of an
+/// error and its detail. Empty when it is.
+pub fn check_application(app: str, version: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    for name in [PROGRAM, PLAYER, "assets/index.html"] {
+        if !is_file(std.path.join(app, name)) { return ("bundle", name.clone()) }
+    }
+    // It says its version once it has found everything that it needs.
+    let cmd = std.sys.command(std.path.join(app, PROGRAM))
+    cmd.args = ["--comprobar"]
+    cmd.timeout_ns = CHECK_TIMEOUT_NS
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return ("broken", "") }
+    if out.status == .Code(0) && std.text.trim_view(out.stdout) == version { ("", "") } else { ("broken", "") }
+}
+
+/// The file of a release that the updater downloads.
+pub fn update_file(version: str) -> str { "Sanguina-$version-windows-x86_64.zip" }

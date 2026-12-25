@@ -210,7 +210,7 @@ test "fonts from bytes, and bytes that are not fonts" {
         let g = Gpu.open()?
         defer Gpu.close(move g)
         assert (try g.font(b"not a font")).is_err() && (try g.font([])).is_err()
-        let bytes = std.sys.Fs.read("/System/Library/Fonts/Supplemental/Arial.ttf")?
+        let bytes = std.sys.Fs.read(if std.os.target() is .Windows { "C:\\Windows\\Fonts\\arial.ttf" } else { "/System/Library/Fonts/Supplemental/Arial.ttf" })?
         let a = g.font(bytes)?
         let b = g.system_font("Arial.ttf")?
         let ma = line_metrics(g, a, 100.0)

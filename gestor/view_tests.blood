@@ -34,8 +34,8 @@ test "the state has the names the page reads" {
         assert at(v, "toast.kind").as_str() == .Some("ok")
         let item = at(v, "library.0")
         assert at(item, "title").as_str() == .Some("A \"b\"")
-        assert at(item, "previewUrl").as_str() == .Some("sanguina://localhost/preview/wp_1")
-        assert at(item, "previewThumbUrl").as_str() == .Some("sanguina://localhost/preview/wp_1?mode=thumb")
+        assert at(item, "previewUrl").as_str() == .Some("$ORIGIN/preview/wp_1")
+        assert at(item, "previewThumbUrl").as_str() == .Some("$ORIGIN/preview/wp_1?mode=thumb")
         assert at(item, "previewIsAnimated").as_bool() == .Some(true)
         assert at(item, "alignment").as_str() == .Some("contain")
         assert at(item, "isFavorite").as_bool() == .Some(true)
@@ -70,7 +70,7 @@ test "starting with the session writes one file, repairs it and removes it" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-agent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let home = tmp.path().clone()
+        let home = slashes(tmp.path())
         let here = "$home/gestor"
         std.sys.write_text(here, "x")?
         // Nothing is written while the user did not ask.

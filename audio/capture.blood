@@ -157,7 +157,7 @@ priv fn Capture.check(mut c: Capture, s: Scan, now: f64) needs { Taps, Processes
 /// Whether another app has had output running for a while and nothing was ever heard. WebKit's
 /// service does not count: it may be playing our own web wallpaper.
 priv fn Capture.stays_silent(mut c: Capture, now: f64) -> bool needs { Processes } {
-    if c.heard { return false }
+    if std.os.target() is .Windows { return false }; if c.heard { return false }
     let ours = executable_name(Processes.own_pid())
     let other = false
     for p in c.running {

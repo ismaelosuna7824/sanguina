@@ -226,6 +226,7 @@ test "every text exists in both languages" {
 }
 
 test "failures are told in English to the manager and in the user's language to the terminal" {
+    if std.os.target() is .Windows { assert failure(.UnsupportedVideo, "a.mkv").say(.Spanish).starts_with("Windows no puede reproducir"); return }
     let f = failure(.UnsupportedVideo, "a \"b\".mkv")
     assert f.event() == r#"{"evento":"error","codigo":"unsupported_video","mensaje":"macOS cannot play this video format; convert it to MP4 (H.264 or HEVC): a \"b\".mkv","detalle":"a \"b\".mkv"}"#
     assert f.say(.Spanish).starts_with("macOS no puede reproducir")

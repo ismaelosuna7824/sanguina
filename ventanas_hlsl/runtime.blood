@@ -1,0 +1,132 @@
+/// HLSL every library starts with, the counterpart of `runtime.blood` of `traductor`. Only reached on Windows.
+///
+/// A GLSL matrix of `c` columns and `r` rows is an HLSL one of `c` rows and `r` columns: `m[i]` is the
+/// same vector in both, constructors take the same arguments, and `a * b` turns into `mul(b, a)`.
+///
+/// `LOOPS_WITHOUT_GRADIENTS` is for a second try with a shader whose loops sample textures and do
+/// not unroll: Direct3D refuses the derivatives there, so those textures read their largest level.
+namespace ventanas_hlsl
+
+priv const HLSL_RUNTIME: str = r#"
+uint we_at(int i, uint n) { return min((uint)i, n - 1u); }
+
+#define WE_FLOATS(T, U) \
+T we_mod(T x, T y) { return x - y * floor(x / y); } \
+T we_rem(T x, T y) { return x - y * trunc(x / y); } \
+T we_degrees(T x) { return x * 57.295779513082322; } \
+T we_radians(T x) { return x * 0.017453292519943295; } \
+T we_asinh(T x) { return sign(x) * log(abs(x) + sqrt(x * x + 1.0)); } \
+T we_acosh(T x) { return log(x + sqrt(x * x - 1.0)); } \
+T we_atanh(T x) { return 0.5 * log((1.0 + x) / (1.0 - x)); } \
+T we_sign(T x) { return (T)sign(x); }
+WE_FLOATS(float, uint)
+WE_FLOATS(float2, uint2)
+WE_FLOATS(float3, uint3)
+WE_FLOATS(float4, uint4)
+
+// The compiler believes that there are no such numbers, and removes its own tests for them.
+#define WE_TESTS(T, B) \
+B we_isnan(T x) { return (asuint(x) & 0x7fffffffu) > 0x7f800000u; } \
+B we_isinf(T x) { return (asuint(x) & 0x7fffffffu) == 0x7f800000u; }
+WE_TESTS(float, bool)
+WE_TESTS(float2, bool2)
+WE_TESTS(float3, bool3)
+WE_TESTS(float4, bool4)
+
+float we_length(float x) { return abs(x); }
+float we_normalize(float x) { return (float)sign(x); }
+float we_distance(float x, float y) { return abs(x - y); }
+float we_dot(float x, float y) { return x * y; }
+float we_reflect(float i, float n) { return i - 2.0 * n * i * n; }
+
+float we_smoothstep(float a, float b, float x) {
+    float d = b - a;
+    float t = saturate((x - a) / (abs(d) < 1e-6 ? 1.0 : d));
+    float hard = a <= b ? step(a, x) : 1.0 - step(b, x);
+    return abs(d) < 1e-6 ? hard : t * t * (3.0 - 2.0 * t);
+}
+float2 we_smoothstep(float2 a, float2 b, float2 x) { return float2(we_smoothstep(a.x, b.x, x.x), we_smoothstep(a.y, b.y, x.y)); }
+float3 we_smoothstep(float3 a, float3 b, float3 x) { return float3(we_smoothstep(a.xy, b.xy, x.xy), we_smoothstep(a.z, b.z, x.z)); }
+float4 we_smoothstep(float4 a, float4 b, float4 x) { return float4(we_smoothstep(a.xy, b.xy, x.xy), we_smoothstep(a.zw, b.zw, x.zw)); }
+
+#define WE_WHOLE(I, U) \
+I we_sign(I x) { return (I)(x > 0) - (I)(x < 0); } \
+I we_divisor(I a, I b) { return (b == 0 || (a == (-2147483647 - 1) && b == -1)) ? (I)1 : b; } \
+U we_divisor(U a, U b) { return b == 0u ? (U)1 : b; } \
+I we_div(I a, I b) { return a / we_divisor(a, b); } \
+U we_div(U a, U b) { return a / we_divisor(a, b); } \
+I we_left(I a, I b) { I d = we_divisor(a, b); return a - a / d * d; } \
+U we_left(U a, U b) { return a % we_divisor(a, b); }
+WE_WHOLE(int, uint)
+WE_WHOLE(int2, uint2)
+WE_WHOLE(int3, uint3)
+WE_WHOLE(int4, uint4)
+
+float2x2 we_inverse(float2x2 m) {
+    return float2x2(m[1][1], -m[0][1], -m[1][0], m[0][0]) * (1.0 / determinant(m));
+}
+float3x3 we_inverse(float3x3 m) {
+    float3x3 rows = float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
+    return transpose(rows) * (1.0 / determinant(m));
+}
+float4x4 we_inverse(float4x4 m) {
+    float s0 = m[0][0] * m[1][1] - m[1][0] * m[0][1], c5 = m[2][2] * m[3][3] - m[3][2] * m[2][3];
+    float s1 = m[0][0] * m[1][2] - m[1][0] * m[0][2], c4 = m[2][1] * m[3][3] - m[3][1] * m[2][3];
+    float s2 = m[0][0] * m[1][3] - m[1][0] * m[0][3], c3 = m[2][1] * m[3][2] - m[3][1] * m[2][2];
+    float s3 = m[0][1] * m[1][2] - m[1][1] * m[0][2], c2 = m[2][0] * m[3][3] - m[3][0] * m[2][3];
+    float s4 = m[0][1] * m[1][3] - m[1][1] * m[0][3], c1 = m[2][0] * m[3][2] - m[3][0] * m[2][2];
+    float s5 = m[0][2] * m[1][3] - m[1][2] * m[0][3], c0 = m[2][0] * m[3][1] - m[3][0] * m[2][1];
+    float4x4 r = float4x4(
+        m[1][1] * c5 - m[1][2] * c4 + m[1][3] * c3, -m[0][1] * c5 + m[0][2] * c4 - m[0][3] * c3,
+        m[3][1] * s5 - m[3][2] * s4 + m[3][3] * s3, -m[2][1] * s5 + m[2][2] * s4 - m[2][3] * s3,
+        -m[1][0] * c5 + m[1][2] * c2 - m[1][3] * c1, m[0][0] * c5 - m[0][2] * c2 + m[0][3] * c1,
+        -m[3][0] * s5 + m[3][2] * s2 - m[3][3] * s1, m[2][0] * s5 - m[2][2] * s2 + m[2][3] * s1,
+        m[1][0] * c4 - m[1][1] * c2 + m[1][3] * c0, -m[0][0] * c4 + m[0][1] * c2 - m[0][3] * c0,
+        m[3][0] * s4 - m[3][1] * s2 + m[3][3] * s0, -m[2][0] * s4 + m[2][1] * s2 - m[2][3] * s0,
+        -m[1][0] * c3 + m[1][1] * c1 - m[1][2] * c0, m[0][0] * c3 - m[0][1] * c1 + m[0][2] * c0,
+        -m[3][0] * s3 + m[3][1] * s1 - m[3][2] * s0, m[2][0] * s3 - m[2][1] * s1 + m[2][2] * s0);
+    return r * (1.0 / (s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0));
+}
+
+// Without derivatives, outside of fragment shaders, there is only a level to ask for.
+#if defined(STAGE_VERTEX) || defined(LOOPS_WITHOUT_GRADIENTS)
+#define WE_TEXTURE(NAME, T, P) \
+float4 we_tex_##NAME(T t, SamplerState s, P p) { return t.SampleLevel(s, p, 0.0); } \
+float4 we_tex_bias_##NAME(T t, SamplerState s, P p, float b) { return t.SampleLevel(s, p, max(b, 0.0)); }
+#else
+#define WE_TEXTURE(NAME, T, P) \
+float4 we_tex_##NAME(T t, SamplerState s, P p) { return t.Sample(s, p); } \
+float4 we_tex_bias_##NAME(T t, SamplerState s, P p, float b) { return t.SampleBias(s, p, b); }
+#endif
+#define WE_LEVELS(NAME, T, P) \
+float4 we_tex_level_##NAME(T t, SamplerState s, P p, float l) { return t.SampleLevel(s, p, l); } \
+float4 we_tex_grad_##NAME(T t, SamplerState s, P p, P x, P y) { return t.SampleGrad(s, p, x, y); }
+WE_TEXTURE(flat, Texture2D<float4>, float2)
+WE_TEXTURE(cube, TextureCube<float4>, float3)
+WE_TEXTURE(volume, Texture3D<float4>, float3)
+WE_LEVELS(flat, Texture2D<float4>, float2)
+WE_LEVELS(cube, TextureCube<float4>, float3)
+WE_LEVELS(volume, Texture3D<float4>, float3)
+
+int2 we_tex_size_flat(Texture2D<float4> t, SamplerState s, int l) {
+    uint w, h, n;
+    t.GetDimensions(0u, w, h, n);
+    t.GetDimensions(we_at(l, n), w, h, n);
+    return int2(w, h);
+}
+int2 we_tex_size_cube(TextureCube<float4> t, SamplerState s, int l) {
+    uint w, h, n;
+    t.GetDimensions(0u, w, h, n);
+    t.GetDimensions(we_at(l, n), w, h, n);
+    return int2(w, h);
+}
+int3 we_tex_size_volume(Texture3D<float4> t, SamplerState s, int l) {
+    uint w, h, d, n;
+    t.GetDimensions(0u, w, h, d, n);
+    t.GetDimensions(we_at(l, n), w, h, d, n);
+    return int3(w, h, d);
+}
+// Outside of the texture it reads zeros.
+float4 we_tex_fetch_flat(Texture2D<float4> t, SamplerState s, int2 p, int l) { return t.Load(int3(p, l)); }
+float4 we_tex_fetch_volume(Texture3D<float4> t, SamplerState s, int3 p, int l) { return t.Load(int4(p, l)); }
+"#

@@ -48,7 +48,8 @@ priv layer FakeProcesses: audio.Processes {
         .Some(audio.Scan { own: 1, output_device: 2 })
     }
     fn own_pid() -> i32 { 1 }
-    fn path(pid: i32) -> Option<str> { if pid == 1 { .Some("/x/fondo") } else { .Some("/Applications/Player.app/Contents/MacOS/Player") } }
+    fn path(pid: i32) -> Option<str> { if pid == 1 { .Some("/x/fondo") } else if std.os.target() is .Windows { .Some("C:/x/com.example.player") }
+        else { .Some("/Applications/Player.app/Contents/MacOS/Player") } }
     fn bundle_id(app: str) -> Option<str> { let _ = app; .Some("com.example.player") }
     fn names() -> audio.ProcessNames {
         // Only what reads the current track asks; here it would trap.

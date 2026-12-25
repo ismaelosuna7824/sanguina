@@ -1,4 +1,5 @@
-/// `guion`: SceneScript, the JavaScript of Wallpaper Engine scenes, on JavaScriptCore.
+/// `guion`: SceneScript, the JavaScript of Wallpaper Engine scenes, on JavaScriptCore, or QuickJS on
+/// Windows.
 Package {
     name: "guion"
     version: "0.1.0"
@@ -8,6 +9,14 @@ Package {
             c_sources: ["host_mac.c"]
             c_flags: ["-O2", "-Wall", "-Wextra"]
             frameworks: ["CoreFoundation", "JavaScriptCore"]
+        }
+        // The process of the scripts is this same executable, so nothing in it may import `user32.dll`
+        // or what needs it: the container refuses it a desktop, and it would not start.
+        windows: Link {
+            c_sources: ["host_win.c", "quickjs_win.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: ["advapi32"]
         }
     }
 }

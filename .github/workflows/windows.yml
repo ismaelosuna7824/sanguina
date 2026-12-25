@@ -1,0 +1,165 @@
+name: Windows
+
+on:
+  push:
+    branches: [windows, windows-app]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.22
+  BLOOD_SHA256: 52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff
+  # A stopped or broken program must end the step, not open a dialog.
+  BLOOD_WIN_DIRECT_LLD: "1"
+
+jobs:
+  # Windows costs the macOS application nothing: not a function, not a byte.
+  macos:
+    name: macos unchanged
+    # Once the branch is in `main` there is nothing left to compare.
+    if: github.ref_type != 'tag'
+    # The video for the lock screen needs the SDK of macOS 26.
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      BLOOD_MACOS_SHA256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install Blood
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          echo "$BLOOD_MACOS_SHA256  $archive" | shasum -a 256 --check
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Compare with the macOS application before the branch
+        run: |
+          blood pkg fetch
+          scripts/macos_unchanged.sh origin/main
+
+  test:
+    name: ${{ matrix.group }}
+    runs-on: windows-2025
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { group: data, packages: "formatos ventanas_sistema biblioteca simulacion fuentes" }
+          - { group: shaders, packages: "traductor" }
+          - { group: graphics, packages: "grafica live2d sonando" }
+          - { group: scenes, packages: "guion escena" }
+          - { group: sound, packages: "audio" }
+          - { group: application, packages: "fondo" }
+          - { group: manager, packages: "ventanas_gestor gestor" }
+          - { group: package, packages: "" }
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # The shaders and the texts of the tests are compared byte for byte.
+      - name: Keep the line ends of the repository
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood
+        id: blood
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\blood
+          key: blood-windows-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+
+      - name: Install Blood
+        if: steps.blood.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          curl.exe --fail --silent --show-error --location --proto '=https' --retry 3 --output $zip `
+            "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'cannot download Blood' }
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($hash -ne $env:BLOOD_SHA256) { throw "Blood has SHA-256 $hash" }
+          New-Item -ItemType Directory -Force C:\blood | Out-Null
+          tar.exe -xf $zip -C C:\blood
+          if ($LASTEXITCODE -ne 0) { throw 'cannot unpack Blood' }
+
+      # docs/windows-bootstrap.md of Blood: Clang 16 or later, lld-link, the C++ build tools and an SDK.
+      - name: Find the C tools
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, 'C:\blood', "$env:LOCALAPPDATA\blood")) {
+            New-Item -ItemType Directory -Force $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "no Defender exclusion for $p" }
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          $before = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $env:PATH -split ';' | Where-Object { $_ -and $before -notcontains $_ } | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          foreach ($v in 'INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir') {
+            "$v=$([Environment]::GetEnvironmentVariable($v))" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          "$env:ProgramFiles\LLVM\bin" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          'C:\blood\bin' | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_CC=$env:ProgramFiles\LLVM\bin\clang.exe" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Versions
+        run: |
+          blood --version
+          & $env:BLOOD_CC --version
+          Get-ComputerInfo -Property OsName, OsVersion, CsProcessors, CsTotalPhysicalMemory | Format-List
+
+      - name: Cache the packages in package.lock
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\blood\pkgs
+          key: blood-packages-${{ hashFiles('package.lock') }}
+
+      - name: Fetch the packages in package.lock
+        run: blood pkg fetch
+
+      - name: Package, install and uninstall
+        if: matrix.group == 'package'
+        run: scripts/windows/try-package.ps1
+
+      - name: End an update at every step
+        if: matrix.group == 'manager'
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP 'swap'
+          New-Item -ItemType Directory $folder | Out-Null
+          & $env:BLOOD_CC -std=c23 -Wall scripts/windows/try-swap.c -o "$folder.exe" -lbcrypt -luser32
+          & "$folder.exe" $folder
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Test
+        if: matrix.packages
+        run: |
+          $failed = @()
+          foreach ($package in '${{ matrix.packages }}' -split ' ') {
+            Write-Host "::group::$package"
+            blood test $package --timeout 180 --slowest 5
+            if ($LASTEXITCODE -ne 0) { $failed += $package }
+            Write-Host '::endgroup::'
+          }
+          if ($failed) { throw "failed: $failed" }
+          $global:LASTEXITCODE = 0

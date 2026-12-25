@@ -1,0 +1,6 @@
+/// `ventanas`: what the drawing and sound packages have of their own on Windows, as plain data. A package
+/// apart, that is only reached there: a declaration in one that macOS has too would change its code.
+Package {
+    name: "ventanas"
+    version: "0.1.0"
+}

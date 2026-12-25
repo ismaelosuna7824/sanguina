@@ -148,7 +148,7 @@ pub struct Failure { pub cause: Cause, pub detail: str = "" }
 pub fn failure(cause: Cause, detail: str) -> Failure { Failure { cause, detail: detail.clone() } }
 
 pub fn Failure.say(f: Failure, l: Language) -> str {
-    let text = chosen(f.cause.texts(), l)
+    let text = chosen(f.cause.texts(), l); if std.os.target() is .Windows { text = ventanas.spoken(text) }
     // Without a detail its colon goes too.
     if f.detail.is_empty() { text.replace(": {}", "") } else { fill_text(text, [f.detail.clone()]) }
 }

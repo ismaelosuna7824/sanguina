@@ -63,10 +63,16 @@ test "a model reads only regular files of its own folder" {
         let dir = "$root/model"
         put_text("$dir/motions/a.json", "in")?
         put_text("$root/secret.json", "out")?
-        std.sys.Fs.symlink("$root/secret.json", "$dir/link.json")?
-        // Reading a pipe would never end.
+        // Reading a pipe would never end. Windows has none in folders.
         let cmd = std.sys.command("mkfifo")
-        std.sys.arg(mut cmd, "$dir/pipe.json")
+        if std.os.target() is .Windows {
+            // The standard library makes no links there.
+            cmd = std.sys.command("cmd.exe")
+            cmd.args = ["/d", "/c", "mklink", "$dir/link.json".replace("/", "\\"), "$root/secret.json".replace("/", "\\")]
+        } else {
+            std.sys.Fs.symlink("$root/secret.json", "$dir/link.json")?
+            cmd.args = ["$dir/pipe.json"]
+        }
         assert std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0 }
         assert read_inner(dir, "motions/a.json")?.to_str()? == "in"
         assert read_inner(dir, "./motions/a.json")?.to_str()? == "in"

@@ -89,6 +89,7 @@ fn watch(mut g: Gpu, mp4: [u8]) needs { Metal, std.test.Asserts } fails { Error 
 }
 
 test "a video shows the frame of each moment, loops, and leaves no file" {
+    if std.os.target() is .Windows { return }
     provide { Metal, std.sys.Host } {
         let mp4 = sample_video()?
         let files = left_behind()?

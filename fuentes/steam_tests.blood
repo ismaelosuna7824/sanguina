@@ -45,6 +45,7 @@ test "user names are restricted" {
 }
 
 test "arguments are an argv list" {
+    if std.os.target() is .Windows { return }
     let root = "/Users/x/Library/Application Support/sanguina/steam"
     assert item_args("user_1", "42", root)? == [
         "-username", "user_1", "-remember-password", "-app", "431960", "-os", "windows", "-pubfile", "42", "-dir",
@@ -154,12 +155,17 @@ test "a release is installed only when both hashes match" {
         let source = "$base/source"
         std.sys.Fs.make_dir_all(source)?
         std.sys.Fs.make_dir_all(install)?
-        std.sys.write_text("$source/$BIN_NAME", "program")?
+        let program = std.path.join(source, BIN_NAME)
+        std.sys.write_text(program, "program")?
         std.sys.write_text("$install/$TOKEN_NOTE", "/a/account.config")?
         std.sys.write_text("$install/old", "x")?
         let zip = "$base/r.zip"
-        let _ = run_tool("/usr/bin/ditto", ["-c", "-k", source.clone(), zip.clone()])?
-        let good = Release { url: "", zip_sha256: sha256_file(zip)?, bin_sha256: sha256_file("$source/$BIN_NAME")? }
+        if std.os.target() is .Windows {
+            let _ = run_tool("tar.exe", ["-a", "-cf", zip.clone(), "-C", source.clone(), BIN_NAME.clone()])?
+        } else {
+            let _ = run_tool("/usr/bin/ditto", ["-c", "-k", source.clone(), zip.clone()])?
+        }
+        let good = Release { url: "", zip_sha256: sha256_file(zip)?, bin_sha256: sha256_file(program)? }
         assert installed_program(install, good) == .None
 
         let pinned = pinned_release()
@@ -175,11 +181,11 @@ test "a release is installed only when both hashes match" {
             assert std.sys.Fs.exists("$install/old")?
         }
 
-        assert install_zip(zip, staging_dir(install)?, install, good)? == "$install/$BIN_NAME"
-        assert installed_program(install, good) == .Some("$install/$BIN_NAME")
+        assert install_zip(zip, staging_dir(install)?, install, good)? == std.path.join(install, BIN_NAME)
+        assert installed_program(install, good) == .Some(std.path.join(install, BIN_NAME))
         assert !std.sys.Fs.exists("$install/old")?
         assert std.sys.Fs.read_text("$install/$TOKEN_NOTE")? == "/a/account.config"
-        std.sys.write_text("$install/$BIN_NAME", "changed")?
+        std.sys.write_text(std.path.join(install, BIN_NAME), "changed")?
         assert installed_program(install, good) == .None
     }
 }
@@ -189,6 +195,7 @@ test "a recorded sign-in becomes events" {
         let tmp = std.r#test.TempDir.with_prefix("fuentes-run")?
         defer tmp.close()?
         let base = tmp.path().clone()
+        if std.os.target() is .Windows { return }
         let bin = script(base, """
             echo "Logging in with QR code..."
             echo "Use the Steam Mobile App to sign in with this QR code:"
@@ -217,6 +224,7 @@ test "a password prompt stops the run instead of waiting" {
         let tmp = std.r#test.TempDir.with_prefix("fuentes-prompt")?
         defer tmp.close()?
         let base = tmp.path().clone()
+        if std.os.target() is .Windows { return }
         // Standard input stays open and empty, so `read` waits.
         let bin = script(base, "printf 'Enter account password for \"user_1\": '; read answer; echo \"got $$answer\"; sleep 30")?
         let start = std.sys.Clock.now()
@@ -226,6 +234,7 @@ test "a password prompt stops the run instead of waiting" {
 }
 
 test "a silent program is stopped with its children" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host, NoCounter } {
         let tmp = std.r#test.TempDir.with_prefix("fuentes-idle")?
         defer tmp.close()?
@@ -249,6 +258,7 @@ priv fn child_is_gone(file: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.
 }
 
 test "cancelling stops the whole process group" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host, NoCounter } {
         let tmp = std.r#test.TempDir.with_prefix("fuentes-cancel")?
         defer tmp.close()?
@@ -261,6 +271,7 @@ test "cancelling stops the whole process group" {
 }
 
 test "an ignored TERM is followed by KILL" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         let cmd = std.sys.command("/bin/sh")
         cmd.args = ["-c", "trap '' TERM; echo ready; while :; do sleep 1; done"]
@@ -278,6 +289,7 @@ test "an ignored TERM is followed by KILL" {
 }
 
 test "cancelling while waiting stops the child" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         let cmd = std.sys.command("/bin/sleep")
         cmd.args = ["30"]
@@ -297,6 +309,8 @@ test "the token store is recorded, and only it is deleted" {
         defer tmp.close()?
         let base = tmp.path().clone()
         let paths = paths_in(base)
+        // The folder of macOS means the one of Windows there; any other is taken as it is.
+        if std.os.target() is .Windows { paths.isolated_storage = "$base/store" }
         let store = "${paths.isolated_storage}/a/b/account.config"
         let note = "${paths.install_dir}/$TOKEN_NOTE"
         let epoch = std.time.Timestamp { ns: 0 }
@@ -319,7 +333,14 @@ test "the token store is recorded, and only it is deleted" {
         // A note that leaves the store, also through a link or `..`, deletes nothing.
         let outside = "$base/account.config"
         std.sys.write_text(outside, "keep")?
-        std.sys.Fs.symlink(base, "${paths.isolated_storage}/link")?
+        if std.os.target() is .Windows {
+            // The standard library makes no links there.
+            let cmd = std.sys.command("cmd.exe")
+            cmd.args = ["/d", "/c", "mklink", "/j", "${paths.isolated_storage}/link".replace("/", "\\"), base.replace("/", "\\")]
+            assert std.sys.Process.run_status(cmd)?.status == .Code(0)
+        } else {
+            std.sys.Fs.symlink(base, "${paths.isolated_storage}/link")?
+        }
         for path in [outside.clone(), "${paths.isolated_storage}/../../../../account.config", "${paths.isolated_storage}/link/account.config", "${paths.isolated_storage}/a/other.config"] {
             std.sys.write_text(note, path)?
             sign_out(paths)

@@ -5,10 +5,12 @@ Package {
     entry: "gestor.main"
     caps: [.Fs, .Env, .Process, .Clock, .Stdio]
     deps: [
-        Dep { name: "biblioteca", caps: [.Fs, .Env] }
+        Dep { name: "biblioteca", caps: [.Fs, .Env], allow_ffi: true }
         Dep { name: "bloqueo", caps: [.Fs, .Env, .Stdio, .Clock], allow_ffi: true }
         Dep { name: "fuentes", caps: [.Fs, .Env, .Process, .Clock, .Stdio], allow_ffi: true }
         Dep { name: "tar", source: .Blood }
+        Dep { name: "ventanas_sistema", caps: [.Fs, .Env] }
+        Dep { name: "ventanas_gestor", caps: [.Fs, .Env, .Process] }
     ]
     ffi: Ffi {
         symbols: ["gestor_*"]
@@ -17,6 +19,13 @@ Package {
             include_dirs: ["."]
             c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
             frameworks: ["AppKit", "AVFoundation", "Carbon", "CoreMedia", "IOKit", "ImageIO", "Security", "UniformTypeIdentifiers", "WebKit"]
+        }
+        windows: Link {
+            c_sources: ["host_app_win.c", "host_page_win.c", "host_child_win.c", "host_update_win.c", "host_remove_win.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-D_CRT_SECURE_NO_WARNINGS"]
+            // `libvcruntime`: the small runtime of the C compiler inside of the program, which Windows does not have.
+            libs: ["libvcruntime", "advapi32", "bcrypt", "dwmapi", "gdi32", "ole32", "shcore", "shell32", "shlwapi", "user32", "uuid", "version", "windowscodecs"]
         }
     }
 }

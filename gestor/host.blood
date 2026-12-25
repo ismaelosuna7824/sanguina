@@ -165,6 +165,8 @@ pub enum Happened {
 
 /// What each global hotkey does, all with Control and Option.
 pub const HOTKEYS: [str; 3] = ["pause", "mute", "next"]
+/// What [[Desktop.set_hotkeys]] says when none works.
+pub const NO_HOTKEYS: u64 = 7
 
 @derive(Copy, Eq, Show)
 pub enum PickKind { File, Folder }
@@ -212,8 +214,8 @@ pub service Desktop default Desktop.Live {
     fn set_menu(items: [MenuItem], tip: str, paused: bool)
     /// The titles of the application's own menu, in the order of [[MAIN_MENU]].
     fn set_main_menu(titles: [str])
-    /// Registers or removes [[HOTKEYS]]; false when another application has one of them.
-    fn set_hotkeys(on: bool) -> bool
+    /// Registers or removes [[HOTKEYS]]. One bit for each that another application has; the others work.
+    fn set_hotkeys(on: bool) -> u64
     /// Asks for a file or folder; [[Happened.Picked]] brings the answer.
     fn pick(tag: u64, kind: PickKind, title: str, button: str, extensions: [str])
     fn displays() -> Vec<Display>
@@ -273,7 +275,7 @@ pub layer Desktop.Live: Desktop needs { Bridge } {
         Bridge.menu_set(zero_ended(parts), std.bytes.of_str(tip), int(paused))
     }
     fn set_main_menu(titles: [str]) { Bridge.main_menu_set(zero_ended(titles)) }
-    fn set_hotkeys(on: bool) -> bool { Bridge.hotkeys_set(int(on)) != 0 }
+    fn set_hotkeys(on: bool) -> u64 { Bridge.hotkeys_set(int(on)).to_u64() }
     fn pick(tag: u64, kind: PickKind, title: str, button: str, extensions: [str]) {
         Bridge.pick(tag, if kind == .Folder { 1 } else { 0 }, std.bytes.of_str(title), std.bytes.of_str(button), zero_ended(extensions))
     }

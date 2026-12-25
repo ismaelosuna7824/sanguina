@@ -99,6 +99,8 @@ pub struct App {
     /// A wallpaper of the library was not on the disk at the last look.
     priv is_missing: bool = false,
     priv hotkeys_on: bool = false,
+    /// Those that another application has, one bit each.
+    priv hotkeys_taken: u64 = 0,
     priv started_at: u64 = 0,
 }
 
@@ -375,8 +377,14 @@ fn App.title_of(a: App, path: str) -> str {
 
 fn App.sync_hotkeys(mut a: App) needs { Desktop } {
     let wanted = a.settings.global_hotkeys_enabled && !a.launch.isolated
-    if wanted != a.hotkeys_on { a.hotkeys_on = Desktop.set_hotkeys(wanted) && wanted }
+    if wanted == a.hotkeys_on { return }
+    a.hotkeys_taken = Desktop.set_hotkeys(wanted)
+    a.hotkeys_on = wanted && a.hotkeys_taken != NO_HOTKEYS
+    a.push_hotkeys()
 }
+
+/// Shows which shortcuts belong to another application.
+fn App.push_hotkeys(a: App) needs { Desktop } { a.push("__frameReceiveHotkeys", "${a.hotkeys_taken}") }
 
 /// Uses the language that the settings name.
 fn App.sync_language(mut a: App) needs { System } {

@@ -24,6 +24,13 @@
     if (message) showToast("error", message);
   };
 
+  // Says next to each shortcut when another application has it: one bit each, in the order of the page.
+  window.__frameReceiveHotkeys = function (taken) {
+    document.querySelectorAll(".hotkey-row").forEach((row, i) => {
+      row.querySelector(".hotkey-taken").hidden = !(taken & (1 << i));
+    });
+  };
+
   window.__frameReceiveUpdate = function (update) {
     state.update = update;
     renderUpdate();

@@ -7,6 +7,7 @@ pub fn App.handle(mut a: App, request: UiRequest) needs { System } {
             a.page_ready = true
             a.show(std.mem.replace(mut a.startup_toast, .None))
             a.look_at_workshop()
+            a.push_hotkeys()
             let probe = std.mem.take(mut a.launch.probe)
             if !probe.is_empty() { Desktop.run_script(probe) }
         }
@@ -479,6 +480,7 @@ fn App.set_toggle(mut a: App, setting: ToggleSetting, value: bool) needs { Syste
             a.settings.global_hotkeys_enabled = value
             a.sync_hotkeys()
             if value && !a.hotkeys_on && !a.launch.isolated { failed = .Some(a.texts.get("toast.hotkeysFailed")) }
+            else if value && a.hotkeys_taken != 0 { a.say_info("toast.hotkeysTaken", []) }
         }
     }
     if failed is .None { try { a.settings.save(a.data.settings())? } catch { e => failed = .Some("$e") } }

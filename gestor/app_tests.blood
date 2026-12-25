@@ -289,10 +289,18 @@ test "starting with the session is written only when asked, and hotkeys stay out
         assert exists(agent) && saved(root)?.start_with_windows
         app.request("{\"cmd\":\"setAutostart\",\"enabled\":false}")
         assert !exists(agent)
-        // A real run registers them; when that fails the switch goes back.
+        // A real run registers them. One of another application is told, and the others work.
         app.launch.isolated = false
         app.request("{\"cmd\":\"setToggle\",\"setting\":\"globalHotkeys\",\"value\":false}")
-        DesktopControl.refuse_hotkeys()
+        DesktopControl.take_hotkeys(2)
+        let _ = DesktopControl.take_scripts()
+        app.request("{\"cmd\":\"bootstrap\"}")
+        app.request("{\"cmd\":\"setToggle\",\"setting\":\"globalHotkeys\",\"value\":true}")
+        assert told(app, "__frameReceiveHotkeys(2)")
+        assert saved(root)?.global_hotkeys_enabled
+        app.request("{\"cmd\":\"setToggle\",\"setting\":\"globalHotkeys\",\"value\":false}")
+        // Without any the switch goes back.
+        DesktopControl.take_hotkeys(NO_HOTKEYS)
         let _ = DesktopControl.take_scripts()
         app.request("{\"cmd\":\"setToggle\",\"setting\":\"globalHotkeys\",\"value\":true}")
         assert told(app, "__frameToggleFailed(\"globalHotkeys\",false")

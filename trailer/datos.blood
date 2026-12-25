@@ -43,7 +43,7 @@ pub const TIE: f64 = 0.06
 pub const NOTE: str = "Medians of 3 or more alternated rounds, same Mac, against frame-rust for Mac 3.2.0."
 
 /// The installed application on disk, in MB: `du` of `Sanguina.app` and of `Frame Rust.app` 3.2.0.
-pub const SANGUINA_SIZE: f64 = 8.9
+pub const SANGUINA_SIZE: f64 = 9.2
 pub const FRAME_RUST_SIZE: f64 = 43.9
 
 /// CPU of Sanguina with a 720p video from NASA, playing and with a window that covers the desktop: the row `video-nasa`

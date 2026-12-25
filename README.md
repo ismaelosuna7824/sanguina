@@ -62,8 +62,8 @@ also give the memory back while paused: the scenes above drop from 231–408 MB 
 
 | | Sanguina 1.0.0 | frame-rust for Mac 3.2.0 |
 |---|---:|---:|
-| App on disk | **8.9 MB** | 43.9 MB |
-| Download (DMG) | **4.4 MB** | 23.0 MB |
+| App on disk | **9.2 MB** | 43.9 MB |
+| Download (DMG) | **4.6 MB** | 23.0 MB |
 
 ## Features
 

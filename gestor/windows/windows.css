@@ -4,3 +4,10 @@
 .settings-group-label[data-i18n="lock.group"] {
   display: none;
 }
+
+/* Without the GPU: a layer of its own, with a ground, is scrolled by moving it. Otherwise every step paints all of it
+   again. On macOS it gains nothing and costs memory. */
+.grid-scroll {
+  background: var(--ground);
+  will-change: transform;
+}

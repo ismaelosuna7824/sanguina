@@ -29,7 +29,8 @@ Package {
             include_dirs: ["."]
             c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DCOBJMACROS", "-D_CRT_SECURE_NO_WARNINGS"]
             // Only for the identifiers in them: every function is looked up by name.
-            libs: ["advapi32", "dxguid", "mfuuid", "uuid", "windowscodecs"]
+            // `libvcruntime`: the small runtime of the C compiler inside of the program, which Windows does not have.
+            libs: ["libvcruntime", "advapi32", "dxguid", "mfuuid", "uuid", "windowscodecs"]
         }
     }
 }

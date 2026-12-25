@@ -67,7 +67,7 @@ static const WCHAR BRIDGE[] =
     L"addEventListener('dragleave',e=>{if(!e.relatedTarget)drag(false)},true);"
     L"addEventListener('drop',e=>{if(files(e)){e.preventDefault();e.stopPropagation();drag(false);w.postMessageWithAdditionalObjects('f',e.dataTransfer.files)}},true)})()";
 
-enum { WIDTH = 1360, HEIGHT = 860, MIN_WIDTH = 960, MIN_HEIGHT = 600, SIDE = 640 };
+enum { WIDTH = 1360, HEIGHT = 860, MIN_WIDTH = 960, MIN_HEIGHT = 600 };
 // The same limit as `MAX_REQUEST_BYTES`.
 enum { MAX_MESSAGE = 8388608 };
 #define GROUND RGB(10, 10, 10)
@@ -132,8 +132,11 @@ static HRESULT STDMETHODCALLTYPE options_query(Settings *me, REFIID iid, void **
 static ULONG STDMETHODCALLTYPE options_count(Settings *me) { (void)me; return 1; }
 static HRESULT STDMETHODCALLTYPE options_arguments(Settings *me, WCHAR **out) {
     (void)me;
-    *out = for_com(L"--disable-features=msWebOOUI,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,msEdgeSidebarV2,msSmartScreenProtection "
-        L"--disable-sync --disable-extensions --disable-background-networking --renderer-process-limit=1 --disk-cache-size=1048576");
+    // At most some 500 letters. The processor paints: for the few times that something moves here, the
+    // driver of a GPU keeps a hundred megabytes.
+    *out = for_com(L"--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,msEdgeSidebarV2,msSmartScreenProtection "
+        L"--enable-features=NetworkServiceInProcess2 --disable-gpu --num-raster-threads=2 --js-flags=--max-old-space-size=128,--optimize-for-size "
+        L"--disable-sync --disable-extensions --disable-background-networking --disable-component-update --disable-breakpad --renderer-process-limit=1 --disk-cache-size=1048576");
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 static HRESULT STDMETHODCALLTYPE options_none(Settings *me, WCHAR **out) { (void)me; *out = NULL; return S_OK; }
@@ -316,10 +319,14 @@ static HMODULE open_runtime(void) {
     static const WCHAR KEY[] = L"SOFTWARE\\Microsoft\\EdgeUpdate\\ClientState\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
     static HMODULE m;
     HKEY roots[] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
-    for (int i = 0; i < 2 && !m; i++) {
+    // An administrator, or a test, may name one folder in its place.
+    WCHAR fixed[MAX_PATH] = L"";
+    bool is_fixed = GetEnvironmentVariableW(L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", fixed, MAX_PATH) - 1 < MAX_PATH - 1;
+    for (int i = 0; i < (is_fixed ? 1 : 2) && !m; i++) {
         WCHAR path[MAX_PATH + 64];
         DWORD n = MAX_PATH * sizeof *path;
-        if (RegGetValueW(roots[i], KEY, L"EBWebView", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, path, &n)) continue;
+        if (is_fixed) wcscpy(path, fixed);
+        else if (RegGetValueW(roots[i], KEY, L"EBWebView", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, path, &n)) continue;
         wcscat(path, L"\\EBWebView\\x64\\EmbeddedBrowserWebView.dll");
         m = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
@@ -346,7 +353,6 @@ void gestor_window_close(void) {
     P.window = NULL;
     P.shown = false;
     DestroyWindow(window);
-    gestor_rest();
 }
 
 // The browser gives back what it can while the user works in another window.
@@ -385,7 +391,10 @@ static LRESULT CALLBACK on_window(HWND window, UINT message, WPARAM w, LPARAM l)
         UINT dpi = GetDpiForWindow(window);
         RECT r = {0, 0, MulDiv(MIN_WIDTH, (int)dpi, 96), MulDiv(MIN_HEIGHT, (int)dpi, 96)};
         AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
-        ((MINMAXINFO *)l)->ptMinTrackSize = (POINT){r.right - r.left, r.bottom - r.top};
+        // A small display with a large scale has less room than that.
+        MONITORINFO m = {.cbSize = sizeof m};
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &m);
+        ((MINMAXINFO *)l)->ptMinTrackSize = (POINT){MIN(r.right - r.left, m.rcWork.right - m.rcWork.left), MIN(r.bottom - r.top, m.rcWork.bottom - m.rcWork.top)};
         return 0;
     }
     default: return DefWindowProcW(window, message, w, l);
@@ -525,7 +534,7 @@ void gestor_answer_file(uint64_t request, const uint8_t *path, size_t pathLen, c
     free(rules);
 }
 
-typedef struct { uint64_t request; WCHAR *path, *kept, *cache; } Thumb;
+typedef struct { uint64_t request; WCHAR *path, *kept, *cache; int side; } Thumb;
 
 static void thumb_done(void *data) {
     Thumb *t = data;
@@ -584,7 +593,7 @@ static DWORD WINAPI make_thumb(void *data) {
         WCHAR part[1024];
         swprintf(part, ARRAYSIZE(part), L"%ls.%lu", t->kept, GetCurrentThreadId());
         if (SUCCEEDED(SHCreateItemFromParsingName(t->path, NULL, &IID_IShellItemImageFactory, (void **)&item)) &&
-            SUCCEEDED(IShellItemImageFactory_GetImage(item, ((SIZE){SIDE, SIDE}), SIIGBF_THUMBNAILONLY, &picture)) &&
+            SUCCEEDED(IShellItemImageFactory_GetImage(item, ((SIZE){t->side, t->side}), SIIGBF_THUMBNAILONLY, &picture)) &&
             (FAILED(save_jpeg(picture, part)) || !MoveFileExW(part, t->kept, MOVEFILE_REPLACE_EXISTING))) DeleteFileW(part);
         if (picture) DeleteObject(picture);
         RELEASE(item);
@@ -597,6 +606,10 @@ static DWORD WINAPI make_thumb(void *data) {
 void gestor_answer_thumb(uint64_t request, const uint8_t *path, size_t pathLen, const uint8_t *cached, size_t cachedLen, const uint8_t *cache, size_t cacheLen) {
     Thumb *t = malloc(sizeof *t);
     if (!t) { gestor_answer_error(request, 404); return; }
-    *t = (Thumb){request, gestor_path(path, pathLen), gestor_path(cached, cachedLen), gestor_wide(cache, cacheLen)};
+    // A card is at most 330 wide: more than one has is memory for nothing. The larger ones have a name of their own.
+    bool large = P.window && GetDpiForWindow(P.window) > 120;
+    *t = (Thumb){request, gestor_path(path, pathLen), gestor_path(cached, cachedLen), gestor_wide(cache, cacheLen), large ? 640 : 384};
+    WCHAR *name = t->kept && !large ? wcsrchr(t->kept, L'\\') : NULL;
+    if (name && name[1]) name[1] = L's';
     if (!t->path || !t->kept || !t->cache || !QueueUserWorkItem(make_thumb, t, WT_EXECUTELONGFUNCTION)) thumb_done(t);
 }

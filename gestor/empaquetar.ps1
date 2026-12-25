@@ -1,6 +1,6 @@
 # Builds "out\<name>" for Windows x86-64: the application and `fondo`, with their license and notices, and
-# "out\<name>-<version>-windows-x86_64.zip" with that folder in it. Uses only tools of Windows, the
-# workspace's own compiler, and the C runtime that Visual Studio gives to be shipped.
+# "out\<name>-<version>-windows-x86_64.zip" with that folder in it. Uses only tools of Windows and the
+# workspace's own compiler.
 #
 # Usage: gestor\empaquetar.ps1 [-Out <folder>] [-Installer]
 # With -Installer also "out\<name>-<version>-windows-x86_64-setup.exe", which needs Inno Setup 6.
@@ -64,9 +64,9 @@ foreach ($l in Get-ChildItem "$here\windows\i18n\*.json") {
 }
 [IO.File]::WriteAllText("$app\LICENSE.txt", [IO.File]::ReadAllText("$root\LICENSE"), $utf8)
 [IO.File]::WriteAllText("$app\NOTICE.txt", (('NOTICE', 'gestor\NOTICE', 'NOTICE-WINDOWS' | ForEach-Object { [IO.File]::ReadAllText("$root\$_").Trim() }) -join "`n`n") + "`n", $utf8)
-$runtime = Get-ChildItem "$env:VCToolsInstallDir..\..\..\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" | Sort-Object FullName | Select-Object -Last 1
-if (!$runtime) { throw 'no vcruntime140.dll to ship; run this where Visual Studio has set its environment' }
-Copy-Item $runtime.FullName $app
+foreach ($p in $name, 'fondo') {
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$app\$p.exe")) -match '(?i)vcruntime\d+\.dll') { throw "$p needs a file of Visual Studio that Windows does not have" }
+}
 
 # The icon, the version and the manifest go into the programs, and Windows opens no console for them.
 Add-Type -TypeDefinition ([IO.File]::ReadAllText("$here\windows\Resources.cs"))
@@ -88,7 +88,7 @@ if ($Installer) {
     $inno = @("${env:ProgramFiles(x86)}", $env:ProgramFiles | ForEach-Object { "$_\Inno Setup 6\ISCC.exe" } | Where-Object { Test-Path $_ })
     if ($env:INNO_SETUP) { $inno = @($env:INNO_SETUP) }
     if (!$inno) { throw 'Inno Setup 6 not found; INNO_SETUP can name its ISCC.exe' }
-    & $inno[0] /Qp "/DName=$name" "/DId=$id" "/DVersion=$version" "/DNumber=$($version.Split('-')[0])" "/DMinimum=$minimum" "/DSource=$app" "/O$Out" "/F$file-setup" "$here\windows\setup.iss"
+    & $inno[0] /Qp "/DName=$name" "/DId=$id" "/DVersion=$version" "/DNumber=$($version.Split('-')[0])" "/DSize=$([int]((Get-ChildItem -Recurse -File $app | Measure-Object Length -Sum).Sum / 1KB))" "/DMinimum=$minimum" "/DSource=$app" "/O$Out" "/F$file-setup" "$here\windows\setup.iss"
     if ($LASTEXITCODE) { throw 'cannot make the installer' }
     Write-Host (Join-Path $Out "$file-setup.exe")
 }

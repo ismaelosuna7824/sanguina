@@ -142,6 +142,15 @@ jobs:
         if: matrix.group == 'package'
         run: scripts/windows/try-package.ps1
 
+      - name: End an update at every step
+        if: matrix.group == 'manager'
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP 'swap'
+          New-Item -ItemType Directory $folder | Out-Null
+          & $env:BLOOD_CC -std=c23 -Wall scripts/windows/try-swap.c -o "$folder.exe" -lbcrypt -luser32
+          & "$folder.exe" $folder
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
       - name: Test
         if: matrix.packages
         run: |

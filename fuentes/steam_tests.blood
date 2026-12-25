@@ -202,6 +202,8 @@ test "a recorded sign-in becomes events" {
             echo "  ████  "
             echo "  █  █  "
             echo
+            # The two pipes are read in turns: without a pause this can come before the code.
+            sleep 0.3
             echo "Success! Next time you can login with -username user_1 -remember-password instead of -qr." >&2
             printf ' 12.50%% a\r 100.00%% b\n'
             test "$1" = "-qr" || exit 3

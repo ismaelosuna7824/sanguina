@@ -45,7 +45,8 @@ jobs:
       - name: Compare with the macOS application before the branch
         run: |
           blood pkg fetch
-          scripts/macos_unchanged.sh origin/main
+          # The last commit of `main` that this branch has; `origin/main` once it is there.
+          scripts/macos_unchanged.sh 5857942
 
   test:
     name: ${{ matrix.group }}

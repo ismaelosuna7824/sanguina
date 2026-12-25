@@ -1,0 +1,387 @@
+/// The compiler of Direct3D and its processor renderer (WARP), in the place that Metal has in
+/// `metal_tests.blood`, and what only the HLSL output has to do.
+namespace traductor
+
+/// C, built with clang into a temporary folder. It reads the same jobs and prints the same lines as
+/// the one for Metal.
+priv const HLSL_RUNNER: str = r##"
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { MAX_WORDS = 20000 };
+static ID3D11Device *gpu;
+static ID3D11DeviceContext *ctx;
+static char bad[4096];
+
+static void fail(const char *what, HRESULT hr) { if (!bad[0]) snprintf(bad, sizeof bad, "%s 0x%08lx", what, (unsigned long)hr); }
+
+static ID3DBlob *compile(const char *path, const char *entry, int vertex) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fail("no file", 0); return NULL; }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    rewind(f);
+    char *text = malloc(n + 1);
+    n = (long)fread(text, 1, n, f);
+    fclose(f);
+    ID3DBlob *code = NULL, *log = NULL;
+    // The second try is for loops that sample textures and do not unroll.
+    for (int again = 0; again < 2 && !code; again++) {
+        D3D_SHADER_MACRO macros[] = {{vertex ? "STAGE_VERTEX" : "STAGE_FRAGMENT", "1"}, {again ? "LOOPS_WITHOUT_GRADIENTS" : NULL, "1"}, {NULL, NULL}};
+        if (log) ID3D10Blob_Release(log);
+        log = NULL;
+        HRESULT hr = D3DCompile(text, n, NULL, macros, NULL, entry, vertex ? "vs_5_0" : "ps_5_0", D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &log);
+        if (FAILED(hr) && again == 1) {
+            size_t at = 0;
+            for (const char *p = log ? ID3D10Blob_GetBufferPointer(log) : "no log"; *p && at < sizeof bad - 4; p++) {
+                if (*p == '\r') continue;
+                if (*p == '\n') { memcpy(bad + at, " | ", 3); at += 3; } else bad[at++] = *p;
+            }
+            bad[at] = 0;
+        }
+    }
+    free(text);
+    return code;
+}
+
+static uint16_t half(float v) {
+    uint32_t x;
+    memcpy(&x, &v, 4);
+    int e = (int)(x >> 23 & 255) - 112;
+    if (e <= 0) return 0;
+    uint32_t m = x & 0x7fffff, h = (uint32_t)e << 10 | m >> 13, left = m & 0x1fff;
+    return (uint16_t)(h + (left > 0x1000 || (left == 0x1000 && (h & 1))));
+}
+
+static ID3D11Buffer *buffer(const void *bytes, UINT n, UINT bind) {
+    D3D11_BUFFER_DESC d = {.ByteWidth = n, .BindFlags = bind};
+    D3D11_SUBRESOURCE_DATA s = {bytes};
+    ID3D11Buffer *b = NULL;
+    HRESULT hr = ID3D11Device_CreateBuffer(gpu, &d, &s, &b);
+    if (FAILED(hr)) fail("buffer", hr);
+    return b;
+}
+
+static ID3D11ShaderResourceView *texture(int i, int cube, int volume) {
+    static uint16_t px[8][8][8][4];
+    for (int z = 0; z < 8; z++) for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+        px[z][y][x][0] = half(x / 7.0f);
+        px[z][y][x][1] = half(y / 7.0f);
+        // A volume holds its own coordinates, so a neutral lookup table.
+        px[z][y][x][2] = half(volume ? z / 7.0f : (float)((i + 1) * 0.1 + x * y / 98.0));
+        px[z][y][x][3] = half((float)(1 - x * 0.05));
+    }
+    ID3D11Resource *t = NULL;
+    HRESULT hr;
+    if (volume) {
+        D3D11_TEXTURE3D_DESC d = {8, 8, 8, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE};
+        D3D11_SUBRESOURCE_DATA s = {px, 64, 512};
+        hr = ID3D11Device_CreateTexture3D(gpu, &d, &s, (ID3D11Texture3D **)&t);
+    } else {
+        D3D11_TEXTURE2D_DESC d = {8, 8, 1, cube ? 6 : 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, cube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0};
+        D3D11_SUBRESOURCE_DATA s[6];
+        for (int f = 0; f < 6; f++) s[f] = (D3D11_SUBRESOURCE_DATA){px, 64, 512};
+        hr = ID3D11Device_CreateTexture2D(gpu, &d, s, (ID3D11Texture2D **)&t);
+    }
+    ID3D11ShaderResourceView *view = NULL;
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(gpu, t, NULL, &view);
+    if (FAILED(hr)) fail("texture", hr);
+    return view;
+}
+
+typedef struct { int at, count; char kind; } Attribute;
+
+static void draw(const char *name, int size, ID3DBlob *vs, ID3DBlob *fs, const Attribute *a, int n, const uint8_t *vu, UINT vu_n, const uint8_t *fu, UINT fu_n, UINT cubes, UINT volumes) {
+    static const DXGI_FORMAT FLOATS[] = {0, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    static const DXGI_FORMAT INTS[] = {0, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32A32_SINT};
+    static const DXGI_FORMAT UINTS[] = {0, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
+    ID3D11VertexShader *v = NULL;
+    ID3D11PixelShader *p = NULL;
+    HRESULT hr = ID3D11Device_CreateVertexShader(gpu, ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs), NULL, &v);
+    if (FAILED(hr)) { fail("vertex shader", hr); return; }
+    hr = ID3D11Device_CreatePixelShader(gpu, ID3D10Blob_GetBufferPointer(fs), ID3D10Blob_GetBufferSize(fs), NULL, &p);
+    if (FAILED(hr)) { fail("pixel shader", hr); return; }
+    D3D11_INPUT_ELEMENT_DESC layout[31];
+    for (int i = 0; i < n; i++)
+        layout[i] = (D3D11_INPUT_ELEMENT_DESC){"ATTRIBUTE", a[i].at, (a[i].kind == 'f' ? FLOATS : a[i].kind == 'i' ? INTS : UINTS)[a[i].count], 0, a[i].at * 16, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    ID3D11InputLayout *input = NULL;
+    if (n) {
+        hr = ID3D11Device_CreateInputLayout(gpu, layout, n, ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs), &input);
+        if (FAILED(hr)) { fail("input layout", hr); return; }
+    }
+    // Four corners: attribute 0 is the position, 1 and 5 the coordinates, the rest fixed values.
+    static float verts[4][31][4];
+    for (int i = 0; i < 4; i++) for (int k = 0; k < 31; k++) for (int c = 0; c < 4; c++) {
+        float x = i & 1 ? 1.0f : -1.0f, y = i & 2 ? 1.0f : -1.0f;
+        float xy[4] = {x, y, 0, 1}, uv[4] = {x * 0.5f + 0.5f, 0.5f - y * 0.5f, 0.5f, 0.25f};
+        verts[i][k][c] = k == 0 ? xy[c] : (k == 1 || k == 5) ? uv[c] : k * 0.07f + (c + 1) * 0.1f;
+        for (int j = 0; j < n; j++) if (a[j].at == k && a[j].kind != 'f') memcpy(&verts[i][k][c], &c, 4);
+    }
+    D3D11_TEXTURE2D_DESC d = {size, size, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET};
+    ID3D11Texture2D *target = NULL, *copy = NULL, *deep = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11DepthStencilView *dsv = NULL;
+    hr = ID3D11Device_CreateTexture2D(gpu, &d, NULL, &target);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(gpu, (ID3D11Resource *)target, NULL, &rtv);
+    d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateTexture2D(gpu, &d, NULL, &copy);
+    d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_DEPTH_STENCIL; d.CPUAccessFlags = 0; d.Format = DXGI_FORMAT_D32_FLOAT;
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateTexture2D(gpu, &d, NULL, &deep);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateDepthStencilView(gpu, (ID3D11Resource *)deep, NULL, &dsv);
+    if (FAILED(hr)) { fail("targets", hr); return; }
+    D3D11_RASTERIZER_DESC rd = {.FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE, .DepthClipEnable = TRUE};
+    ID3D11RasterizerState *raster = NULL;
+    ID3D11Device_CreateRasterizerState(gpu, &rd, &raster);
+    D3D11_DEPTH_STENCIL_DESC dd = {.DepthEnable = FALSE};
+    ID3D11DepthStencilState *depth = NULL;
+    ID3D11Device_CreateDepthStencilState(gpu, &dd, &depth);
+    D3D11_SAMPLER_DESC sd = {.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR, .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP, .ComparisonFunc = D3D11_COMPARISON_NEVER, .MaxLOD = D3D11_FLOAT32_MAX, .MaxAnisotropy = 1};
+    ID3D11SamplerState *sampler = NULL;
+    ID3D11Device_CreateSamplerState(gpu, &sd, &sampler);
+
+    ID3D11DeviceContext_ClearState(ctx);
+    float clear[4] = {-9, -9, -9, -9};
+    ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, clear);
+    ID3D11DeviceContext_ClearDepthStencilView(ctx, dsv, D3D11_CLEAR_DEPTH, 1, 0);
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, dsv);
+    ID3D11DeviceContext_OMSetDepthStencilState(ctx, depth, 0);
+    ID3D11DeviceContext_RSSetState(ctx, raster);
+    D3D11_VIEWPORT port = {0, 0, (float)size, (float)size, 0, 1};
+    ID3D11DeviceContext_RSSetViewports(ctx, 1, &port);
+    ID3D11Buffer *stream = buffer(verts, sizeof verts, D3D11_BIND_VERTEX_BUFFER), *vb = buffer(vu, vu_n, D3D11_BIND_CONSTANT_BUFFER), *fb = buffer(fu, fu_n, D3D11_BIND_CONSTANT_BUFFER);
+    if (bad[0]) return;
+    UINT stride = 31 * 16, zero = 0;
+    ID3D11DeviceContext_IASetInputLayout(ctx, input);
+    ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &stream, &stride, &zero);
+    ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ID3D11DeviceContext_VSSetShader(ctx, v, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(ctx, p, NULL, 0);
+    ID3D11DeviceContext_VSSetConstantBuffers(ctx, 0, 1, &vb);
+    ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &fb);
+    for (int i = 0; i < 16; i++) {
+        ID3D11ShaderResourceView *t = texture(i, cubes >> i & 1, volumes >> i & 1);
+        ID3D11DeviceContext_VSSetShaderResources(ctx, i, 1, &t);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, i, 1, &t);
+        ID3D11DeviceContext_VSSetSamplers(ctx, i, 1, &sampler);
+        ID3D11DeviceContext_PSSetSamplers(ctx, i, 1, &sampler);
+        if (t) ID3D11ShaderResourceView_Release(t);
+    }
+    ID3D11DeviceContext_Draw(ctx, 4, 0);
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)copy, (ID3D11Resource *)target);
+    D3D11_MAPPED_SUBRESOURCE m;
+    hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)copy, 0, D3D11_MAP_READ, 0, &m);
+    if (FAILED(hr)) { fail("gpu", hr); return; }
+    printf("%s ok", name);
+    for (int y = 0; y < size; y++) for (int x = 0; x < size * 4; x++) printf(" %.7g", ((float *)((uint8_t *)m.pData + y * m.RowPitch))[x]);
+    printf("\n");
+}
+
+int main(int argc, char **argv) {
+    (void)argc;
+    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &gpu, NULL, &ctx);
+    if (FAILED(hr)) { puts("- error no Direct3D device"); return 1; }
+    FILE *jobs = fopen(argv[1], "rb");
+    static char line[1 << 20], name[256];
+    static char *w[MAX_WORDS];
+    static uint8_t vu[1 << 17], fu[1 << 17];
+    UINT vu_n = 16, fu_n = 16, cubes = 0, volumes = 0;
+    int size = 8, n = 0;
+    ID3DBlob *vs = NULL, *fs = NULL;
+    Attribute a[31];
+    while (fgets(line, sizeof line, jobs)) {
+        int c = 0;
+        for (char *p = strtok(line, " \r\n"); p && c < MAX_WORDS; p = strtok(NULL, " \r\n")) w[c++] = p;
+        if (!c) continue;
+        if (!strcmp(w[0], "case")) {
+            strcpy(name, w[1]);
+            size = atoi(w[2]);
+            bad[0] = 0; vs = fs = NULL; n = 0; cubes = volumes = 0; vu_n = fu_n = 16;
+            memset(vu, 0, sizeof vu);
+            memset(fu, 0, sizeof fu);
+        } else if (!strcmp(w[0], "vertex") && !bad[0]) vs = compile(w[1], w[2], 1);
+        else if (!strcmp(w[0], "fragment") && !bad[0]) fs = compile(w[1], w[2], 0);
+        else if (!strcmp(w[0], "attribute")) a[n++] = (Attribute){atoi(w[1]), atoi(w[2]), w[3][0]};
+        else if (!strcmp(w[0], "vu") || !strcmp(w[0], "fu")) {
+            uint8_t *to = w[0][0] == 'v' ? vu : fu;
+            for (int i = 1; i < c; i++) {
+                int whole = atoi(w[i] + 1);
+                float real = (float)atof(w[i]);
+                memcpy(to + (i - 1) * 4, w[i][0] == 'i' ? (void *)&whole : (void *)&real, 4);
+            }
+            UINT bytes = ((UINT)(c - 1) * 4 + 15) / 16 * 16;
+            if (w[0][0] == 'v') vu_n = bytes; else fu_n = bytes;
+        } else if (!strcmp(w[0], "cube")) cubes |= 1u << atoi(w[1]);
+        else if (!strcmp(w[0], "volume")) volumes |= 1u << atoi(w[1]);
+        else if (!strcmp(w[0], "compile")) printf("%s %s %s\n", name, bad[0] ? "error" : "ok", bad);
+        else if (!strcmp(w[0], "draw")) {
+            if (!bad[0]) draw(name, size, vs, fs, a, n, vu, vu_n, fu, fu_n, cubes, volumes);
+            if (bad[0]) printf("%s error %s\n", name, bad);
+        }
+        fflush(stdout);
+    }
+    return 0;
+}
+"##
+
+/// Builds [[HLSL_RUNNER]] in `dir` with the compiler that Blood uses, and returns the command for it.
+priv fn hlsl_runner(dir: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let source = std.path.join(dir, "runner.c")
+    let program = std.path.join(dir, "runner.exe")
+    std.sys.write_text(source, HLSL_RUNNER)?
+    let build = std.sys.command(std.sys.Env.var("BLOOD_CC") ?? "clang.exe")
+    build.args = ["-O1", "-w", "-D_CRT_SECURE_NO_WARNINGS", source, "-o", program.clone(), "-ld3d11", "-ld3dcompiler", "-ldxguid"]
+    let _ = std.sys.Process.run(build)?
+    std.sys.command(program)
+}
+
+test "the metal output is byte for byte the one of version 1.0" {
+    let h = std.hash.Blake3.new()
+    for s in samples() { h.update(translate_sample_to(s, false)?.source) }
+    assert std.enc.hex_32(h.finish()) == "bf1df9334a8e086d2488516068823589510ca803ec4be824a0cff2806f91a136"
+}
+
+/// Shaders for what HLSL does in another way than GLSL. Metal draws them too, and both have to agree.
+priv fn hlsl_samples() -> Vec<Sample> {
+    [
+        Sample { name: "skipped-calls", fragment: SKIPPED_CALLS }
+        Sample { name: "falling-cases", fragment: FALLING_CASES }
+        Sample { name: "chosen-places", fragment: CHOSEN_PLACES }
+        Sample { name: "values-of-arrays", fragment: VALUES_OF_ARRAYS }
+        Sample { name: "samples-in-loops", fragment: SAMPLES_IN_LOOPS }
+    ]
+}
+
+/// The right side of `&&` and `||`, and one of the sides of `?:`, do not run.
+priv const SKIPPED_CALLS: str = r#"
+varying vec2 v_TexCoord;
+float calls = 0.0;
+bool count(bool v) { calls += 1.0; return v; }
+float pick(float v) { calls += 10.0; return v; }
+void main() {
+    bool no = v_TexCoord.x > 2.0;
+    bool a = no && count(true);
+    bool b = !no || count(true);
+    bool c = !no && count(true) && (no || count(false));
+    float d = no ? pick(1.0) : (b ? pick(2.0) : pick(3.0));
+    float rounds = 0.0;
+    for (int i = 0; i < 5 && (no || count(i < 3)); ++i) { if (i == 1) continue; rounds += 1.0; }
+    gl_FragColor = vec4(calls, d, rounds, (a ? 1.0 : 0.0) + (c ? 2.0 : 0.0));
+}
+"#
+
+/// Cases that fall into the next one, `continue` inside of a `switch`, and code before any label.
+priv const FALLING_CASES: str = r#"
+varying vec2 v_TexCoord;
+float run(int k) {
+    float r = 0.0;
+    switch (k) {
+        case 0:
+        case 1: r += 1.0;
+        case 2: { float t = 10.0; r += t; }
+        default: r += 100.0; break;
+        case 3: if (r == 0.0) { r = 1000.0; break; } r = 5.0;
+        case 4: r += 2000.0;
+    }
+    return r;
+}
+void main() {
+    int zero = int(v_TexCoord.x * 0.0);
+    float sum = 0.0;
+    for (int i = 0; i < 6; ++i) { switch (i) { case 2: case 4: continue; } sum += float(i); }
+    gl_FragColor = vec4(run(zero) + run(zero + 2), run(zero + 3), run(zero + 4) + run(zero + 9), sum);
+}
+"#
+
+/// Writes to elements, components and columns whose number is only known when it runs.
+priv const CHOSEN_PLACES: str = r#"
+varying vec2 v_TexCoord;
+struct Box { vec3 at[2]; float w; };
+void twice(inout float v) { v *= 2.0; }
+float add(inout vec3 v, float d) { v += d; return v.x; }
+void main() {
+    int one = int(v_TexCoord.x * 0.0) + 1;
+    float a[4];
+    for (int i = 0; i < 4; ++i) a[i] = float(i);
+    a[one + 1] = 7.0;
+    a[one] += 0.5;
+    float old = a[one + 2]++;
+    twice(a[one]);
+    mat3 m = mat3(1.0);
+    m[one] = vec3(1.0, 2.0, 3.0);
+    m[one + 1][one] = 4.0;
+    m[one - 1].yz = vec2(5.0, 6.0);
+    Box b;
+    b.at[0] = vec3(1.0);
+    b.at[1] = vec3(2.0);
+    b.w = 0.0;
+    b.at[one][one] = 9.0;
+    float x = add(b.at[one], 1.0);
+    vec4 v = vec4(0.0);
+    v[one + 2] = -1.0;
+    --v[one];
+    gl_FragColor = vec4(a[0] + a[1] * 10.0 + a[2] * 100.0 + a[3] * 1000.0 + old, m[0].y + m[0].z * 10.0 + m[1].z * 100.0 + m[2].y * 1000.0, b.at[1].y + x * 100.0, v.y + v.w * 10.0);
+}
+"#
+
+/// Arrays and structs that functions take, give back and choose, constants, and matrices that grow.
+priv const VALUES_OF_ARRAYS: str = r#"
+varying vec2 v_TexCoord;
+struct Pair { float a; vec2 b; };
+const float TABLE[3] = float[3](1.0, 20.0, 300.0);
+const vec2 POINTS[2] = vec2[2](vec2(1.0, 2.0), vec2(3.0, 4.0));
+void turned(float v[3], out float r[3]) { r = float[3](v[2], v[1], v[0]); }
+Pair swapped(Pair p) { return Pair(p.b.x, vec2(p.b.y, p.a)); }
+void main() {
+    int one = int(v_TexCoord.x * 0.0) + 1;
+    float t[3];
+    turned(TABLE, t);
+    Pair p = swapped(Pair(1.0, vec2(2.0, 3.0)));
+    Pair q = one > 0 ? p : Pair(0.0, vec2(0.0));
+    mat4 grown = mat4(mat2(2.0, 3.0, 4.0, 5.0));
+    mat2 cut = mat2(mat3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0));
+    vec4 seen = grown * vec4(1.0, 10.0, 100.0, 1000.0);
+    gl_FragColor = vec4(t[one - 1] + t[one] + TABLE[one + 1], q.a + q.b.x * 10.0 + q.b.y * 100.0, seen.x + seen.y + seen.z + seen.w, POINTS[one].x + cut[one].y * 10.0);
+}
+"#
+
+/// Direct3D has no derivatives in loops that do not unroll. These textures have a single level.
+priv const SAMPLES_IN_LOOPS: str = r#"
+varying vec2 v_TexCoord;
+uniform sampler2D g_Texture0;
+void main() {
+    vec4 sum = vec4(0.0);
+    float left = 3.0 + v_TexCoord.x * 0.0;
+    while (left > 0.0) {
+        sum += texSample2D(g_Texture0, vec2(0.5, 0.5));
+        left -= 1.0;
+        if (sum.r > 100.0) break;
+    }
+    gl_FragColor = sum;
+}
+"#
+
+priv const HLSL_WANT: [(str, [f64; 4]); 5] = [
+    ("skipped-calls", [16.0, 2.0, 2.0, 0.0]),
+    ("falling-cases", [221.0, 1000.0, 2100.0, 9.0]),
+    ("chosen-places", [4733.0, 4365.0, 310.0, -11.0]),
+    ("values-of-arrays", [620.0, 132.0, 1195.0, 53.0]),
+    ("samples-in-loops", [1.5, 1.5, 0.675, 2.475]),
+]
+
+test "what HLSL does in another way draws the same" {
+    provide { std.sys.Host } { assert wrong_colors(hlsl_samples(), HLSL_WANT)? == "" }
+}
+
+test "what Direct3D cannot do is refused with its line" {
+    let text = "float n = 0.0;\nbool f() { n += 1.0; return true; }\nvoid main() {\n    for (int i = 0; i < 3; i += (n > 5.0 || f()) ? 1 : 2) {}\n    gl_FragColor = vec4(n);\n}"
+    let r = try translate_stage_hlsl(.Fragment, Source { name: "f", text }, std.BTreeMap.new()) { _ => .None }
+    let .Err(e) = r else { assert false; return }
+    assert e.kind == .Unsupported && e.line == 4
+}

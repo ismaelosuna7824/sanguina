@@ -4,7 +4,7 @@
 # binary or the bundle is larger, if a file is new, or if either binary has a function, a text or a
 # library that it did not have.
 #
-# Usage: scripts/macos_unchanged.sh [branch to compare with]
+# Usage: scripts/macos_unchanged.sh [branch or commit to compare with]
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,8 +19,10 @@ git -C "$root" worktree add --quiet --detach "$tmp/before/tree" "$base"
 mkdir "$tmp/after_/tree"
 (cd "$root" && git ls-files -z --cached --others --exclude-standard | tar -cf - --null -T -) | tar -xf - -C "$tmp/after_/tree"
 
-# Functions without the hash that the compiler adds to their names.
-functions() { nm -j "$1" | sed -E 's/\$[0-9a-f]{16,}$//' | sort -u; }
+# Names have hashes of the code around them, and texts can have line numbers: only what is left counts.
+plain() { sed -E -e 's/[0-9a-f]{12,}/#/g' -e 's/:[0-9]+$/:#/' | sort; }
+# How many functions have each name. Without the hash, many share one.
+functions() { nm -j "$1" | plain | uniq -c | awk '{ n = $1; $1 = ""; for (i = 1; i <= n; i++) print i $0 }' | sort; }
 
 for side in before after_; do
     (
@@ -32,8 +34,9 @@ for side in before after_; do
     (cd "$app" && find . -type f -print0 | xargs -0 stat -f '%z %N' | sort -k 2) > "$tmp/$side/files"
     for program in gestor fondo; do
         functions "$tmp/$side/$program" > "$tmp/$side/$program.functions"
-        # Texts of 8 letters or more, wherever they are.
-        strings -a -n 8 "$tmp/$side/$program" | sort -u > "$tmp/$side/$program.texts"
+        # Texts of 8 letters or more in the binary that people get.
+        shipped="$app/Contents/MacOS/$([[ $program == gestor ]] && echo sanguina || echo "$program")"
+        strings -a -n 8 "$shipped" | plain | uniq > "$tmp/$side/$program.texts"
         otool -L "$tmp/$side/$program" | tail -n +2 | awk '{ print $1 }' | sort > "$tmp/$side/$program.libraries"
     done
 done

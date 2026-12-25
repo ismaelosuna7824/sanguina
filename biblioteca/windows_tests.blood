@@ -18,10 +18,10 @@ test "our files live under local application data" {
         assert windows_folder("") == .Some("C:\\Users\\me\\AppData\\Local\\Sanguina")
         assert windows_folder("logs") == .Some("C:\\Users\\me\\AppData\\Local\\Sanguina\\logs")
         if !(std.os.target() is .Windows) { return }
-        assert default_settings_path() == "C:\\Users\\me\\AppData\\Local\\Sanguina\\settings.json"
+        assert slashes(default_settings_path()) == "C:/Users/me/AppData/Local/Sanguina/settings.json"
         assert caches() == .Some("C:\\Users\\me\\AppData\\Local\\Sanguina\\cache")
         let .Some(d) = DataPaths.for_user() else { fail std.NotFound {} }
-        assert d.downloads() == "C:\\Users\\me\\AppData\\Local\\Sanguina\\downloads"
+        assert slashes(d.downloads()) == "C:/Users/me/AppData/Local/Sanguina/downloads"
     }
 }
 

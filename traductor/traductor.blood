@@ -101,11 +101,12 @@ pub struct StageInfo {
     pub combos: std.BTreeMap<str, i64>
 }
 
-/// A translated pair: one library with two entry points.
-pub struct Shader { pub msl: str, pub vertex: StageInfo, pub fragment: StageInfo }
+/// A translated pair: one library with two entry points. `source` is MSL, or HLSL from
+/// [[translate_hlsl]].
+pub struct Shader { pub source: str, pub vertex: StageInfo, pub fragment: StageInfo }
 
 /// One stage translated alone.
-pub struct StageShader { pub msl: str, pub info: StageInfo }
+pub struct StageShader { pub source: str, pub info: StageInfo }
 
 /// Translates a vertex and fragment pair.
 ///
@@ -117,13 +118,7 @@ pub fn translate(
     combos: std.BTreeMap<str, i64>,
     resolve: str -> Option<str> fails E,
 ) -> Shader fails { E, Error } {
-    // Both stages must see the same combos, or a conditional varying exists on one side only.
-    let shared = combo_defaults(vertex.text.lines())
-    combo_defaults(fragment.text.lines()).for_each { k, v =>
-        if !shared.contains(k) { shared.insert(k.clone(), v) }
-    }
-    combos.for_each { k, v => shared.insert(k.clone(), v) }
-
+    let shared = shared_combos(vertex, fragment, combos)
     let vs = compile(.Vertex, vertex, shared, resolve)?
     let fs = compile(.Fragment, fragment, shared, resolve)?
     let link = link_varyings(vs)?
@@ -132,7 +127,17 @@ pub fn translate(
     put_entry(vs, link, mut out)
     put_stage(fs, mut out)
     put_entry(fs, link, mut out)
-    Shader { msl: out.text.clone(), vertex: reflect(vs, link), fragment: reflect(fs, link) }
+    Shader { source: out.text.clone(), vertex: reflect(vs, link), fragment: reflect(fs, link) }
+}
+
+/// Both stages must see the same combos, or a conditional varying exists on one side only.
+priv fn shared_combos(vertex: Source, fragment: Source, combos: std.BTreeMap<str, i64>) -> std.BTreeMap<str, i64> {
+    let shared = combo_defaults(vertex.text.lines())
+    combo_defaults(fragment.text.lines()).for_each { k, v =>
+        if !shared.contains(k) { shared.insert(k.clone(), v) }
+    }
+    combos.for_each { k, v => shared.insert(k.clone(), v) }
+    shared
 }
 
 /// Translates one stage alone. A fragment shader then receives every varying it declares.
@@ -147,5 +152,5 @@ pub fn translate_stage(
     let out = library_head(link)
     put_stage(unit, mut out)
     put_entry(unit, link, mut out)
-    StageShader { msl: out.text.clone(), info: reflect(unit, link) }
+    StageShader { source: out.text.clone(), info: reflect(unit, link) }
 }

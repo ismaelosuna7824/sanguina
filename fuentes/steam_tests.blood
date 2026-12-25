@@ -309,7 +309,7 @@ test "the token store is recorded, and only it is deleted" {
         defer tmp.close()?
         let base = tmp.path().clone()
         let paths = paths_in(base)
-        let store = std.path.join(paths.isolated_storage, if std.os.target() is .Windows { "a\\b\\account.config" } else { "a/b/account.config" })
+        let store = "${paths.isolated_storage}/a/b/account.config"
         let note = "${paths.install_dir}/$TOKEN_NOTE"
         let epoch = std.time.Timestamp { ns: 0 }
         std.sys.Fs.make_dir_all(paths.install_dir)?

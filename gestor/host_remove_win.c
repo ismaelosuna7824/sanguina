@@ -152,6 +152,8 @@ void gestor_remove(const WCHAR *data, bool quietly) {
     bool away = MoveFileExW(self, path, 0);
     RemoveDirectoryW(app);
     if (!is_there(self)) RegDeleteTreeW(HKEY_CURRENT_USER, key);
+    // Last, because that somebody only tries for half a minute.
+    if (!quietly) ask(L"Sanguina was removed.", L"Sanguina se ha quitado.", MB_ICONINFORMATION);
     STARTUPINFOW info = {.cb = sizeof info};
     PROCESS_INFORMATION started;
     GetSystemDirectoryW(shell, ARRAYSIZE(shell));
@@ -164,5 +166,4 @@ void gestor_remove(const WCHAR *data, bool quietly) {
     }
     CoTaskMemFree(local);
     CoTaskMemFree(menu);
-    if (!quietly) ask(L"Sanguina was removed.", L"Sanguina se ha quitado.", MB_ICONINFORMATION);
 }

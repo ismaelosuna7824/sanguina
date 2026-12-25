@@ -65,6 +65,7 @@ jobs:
           - { group: sound, packages: "audio" }
           - { group: application, packages: "fondo" }
           - { group: manager, packages: "ventanas_gestor gestor" }
+          - { group: package, packages: "" }
     defaults:
       run:
         shell: pwsh
@@ -136,7 +137,12 @@ jobs:
       - name: Fetch the packages in package.lock
         run: blood pkg fetch
 
+      - name: Package, install and uninstall
+        if: matrix.group == 'package'
+        run: scripts/windows/try-package.ps1
+
       - name: Test
+        if: matrix.packages
         run: |
           $failed = @()
           foreach ($package in '${{ matrix.packages }}' -split ' ') {

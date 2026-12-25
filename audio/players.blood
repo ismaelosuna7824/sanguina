@@ -248,7 +248,7 @@ priv fn Players.ask(mut p: Players, first: u64, now: f64) needs { Tools } {
 
 /// Takes the text of `source(step)`: the first playing source wins, then the first paused one.
 priv fn Players.answered(mut p: Players, step: u64, output: Option<str>, at: f64, now: f64) needs { Tools } {
-    if std.os.target() is .Windows { let best: Option<Track> = .None; for (app, row) in ventanas.sessions(output ?? "") { if !p.o.filter.matches(app) || (p.o.exclude_browsers && ventanas.is_browser(app)) { continue }; let .Some(t) = parse_player(row, app) else { continue }; if t.has_info() && (best is .None || (t.state is .Playing && !(best is .Some(b) && b.state is .Playing))) { best = .Some(t) } }; p.settle(Answer { track: best ?? Track {}, at: now }, now); return }; let id = source(step).id
+    if std.os.target() is .Windows { let f = ventanas.best_session(output ?? "", p.o.exclude_browsers, match p.o.filter { .All => [""], .Spotify => ["spotify"], .AppleMusic => ["applemusic", "apple music", "itunes"] }); p.settle(Answer { track: if f.is_empty() { Track {} } else { Track { source: f[0].clone(), state: if f[1] == "playing" { .Playing } else { .Paused }, title: clip(f[2]), artist: clip(f[3]), album: clip(f[4]), album_artist: clip(f[5]), duration: seconds(f[6]), position: seconds(f[7]) } }, at: now }, now); return }; let id = source(step).id
     if step < PLAYERS {
         let track: Option<Track> = if output is .Some(text) { parse_player(text, id) } else { .None }
         // A stopped player waits like a failing one: it posts a notification when it starts.
@@ -348,9 +348,9 @@ priv fn Players.deliver(mut p: Players) needs { Tools, Processes } {
         if d.next >= d.commands.len() { break }
         let c = d.commands[d.next]
         d.next += 1
-        if std.os.target() is .Windows { let order = match c { .Previous => "previous", .Next => "next", .Play => "play", .Pause => "pause", .Toggle => "toggle" }; if d.app is .Some(app) { d.tool = .Some(Tools.start(["media", order, app.clone()], ventanas.SESSIONS_TIMEOUT, MAX_TEXT_BYTES, true)) } } else if d.app is .Some(app) {
-            if d.names.has(app) {
-                d.tool = .Some(Tools.start(["/usr/bin/osascript", "-e", transport_script(app, c)], SCRIPT_TIMEOUT, MAX_TEXT_BYTES, true))
+        if d.app is .Some(app) {
+            if std.os.target() is .Windows || d.names.has(app) {
+                let order = match c { .Previous => "previous", .Next => "next", .Play => "play", .Pause => "pause", .Toggle => "toggle" }; d.tool = .Some(Tools.start(if std.os.target() is .Windows { ["media", order, app.clone()] } else { ["/usr/bin/osascript", "-e", transport_script(app, c)] }, SCRIPT_TIMEOUT, MAX_TEXT_BYTES, true))
             }
         }
     }

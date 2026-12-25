@@ -54,7 +54,7 @@ pub fn Cause.code(c: Cause) -> str {
 
 /// The texts of a cause, in English and Spanish.
 pub fn Cause.texts(c: Cause) -> (str, str) {
-    if std.os.target() is .Windows { if ventanas.text_of(c.code()) is .Some(both) { return both } }; match c {
+    match c {
         .BadArgument => ("invalid argument: {}", "argumento no válido: {}")
         .MissingFile => ("the file does not exist: {}", "el archivo no existe: {}")
         .UnreadableFile => ("cannot read this file: {}", "no se puede leer este archivo: {}")
@@ -148,7 +148,7 @@ pub struct Failure { pub cause: Cause, pub detail: str = "" }
 pub fn failure(cause: Cause, detail: str) -> Failure { Failure { cause, detail: detail.clone() } }
 
 pub fn Failure.say(f: Failure, l: Language) -> str {
-    let text = chosen(f.cause.texts(), l)
+    let text = chosen(f.cause.texts(), l); if std.os.target() is .Windows { text = ventanas.spoken(text) }
     // Without a detail its colon goes too.
     if f.detail.is_empty() { text.replace(": {}", "") } else { fill_text(text, [f.detail.clone()]) }
 }

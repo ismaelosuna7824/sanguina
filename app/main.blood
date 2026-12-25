@@ -109,7 +109,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
         let ended = try play(mut x, o)
         x.close()
         if ended is .Err(why) {
-            x.report(why)
+            if std.os.target() is .Windows { if why.cause is .GpuFailed && (why.detail.ends_with(".html") || why.detail.ends_with(".htm") || why.detail.ends_with(".webm") || why.detail.ends_with(".mkv")) { why = Failure { cause: .UnsupportedType, detail: "WebView2 is not installed" } } }; x.report(why)
             return 1
         }
         0

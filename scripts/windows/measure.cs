@@ -29,6 +29,24 @@ public static class Measure {
       foreach (ManagementObject m in s.Get()) { string k=(string)m["Name"]; int pid=int.Parse(k.Split('_')[1]); if (!pids.Contains(pid)) continue; double v; o.TryGetValue("ded",out v); o["ded"]=v+Convert.ToDouble(m["DedicatedUsage"]); o.TryGetValue("sha",out v); o["sha"]=v+Convert.ToDouble(m["SharedUsage"]); }
     return o;
   }
+  // What the driver of the graphics card says of all that runs on it: energy since it started, in mJ, and how busy it is.
+  [DllImport("nvml")] static extern int nvmlInit_v2();
+  [DllImport("nvml")] static extern int nvmlDeviceGetHandleByIndex_v2(uint i, out IntPtr d);
+  [DllImport("nvml")] static extern int nvmlDeviceGetTotalEnergyConsumption(IntPtr d, out ulong mj);
+  [StructLayout(LayoutKind.Sequential)] struct Use { public uint gpu, memory; }
+  [DllImport("nvml")] static extern int nvmlDeviceGetUtilizationRates(IntPtr d, out Use u);
+  [DllImport("nvml")] static extern int nvmlDeviceGetClockInfo(IntPtr d, int kind, out uint mhz);
+  // Average watts of the card and of the processor, clock, and millions of clocks per second in which the card worked.
+  static double[] Meter(int secs) {
+    IntPtr d; nvmlInit_v2(); nvmlDeviceGetHandleByIndex_v2(0, out d); ulong a, b; Use u; uint m; double ck=0, busy=0; int n=0;
+    PerformanceCounter cpu=null; try { cpu=new PerformanceCounter("Energy Meter","Power","RAPL_Package0_PKG",true); cpu.NextValue(); } catch {}
+    var w=Stopwatch.StartNew(); nvmlDeviceGetTotalEnergyConsumption(d, out a);
+    while (w.ElapsedMilliseconds < secs*1000) { Thread.Sleep(100); nvmlDeviceGetUtilizationRates(d, out u); nvmlDeviceGetClockInfo(d, 0, out m); ck+=m; busy+=m*u.gpu/100.0; n++; }
+    nvmlDeviceGetTotalEnergyConsumption(d, out b); return new[] { (b-a)/1000.0/w.Elapsed.TotalSeconds, cpu==null?0:cpu.NextValue()/1000, ck/n, busy/n };
+  }
+  // The same without a wallpaper.
+  public static string Nothing(string label, int secs) { var p=Snap().Values.First(x=>x.name=="dwm.exe").pid; var one=new HashSet<int>{p}; var g0=Gpu(one); var s0=Snap()[p]; var w=Stopwatch.StartNew(); var m=Meter(secs); double dt=w.Elapsed.TotalSeconds; var s1=Snap()[p]; var g1=Gpu(one);
+    return string.Format(CultureInfo.InvariantCulture,"{0},ok,0,0,0,0,0,0,0,0,0,0,0,0,{1:0.00},{2:0.00},{3:0.0},0,0,0,{4:0},{5:0.0},{6:0.0},{7:0.0}", label, (Get(g1,"3D")-Get(g0,"3D"))/1e5/dt, (s1.cpu-s0.cpu)/1e5/dt, m[0], m[2], (s1.cyc-s0.cyc)/1e6/dt, m[1], m[3]); }
   delegate bool EnumProc(IntPtr h, IntPtr l);
   [DllImport("user32")] static extern bool EnumWindows(EnumProc p, IntPtr l);
   [DllImport("user32")] static extern bool EnumChildWindows(IntPtr h, EnumProc p, IntPtr l);
@@ -54,15 +72,14 @@ public static class Measure {
     var s0=Snap(); var t0=Tree(s0,p.Id); if (t0.Count==0 || p.HasExited) return label+",ended,"+err.ToString().Replace("\r"," ").Replace("\n"," ");
     var ids=new HashSet<int>(t0.Select(x=>x.pid)); int dwm=s0.Values.Where(x=>x.name=="dwm.exe").Select(x=>x.pid).FirstOrDefault(); var dw=new HashSet<int>{dwm};
     var g0=Gpu(ids); var d0=Gpu(dw); s0=Snap(); t0=Tree(s0,p.Id); w.Restart();
-    var smi=Process.Start(new ProcessStartInfo("nvidia-smi","--query-gpu=power.draw,utilization.gpu,clocks.gr --format=csv,noheader,nounits -lms 500"){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true}); var pw=new List<double>(); smi.OutputDataReceived+=(a,e)=>{ double v; if (e.Data!=null && double.TryParse(e.Data.Split(',')[0],NumberStyles.Any,CultureInfo.InvariantCulture,out v)) lock(pw) pw.Add(v); }; smi.BeginOutputReadLine();
-    Thread.Sleep(secs*1000); double dt=w.Elapsed.TotalSeconds; var s1=Snap(); var t1=Tree(s1,p.Id); try{smi.Kill();}catch{}
+    var m=Meter(secs); double dt=w.Elapsed.TotalSeconds; var s1=Snap(); var t1=Tree(s1,p.Id);
     var g1=Gpu(ids); var d1=Gpu(dw); double gt=w.Elapsed.TotalSeconds;
     Func<List<P>,Func<P,long>,double> sum=(l,f)=>l.Sum(x=>(double)f(x)); double mb=1048576;
     double area=Area(ids);
-    double other = s1.Values.Where(x=>x.pid!=0 && !ids.Contains(x.pid) && x.name!="nvidia-smi.exe" && s0.ContainsKey(x.pid)).Sum(x=>(double)(x.cpu-s0[x.pid].cpu))/1e5/dt;
-    string r=string.Format(CultureInfo.InvariantCulture,"{0},ok,{1:0},{2:0.0},{3:0.0},{4:0.0},{5:0.0},{6:0.0},{7:0.00},{8:0.0},{9:0},{10:0.00},{11:0.00},{12:0.00},{13:0.00},{14:0.00},{15:0.0},{16:0.0},{17},{18:0.00}", label, first,
+    double other = s1.Values.Where(x=>x.pid!=0 && !ids.Contains(x.pid) && s0.ContainsKey(x.pid)).Sum(x=>(double)(x.cpu-s0[x.pid].cpu))/1e5/dt;
+    string r=string.Format(CultureInfo.InvariantCulture,"{0},ok,{1:0},{2:0.0},{3:0.0},{4:0.0},{5:0.0},{6:0.0},{7:0.00},{8:0.0},{9:0},{10:0.00},{11:0.00},{12:0.00},{13:0.00},{14:0.00},{15:0.0},{16:0.0},{17},{18:0.00},{19:0},{20:0.0},{21:0.0},{22:0.0}", label, first,
       sum(t1,x=>x.commit)/mb, sum(t1,x=>x.pws)/mb, sum(t1,x=>x.ws)/mb, Get(g1,"ded")/mb, Get(g1,"sha")/mb, (sum(t1,x=>x.cpu)-sum(t0,x=>x.cpu))/1e5/dt, (sum(t1,x=>x.cyc)-sum(t0,x=>x.cyc))/1e6/dt, (sum(t1,x=>x.sw)-sum(t0,x=>x.sw))/dt,
-      (Get(g1,"3D")-Get(g0,"3D"))/1e5/gt, (Get(g1,"VideoDecode")-Get(g0,"VideoDecode"))/1e5/gt, (Get(g1,"Copy")-Get(g0,"Copy"))/1e5/gt, (Get(d1,"3D")-Get(d0,"3D"))/1e5/gt, (double)(s1[dwm].cpu-s0[dwm].cpu)/1e5/dt, pw.Count>0?pw.Average():0, other, t1.Count, area);
+      (Get(g1,"3D")-Get(g0,"3D"))/1e5/gt, (Get(g1,"VideoDecode")-Get(g0,"VideoDecode"))/1e5/gt, (Get(g1,"Copy")-Get(g0,"Copy"))/1e5/gt, (Get(d1,"3D")-Get(d0,"3D"))/1e5/gt, (double)(s1[dwm].cpu-s0[dwm].cpu)/1e5/dt, m[0], other, t1.Count, area, m[2], (double)(s1[dwm].cyc-s0[dwm].cyc)/1e6/dt, m[1], m[3]);
     foreach (var x in t1.AsEnumerable().Reverse()) try { Process.GetProcessById(x.pid).Kill(); } catch {}
     p.WaitForExit(5000); return r;
   }

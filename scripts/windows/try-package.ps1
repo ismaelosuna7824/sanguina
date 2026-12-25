@@ -32,7 +32,8 @@ foreach ($line in Get-Content "$Out\SHA256SUMS-windows.txt") {
 $place = "$env:LOCALAPPDATA\Programs\Sanguina"
 $data = "$env:LOCALAPPDATA\Sanguina"
 $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Sanguina.lnk"
-$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$run = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run'
+function Starts { $null -ne [Microsoft.Win32.Registry]::GetValue($run, 'Sanguina', $null) }
 $list = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sanguina.wallpapers_is1'
 function Silent($program) {
     $p = Start-Process $program -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru
@@ -41,7 +42,7 @@ function Silent($program) {
 Silent "$Out\Sanguina-$version-windows-x86_64-setup.exe"
 Check 'it is in the list of programs' ((Get-ItemProperty $list).DisplayVersion -eq $version)
 Check 'it is in the start menu' (Test-Path $link)
-Check 'it does not start with the session by itself' (!(Get-ItemProperty $run).PSObject.Properties['Sanguina'])
+Check 'it does not start with the session by itself' (!(Starts))
 $size = (Get-ChildItem -Recurse -File $place | Measure-Object Length -Sum).Sum
 Write-Host ('installed: {0:n1} MB, installer: {1:n1} MB' -f ($size / 1MB), ((Get-Item "$Out\*-setup.exe").Length / 1MB))
 $says = Start-Process "$place\app\sanguina.exe" -ArgumentList '--comprobar' -PassThru -Wait -RedirectStandardOutput "$Out\says.txt" -NoNewWindow
@@ -51,8 +52,8 @@ Remove-Item "$Out\says.txt"
 # It runs while it is uninstalled, and has files of its own and one of the user.
 $app = Start-Process "$place\app\sanguina.exe" -ArgumentList '--minimizado' -PassThru
 Start-Sleep 5
-Check 'it runs' (!$app.HasExited -and (Test-Path "$data\settings.json"))
-New-ItemProperty $run -Name Sanguina -Value "`"$place\app\sanguina.exe`" --minimizado" | Out-Null
+Check 'it runs' (!$app.HasExited -and (Test-Path "$data\gestor.lock"))
+[Microsoft.Win32.Registry]::SetValue($run, 'Sanguina', "`"$place\app\sanguina.exe`" --minimizado")
 New-Item -ItemType Directory "$data\downloads\mine" | Out-Null
 Set-Content "$data\downloads\mine\project.json" '{}'
 Silent "$place\unins000.exe"
@@ -60,6 +61,6 @@ Silent "$place\unins000.exe"
 for ($i = 0; $i -lt 100 -and (Test-Path $place); $i++) { Start-Sleep -Milliseconds 100 }
 Check 'it ended' $app.HasExited
 Check 'nothing of the application is left' (!(Test-Path $place) -and !(Test-Path $link) -and !(Test-Path $list))
-Check 'it no longer starts with the session' (!(Get-ItemProperty $run).PSObject.Properties['Sanguina'])
+Check 'it no longer starts with the session' (!(Starts))
 Check 'the wallpapers of the user stay, and nothing else' ("$(Get-ChildItem -Name $data)" -eq 'downloads' -and (Test-Path "$data\downloads\mine\project.json"))
 Remove-Item -Recurse $data

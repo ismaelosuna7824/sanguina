@@ -415,12 +415,11 @@ void gestor_main_menu_set(const uint8_t *titles, size_t len) { (void)titles; (vo
 
 // Control and Alt with P, M and N, in the order of `HOTKEYS`.
 int32_t gestor_hotkeys_set(int32_t on) {
+    int32_t set = !on;
     for (int i = 0; i < 3; i++) UnregisterHotKey(A.window, i);
-    for (int i = 0; on && i < 3; i++) {
-        if (RegisterHotKey(A.window, i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (UINT) "PMN"[i])) continue;
-        return gestor_hotkeys_set(0), 0;
-    }
-    return 1;
+    // Another program may have one of them already: that one is lost, not the others.
+    for (int i = 0; on && i < 3; i++) set |= RegisterHotKey(A.window, i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (UINT) "PMN"[i]) != 0;
+    return set;
 }
 
 // ---- panels ----------------------------------------------------------------------------------------

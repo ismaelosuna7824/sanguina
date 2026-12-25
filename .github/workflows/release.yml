@@ -11,19 +11,12 @@ on:
 permissions:
   contents: read
 
-env:
-  BLOOD_VERSION: 0.0.22
-  BLOOD_SHA256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
-
 jobs:
-  test:
-    uses: ./.github/workflows/ci.yml
-
   release:
-    needs: test
-    # The recorder of the lock screen needs an SDK that the machines of macOS 15 do not have.
+    # One machine for the tests and the package, so that a release waits only once for one. The recorder of the
+    # lock screen needs an SDK that the machines of macOS 15 do not have.
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: write # publish the release
       id-token: write # identify this run to the attestation service
@@ -51,18 +44,7 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Install Blood
-        run: |
-          archive="$RUNNER_TEMP/blood.tar.gz"
-          curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$archive" \
-            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
-          echo "$BLOOD_SHA256  $archive" | shasum -a 256 --check
-          mkdir "$RUNNER_TEMP/blood"
-          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-
-      - name: Fetch the packages in package.lock
-        run: blood pkg fetch
+      - uses: ./.github/actions/test-macos
 
       - name: Package and sign
         env:
@@ -72,6 +54,7 @@ jobs:
             echo "::error::The secret SANGUINA_RELEASE_KEY is missing"
             exit 1
           fi
+          rm -rf .blood # what the tests built changes how the compiler lays out the program
           scripts/package.sh "$VERSION" "$RUNNER_TEMP/release"
 
       - name: Attest where the files were built

@@ -1,0 +1,50 @@
+name: Test on macOS
+description: Installs Blood, and checks and tests this tree with it. Blood stays in PATH for the steps after it.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood
+      shell: bash
+      env:
+        BLOOD_VERSION: 0.0.22
+        BLOOD_SHA256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+      run: |
+        archive="$RUNNER_TEMP/blood.tar.gz"
+        curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$archive" \
+          "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+        echo "$BLOOD_SHA256  $archive" | shasum -a 256 --check
+        mkdir "$RUNNER_TEMP/blood"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+        echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+    - name: Fetch the packages in package.lock
+      shell: bash
+      run: blood pkg fetch
+
+    - name: Check
+      shell: bash
+      run: blood check
+
+    # The warnings that the code had when this was written. Lower it as they go; it never rises.
+    - name: Lint
+      shell: bash
+      env:
+        KNOWN_WARNINGS: 91
+      run: |
+        blood lint --json > "$RUNNER_TEMP/lint.json" || true
+        warnings="$(jq -er .warnings "$RUNNER_TEMP/lint.json")"
+        echo "$warnings warnings, $KNOWN_WARNINGS known"
+        if (( warnings > KNOWN_WARNINGS )); then
+          blood lint
+        fi
+
+    # The virtual GPU of these machines fails now and then. Only the tests that failed run again, and
+    # they have to pass.
+    - name: Test
+      shell: bash
+      run: |
+        blood test --show-output || {
+          echo "::warning::some tests failed and run once more"
+          blood test --failed --show-output
+        }

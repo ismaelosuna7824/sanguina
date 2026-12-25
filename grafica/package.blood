@@ -19,7 +19,7 @@ Package {
             c_sources: ["gpu_win.c", "video_win.c", "font_win.c"]
             include_dirs: ["."]
             c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DCOBJMACROS", "-D_CRT_SECURE_NO_WARNINGS"]
-            libs: ["d3d11", "dxgi", "dxguid", "user32"]
+            libs: ["dxguid"]
         }
     }
 }

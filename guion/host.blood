@@ -32,7 +32,7 @@ priv const MAX_REQUEST: f64 = 10.0
 /// Seconds of the clock without using the processor at all, which only a process that hangs does.
 priv const STALLED: f64 = 30.0
 
-// Mirrors the struct of the same name in `host_mac.c`.
+// Mirrors the struct of the same name in `host_mac.c` and `host_win.c`.
 @repr(C) @derive(Copy)
 priv struct GuionState {
     now: f64
@@ -53,7 +53,7 @@ priv struct GuionState {
     flags: u32
 }
 
-/// JavaScriptCore, in a process of its own.
+/// JavaScriptCore, or QuickJS on Windows, in a process of its own.
 pub extern service Js {
     priv fn start(mut code: i32) -> u64 = "guion_start"
     priv fn send(host: u64, text: [u8]) -> i32 = "guion_send"

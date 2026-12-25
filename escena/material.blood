@@ -52,7 +52,11 @@ fn Load.translate(mut l: Load, a: Assets, name: str, text: ShaderText, combos: s
     if l.shaders.get_cloned(key) is .Some(known) { return known }
     let vertex = traductor.Source { name: "$name.vert", text: text.vertex.clone() }
     let fragment = traductor.Source { name: "$name.frag", text: text.fragment.clone() }
-    let out = try { traductor.translate(vertex, fragment, combos, { path => a.read_include(path) })? } catch {
+    let out = try {
+        if std.os.target() is .Windows { traductor.translate_hlsl(vertex, fragment, combos, { path => a.read_include(path) })? } else {
+            traductor.translate(vertex, fragment, combos, { path => a.read_include(path) })?
+        }
+    } catch {
         e => fail Error.Shader { message: "${e.shader}:${e.line}: ${e.message}" }
     }
     l.shaders.insert(key, out.clone())

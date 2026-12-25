@@ -241,8 +241,12 @@ static HRESULT open_device(GGpu *g) {
     ID3D11Device *device = NULL;
     ID3D11DeviceContext *ctx = NULL;
     HRESULT hr = E_FAIL;
-    for (int i = warp ? 1 : 0; i < 2 && FAILED(hr); i++)
-        hr = D3D11CreateDevice(NULL, i ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, LEVELS, 2, D3D11_SDK_VERSION, &device, NULL, &ctx);
+    // Loaded here because the process of the scripts, which is this same executable, cannot start with
+    // libraries that need a desktop, and would pay for them.
+    HMODULE library = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    PFN_D3D11_CREATE_DEVICE create = library ? (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(library, "D3D11CreateDevice") : NULL;
+    for (int i = warp ? 1 : 0; i < 2 && create && FAILED(hr); i++)
+        hr = create(NULL, i ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, LEVELS, 2, D3D11_SDK_VERSION, &device, NULL, &ctx);
     if (SUCCEEDED(hr)) hr = ID3D11Device_QueryInterface(device, &IID_ID3D11Device5, (void **)&g->device);
     if (SUCCEEDED(hr)) hr = ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext4, (void **)&g->ctx);
     RELEASE(device);
@@ -479,8 +483,7 @@ static HRESULT open_chain(GTexture *t, GGpu *g) {
 uint32_t grafica_layer(uint64_t host, uint64_t layer, uint32_t w, uint32_t h) {
     GGpu *g = G(host);
     HWND window = (HWND)(uintptr_t)layer;
-    DWORD owner = 0;
-    if (!IsWindow(window) || !GetWindowThreadProcessId(window, &owner) || owner != GetCurrentProcessId() || !w || !h || MAX(w, h) > MAX_SIDE)
+    if (!window || !w || !h || MAX(w, h) > MAX_SIDE)
         { grafica_failed(g, "not a window, or a bad size"); return 0; }
     IDXGIDevice1 *dxgi = NULL;
     IDXGIAdapter *adapter = NULL;

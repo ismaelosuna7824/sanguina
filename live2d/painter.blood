@@ -61,7 +61,8 @@ priv fn graphics(e: grafica.Error) -> Error { .Graphics { cause: e.clone() } }
 
 priv fn mesh_pipeline(fragment: str, format: grafica.Format, blend: grafica.Blend) -> grafica.PipelineDesc {
     grafica.PipelineDesc {
-        source: MESH_MSL, vertex: "mesh_vertex", fragment: fragment.clone(), format, blend
+        source: if std.os.target() is .Windows { MESH_HLSL } else { MESH_MSL }
+        vertex: "mesh_vertex", fragment: fragment.clone(), format, blend
         layout: grafica.VertexLayout {
             attributes: [grafica.Attribute { location: 0, format: .Float2, offset: 0 }, grafica.Attribute { location: 1, format: .Float2, offset: 8 }]
             stride: VERTEX_BYTES.to_u32()
@@ -94,7 +95,7 @@ priv fn fill_painter(
 ) needs { grafica.Metal, std.sys.Fs } fails { Error } {
     let add = grafica.BlendPart { src: .One, dst: .One, op: .Add }
     let blends: [grafica.Blend; 3] = [grafica.Blend.PREMULTIPLIED, grafica.Blend.ADD_KEEP_ALPHA, grafica.Blend.MULTIPLY_KEEP_ALPHA]
-    p.backdrop_pipeline = g.pipeline(grafica.PipelineDesc { source: BACKDROP_MSL, vertex: "backdrop_vertex", fragment: "backdrop_fragment", format })
+    p.backdrop_pipeline = g.pipeline(grafica.PipelineDesc { source: if std.os.target() is .Windows { BACKDROP_HLSL } else { BACKDROP_MSL }, vertex: "backdrop_vertex", fragment: "backdrop_fragment", format })
     p.mask_pipeline = g.pipeline(mesh_pipeline("mask_fragment", .Rgba8, grafica.Blend { color: add, alpha: add }))
     for i in 0u64..3 {
         p.mesh_pipelines[i] = g.pipeline(mesh_pipeline("mesh_fragment", format, blends[i]))

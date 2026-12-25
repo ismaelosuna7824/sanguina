@@ -155,13 +155,13 @@ test "a release is installed only when both hashes match" {
         let source = "$base/source"
         std.sys.Fs.make_dir_all(source)?
         std.sys.Fs.make_dir_all(install)?
-        let program = program_in(source)
+        let program = std.path.join(source, BIN_NAME)
         std.sys.write_text(program, "program")?
         std.sys.write_text("$install/$TOKEN_NOTE", "/a/account.config")?
         std.sys.write_text("$install/old", "x")?
         let zip = "$base/r.zip"
         if std.os.target() is .Windows {
-            let _ = run_tool(fuentes.windows.TAR, ["-a", "-cf", zip.clone(), "-C", source.clone(), "$BIN_NAME.exe"])?
+            let _ = run_tool(UNZIPPER, ["-a", "-cf", zip.clone(), "-C", source.clone(), BIN_NAME.clone()])?
         } else {
             let _ = run_tool("/usr/bin/ditto", ["-c", "-k", source.clone(), zip.clone()])?
         }
@@ -181,11 +181,11 @@ test "a release is installed only when both hashes match" {
             assert std.sys.Fs.exists("$install/old")?
         }
 
-        assert install_zip(zip, staging_dir(install)?, install, good)? == program_in(install)
-        assert installed_program(install, good) == .Some(program_in(install))
+        assert install_zip(zip, staging_dir(install)?, install, good)? == std.path.join(install, BIN_NAME)
+        assert installed_program(install, good) == .Some(std.path.join(install, BIN_NAME))
         assert !std.sys.Fs.exists("$install/old")?
         assert std.sys.Fs.read_text("$install/$TOKEN_NOTE")? == "/a/account.config"
-        std.sys.write_text(program_in(install), "changed")?
+        std.sys.write_text(std.path.join(install, BIN_NAME), "changed")?
         assert installed_program(install, good) == .None
     }
 }

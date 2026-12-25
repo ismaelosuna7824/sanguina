@@ -1,8 +1,12 @@
 #!/bin/bash
 # Checks that supporting Windows costs the macOS application nothing. Builds the bundle of this tree
-# and of the commit where it left another branch, with the same compiler and flags, and fails if a
-# binary or the bundle is larger, if a file is new, or if either binary has more functions, one that
-# the other tree does not have in its sources, or a text or a library that it did not have.
+# and of the commit where it left another branch, with the same compiler and flags, and fails if either
+# binary has a function that the other tree does not have in its sources, or a text or a library that it
+# did not have, if the bundle has a new file, or if a binary is larger by more than a page.
+#
+# Why a page: what LLVM inlines depends on hashes of the whole program. A capability in a
+# `package.blood`, without a line of code, already moves 61 functions of `gestor` and 384 bytes, and
+# files grow and shrink by pages of 16 KB.
 #
 # Usage: scripts/macos_unchanged.sh [branch or commit to compare with]
 set -euo pipefail
@@ -53,22 +57,25 @@ complain() { echo "error: $*" >&2; bad=1; }
 size() { awk -v name="$2" '$2 == name { print $1 }' "$tmp/$1/files"; }
 total() { awk '{ sum += $1 } END { print sum }' "$tmp/$1/files"; }
 
+# And its hashes in the signature.
+page=$((16384 + 256))
 echo "compared with $base"
 for file in ./Contents/MacOS/sanguina ./Contents/MacOS/fondo; do
     was="$(size before "$file")" is="$(size after_ "$file")"
     echo "$file: $was bytes before, $is now"
-    (( is <= was )) || complain "$file grew by $((is - was)) bytes"
+    (( is <= was + page )) || complain "$file grew by $((is - was)) bytes"
 done
 was="$(total before)" is="$(total after_)"
 echo "bundle: $was bytes before, $is now"
-(( is <= was )) || complain "the bundle grew by $((is - was)) bytes"
+(( is <= was + 2 * page )) || complain "the bundle grew by $((is - was)) bytes"
 new="$(comm -13 <(cut -d ' ' -f 2- "$tmp/before/files" | sort) <(cut -d ' ' -f 2- "$tmp/after_/files" | sort))"
 [[ -z "$new" ]] || complain "new files in the bundle: $new"
 
 for program in gestor fondo; do
     was="$(wc -l < "$tmp/before/$program.functions" | tr -d ' ')" is="$(wc -l < "$tmp/after_/$program.functions" | tr -d ' ')"
     echo "$program: $was functions before, $is now"
-    (( is <= was )) || complain "$program has $((is - was)) more functions"
+    # What was inlined before may have a name now, but only a little of it.
+    (( is <= was + was / 1000 )) || complain "$program has $((is - was)) more functions"
     new="$(comm -13 <(uniq "$tmp/before/$program.functions") <(uniq "$tmp/after_/$program.functions") | grep -vE '^(_blood\$std\.|___blood_)' | unknown)"
     [[ -z "$new" ]] || complain "$program has new functions: $(head -40 <<< "$new")"
     for what in texts libraries; do

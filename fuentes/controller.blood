@@ -159,7 +159,7 @@ pub fn Controller.state(c: Controller, paths: Paths, user: str) -> UiState needs
         we_files: is_dir(we_assets_dir(paths.library_root))
         job: match c.job { .None => .None, .Some(job) => .Some(job.key()) }
         progress: c.progress
-        installing: c.busy() && !is_file(program_in(paths.install_dir))
+        installing: c.busy() && !is_file(std.path.join(paths.install_dir, BIN_NAME))
         last_item: c.last_item.clone()
         store_url: STORE_URL
     }

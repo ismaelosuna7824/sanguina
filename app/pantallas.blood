@@ -105,6 +105,7 @@ priv fn cause_of(status: i32) -> Cause {
 }
 
 priv fn check(status: i32, detail: str) fails { Failure } {
+    if std.os.target() is .Windows && status == 9 { fail failure(.UnsupportedType, "WebView2 is not installed") }
     if status != 0 { fail failure(cause_of(status), detail) }
 }
 

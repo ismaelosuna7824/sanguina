@@ -61,6 +61,7 @@ jobs:
           - { group: graphics, packages: "grafica live2d sonando" }
           - { group: scenes, packages: "guion escena" }
           - { group: sound, packages: "audio" }
+          - { group: application, packages: "fondo" }
     defaults:
       run:
         shell: pwsh

@@ -137,6 +137,8 @@ static void end_object(GObject *o) {
         count_texture(t, 0);
         RELEASE(t->srv); RELEASE(t->rtv); RELEASE(t->dsv); RELEASE(t->tex); RELEASE(t->chain);
         if (t->turn) CloseHandle(t->turn);
+        // Whoever shows the swap chain has a reference of its own: the last picture stays.
+        if (t->layer) t->layer->content = NULL;
         free(t);
         break;
     }
@@ -233,6 +235,24 @@ static void end_gpu(GGpu *g) {
     free(g);
 }
 
+// Of the GPUs that have a display, the one that uses the least power: on a laptop with two, the other
+// one sleeps. NULL leaves the choice to Windows.
+static IDXGIAdapter1 *frugal_adapter(void) {
+    HMODULE library = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HRESULT(WINAPI *create)(REFIID, void **) = library ? (void *)GetProcAddress(library, "CreateDXGIFactory1") : NULL;
+    IDXGIFactory6 *factory = NULL;
+    IDXGIAdapter1 *found = NULL;
+    if (create) create(&IID_IDXGIFactory6, (void **)&factory);
+    for (UINT i = 0; factory && !found && SUCCEEDED(IDXGIFactory6_EnumAdapterByGpuPreference(factory, i, DXGI_GPU_PREFERENCE_MINIMUM_POWER, &IID_IDXGIAdapter1, (void **)&found)); i++) {
+        IDXGIOutput *display = NULL;
+        IDXGIAdapter1_EnumOutputs(found, 0, &display);
+        if (!display) RELEASE(found);
+        RELEASE(display);
+    }
+    RELEASE(factory);
+    return found;
+}
+
 // `GRAFICA_WARP` draws with the processor: for tests, and for systems without a GPU.
 static HRESULT open_device(GGpu *g) {
     static const D3D_FEATURE_LEVEL LEVELS[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -245,8 +265,10 @@ static HRESULT open_device(GGpu *g) {
     // libraries that need a desktop, and would pay for them.
     HMODULE library = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     PFN_D3D11_CREATE_DEVICE create = library ? (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(library, "D3D11CreateDevice") : NULL;
+    IDXGIAdapter1 *adapter = warp ? NULL : frugal_adapter();
     for (int i = warp ? 1 : 0; i < 2 && create && FAILED(hr); i++)
-        hr = create(NULL, i ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, LEVELS, 2, D3D11_SDK_VERSION, &device, NULL, &ctx);
+        hr = create(i ? NULL : (IDXGIAdapter *)adapter, i ? D3D_DRIVER_TYPE_WARP : adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, LEVELS, 2, D3D11_SDK_VERSION, &device, NULL, &ctx);
+    RELEASE(adapter);
     if (SUCCEEDED(hr)) hr = ID3D11Device_QueryInterface(device, &IID_ID3D11Device5, (void **)&g->device);
     if (SUCCEEDED(hr)) hr = ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext4, (void **)&g->ctx);
     RELEASE(device);
@@ -468,7 +490,7 @@ int32_t grafica_mipmaps(uint64_t host, uint32_t ident) {
     return 0;
 }
 
-// ---- windows -----------------------------------------------------------------------------------
+// ---- layers ------------------------------------------------------------------------------------
 
 static HRESULT open_chain(GTexture *t, GGpu *g) {
     ID3D11Texture2D *back = NULL;
@@ -479,12 +501,10 @@ static HRESULT open_chain(GTexture *t, GGpu *g) {
     return hr;
 }
 
-// `layer` is a window of this process.
-uint32_t grafica_layer(uint64_t host, uint64_t layer, uint32_t w, uint32_t h) {
+uint32_t grafica_layer(uint64_t host, uint64_t address, uint32_t w, uint32_t h) {
     GGpu *g = G(host);
-    HWND window = (HWND)(uintptr_t)layer;
-    if (!window || !w || !h || MAX(w, h) > MAX_SIDE)
-        { grafica_failed(g, "not a window, or a bad size"); return 0; }
+    GraficaLayer *layer = (GraficaLayer *)(uintptr_t)address;
+    if (!layer || !w || !h || MAX(w, h) > MAX_SIDE) { grafica_failed(g, "not a layer, or a bad size"); return 0; }
     IDXGIDevice1 *dxgi = NULL;
     IDXGIAdapter *adapter = NULL;
     IDXGIFactory2 *factory = NULL;
@@ -494,9 +514,8 @@ uint32_t grafica_layer(uint64_t host, uint64_t layer, uint32_t w, uint32_t h) {
     if (SUCCEEDED(hr)) hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
     DXGI_SWAP_CHAIN_DESC1 d = {
         .Width = w, .Height = h, .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = MAX_FRAMES,
-        .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .AlphaMode = DXGI_ALPHA_MODE_IGNORE, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
-    if (SUCCEEDED(hr)) hr = IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)g->device, window, &d, NULL, NULL, &made);
-    if (SUCCEEDED(hr)) IDXGIFactory2_MakeWindowAssociation(factory, window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+        .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, .AlphaMode = DXGI_ALPHA_MODE_IGNORE, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+    if (SUCCEEDED(hr)) hr = IDXGIFactory2_CreateSwapChainForComposition(factory, (IUnknown *)g->device, &d, NULL, &made);
     GTexture *o = SUCCEEDED(hr) ? calloc(1, sizeof *o) : NULL;
     if (o) {
         o->o.kind = K_TEXTURE;
@@ -508,25 +527,28 @@ uint32_t grafica_layer(uint64_t host, uint64_t layer, uint32_t w, uint32_t h) {
     RELEASE(made); RELEASE(factory); RELEASE(adapter); RELEASE(dxgi);
     if (!o || FAILED(hr)) {
         if (o) end_object(&o->o);
-        grafica_failed_with(g, "the window cannot be drawn to", hr);
+        grafica_failed_with(g, "the layer cannot be drawn to", hr);
         return 0;
     }
     uint32_t ident = grafica_add(g, o, K_TEXTURE);
-    if (!ident) end_object(&o->o);
+    if (!ident) { end_object(&o->o); return 0; }
+    o->layer = layer;
+    layer->content = (IUnknown *)o->chain;
+    atomic_store(&layer->frames, 0);
     return ident;
 }
 
 int32_t grafica_layer_resize(uint64_t host, uint32_t ident, uint32_t w, uint32_t h) {
     GGpu *g = G(host);
     GTexture *t = find(g, ident, K_TEXTURE);
-    if (!t || !t->chain || !w || !h || MAX(w, h) > MAX_SIDE) return grafica_failed(g, "not a window, or a bad size");
+    if (!t || !t->chain || !w || !h || MAX(w, h) > MAX_SIDE) return grafica_failed(g, "not a layer, or a bad size");
     if (t->width == w && t->height == h) return 0;
     ID3D11DeviceContext4_OMSetRenderTargets(g->ctx, 0, NULL, NULL);
     RELEASE(t->rtv);
     HRESULT hr = IDXGISwapChain2_ResizeBuffers(t->chain, 0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
     if (SUCCEEDED(hr)) { t->width = w; t->height = h; }
     HRESULT again = open_chain(t, g);
-    if (FAILED(hr) || FAILED(again)) return grafica_failed_with(g, "the window cannot be resized", FAILED(hr) ? hr : again);
+    if (FAILED(hr) || FAILED(again)) return grafica_failed_with(g, "the layer cannot be resized", FAILED(hr) ? hr : again);
     return 0;
 }
 
@@ -1248,7 +1270,8 @@ int32_t grafica_submit(uint64_t host, const uint8_t *cmds, size_t n, const uint8
         if (!t || t->o.kind != K_TEXTURE || !t->is_open) continue;
         t->is_open = false;
         shown = true;
-        if (IDXGISwapChain2_Present(t->chain, 1, 0) == DXGI_STATUS_OCCLUDED) r->presented = 0;
+        if (FAILED(IDXGISwapChain2_Present(t->chain, 1, 0))) r->presented = 0;
+        else atomic_fetch_add(&t->layer->frames, 1);
     }
     if (!shown) ID3D11DeviceContext4_Flush(g->ctx);
     return 0;

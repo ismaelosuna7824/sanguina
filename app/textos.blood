@@ -53,6 +53,7 @@ pub fn Cause.code(c: Cause) -> str {
 
 /// The texts of a cause, in English and Spanish.
 pub fn Cause.texts(c: Cause) -> (str, str) {
+    if std.os.target() is .Windows { if windows_texts(c) is .Some(both) { return both } }
     match c {
         .BadArgument => ("invalid argument: {}", "argumento no válido: {}")
         .MissingFile => ("the file does not exist: {}", "el archivo no existe: {}")

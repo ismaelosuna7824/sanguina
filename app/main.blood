@@ -70,6 +70,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             std.sys.Stdio.eprintln("fondo: ${e.say(l)}\n${Note.Usage.say(l, [])}")
             return 2
         } }
+        // Folders end in `/` everywhere else.
+        if std.os.target() is .Windows { o.path = o.path.replace("\\", "/") }
         if o.path.is_empty() {
             std.sys.Stdio.eprintln(Note.Usage.say(l, []))
             return 2

@@ -71,7 +71,7 @@ pub fn Stage.sync(mut a: Stage, mut g: grafica.Gpu, x: Session, is_unscaled: boo
     let .Some((width, height)) = size else { return }
     a.target = g.target(grafica.TargetDesc { width, height, format: grafica.Gpu.LAYER_FORMAT }) catch { e => fail gpu_failure(e) }
     if a.pipeline.is_none() {
-        a.pipeline = g.pipeline(grafica.PipelineDesc { source: PART_MSL, vertex: "part_vs", fragment: "part_fs", format: grafica.Gpu.LAYER_FORMAT })
+        a.pipeline = g.pipeline(grafica.PipelineDesc { source: if std.os.target() is .Windows { PART_HLSL } else { PART_MSL }, vertex: "part_vs", fragment: "part_fs", format: grafica.Gpu.LAYER_FORMAT })
         g.wait_pipelines()
     }
 }

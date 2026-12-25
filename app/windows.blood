@@ -1,0 +1,30 @@
+/// What the package has of its own on Windows. Only reached there.
+namespace fondo
+
+/// The same as `PART_MSL`.
+priv const PART_HLSL: str = r#"
+cbuffer Part : register(b0) { float4 part; };
+Texture2D<float4> t : register(t0);
+SamplerState s : register(s0);
+struct Out { float4 at : SV_Position; float2 uv : UV; };
+Out part_vs(uint i : SV_VertexID) {
+    float2 p = float2((i << 1) & 2, i & 2);
+    Out o;
+    o.at = float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1);
+    o.uv = part.xy + p * part.zw;
+    return o;
+}
+float4 part_fs(Out v) : SV_Target0 { return float4(t.Sample(s, v.uv).rgb, 1); }
+"#
+
+/// The texts that speak of the system. `.None` for the others.
+priv fn windows_texts(c: Cause) -> Option<(str, str)> {
+    match c {
+        .WindowsApplication => .Some(("application wallpapers are not supported yet", "los fondos de tipo aplicación todavía no se admiten"))
+        .UnsupportedVideo => .Some(("Windows cannot play this video format; convert it to MP4 (H.264): {}", "Windows no puede reproducir este formato de video; conviértelo a MP4 (H.264): {}"))
+        .BrokenVideo => .Some(("this video is damaged or uses a codec that Windows does not have: {}", "este video está dañado o usa un códec que Windows no tiene: {}"))
+        .UnsupportedImage => .Some(("Windows cannot read this image: {}", "Windows no puede leer esta imagen: {}"))
+        .NoMetal => .Some(("this PC has no GPU for Direct3D 11.1", "este PC no tiene una GPU con Direct3D 11.1"))
+        _ => .None
+    }
+}

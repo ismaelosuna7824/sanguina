@@ -2,9 +2,8 @@
 /// `https://` URLs are accepted, also across redirects.
 namespace fuentes.curl
 
-priv const CURL: str = "/usr/bin/curl"
-pub const USER_AGENT: str = "sanguina/0.1.0 (Macintosh)"
-priv const WINDOWS_USER_AGENT: str = "sanguina/0.1.0 (Windows)"
+priv const CURL: str = if std.os.target() is .Windows { "curl.exe" } else { "/usr/bin/curl" }
+pub const USER_AGENT: str = if std.os.target() is .Windows { "sanguina/0.1.0 (Windows)" } else { "sanguina/0.1.0 (Macintosh)" }
 /// Starts the line curl itself writes to stderr once a transfer ends.
 priv const TRAILER: str = "fuentes-final "
 /// How often a silent transfer looks at its cancellation.
@@ -36,7 +35,7 @@ priv fn windows_args(url: str, timeout_s: u64, extra: Vec<str>) -> Vec<str> {
     let out: Vec<str> = [
         "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--fail", "--silent",
         "--show-error", "--location", "--max-redirs", "5", "--max-time",
-        "${std.num.max(timeout_s, 1u64)}", "--user-agent", WINDOWS_USER_AGENT, "--globoff", "--include",
+        "${std.num.max(timeout_s, 1u64)}", "--user-agent", USER_AGENT, "--globoff", "--include",
         "--suppress-connect-headers", "--write-out", "%{stderr}\\n$TRAILER%{http_code} %{url_effective}\\n",
     ]
     for e in extra { out.push(e.clone()) }
@@ -171,7 +170,7 @@ priv struct Transfer {
 }
 
 priv fn Transfer.open(url: str, argv: Vec<str>, form: str, max_bytes: u64) -> Transfer needs { std.sys.Process } fails { fuentes.Error } {
-    let cmd = std.sys.command(if std.os.target() is .Windows { fuentes.windows.CURL } else { CURL })
+    let cmd = std.sys.command(CURL)
     cmd.args = argv.clone()
     let options = std.sys.SpawnOptions.piped()
     if form.is_empty() { options.stdin = .Null }
@@ -220,7 +219,7 @@ priv fn Transfer.next_after_headers(mut t: Transfer, mut into: std.bytes.Bytes) 
     t.received = t.notes.len() - at
     into.push_bytes(t.notes.view_of()[at..t.notes.len()].to_vec())
     t.notes.truncate(at)
-    t.total = content_length(std.text.from_utf8_lossy(t.notes))
+    t.total = fuentes.windows.content_length(std.text.from_utf8_lossy(t.notes))
     if t.received > t.max_bytes || t.total > t.max_bytes {
         fail .TooLarge { why: "response from `${t.url}` is larger than ${t.max_bytes} bytes" }
     }

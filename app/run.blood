@@ -118,6 +118,7 @@ pub fn shader_settings(schema: shader.Schema, given: [shader.Setting], chosen: s
 priv fn run_shader(mut x: Session, path: str, given: [shader.Setting]) needs {
     Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
 } fails { Failure } {
+    if std.os.target() is .Windows { fail failure(.UnsupportedType, ".wgsl") }
     let text = std.sys.Fs.read_text(path) catch { _ => fail failure(.UnreadableFile, path) }
     let (msl, schema) = try { (shader.load_source("fondo", text)?.msl()?, schema_of(text)?) } catch { shader.Error { msg, line } => fail failure(.ShaderFailed, "$line: $msg") }
     for g in given { if schema.find(g.name) is .None { fail failure(.UnknownParameter, g.name) } }

@@ -24,6 +24,13 @@ typedef enum { F_RGBA8, F_BGRA8, F_R8, F_RG8, F_RGBA16F, F_DEPTH32F, F_BC1, F_BC
 
 typedef struct { uint32_t ident; Kind kind; } GObject;
 
+// What `Gpu.attach_layer` takes: the address of one of these, which outlives the texture. Mirrors the
+// struct of the same name in `system_win.h` of `app`.
+typedef struct {
+    IUnknown *content;                       // a swap chain for DirectComposition, or NULL
+    _Atomic uint32_t frames;                 // presented so far
+} GraficaLayer;
+
 typedef struct { GObject o; ID3D11SamplerState *state; } GSampler;
 
 typedef struct {
@@ -37,7 +44,8 @@ typedef struct {
     bool is_target, has_mips;
     GSampler *sampler;                       // its own, for slots that get no other
     uint64_t counted;                        // bytes in the statistics
-    // Of a texture that stands for a window.
+    // Of a texture that stands for a layer.
+    GraficaLayer *layer;
     IDXGISwapChain2 *chain;
     HANDLE turn;                             // signalled when the chain takes another frame
     bool is_open;                            // drawn in the frame being encoded

@@ -60,6 +60,7 @@ jobs:
           - { group: shaders, packages: "traductor" }
           - { group: graphics, packages: "grafica live2d sonando" }
           - { group: scenes, packages: "guion escena" }
+          - { group: sound, packages: "audio" }
     defaults:
       run:
         shell: pwsh

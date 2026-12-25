@@ -9,8 +9,8 @@ priv const MAX_SIGNATURE_BYTES: u64 = 512
 pub const MAX_UPDATE_BYTES: u64 = 268_435_456
 priv const MAX_NOTES_CHARS: u64 = 4000
 
-pub const MANIFEST_NAME: str = "update.json"
-pub const SIGNATURE_NAME: str = "update.json.sig"
+pub const MANIFEST_NAME: str = if std.os.target() is .Windows { "update-windows.json" } else { "update.json" }
+pub const SIGNATURE_NAME: str = if std.os.target() is .Windows { "update-windows.json.sig" } else { "update.json.sig" }
 
 /// Why there is no update. `code` has a text `update.error.<code>`; `detail` is its `{detail}`.
 @derive(Eq, Show, std.Json)
@@ -142,7 +142,7 @@ pub struct Offer {
 }
 
 /// The file that the updater downloads.
-pub fn update_file(version: str) -> str { "$APP_NAME-$version-macos-arm64.zip" }
+pub fn update_file(version: str) -> str { if std.os.target() is .Windows { "$APP_NAME-$version-windows-x86_64.zip" } else { "$APP_NAME-$version-macos-arm64.zip" } }
 
 /// The question to GitHub: the newest stable release, or the last ones with those before a version.
 pub fn releases_url(prereleases: bool) -> str {

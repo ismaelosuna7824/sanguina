@@ -71,6 +71,7 @@ fn App.save_index(mut a: App) -> bool needs { std.sys.Fs } {
 
 /// What is due about the lock screen.
 fn App.tick_lock(mut a: App, now: u64) needs { System } {
+    if std.os.target() is .Windows { return }
     // Its files are the new version's by then.
     if a.updates.phase is .Restarting { return }
     a.hear_recorder(now)

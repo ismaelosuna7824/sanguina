@@ -1,0 +1,6 @@
+
+/* Windows: it lets no program show a movie on the lock screen. */
+#lock-card,
+.settings-group-label[data-i18n="lock.group"] {
+  display: none;
+}

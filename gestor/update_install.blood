@@ -20,6 +20,12 @@ pub struct Place {
 
 /// The application that `program` belongs to; `.None` for a program outside of one.
 pub fn Place.of(program: str) -> Option<Place> {
+    if std.os.target() is .Windows {
+        // There the application is the folder with the program.
+        let dir = parent_dir(program)?
+        if file_name(program) != "sanguina.exe" { return .None }
+        return .Some(Place { app: dir, work: std.path.join(parent_dir(dir)?, ".$APP_ID.update") })
+    }
     let app = ancestor(program, 3)?
     if !app.ends_with(".app") || parent_dir(program) != .Some("$app/Contents/MacOS") { return .None }
     let parent = parent_dir(app)?
@@ -27,7 +33,7 @@ pub fn Place.of(program: str) -> Option<Place> {
 }
 
 /// The new application, and after the change the old one.
-pub fn Place.staged(p: Place) -> str { std.path.join(p.work, "new/$APP_NAME.app") }
+pub fn Place.staged(p: Place) -> str { std.path.join(p.work, if std.os.target() is .Windows { "new/$APP_NAME" } else { "new/$APP_NAME.app" }) }
 
 /// Deletes what an update left; never follows a link.
 pub fn Place.clear(p: Place) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(p.work) }
@@ -50,7 +56,7 @@ pub fn Place.prepare(p: Place) needs { std.sys.Fs } fails { UpdateError } {
 priv fn fetch(url: str, dest: str, max: u64, timeout_s: u64, follow: |str| -> bool, cancelled: || -> bool, on_bytes: |u64| -> ()) needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
     let at = url.clone()
     for _ in 0..HOPS {
-        let cmd = std.sys.command("/usr/bin/curl")
+        let cmd = std.sys.command(if std.os.target() is .Windows { "curl.exe" } else { "/usr/bin/curl" })
         // `-q` first keeps the user's `.curlrc` out; without `--location` curl follows nothing.
         cmd.args = [
             "-q", "--proto", "=$UPDATE_PROTOCOL", "--tlsv1.2", "--silent", "--show-error", "--globoff",
@@ -164,6 +170,11 @@ pub fn install_archive(place: Place, m: Manifest, zip: str, cancelled: || -> boo
 /// Whether `app` is this application in `version`, whole, and able to run here.
 pub fn check_bundle(app: str, version: str) needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
     if !is_real_dir(app) { fail refused("bundle", "") }
+    if std.os.target() is .Windows {
+        if !is_file(std.path.join(app, "fondo.exe")) { fail refused("bundle", "fondo.exe") }
+        if run_quietly(std.path.join(app, "sanguina.exe"), ["--comprobar"]) is .Some(said) && trim(said) == version { return }
+        fail refused("broken", "")
+    }
     let program = std.path.join(app, "Contents/MacOS/${std.text.ascii_lower_str(APP_NAME)}")
     let plist = std.path.join(app, "Contents/Info.plist")
     for (key, want) in [("CFBundleIdentifier", APP_ID.clone()), ("CFBundleShortVersionString", version.clone()), ("CFBundleExecutable", file_name(program))] {

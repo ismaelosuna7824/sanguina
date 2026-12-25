@@ -11,7 +11,7 @@ pub const APP_ID: str = "org.sanguina.wallpapers"
 pub const VERSION: str = "1.1.0"
 
 /// Where the page lives. Only its documents may send messages.
-pub const ORIGIN: str = "sanguina://localhost"
+pub const ORIGIN: str = if std.os.target() is .Windows { "https://app.sanguina.example" } else { "sanguina://localhost" }
 
 /// The GitHub repository that publishes the releases.
 pub const UPDATE_REPO: str = "ismaelosuna7824/sanguina"

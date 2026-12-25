@@ -217,6 +217,7 @@ priv fn run_ytdlp(
     on_line: |str| -> (),
 ) -> str needs { std.sys.Process, std.sys.Clock } fails { YoutubeError } {
     // Python would run code that these name.
+    if std.os.target() is .Windows { fail YoutubeError { why: "importing from YouTube is not supported on Windows yet" } }
     let cmd = std.sys.command("/usr/bin/env")
     cmd.args = ["-u", "PYTHONPATH", "-u", "PYTHONHOME", "-u", "PYTHONSTARTUP", program.clone()]
     for a in args { cmd.args.push(a.clone()) }

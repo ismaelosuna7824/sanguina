@@ -514,6 +514,38 @@ test "another display draws the same frame without moving anything" {
     }
 }
 
+test "another display draws again only what is its own" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
+        let g = grafica.Gpu.open()?
+        defer grafica.Gpu.close(move g)
+        // Two layers whose effects take turns with the same images.
+        let effects = joined([effect("wave", ""), ",", effect("dim", "")])
+        let f = files_with(small_scene(joined([
+            layer("bg", "\"name\":\"A\",\"origin\":\"20 32 0\",\"size\":\"32 32\",\"effects\":[$effects]"), ","
+            layer("fg", "\"name\":\"B\",\"origin\":\"44 32 0\",\"size\":\"32 32\",\"effects\":[$effects]")
+        ])), [200, 40, 90, 255])
+        f.image("fg", "fallback_test", solid_tex([20, 220, 130, 255]))
+        f.effect("wave", PLACED, drawing_with("uniform float g_Time;", "vec4(fract(c.rgb + g_Time * 0.3), 1.0)"))
+        f.effect("dim", PLACED, drawing_with("uniform vec2 g_PointerPosition;", "c * vec4(0.5, g_PointerPosition.x, 1.0, 1.0)"))
+        let both = load(mut g, f)?
+        defer Scene.close(move both, mut g)
+        let alone = load(mut g, f)?
+        defer Scene.close(move alone, mut g)
+        for time in [0.0f32, 1.0, 2.0] {
+            let _ = both.draw(mut g, (64, 64), time)?
+            let second = both.render_rgba(mut g, 128, 64, Input { time, is_repeat: true })?
+            assert second == alone.render_rgba(mut g, 128, 64, Input { time })?
+            // Another place of the pointer is another picture.
+            let pointer: Option<[f32; 2]> = .Some([0.9, 0.5])
+            assert both.render_rgba(mut g, 128, 64, Input { time, pointer, is_repeat: true })? == alone.render_rgba(mut g, 128, 64, Input { time, pointer })?
+        }
+        for l in both.images {
+            assert l.reuse == .Passes { count: l.passes.len() - 1 } && l.passes.len() > 1
+            assert l.drawn_at == .Some(2.0)
+        }
+    }
+}
+
 test "scripts start, stop and turn down the music" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
         let g = grafica.Gpu.open()?

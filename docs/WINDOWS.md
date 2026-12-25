@@ -6,12 +6,12 @@ size: the reason to exist here is to be lighter than frame-rust, which is alread
 ## Rules
 
 - **macOS pays nothing.** No Windows code, text, table or asset is in the macOS binaries or in its
-  bundle, and nothing of Metal or Objective-C is in the Windows ones. The `macos unchanged` job builds
-  both sides and fails if a macOS binary grows, gains a function or a text, or links something else
-  (`scripts/macos_unchanged.sh`).
+  bundle, and nothing of Objective-C is in the Windows ones, which only carry the Metal source of our own
+  shaders (some 25 KB), as shared code hands it on. The `macos unchanged` job builds both sides and fails
+  if one byte differs (`scripts/macos_unchanged.sh`).
 - **One application, two hosts.** Blood code is shared. What touches the system is C behind the same
   `extern service` of each package, chosen by the `macos` and `windows` links in `package.blood`.
-  Blood code that differs is in `windows.blood` files, reached through `if std.os.target() is .Windows`,
+  Blood code that differs is in packages of its own (`ventanas*`), reached through `if std.os.target() is .Windows`,
   which the compiler resolves before it emits anything.
 - **One executable per role, and nothing that Windows already has.** No runtime, no `libmpv`, no shader
   translator, no browser: Media Foundation, Direct3D, DirectWrite, WASAPI and WebView2 come with the
@@ -27,11 +27,11 @@ size: the reason to exist here is to be lighter than frame-rust, which is alread
 | --- | --- | --- | --- |
 | Graphics | **Direct3D 11.1**, `grafica/gpu_win.c` | Its driver keeps less memory than Direct3D 12 or Vulkan: no heaps, descriptor pools or pipeline caches of ours. The scenes make a few hundred draws, so the lower CPU cost of 12 buys nothing. BC textures go to the GPU as they are | 1,150 lines of C |
 | Shaders | `traductor` writes **HLSL 5.0** from the GLSL of the scene, FXC compiles it | FXC (`d3dcompiler_47.dll`) is part of Windows; DXC would be 20 MB more. It is only loaded during a load, and gives its memory back | 1,000 lines of Blood |
-| Hand-written shaders | a second copy in HLSL next to the MSL one | Translating our own MSL would be a second translator to keep | 600 lines of HLSL |
+| Hand-written shaders | a second copy in HLSL, `grafica/hlsl/` | Translating our own MSL would be a second translator to keep | 600 lines of HLSL |
 | Text | **DirectWrite** rasterizes, the layout stays ours | Same metrics from the font tables as on macOS, so a text has the same size in both | 200 lines of C |
 | Scripts | **QuickJS-ng** in a second process, `guion/host_win.c` | See below | 400 lines of C |
 | Desktop window | a child of `Progman` or `WorkerW`, below the icons | See below | about 900 lines of C |
-| Video | **Media Foundation** decodes on the GPU into a swap chain that Windows composes | No copy to memory and, on most GPUs, no draw: the video plane scales and converts it. `libmpv` of frame-rust is 40 MB of its download | about 700 lines of C |
+| Video | **Media Foundation** decodes on the GPU once for all displays; its picture goes as it is into a swap chain that Windows composes | No copy to memory and no draw of ours. A shader only for high dynamic range, rotated files and large reductions. `libmpv` of frame-rust is 40 MB of its download | about 700 lines of C |
 | Pages | **WebView2**, one environment for all the displays | Installed with Windows 11. One browser process instead of one per display | about 500 lines of C |
 | Sound | **WASAPI** loopback of the default output, event-driven | No virtual device. Nothing runs while nobody asks for the spectrum | about 350 lines of C |
 | Now playing | **SMTC** (`GlobalSystemMediaTransportControls`) | The system tells of changes; nothing is polled | about 400 lines of C |
@@ -130,16 +130,16 @@ other, with nothing else running:
 | `escena` | 79 | 79 |
 
 WARP is the Direct3D of Windows on the processor, so the machines of CI draw every test. Two tests end
-at once on the other system: the videos inside of textures, which Windows lacks, and the sampling in
+at once on the other system: one that reads the pictures of macOS, and the sampling in
 loops, which only HLSL limits.
 
 ## Missing on Windows
 
 Each fails with a typed error, never in silence:
 
-- videos inside of the textures of a scene;
 - a shader that skips the rest of a loop pass that has calls after it in its step, or in a `do…while`;
-- everything that is not in the table above: window, video, pages, sound, application, installer.
+- wallpapers that are programs (`.exe`): they have a window of their own, and frame-rust puts it behind the icons;
+- the lock screen, a feature of macOS.
 
 Different, by design:
 

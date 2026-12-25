@@ -81,6 +81,7 @@ typedef struct {
 static struct {
     Display all[MAX_DISPLAYS];
     uint32_t count, only, parts;
+    bool is_split;
     int kind;
     HWND observer;               // hears what Windows tells of the session, the displays and the power
     UINT taskbar_created;
@@ -546,6 +547,10 @@ static LRESULT CALLBACK on_observer(HWND window, UINT message, WPARAM w, LPARAM 
         H.changed = true;
         return TRUE;
     case WM_CLOSE: case WM_ENDSESSION: atomic_store(&H.quit, true); return 0;
+    // One display more, and one less.
+    case WM_USER + 1: case WM_USER + 2:
+        if (H.is_split) { H.parts = message == WM_USER + 1 ? MIN(H.parts + 1, MAX_PARTS) : MAX(H.parts - 1, 1); H.displays_changed = true; }
+        return 0;
     default: return S.DefWindowProcW(window, message, w, l);
     }
 }
@@ -572,9 +577,10 @@ int32_t fondo_init(void) {
     S.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (!H.woken) H.woken = CreateEventW(NULL, FALSE, FALSE, NULL);
     H.timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    // For trying several displays with one: every screen is split into this many.
+    // For trying several displays with one: every screen is split into this many, and messages change it.
     char split[8];
-    if (GetEnvironmentVariableA("FONDO_DIVIDIR", split, sizeof split) > 0) H.parts = (uint32_t)MIN(MAX(atoi(split), 1), MAX_PARTS);
+    H.is_split = GetEnvironmentVariableA("FONDO_DIVIDIR", split, sizeof split) > 0;
+    if (H.is_split) H.parts = (uint32_t)MIN(MAX(atoi(split), 1), MAX_PARTS);
 
     HMODULE m = fondo_library(L"dcomp.dll");
     HRESULT(WINAPI *create)(IUnknown *, REFIID, void **) = m ? (void *)GetProcAddress(m, "DCompositionCreateDevice3") : NULL;

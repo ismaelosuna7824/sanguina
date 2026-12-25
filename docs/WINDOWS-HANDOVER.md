@@ -8,11 +8,11 @@ For whoever goes on with the branch `windows`. The design and its reasons are in
 | --- | --- | --- |
 | `biblioteca`, `fuentes` | in the package `ventanas_sistema` | Data folder, Steam's folders (from `STEAM_PATH`, which `gestor` fills from the registry), `curl.exe`, `tar.exe`, `certutil`, `rundll32` |
 | `traductor` | in the package `ventanas_hlsl` | GLSL of Wallpaper Engine to HLSL |
-| `grafica` | `gpu_win.c`, `font_win.c`, `video_win.c` | Direct3D 11.1, DirectWrite; videos inside a scene fail with a typed error |
-| `escena`, `live2d`, `sonando` | in the package `ventanas` | Their shaders in HLSL |
+| `grafica` | `gpu_win.c`, `font_win.c`, `video_win.c` | Direct3D 11.1, DirectWrite, the videos inside of a scene. `hlsl/` has the shaders of ours for every package |
+| `escena`, `live2d`, `sonando` | none | They hand on their Metal source, and `own_shader` of `gpu_win.c` finds the HLSL that says the same by the names of its entry points: a change goes in both |
 | `guion` | `host_win.c`, `quickjs_win.c`, `quickjs/` | Scripts in a second process of the same program, in an AppContainer |
 | `audio` | `audio_win.c`, `ventanas` | WASAPI, media sessions, Media Foundation |
-| `app` (`fondo`) | `host_win.c`, `image_win.c`, `video_win.c`, `host_web_win.c`, `system_win.h`, `ventanas` | The window behind the icons and what is in it |
+| `app` (`fondo`) | `host_win.c`, `image_win.c`, `video_win.c`, `shader_win.c`, `host_web_win.c`, `system_win.h`, `ventanas` | The window behind the icons and what is in it |
 | `gestor` | `host_app_win.c`, `host_page_win.c`, `host_child_win.c`, `host_update_win.c`, `windows/` | Events, tray, hotkeys, dialogs, WebView2 window, child processes, updates; texts, icon, resources, installer. In Blood, the package `ventanas_gestor`: start with the session, the manifest and the downloads of an update |
 
 `fondo.exe` must not import `user32.dll` or anything that does, or the process of the scripts dies with 0xC0000142: its functions
@@ -33,6 +33,9 @@ applications byte for byte, and names the functions that differ. What works and 
 
 - `if W { return ... };` in front of the first statement of a function, or around a whole condition (`a || (if W { b } else { c })`), keeps the bytes
   more often than a branch inside of an argument. When no shape does, branch in the callers.
+- What moves the inliner is a function that had one call and gets a second one, also inside of the branch that only Windows compiles, and generic
+  code of the standard library for a type that had it (`BTreeMap<str, i64>` as an argument, `for` over a constant list). Branch on the argument
+  and keep one call, compare texts with `match` or `||`, and build a value in the branch instead of calling the function that makes it.
 - No service more in the `needs` of a shared function: `gestor` reads the registry in C and hands it over in environment variables
   (`STEAM_PATH`, `SANGUINA_STARTS_WITH_SESSION`), and writes it with `reg.exe`.
 - The length of the path and of the output's name are in the signature of the file, so both builds need the same.
@@ -61,14 +64,34 @@ is touched, and what changes is written down in the list kept outside of the rep
 - `bench\busy` exists while a round runs and `bench\building` while somebody builds: each waits for the other.
 - `-c:v` without quotes in a PowerShell function loses its `v`.
 
-## Unfinished in `app`
+## Videos
 
-- WebM and MKV play in the media engine; when it cannot, in a page. The page has been fixed and not seen since.
-- Next for speed: fewer passes in scenes, NV12 for videos after a comparison of colours, and why a page costs more of the 3D engine than in
-  frame-rust. A branch on an environment variable in the C files and `-vary` of the measuring script compare variants in minutes.
-- One run in twenty of a 1080p video had 450 MB of private commit instead of 126 MB. Not explained.
-- WGSL wallpapers, animated WebP and APNG, and `.exe` wallpapers fail with a typed error. The lock screen is a feature of macOS.
-- Numbers against frame-rust: see `BENCHMARKS-WINDOWS.md` once it is there.
+`app/video_win.c` reads the file with `IMFSourceReader` in one thread and shows each picture at its time. Two ways to the screen:
+
+- **Plain**, for what has eight bits and the usual colors: the picture goes as it is (NV12) into one swap chain for all displays, and Windows
+  gives it color and size. It only shrinks to the half, because Windows looks at two points for each one.
+- **Drawn**, for high dynamic range, ten bits, files that lie on their side, full range and larger reductions: a shader draws one picture for each
+  display of another shape, at its size.
+
+Both gave the same colors point by point for BT.709 and BT.601. Sound is a media engine of its own, opened when the volume is above zero.
+`play` asks `Host.video` first for a WebM, and takes the page when Windows cannot decode it.
+
+- `MF_LOW_LATENCY` saves 26 MB at 1080p and 84 MB at 4K, and no thread of the driver saves 20 % of the processor. No picture came out of order.
+- A decoder can take NV12 for a file of ten bits and fail at the first picture: then it is asked for P010.
+- The textures of the VP9 decoder cannot be read by shaders, so the drawn way copies them first.
+
+## The GPU counters of Windows
+
+The share of the 3D engine that Windows gives by process misses work that arrives in one piece after a rest: one millisecond at 210 MHz, by time
+stamps, showed as 0.08 %. Take the clock multiplied by the time that it was busy, and the energy, both of the driver (`measure.ps1` has them), and
+use the counter only to compare with the Task Manager. All displays are presented together at the end of a frame, so that the GPU wakes once.
+
+## Next
+
+- Drawing a scene for the second display at its own size would save most of its cost, but the picture is not the same: a decision of the owner.
+- The page costs what it costs in frame-rust: both are WebView2 with the same page. Its options and its kind of window change nothing.
+- `.exe` wallpapers fail with a typed error that says so. The lock screen is a feature of macOS.
+- `FONDO_DIVIDIR=1` lets messages add and take displays (`WM_USER + 1` and `+ 2`): `scripts/windows/messages.c` sends those and the ones of the system.
 
 ## `gestor`
 

@@ -28,5 +28,5 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-vcruntime140.dll is part of the Microsoft Visual C++ Runtime and comes from Microsoft unchanged, under the
-license terms of Microsoft Visual Studio for files that programs may ship.
+The programs contain parts of the Microsoft Visual C++ Runtime, under the license terms of Microsoft Visual
+Studio for code that programs may ship.

@@ -58,7 +58,7 @@ pub fn parse_options(args: Vec<str>) -> Option<Options> {
     .Some(o)
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, fuentes.steam.WriteCounter } { if std.os.target() is .Windows && std.os.args().len() == 1 && (std.os.args()[0] == "--salir" || std.os.args()[0] == "--tarea") { let root = if biblioteca.DataPaths.for_user() is .Some(d) { d.root.clone() } else { "" }; provide { Bridge } { Bridge.app_poke(std.bytes.of_str(std.os.args()[0]), std.bytes.of_str(root)) }; if std.os.args()[0] == "--salir" { return 0 } }
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, fuentes.steam.WriteCounter } { if std.os.target() is .Windows && std.os.args().len() == 1 && (std.os.args()[0] == "--salir" || std.os.args()[0] == "--tarea" || std.os.args()[0].starts_with("--desinstalar")) { let root = if biblioteca.DataPaths.for_user() is .Some(d) { d.root.clone() } else { "" }; provide { Bridge } { Bridge.app_poke(std.bytes.of_str(std.os.args()[0]), std.bytes.of_str(root)) }; if std.os.args()[0] != "--tarea" { return 0 } }
     let .Some(o) = parse_options(std.os.args()) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2

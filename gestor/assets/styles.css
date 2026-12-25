@@ -386,8 +386,7 @@ summary::-webkit-details-marker { display: none; }
 .filter-links { display: flex; gap: 14px; padding: 8px 0 2px; }
 .filter-opts { display: flex; flex-direction: column; gap: 7px; padding-top: 8px; }
 
-/* A layer of its own, with a ground: otherwise every step of a scroll paints all of it again. */
-.grid-scroll { flex: 1; min-width: 0; overflow-y: auto; padding: 6px 24px 24px; background: var(--ground); will-change: transform; }
+.grid-scroll { flex: 1; min-width: 0; overflow-y: auto; padding: 6px 24px 24px; }
 .wallpaper-grid { display: grid; gap: 20px 18px; align-content: start; }
 .wallpaper-grid.is-compact { grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); }
 .wallpaper-grid.is-medium { grid-template-columns: repeat(auto-fill, minmax(212px, 1fr)); }

@@ -21,7 +21,7 @@ Package {
             frameworks: ["AppKit", "AVFoundation", "Carbon", "CoreMedia", "IOKit", "ImageIO", "Security", "UniformTypeIdentifiers", "WebKit"]
         }
         windows: Link {
-            c_sources: ["host_app_win.c", "host_page_win.c", "host_child_win.c", "host_update_win.c"]
+            c_sources: ["host_app_win.c", "host_page_win.c", "host_child_win.c", "host_update_win.c", "host_remove_win.c"]
             include_dirs: ["."]
             c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-D_CRT_SECURE_NO_WARNINGS"]
             libs: ["advapi32", "bcrypt", "dwmapi", "gdi32", "ole32", "shcore", "shell32", "shlwapi", "user32", "uuid", "version", "windowscodecs"]

@@ -139,7 +139,7 @@ static bool place_program(const WCHAR *one, const WCHAR *two, const WCHAR *aside
     return move(one, aside, PROGRAM) && (move(two, one, PROGRAM) || (move(aside, one, PROGRAM), false));
 }
 
-// `<two>.swap` is there from before the first step until after the last, with a name in each line: `=` when both
+// `<two>.swap` is there from before the first step until the program is in its place, with a name in each line: `=` when both
 // folders had it, `+` when it is new. Nobody else can open it while its writer lives.
 static HANDLE open_marker(const WCHAR *two, DWORD how) {
     WCHAR path[LONG_PATH];
@@ -180,8 +180,8 @@ static bool undo(const WCHAR *one, const WCHAR *two, const WCHAR *aside, const W
     return ok;
 }
 
-// The new application is in its place: the old one goes to where that was.
-static void finish(const WCHAR *two, const WCHAR *aside) {
+// The new application is in its place: the old one goes to where that was, for a way back.
+static void hand_back(const WCHAR *two, const WCHAR *aside) {
     Entry left[MAX_ENTRIES];
     for (int i = 0, n = entries(aside, left); i < n; i++) move(aside, two, left[i].name);
     RemoveDirectoryW(aside);
@@ -190,7 +190,7 @@ static void finish(const WCHAR *two, const WCHAR *aside) {
 // The application in `a` and the one in `b` change places, on one volume. Windows does not rename a folder with
 // a program that runs, but it renames the program: so everything that is in `b` changes with what has the same
 // name in `a`. What else is in `a` may be of the user, and stays. The program is the last: until it is there the
-// change is undone, by this or by the next start, and from then on it is finished. 0 or an error.
+// change is undone, by this or by the next start, and with it the change is done. 0 or an error.
 int32_t gestor_update_swap(const uint8_t *a, size_t aLen, const uint8_t *b, size_t bLen) {
     WCHAR *one = gestor_path(a, aLen), *two = gestor_path(b, bLen), aside[LONG_PATH] = L"", lines[MAX_ENTRIES * 130 + 1] = {0};
     Entry names[MAX_ENTRIES];
@@ -210,16 +210,16 @@ int32_t gestor_update_swap(const uint8_t *a, size_t aLen, const uint8_t *b, size
         if (wcscmp(name, PROGRAM)) ok = (!is_in(one, name) || move(one, aside, name)) && move(two, one, name);
     }
     ok = ok && (is_in(one, PROGRAM) ? place_program(one, two, aside) : move(two, one, PROGRAM));
-    if (ok) finish(two, aside);
-    else if (*aside) undo(one, two, aside, lines);
+    if (!ok && *aside) undo(one, two, aside, lines);
     if (marker != INVALID_HANDLE_VALUE) drop_marker(marker);
+    if (ok) hand_back(two, aside);
     free(one);
     free(two);
     return ok ? 0 : 1;
 }
 
-// Before anything else of a start: a change of places that a power cut ended is undone or finished. `two` is where
-// the updater prepares the other application.
+// Before anything else of a start: a change of places that a power cut ended is undone, unless the program had its
+// place already. `two` is where the updater prepares the other application.
 void gestor_update_repair(const WCHAR *one, const WCHAR *two) {
     WCHAR aside[LONG_PATH], lines[MAX_ENTRIES * 130 + 1] = {0};
     HANDLE marker = INVALID_HANDLE_VALUE;
@@ -231,7 +231,6 @@ void gestor_update_repair(const WCHAR *one, const WCHAR *two) {
     swprintf(aside, LONG_PATH, L"%ls.old", two);
     // A marker without all of its lines is older than the first step.
     if (is_in(two, PROGRAM)) ok = ok && undo(one, two, aside, lines);
-    else finish(two, aside);
     if (ok) drop_marker(marker);
     else CloseHandle(marker);
 }

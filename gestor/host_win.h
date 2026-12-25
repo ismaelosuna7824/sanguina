@@ -22,6 +22,9 @@ enum {
     GestorActivated, GestorDisplays, GestorQuit, GestorPicked, GestorPageLost,
 };
 
+// `APP_ID` of `name.blood`.
+#define APP_ID L"org.sanguina.wallpapers"
+
 // Bytes that grow. Without memory they stay as they are.
 typedef struct { uint8_t *bytes; size_t n, cap; } Bytes;
 bool gestor_add(Bytes *b, const void *more, size_t n);
@@ -50,7 +53,11 @@ const WCHAR *gestor_root(void);
 bool gestor_is_spanish(void);
 // The window that people see, or NULL.
 HWND gestor_window(void);
-// Without a window there is little to do: soon, everything that is not in use goes back to Windows.
-void gestor_rest(void);
+// The one that runs with the data folder `root`, or NULL.
+HWND gestor_other(const WCHAR *root);
+// Takes the application of this program away.
+void gestor_remove(const WCHAR *data, bool quietly);
+// Undoes a change of places that a power cut ended, between the application in `one` and the other one in `two`.
+void gestor_update_repair(const WCHAR *one, const WCHAR *two);
 // Ends the window with its page.
 void gestor_window_close(void);

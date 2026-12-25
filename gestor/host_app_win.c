@@ -1,6 +1,10 @@
 // The application's life outside its window: events, the icon of the taskbar, hotkeys, panels and what
 // the system knows.
 #include "host_win.h"
+
+// The small runtime of the C compiler is inside of the program: Windows does not have it.
+#pragma comment(linker, "/nodefaultlib:vcruntime.lib")
+#pragma comment(lib, "libvcruntime.lib")
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -25,7 +29,6 @@ static struct {
     HICON icon, dim;
     Bytes menu;                  // the entries as they came: id, title, id, title
     bool has_tray;
-    ULONGLONG rest_at;           // when `rest` is due, or 0
 } A;
 
 // ---- bytes and texts -------------------------------------------------------------------------------
@@ -103,18 +106,6 @@ void gestor_wake(void) { if (A.woken) SetEvent(A.woken); }
 
 void gestor_on_main(void (*work)(void *), void *data) { PostMessageW(A.window, WM_WORK, (WPARAM)work, (LPARAM)data); }
 
-void gestor_rest(void) { A.rest_at = GetTickCount64() + 3000; }
-
-// What was needed to start, or for the window that closed, is not needed again.
-static void rest(void) {
-    HEAP_OPTIMIZE_RESOURCES_INFORMATION how = {.Version = HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION};
-    A.rest_at = 0;
-    if (gestor_window()) return;
-    HeapSetInformation(NULL, HeapOptimizeResources, &how, sizeof how);
-    HeapCompact(GetProcessHeap(), 0);
-    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
-}
-
 void gestor_app_wait(double seconds) {
     ULONGLONG end = GetTickCount64() + (ULONGLONG)(MIN(MAX(seconds, 0), 86400) * 1000);
     for (bool woken = false;;) {
@@ -125,9 +116,8 @@ void gestor_app_wait(double seconds) {
             DispatchMessageW(&m);
         }
         ULONGLONG now = GetTickCount64();
-        if (A.rest_at && now >= A.rest_at) rest();
         if (woken || A.first || now >= end) return;
-        DWORD got = MsgWaitForMultipleObjectsEx(A.woken ? 1 : 0, &A.woken, (DWORD)((A.rest_at ? MIN(end, A.rest_at) : end) - now), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        DWORD got = MsgWaitForMultipleObjectsEx(A.woken ? 1 : 0, &A.woken, (DWORD)(end - now), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         woken = got == WAIT_OBJECT_0 && A.woken;
         if (got == WAIT_FAILED) return;
     }
@@ -290,7 +280,7 @@ static void tell_version(const WCHAR *id) {
     WCHAR key[256], folder[MAX_PATH], self[1024], known[64], version[64];
     DWORD n = GetModuleFileNameW(NULL, self, ARRAYSIZE(self)), size;
     if (!n || n == ARRAYSIZE(self)) return;
-    swprintf(key, ARRAYSIZE(key), L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%ls_is1", id);
+    swprintf(key, ARRAYSIZE(key), L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%ls", id);
     registry_text(HKEY_CURRENT_USER, key, L"InstallLocation", folder, MAX_PATH);
     if (!*folder || _wcsnicmp(self, folder, wcslen(folder))) return;
     void *info = (size = GetFileVersionInfoSizeW(self, NULL)) ? malloc(size) : NULL;
@@ -340,18 +330,27 @@ static void become_helper(void) {
     for (int i = 0; i < 3; i++) SetEnvironmentVariableW(PYTHON[i], NULL);
 }
 
+HWND gestor_other(const WCHAR *root) {
+    WCHAR title[32];
+    name_of(root, title);
+    return FindWindowW(CLASS_NAME, title);
+}
+
 // Tells the program that runs with the data folder `root` to show its window. With `--salir` for `id` it
-// quits instead, and this waits for it. With `--tarea` nobody is told: this one is a helper.
+// quits instead, and this waits for it. With `--desinstalar` the application goes away. With `--tarea` nobody is told: this one is a helper.
 void gestor_app_poke(const uint8_t *id, size_t idLen, const uint8_t *root, size_t len) {
     if (idLen == 7 && !memcmp(id, "--tarea", 7)) { become_helper(); return; }
     bool quits = idLen == 7 && !memcmp(id, "--salir", 7);
-    WCHAR title[32], *path = gestor_path(root, len);
+    WCHAR *path = gestor_path(root, len);
     if (!path) return;
-    name_of(path, title);
-    free(path);
+    if (idLen > 12 && !memcmp(id, "--desinstalar", 13)) {
+        gestor_remove(path, idLen > 13);
+        free(path);
+        return;
+    }
     // The other one may be starting.
     for (int i = 0; i < (quits ? 1 : 40); i++, Sleep(50)) {
-        HWND window = FindWindowW(CLASS_NAME, title);
+        HWND window = gestor_other(path);
         if (!window) continue;
         DWORD pid = 0;
         GetWindowThreadProcessId(window, &pid);
@@ -362,8 +361,9 @@ void gestor_app_poke(const uint8_t *id, size_t idLen, const uint8_t *root, size_
             WaitForSingleObject(process, 10000);
             CloseHandle(process);
         }
-        return;
+        break;
     }
+    free(path);
 }
 
 void gestor_app_start(const uint8_t *name, size_t nameLen, const uint8_t *id, size_t idLen, const uint8_t *root, size_t rootLen) {
@@ -378,7 +378,6 @@ void gestor_app_start(const uint8_t *name, size_t nameLen, const uint8_t *id, si
         free(wide_id);
     }
     A.woken = CreateEventW(NULL, FALSE, FALSE, NULL);
-    gestor_rest();
     A.root = gestor_path(root, rootLen);
     A.name = gestor_wide(name, nameLen);
     find_steam();
@@ -413,13 +412,13 @@ void gestor_menu_set(const uint8_t *items, size_t len, const uint8_t *tip, size_
 // Programs of Windows have no menu for the whole application: the page answers the usual keys.
 void gestor_main_menu_set(const uint8_t *titles, size_t len) { (void)titles; (void)len; }
 
-// Control and Alt with P, M and N, in the order of `HOTKEYS`.
+// Control and Alt with P, M and N, in the order of `HOTKEYS`. One bit for each that another program has; the
+// others work.
 int32_t gestor_hotkeys_set(int32_t on) {
-    int32_t set = !on;
+    int32_t taken = 0;
     for (int i = 0; i < 3; i++) UnregisterHotKey(A.window, i);
-    // Another program may have one of them already: that one is lost, not the others.
-    for (int i = 0; on && i < 3; i++) set |= RegisterHotKey(A.window, i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (UINT) "PMN"[i]) != 0;
-    return set;
+    for (int i = 0; on && i < 3; i++) if (!RegisterHotKey(A.window, i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (UINT) "PMN"[i])) taken |= 1 << i;
+    return taken;
 }
 
 // ---- panels ----------------------------------------------------------------------------------------
@@ -609,6 +608,17 @@ uint64_t gestor_executable(uint8_t *out, size_t cap) {
     WCHAR path[4096];
     DWORD n = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
     Bytes text = {0};
+    if (n && n < 2048) {
+        // The place of an update, as `ventanas_gestor.place` and `Place.staged` have it.
+        WCHAR app[2048], other[4096];
+        wcscpy(app, path);
+        *wcsrchr(app, '\\') = 0;
+        WCHAR *parent = wcsrchr(app, '\\');
+        if (parent) {
+            swprintf(other, ARRAYSIZE(other), L"%.*ls\\." APP_ID L".update\\new\\Sanguina", (int)(parent - app), app);
+            gestor_update_repair(app, other);
+        }
+    }
     if (!n || n == ARRAYSIZE(path) || !gestor_add_path(&text, path) || text.n > cap) { free(text.bytes); return 0; }
     return gestor_hand_over(&text, out, cap);
 }

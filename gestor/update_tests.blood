@@ -139,7 +139,7 @@ priv fn make_app(folder: str, id: str, version: str, says: str) needs { std.sys.
     write_file("$folder/main.c", "#include <stdio.h>\nint main(void) { return puts(\"$says\") < 0; }\n")?
     if std.os.target() is .Windows {
         let app = "$folder/$BUNDLE"
-        for name in ["assets/index.html", "assets/about.txt", "vcruntime140.dll"] { write_file("$app/$name", version)? }
+        for name in ["assets/index.html", "assets/about.txt"] { write_file("$app/$name", version)? }
         for name in ["fondo", "sanguina"] { run(std.sys.Env.var("BLOOD_CC") ?? "clang.exe", ["-w", "-o", "$app/$name.exe", "$folder/main.c"])? }
         return
     }

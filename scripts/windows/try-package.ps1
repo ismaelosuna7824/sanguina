@@ -34,33 +34,35 @@ $data = "$env:LOCALAPPDATA\Sanguina"
 $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Sanguina.lnk"
 $run = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run'
 function Starts { $null -ne [Microsoft.Win32.Registry]::GetValue($run, 'Sanguina', $null) }
-$list = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sanguina.wallpapers_is1'
-function Silent($program) {
-    $p = Start-Process $program -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru
+$list = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sanguina.wallpapers'
+function Silent($program, $arguments) {
+    $p = Start-Process $program -ArgumentList $arguments -PassThru
     Check "$(Split-Path -Leaf $program) ends" ($p.WaitForExit(120000) -and $p.ExitCode -eq 0)
 }
-Silent "$Out\Sanguina-$version-windows-x86_64-setup.exe"
+Silent "$Out\Sanguina-$version-windows-x86_64-setup.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
 Check 'it is in the list of programs' ((Get-ItemProperty $list).DisplayVersion -eq $version)
 Check 'it is in the start menu' (Test-Path $link)
 Check 'it does not start with the session by itself' (!(Starts))
 $size = (Get-ChildItem -Recurse -File $place | Measure-Object Length -Sum).Sum
 Write-Host ('installed: {0:n1} MB, installer: {1:n1} MB' -f ($size / 1MB), ((Get-Item "$Out\*-setup.exe").Length / 1MB))
-$says = Start-Process "$place\app\sanguina.exe" -ArgumentList '--comprobar' -PassThru -Wait -RedirectStandardOutput "$Out\says.txt" -NoNewWindow
+$says = Start-Process "$place\sanguina.exe" -ArgumentList '--comprobar' -PassThru -Wait -RedirectStandardOutput "$Out\says.txt" -NoNewWindow
 Check 'the installed one says its version' ($says.ExitCode -eq 0 -and (Get-Content "$Out\says.txt") -eq $version)
 Remove-Item "$Out\says.txt"
 
 # It runs while it is uninstalled, and has files of its own and one of the user.
-$app = Start-Process "$place\app\sanguina.exe" -ArgumentList '--minimizado' -PassThru
+$app = Start-Process "$place\sanguina.exe" -ArgumentList '--minimizado' -PassThru
 Start-Sleep 5
 Check 'it runs' (!$app.HasExited -and (Test-Path "$data\gestor.lock"))
-[Microsoft.Win32.Registry]::SetValue($run, 'Sanguina', "`"$place\app\sanguina.exe`" --minimizado")
+[Microsoft.Win32.Registry]::SetValue($run, 'Sanguina', "`"$place\sanguina.exe`" --minimizado")
 New-Item -ItemType Directory "$data\downloads\mine" | Out-Null
 Set-Content "$data\downloads\mine\project.json" '{}'
-Silent "$place\unins000.exe"
-# What uninstalls deletes itself a moment later.
-for ($i = 0; $i -lt 100 -and (Test-Path $place); $i++) { Start-Sleep -Milliseconds 100 }
+$command = (Get-ItemProperty $list).QuietUninstallString
+Check 'the list of programs knows how to remove it' ($command -eq "`"$place\sanguina.exe`" --desinstalar-callado")
+Silent "$place\sanguina.exe" '--desinstalar-callado'
+# The program that removed it waits for somebody to delete it.
+for ($i = 0; $i -lt 100 -and (Get-ChildItem $env:TEMP\sanguina-*.exe); $i++) { Start-Sleep -Milliseconds 100 }
 Check 'it ended' $app.HasExited
-Check 'nothing of the application is left' (!(Test-Path $place) -and !(Test-Path $link) -and !(Test-Path $list))
+Check 'nothing of the application is left' (!(Test-Path $place) -and !(Get-ChildItem $env:TEMP\sanguina-*.exe) -and !(Test-Path $link) -and !(Test-Path $list))
 Check 'it no longer starts with the session' (!(Starts))
 Check 'the wallpapers of the user stay, and nothing else' ("$(Get-ChildItem -Name $data)" -eq 'downloads' -and (Test-Path "$data\downloads\mine\project.json"))
 Remove-Item -Recurse $data

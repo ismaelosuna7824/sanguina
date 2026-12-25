@@ -349,7 +349,6 @@ void gestor_window_close(void) {
     P.window = NULL;
     P.shown = false;
     DestroyWindow(window);
-    gestor_rest();
 }
 
 // The browser gives back what it can while the user works in another window.

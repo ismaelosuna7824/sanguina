@@ -30,7 +30,7 @@ pub fn read_manifest(json: str) -> Option<(str, str, str, u64, str)> {
 /// Why the folder `app` is not the application in `version`, whole and able to run here: the code of an
 /// error and its detail. Empty when it is.
 pub fn check_application(app: str, version: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
-    for name in [PROGRAM, PLAYER, "vcruntime140.dll", "assets/index.html"] {
+    for name in [PROGRAM, PLAYER, "assets/index.html"] {
         if !is_file(std.path.join(app, name)) { return ("bundle", name.clone()) }
     }
     // It says its version once it has found everything that it needs.

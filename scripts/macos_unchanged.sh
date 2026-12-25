@@ -25,7 +25,8 @@ build() {
     mkdir "$tmp/tree"
     tar -xf - -C "$tmp/tree"
     "$tmp/tree/gestor/empaquetar.sh" "$tmp/tree" "$tmp/$1" >/dev/null
-    (cd "$tmp/tree" && for program in gestor fondo; do blood build "$program.main" --release --symbols -o "$tmp/$1/$program" >/dev/null; done)
+    # Again with the names of the functions, and with the options of `empaquetar.sh`.
+    (cd "$tmp/tree" && blood build gestor.main --release --opt z --lto full --symbols -o "$tmp/$1/gestor" >/dev/null && blood build fondo.main --release --symbols -o "$tmp/$1/fondo" >/dev/null)
     rm -rf "$tmp/tree"
 }
 echo "comparing with $base"
@@ -38,10 +39,12 @@ if diff -r "$(app before)" "$(app after)"; then
     echo "the macOS application is the same, byte for byte"
     exit 0
 fi
+# The signature of the application covers `fondo` too, so the file of the manager differs when only `fondo` does.
 # Where to look: the functions that are new, gone or of another size.
 sizes() { nm -n "$1" | awk '$2 ~ /^[tT]$/ { if (name != "") print name, strtonum16($1) - at; name = $3; at = strtonum16($1) } function strtonum16(h, i, n) { for (i = 1; i <= length(h); i++) n = n * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1; return n }' | grep -v _OUTLINED_FUNCTION_ | sort; }
 for program in gestor fondo; do
     echo "== $program" >&2
+    if cmp -s "$tmp/before/$program" "$tmp/after/$program"; then echo "the same" >&2; continue; fi
     diff <(sizes "$tmp/before/$program") <(sizes "$tmp/after/$program") | head -40 >&2 || true
 done
 echo "error: the macOS application changed" >&2

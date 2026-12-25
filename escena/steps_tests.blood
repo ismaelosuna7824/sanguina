@@ -383,7 +383,7 @@ test "a shader that Metal refuses is left out" {
         // As if an earlier attempt had found it.
         let l = Load { max_target: 64, scene_format: .Rgba8 }
         let shader = l.translate_own(a, SPRITE_VERT, COPY_FRAG, std.BTreeMap.new())?
-        let _ = l.broken.insert(std.hash.xxh64(shader.source, 0))
+        let _ = l.broken.insert(std.hash.xxh64(shader.msl, 0))
         assert l.is_broken(shader)
         assert !l.is_broken(l.translate_own(a, SPRITE_VERT, SPRITE_FRAG, std.BTreeMap.new())?)
     }

@@ -46,7 +46,7 @@ pub fn translate_hlsl(
     let text = hlsl_head(link)
     text.push(hlsl_stage(vs, link)?)
     text.push(hlsl_stage(fs, link)?)
-    Shader { source: text, vertex: reflect(vs, link), fragment: reflect(fs, link) }
+    Shader { msl: text, vertex: reflect(vs, link), fragment: reflect(fs, link) }
 }
 
 /// What [[translate]] does first. It has its own copy, so that this file adds nothing to macOS.
@@ -70,7 +70,7 @@ pub fn translate_stage_hlsl(
     let link = link_varyings(unit)?
     let text = hlsl_head(link)
     text.push(hlsl_stage(unit, link)?)
-    StageShader { source: text, info: reflect(unit, link) }
+    StageShader { msl: text, info: reflect(unit, link) }
 }
 
 priv fn hlsl_type(u: Unit, ty: Ty) -> str {

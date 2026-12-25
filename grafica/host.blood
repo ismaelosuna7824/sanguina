@@ -53,7 +53,7 @@ pub extern service Metal {
     priv fn sampler(host: u64, linear: u32, mip_linear: u32, repeat: u32) -> u32 = "grafica_sampler"
     priv fn buffer(host: u64, bytes: [u8], is_index: u32) -> u32 = "grafica_buffer"
     priv fn buffer_write(host: u64, id: u32, offset: u64, bytes: [u8]) -> i32 = "grafica_buffer_write"
-    priv fn pipeline(host: u64, source: [u8], vertex: [u8], fragment: [u8], d: GraficaPipeline, attributes: [GraficaAttribute]) -> u32 = "grafica_pipeline"
+    priv fn pipeline(host: u64, msl: [u8], vertex: [u8], fragment: [u8], d: GraficaPipeline, attributes: [GraficaAttribute]) -> u32 = "grafica_pipeline"
     priv fn pipeline_state(host: u64, id: u32) -> i32 = "grafica_pipeline_state"
     priv fn pipelines_wait(host: u64) = "grafica_pipelines_wait"
     priv fn submit(host: u64, commands: [u8], data: [u8], mut r: GraficaResult) -> i32 = "grafica_submit"

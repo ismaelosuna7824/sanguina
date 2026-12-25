@@ -1,1 +1,1 @@
-Workspace { members: ["app", "formatos", "biblioteca", "fuentes", "traductor", "audio", "guion", "grafica", "simulacion", "escena", "gestor", "live2d", "sonando", "trailer", "bloqueo"] }
+Workspace { members: ["app", "formatos", "biblioteca", "fuentes", "traductor", "audio", "guion", "grafica", "simulacion", "escena", "gestor", "live2d", "sonando", "trailer", "bloqueo", "ventanas"] }

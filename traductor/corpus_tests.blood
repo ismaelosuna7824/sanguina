@@ -333,7 +333,7 @@ priv fn build_corpus(assets: str, scenes: Vec<str>) -> Corpus needs { std.sys.Fs
 
 /// Writes the library and what the renderer must bind to it.
 priv fn keep_trial(dir: str, id: str, s: Shader) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text("$dir/$id.metal", s.source)?
+    std.sys.write_text("$dir/$id.metal", s.msl)?
     let info: str = ""
     for stage in [("vs", s.vertex.clone()), ("fs", s.fragment.clone())] {
         info.push("${stage.0} size ${stage.1.uniform_size}\n")

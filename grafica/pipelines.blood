@@ -66,9 +66,7 @@ pub struct Attribute { pub location: u32, pub format: VertexFormat, pub offset: 
 pub struct VertexLayout { pub attributes: Vec<Attribute> = [], pub stride: u32 = 0, pub instance_stride: u32 = 0 }
 
 pub struct PipelineDesc {
-    /// MSL, or HLSL for shader model 5 on Windows: uniforms in `b0`, texture N in `tN` with sampler `sN`,
-    /// and inputs `ATTRIBUTE<location>`. Each stage is compiled with `STAGE_VERTEX` or `STAGE_FRAGMENT`.
-    pub source: str
+    pub msl: str
     /// Entry points of the two stages.
     pub vertex: str
     pub fragment: str
@@ -122,7 +120,7 @@ priv fn bridge_pipeline(d: PipelineDesc) -> GraficaPipeline {
 /// Same bytes only for the same pipeline.
 priv fn pipeline_key(d: PipelineDesc, p: GraficaPipeline, attributes: [GraficaAttribute]) -> [u8; 32] {
     let b = std.bytes.Bytes.with_capacity(256)
-    for s in [d.source.len(), d.vertex.len(), d.fragment.len(), attributes.len()] { b.push_u64_le(s) }
+    for s in [d.msl.len(), d.vertex.len(), d.fragment.len(), attributes.len()] { b.push_u64_le(s) }
     for w in p.blend { b.push_u32_le(w) }
     for w in [p.format, p.write_mask, p.has_depth, p.compare, p.depth_write, p.cull_back, p.stride, p.instance_stride
         std.f32.to_bits(p.bias), std.f32.to_bits(p.bias_slope)] { b.push_u32_le(w) }
@@ -131,7 +129,7 @@ priv fn pipeline_key(d: PipelineDesc, p: GraficaPipeline, attributes: [GraficaAt
     b.push_str(d.fragment)
     let h = std.hash.Blake3.new()
     h.update(b)
-    h.update(std.bytes.of_str(d.source))
+    h.update(std.bytes.of_str(d.msl))
     h.finish()
 }
 
@@ -150,7 +148,7 @@ pub fn Gpu.pipeline(mut g: Gpu, d: PipelineDesc) -> Pipeline needs { Metal } {
             return g.pipelines[i].pipeline
         }
     }
-    let pipeline = Pipeline { id: Metal.pipeline(g.host, d.source, d.vertex, d.fragment, c, attributes) }
+    let pipeline = Pipeline { id: Metal.pipeline(g.host, d.msl, d.vertex, d.fragment, c, attributes) }
     if !pipeline.is_none() { g.pipelines.push(PipelineEntry { key, pipeline, uses: 1 }) }
     pipeline
 }

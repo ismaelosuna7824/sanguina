@@ -1,8 +1,9 @@
-/// The shaders of the stage and its texts in HLSL. Only reached on Windows. They say the same as the ones
-/// in `shaders.blood`: a change goes in both, and the tests draw either.
-namespace sonando
+/// The shaders of `sonando` in HLSL. They say the same as the ones in its `shaders.blood`: a change goes
+/// in both, and the tests draw either. A matrix that Blood writes by columns is `row_major` here: its rows
+/// are the columns, so a vector goes on its left.
+namespace ventanas
 
-priv const STAGE_HLSL: str = r#"
+pub const STAGE_HLSL: str = r#"
 struct Stage {
     float4 view;        // width, height, seconds, fade of the backdrop
     float4 cover;       // x, y, side, radius
@@ -314,7 +315,7 @@ float4 stage_fragment(Out v) : SV_Target0 {
 }
 "#
 
-priv const TEXT_HLSL: str = r#"
+pub const MUSIC_TEXT_HLSL: str = r#"
 cbuffer Place : register(b0) { float4 rect; float4 view; };
 Texture2D<float4> t : register(t0);
 SamplerState s : register(s0);

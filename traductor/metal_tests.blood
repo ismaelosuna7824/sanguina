@@ -217,7 +217,7 @@ priv fn wrong_colors(all: Vec<Sample>, wants: [(str, [f64; 4])]) -> str needs { 
     let jobs: str = ""
     for s in all {
         let shader = translate_sample_to(s, std.os.target() is .Windows)?
-        std.sys.write_text("$dir/${s.name}.metal", shader.source)?
+        std.sys.write_text("$dir/${s.name}.metal", shader.msl)?
         jobs.push(draw_job(s.name, shader, "$dir/${s.name}.metal"))
     }
     let lines = run_jobs(dir, jobs)?
@@ -257,8 +257,8 @@ test "every stage compiles on its own" {
             let combos = combo_map(s.combos)
             let vs = translate_one(.Vertex, Source { name: s.name.clone(), text: s.vertex.clone() }, combos)?
             let fs = translate_one(.Fragment, Source { name: s.name.clone(), text: s.fragment.clone() }, combos)?
-            std.sys.write_text("$dir/${s.name}.v.metal", vs.source)?
-            std.sys.write_text("$dir/${s.name}.f.metal", fs.source)?
+            std.sys.write_text("$dir/${s.name}.v.metal", vs.msl)?
+            std.sys.write_text("$dir/${s.name}.f.metal", fs.msl)?
             jobs.push("case ${s.name} 1\nvertex $dir/${s.name}.v.metal ${vs.info.entry}\nfragment $dir/${s.name}.f.metal ${fs.info.entry}\ncompile\n")
         }
         let lines = run_jobs(dir, jobs)?

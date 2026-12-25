@@ -16,14 +16,7 @@ pub fn play(mut x: Session, o: Options) needs {
         .Shader => run_shader(mut x, src.path, o.given)?
         .Image => run_image(mut x, src.path)?
         .Video => run_video(mut x, src.path)?
-        .Page | .PageVideo => {
-            if std.os.target() is .Windows && src.kind == .PageVideo {
-                // Windows plays them by itself with an extension of its store that most PCs have. The page has its own decoders.
-                let played = try run_video(mut x, std.path.join(src.root, src.entry))
-                if played is .Err(e) { if !(e.cause is .BrokenVideo | .UnsupportedVideo) { fail failure(e.cause, e.detail) } } else { return }
-            }
-            run_page(mut x, src)?
-        }
+        .Page | .PageVideo => { if std.os.target() is .Windows { if src.kind == .PageVideo { let played = try run_video(mut x, std.path.join(src.root, src.entry)); if played is .Err(e) { if !(e.cause is .BrokenVideo | .UnsupportedVideo) { fail failure(e.cause, e.detail) } } else { return } } }; run_page(mut x, src)? }
         .Scene | .Model | .Music => {
             Host.canvas(x.now.fps)
             let c = x.first()
@@ -135,8 +128,7 @@ priv fn compile_shader(path: str, given: [shader.Setting]) -> ShaderCode needs {
 priv fn run_shader(mut x: Session, path: str, given: [shader.Setting]) needs {
     Host, audio.Taps, audio.Processes, audio.Tools, audio.Voices, std.sys.Fs, std.sys.Stdio
 } fails { Failure } {
-    if std.os.target() is .Windows { fail failure(.UnsupportedType, ".wgsl") }
-    let ShaderCode { msl, schema } = move compile_shader(path, given)?
+    if std.os.target() is .Windows { fail failure(.UnsupportedType, ".wgsl") }; let ShaderCode { msl, schema } = move compile_shader(path, given)?
     let log: Vec<u8> = Vec.filled(2048, 0u8)
     let status = Host.shader(std.bytes.of_str(msl), x.now.fps, mut log)
     check(status, c_text(log))?

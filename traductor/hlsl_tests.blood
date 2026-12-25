@@ -243,7 +243,7 @@ priv fn hlsl_runner(dir: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs
 
 test "the metal output is byte for byte the one of version 1.0" {
     let h = std.hash.Blake3.new()
-    for s in samples() { h.update(translate_sample_to(s, false)?.source) }
+    for s in samples() { h.update(translate_sample_to(s, false)?.msl) }
     assert std.enc.hex_32(h.finish()) == "bf1df9334a8e086d2488516068823589510ca803ec4be824a0cff2806f91a136"
 }
 

@@ -214,7 +214,7 @@ pub fn Players.tick(mut p: Players, now: f64) needs { Tools, Processes } {
             let state = Tools.poll(tool, mut output)
             if state is .Running { return }
             Tools.close(tool)
-            let art: Option<Vec<u8>> = if !(state is .Done) { .None } else if std.os.target() is .Windows { .Some(move output) } else { parse_raw_data(output) }
+            let art: Option<Vec<u8>> = if state is .Done { if std.os.target() is .Windows { .Some(move output) } else { parse_raw_data(output) } } else { .None }
             let answer = std.mem.replace(mut p.pending, .None)
             if move answer is .Some(a) { p.publish(move a, art ?? [], now) }
         }
@@ -223,11 +223,7 @@ pub fn Players.tick(mut p: Players, now: f64) needs { Tools, Processes } {
 
 /// Asks the next running source that is due, from `first` on, or ends the query.
 priv fn Players.ask(mut p: Players, first: u64, now: f64) needs { Tools } {
-    if std.os.target() is .Windows {
-        p.query = .Asking { tool: Tools.start(["media", "ask", ""], SESSIONS_TIMEOUT, MAX_TEXT_BYTES * 4, false), step: 0, started: now }
-        return
-    }
-    for step in first..SOURCES {
+    if std.os.target() is .Windows { p.query = .Asking { tool: Tools.start(["media", "ask", ""], ventanas.SESSIONS_TIMEOUT, MAX_TEXT_BYTES * 4, false), step: 0, started: now }; return }; for step in first..SOURCES {
         if step >= PLAYERS && p.o.exclude_browsers { break }
         let s = source(step)
         let listed = p.o.filter.matches(s.id) && p.names.has(s.process)
@@ -252,11 +248,7 @@ priv fn Players.ask(mut p: Players, first: u64, now: f64) needs { Tools } {
 
 /// Takes the text of `source(step)`: the first playing source wins, then the first paused one.
 priv fn Players.answered(mut p: Players, step: u64, output: Option<str>, at: f64, now: f64) needs { Tools } {
-    if std.os.target() is .Windows {
-        p.settle(Answer { track: pick_session(output ?? "", p.o), at: now }, now)
-        return
-    }
-    let id = source(step).id
+    if std.os.target() is .Windows { let best: Option<Track> = .None; for (app, row) in ventanas.sessions(output ?? "") { if !p.o.filter.matches(app) || (p.o.exclude_browsers && ventanas.is_browser(app)) { continue }; let .Some(t) = parse_player(row, app) else { continue }; if t.has_info() && (best is .None || (t.state is .Playing && !(best is .Some(b) && b.state is .Playing))) { best = .Some(t) } }; p.settle(Answer { track: best ?? Track {}, at: now }, now); return }; let id = source(step).id
     if step < PLAYERS {
         let track: Option<Track> = if output is .Some(text) { parse_player(text, id) } else { .None }
         // A stopped player waits like a failing one: it posts a notification when it starts.
@@ -287,15 +279,8 @@ priv fn Players.settle(mut p: Players, move a: Answer, now: f64) needs { Tools }
         p.rest(now)
         return
     }
-    if std.os.target() is .Windows {
-        if p.o.artwork && a.track.has_info() && !p.shown.same_track(a.track) && p.current() {
-            p.query = .Artwork(Tools.start(["media", "cover", a.track.source.clone()], SESSIONS_TIMEOUT, MAX_ARTWORK_BYTES, false))
-            p.pending = .Some(move a)
-        } else { p.publish(move a, [], now) }
-        return
-    }
     // Spotify only gives a URL, and nothing is fetched from the network.
-    if p.o.artwork && a.track.source == "AppleMusic" && a.track.has_info() && !p.shown.same_track(a.track) && p.current() {
+    if std.os.target() is .Windows { if p.o.artwork && a.track.has_info() && !p.shown.same_track(a.track) && p.current() { p.query = .Artwork(Tools.start(["media", "cover", a.track.source.clone()], ventanas.SESSIONS_TIMEOUT, MAX_ARTWORK_BYTES, false)); p.pending = .Some(move a) } else { p.publish(move a, [], now) }; return }; if p.o.artwork && a.track.source == "AppleMusic" && a.track.has_info() && !p.shown.same_track(a.track) && p.current() {
         let tool = Tools.start(["/usr/bin/osascript", "-e", ARTWORK_SCRIPT], SCRIPT_TIMEOUT, MAX_ARTWORK_BYTES * 2 + 64, false)
         p.query = .Artwork(tool)
         p.pending = .Some(move a)
@@ -363,9 +348,7 @@ priv fn Players.deliver(mut p: Players) needs { Tools, Processes } {
         if d.next >= d.commands.len() { break }
         let c = d.commands[d.next]
         d.next += 1
-        if std.os.target() is .Windows {
-            if d.app is .Some(app) { d.tool = .Some(Tools.start(["media", session_order(c), app.clone()], SESSIONS_TIMEOUT, MAX_TEXT_BYTES, true)) }
-        } else if d.app is .Some(app) {
+        if std.os.target() is .Windows { let order = match c { .Previous => "previous", .Next => "next", .Play => "play", .Pause => "pause", .Toggle => "toggle" }; if d.app is .Some(app) { d.tool = .Some(Tools.start(["media", order, app.clone()], ventanas.SESSIONS_TIMEOUT, MAX_TEXT_BYTES, true)) } } else if d.app is .Some(app) {
             if d.names.has(app) {
                 d.tool = .Some(Tools.start(["/usr/bin/osascript", "-e", transport_script(app, c)], SCRIPT_TIMEOUT, MAX_TEXT_BYTES, true))
             }

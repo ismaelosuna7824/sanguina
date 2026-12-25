@@ -130,13 +130,13 @@ test "varyings past the register limit share slots" {
     assert varying_slots(s.vertex) == ["v_T=0", "v_K=1"]
     assert varying_slots(s.fragment) == ["v_T=0", "v_K=1"]
     // 50 pairs take 26 slots: 0 to 25.
-    assert s.source.contains("locn25") && !s.source.contains("locn26")
+    assert s.msl.contains("locn25") && !s.msl.contains("locn26")
 }
 
 test "a fragment input wider than the vertex output reads the vertex type" {
     let s = sample("widened-varying")?
     assert s.vertex.varyings[0].ty == "vec2" && s.fragment.varyings[0].ty == "vec4"
-    assert s.source.contains("metal::float2 v0 [[user(locn0)]]")
+    assert s.msl.contains("metal::float2 v0 [[user(locn0)]]")
 }
 
 test "lighting declares its uniforms, and shadows only with a shadow map" {

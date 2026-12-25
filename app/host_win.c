@@ -2,10 +2,6 @@
 // DirectComposition where renderers, videos and animated images are shown, and reports raw signals;
 // every decision (what to pause, where to place the picture) is made in Blood.
 #include "system_win.h"
-
-// The small runtime of the C compiler is inside of the program: Windows does not have it.
-#pragma comment(linker, "/nodefaultlib:vcruntime.lib")
-#pragma comment(lib, "libvcruntime.lib")
 #include <ctype.h>
 #include <math.h>
 

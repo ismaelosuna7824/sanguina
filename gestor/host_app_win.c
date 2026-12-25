@@ -1,10 +1,6 @@
 // The application's life outside its window: events, the icon of the taskbar, hotkeys, panels and what
 // the system knows.
 #include "host_win.h"
-
-// The small runtime of the C compiler is inside of the program: Windows does not have it.
-#pragma comment(linker, "/nodefaultlib:vcruntime.lib")
-#pragma comment(lib, "libvcruntime.lib")
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>

@@ -79,6 +79,7 @@ uint64_t gestor_update_macos(uint8_t *out, size_t cap) {
 
 enum { MAX_ENTRIES = 32, LONG_PATH = 2048 };
 typedef struct { WCHAR name[128]; } Entry;
+static const WCHAR PROGRAM[] = L"sanguina.exe";
 
 // What is in a folder; -1 when there is more than in one of ours.
 static int entries(const WCHAR *folder, Entry out[MAX_ENTRIES]) {
@@ -97,6 +98,12 @@ static int entries(const WCHAR *folder, Entry out[MAX_ENTRIES]) {
     return n;
 }
 
+static bool is_in(const WCHAR *folder, const WCHAR *name) {
+    WCHAR path[LONG_PATH];
+    swprintf(path, LONG_PATH, L"%ls\\%ls", folder, name);
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
 static bool move(const WCHAR *from, const WCHAR *to, const WCHAR *name) {
     WCHAR a[LONG_PATH], b[LONG_PATH];
     swprintf(a, LONG_PATH, L"%ls\\%ls", from, name);
@@ -106,36 +113,127 @@ static bool move(const WCHAR *from, const WCHAR *to, const WCHAR *name) {
     return false;
 }
 
+// Puts the program of `two` in the place of the one in `one`, which may be running, and keeps that one in
+// `aside`. Whoever looks finds one of them at any time: the old one gets a second name, and the new one takes
+// the first in one step. That is how files are renamed since Windows 10 1709, on NTFS.
+static bool place_program(const WCHAR *one, const WCHAR *two, const WCHAR *aside) {
+    struct { FILE_RENAME_INFO info; WCHAR more[LONG_PATH]; } to = {0};
+    WCHAR from[LONG_PATH], kept[LONG_PATH];
+    swprintf(from, LONG_PATH, L"%ls\\%ls", two, PROGRAM);
+    swprintf(kept, LONG_PATH, L"%ls\\%ls", aside, PROGRAM);
+    int n = swprintf(to.info.FileName, LONG_PATH, L"%ls\\%ls", one, PROGRAM);
+    if (n > 0 && CreateHardLinkW(kept, to.info.FileName, NULL)) {
+        to.info.Flags = 3; // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+        to.info.FileNameLength = (DWORD)n * sizeof(WCHAR);
+        for (int i = 0; i < 40; i++, Sleep(50)) {
+            HANDLE file = CreateFileW(from, DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, NULL);
+            bool ok = file != INVALID_HANDLE_VALUE && SetFileInformationByHandle(file, (FILE_INFO_BY_HANDLE_CLASS)22 /* FileRenameInfoEx */, &to, sizeof to);
+            DWORD why = GetLastError();
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            if (ok) return true;
+            if (why != ERROR_SHARING_VIOLATION && why != ERROR_ACCESS_DENIED) break;
+        }
+        DeleteFileW(kept);
+    }
+    // Other file systems leave a moment without a program.
+    return move(one, aside, PROGRAM) && (move(two, one, PROGRAM) || (move(aside, one, PROGRAM), false));
+}
+
+// `<two>.swap` is there from before the first step until after the last, with a name in each line: `=` when both
+// folders had it, `+` when it is new. Nobody else can open it while its writer lives.
+static HANDLE open_marker(const WCHAR *two, DWORD how) {
+    WCHAR path[LONG_PATH];
+    swprintf(path, LONG_PATH, L"%ls.swap", two);
+    return CreateFileW(path, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, how, FILE_FLAG_WRITE_THROUGH, NULL);
+}
+
+static void drop_marker(HANDLE marker) {
+    FILE_DISPOSITION_INFO gone = {TRUE};
+    SetFileInformationByHandle(marker, FileDispositionInfo, &gone, sizeof gone);
+    CloseHandle(marker);
+}
+
+// Everything but the program goes back. Whatever step was the last, each file says itself where it was.
+static bool undo(const WCHAR *one, const WCHAR *two, const WCHAR *aside, const WCHAR *lines) {
+    bool ok = true;
+    for (const WCHAR *at = lines; *at;) {
+        size_t n = wcscspn(at, L"\n");
+        WCHAR name[128];
+        if (n > 1 && n <= ARRAYSIZE(name)) {
+            wmemcpy(name, at + 1, n - 1);
+            name[n - 1] = 0;
+            bool kept = is_in(aside, name);
+            if (!wcscmp(name, PROGRAM)) {
+                if (kept && is_in(one, name)) {
+                    WCHAR second[LONG_PATH];
+                    swprintf(second, LONG_PATH, L"%ls\\%ls", aside, name);
+                    DeleteFileW(second);
+                } else if (kept) ok &= move(aside, one, name);
+            } else {
+                if ((kept || *at == '+') && is_in(one, name) && !is_in(two, name)) ok &= move(one, two, name);
+                if (kept) ok &= move(aside, one, name);
+            }
+        }
+        at += n + (at[n] == '\n');
+    }
+    RemoveDirectoryW(aside);
+    return ok;
+}
+
+// The new application is in its place: the old one goes to where that was.
+static void finish(const WCHAR *two, const WCHAR *aside) {
+    Entry left[MAX_ENTRIES];
+    for (int i = 0, n = entries(aside, left); i < n; i++) move(aside, two, left[i].name);
+    RemoveDirectoryW(aside);
+}
+
 // The application in `a` and the one in `b` change places, on one volume. Windows does not rename a folder with
 // a program that runs, but it renames the program: so everything that is in `b` changes with what has the same
-// name in `a`. What else is in `a` may be of the user, and stays. Every step is undone when one fails. 0 or an
-// error.
+// name in `a`. What else is in `a` may be of the user, and stays. The program is the last: until it is there the
+// change is undone, by this or by the next start, and from then on it is finished. 0 or an error.
 int32_t gestor_update_swap(const uint8_t *a, size_t aLen, const uint8_t *b, size_t bLen) {
-    WCHAR *one = gestor_path(a, aLen), *two = gestor_path(b, bLen), aside[LONG_PATH] = L"", old[LONG_PATH];
+    WCHAR *one = gestor_path(a, aLen), *two = gestor_path(b, bLen), aside[LONG_PATH] = L"", lines[MAX_ENTRIES * 130 + 1] = {0};
     Entry names[MAX_ENTRIES];
-    struct { const WCHAR *from, *to, *name; } done[3 * MAX_ENTRIES];
-    int n = one && two ? entries(two, names) : -1, steps = 0;
-    DWORD kind = one ? GetFileAttributesW(one) : INVALID_FILE_ATTRIBUTES;
-    bool ok = n > 0 && kind != INVALID_FILE_ATTRIBUTES && kind & FILE_ATTRIBUTE_DIRECTORY;
+    int n = one && two ? entries(two, names) : -1;
+    DWORD kind = one ? GetFileAttributesW(one) : INVALID_FILE_ATTRIBUTES, wrote = 0;
+    HANDLE marker = INVALID_HANDLE_VALUE;
+    bool ok = n > 0 && kind != INVALID_FILE_ATTRIBUTES && kind & FILE_ATTRIBUTE_DIRECTORY && is_in(two, PROGRAM);
+    size_t at = 0;
+    for (int i = 0; ok && i < n; i++) at += (size_t)swprintf(lines + at, ARRAYSIZE(lines) - at, L"%lc%ls\n", is_in(one, names[i].name) ? '=' : '+', names[i].name);
     if (ok) {
         swprintf(aside, LONG_PATH, L"%ls.old", two);
-        ok = CreateDirectoryW(aside, NULL);
+        marker = open_marker(two, CREATE_NEW);
+        ok = marker != INVALID_HANDLE_VALUE && WriteFile(marker, lines, (DWORD)(at * sizeof *lines), &wrote, NULL) && FlushFileBuffers(marker) && CreateDirectoryW(aside, NULL);
     }
     for (int i = 0; ok && i < n; i++) {
         const WCHAR *name = names[i].name;
-        swprintf(old, LONG_PATH, L"%ls\\%ls", one, name);
-        bool had = GetFileAttributesW(old) != INVALID_FILE_ATTRIBUTES;
-        for (int step = 0; ok && step < 3; step++) {
-            if (step != 1 && !had) continue;
-            const WCHAR *from = step == 0 ? one : step == 1 ? two : aside, *to = step == 0 ? aside : step == 1 ? one : two;
-            if ((ok = move(from, to, name))) { done[steps].from = from; done[steps].to = to; done[steps++].name = name; }
-        }
+        if (wcscmp(name, PROGRAM)) ok = (!is_in(one, name) || move(one, aside, name)) && move(two, one, name);
     }
-    if (!ok) while (steps--) move(done[steps].to, done[steps].from, done[steps].name);
-    if (*aside) RemoveDirectoryW(aside);
+    ok = ok && (is_in(one, PROGRAM) ? place_program(one, two, aside) : move(two, one, PROGRAM));
+    if (ok) finish(two, aside);
+    else if (*aside) undo(one, two, aside, lines);
+    if (marker != INVALID_HANDLE_VALUE) drop_marker(marker);
     free(one);
     free(two);
     return ok ? 0 : 1;
+}
+
+// Before anything else of a start: a change of places that a power cut ended is undone or finished. `two` is where
+// the updater prepares the other application.
+void gestor_update_repair(const WCHAR *one, const WCHAR *two) {
+    WCHAR aside[LONG_PATH], lines[MAX_ENTRIES * 130 + 1] = {0};
+    HANDLE marker = INVALID_HANDLE_VALUE;
+    DWORD got = 0;
+    // The one that changes them may live still, for a moment.
+    for (int i = 0; i < 100 && (marker = open_marker(two, OPEN_EXISTING)) == INVALID_HANDLE_VALUE; i++, Sleep(50)) if (GetLastError() != ERROR_SHARING_VIOLATION) return;
+    if (marker == INVALID_HANDLE_VALUE) return;
+    bool ok = ReadFile(marker, lines, sizeof lines - sizeof *lines, &got, NULL);
+    swprintf(aside, LONG_PATH, L"%ls.old", two);
+    // A marker without all of its lines is older than the first step.
+    if (is_in(two, PROGRAM)) ok = ok && undo(one, two, aside, lines);
+    else finish(two, aside);
+    if (ok) drop_marker(marker);
+    else CloseHandle(marker);
 }
 
 // Waits until the disk that `path` is on has everything. The files themselves were written through.

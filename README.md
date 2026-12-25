@@ -136,7 +136,7 @@ Later versions arrive from inside the app: **Settings > About**.
 
 For Windows 10 or 11, x86-64. It was tested on Windows 11 only.
 
-1. Download the `-setup.exe` from [latest release](https://github.com/ismaelosuna7824/sanguina/releases/latest). It installs for
+1. Download the `-setup.exe` from the [latest release](https://github.com/ismaelosuna7824/sanguina/releases/latest). It installs for
    you alone and does not ask for an administrator.
 2. It has no certificate, so SmartScreen may stop it the first time: **More info > Run anyway**.
 

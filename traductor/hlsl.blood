@@ -49,6 +49,16 @@ pub fn translate_hlsl(
     Shader { source: text, vertex: reflect(vs, link), fragment: reflect(fs, link) }
 }
 
+/// What [[translate]] does first. It has its own copy, so that this file adds nothing to macOS.
+priv fn shared_combos(vertex: Source, fragment: Source, combos: std.BTreeMap<str, i64>) -> std.BTreeMap<str, i64> {
+    let shared = combo_defaults(vertex.text.lines())
+    combo_defaults(fragment.text.lines()).for_each { k, v =>
+        if !shared.contains(k) { shared.insert(k.clone(), v) }
+    }
+    combos.for_each { k, v => shared.insert(k.clone(), v) }
+    shared
+}
+
 /// [[translate_stage]] with HLSL for shader model 5 in [[StageShader.source]].
 pub fn translate_stage_hlsl(
     stage: Stage,

@@ -118,7 +118,13 @@ pub fn translate(
     combos: std.BTreeMap<str, i64>,
     resolve: str -> Option<str> fails E,
 ) -> Shader fails { E, Error } {
-    let shared = shared_combos(vertex, fragment, combos)
+    // Both stages must see the same combos, or a conditional varying exists on one side only.
+    let shared = combo_defaults(vertex.text.lines())
+    combo_defaults(fragment.text.lines()).for_each { k, v =>
+        if !shared.contains(k) { shared.insert(k.clone(), v) }
+    }
+    combos.for_each { k, v => shared.insert(k.clone(), v) }
+
     let vs = compile(.Vertex, vertex, shared, resolve)?
     let fs = compile(.Fragment, fragment, shared, resolve)?
     let link = link_varyings(vs)?
@@ -128,16 +134,6 @@ pub fn translate(
     put_stage(fs, mut out)
     put_entry(fs, link, mut out)
     Shader { source: out.text.clone(), vertex: reflect(vs, link), fragment: reflect(fs, link) }
-}
-
-/// Both stages must see the same combos, or a conditional varying exists on one side only.
-priv fn shared_combos(vertex: Source, fragment: Source, combos: std.BTreeMap<str, i64>) -> std.BTreeMap<str, i64> {
-    let shared = combo_defaults(vertex.text.lines())
-    combo_defaults(fragment.text.lines()).for_each { k, v =>
-        if !shared.contains(k) { shared.insert(k.clone(), v) }
-    }
-    combos.for_each { k, v => shared.insert(k.clone(), v) }
-    shared
 }
 
 /// Translates one stage alone. A fragment shader then receives every varying it declares.

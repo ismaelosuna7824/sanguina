@@ -104,6 +104,8 @@ test "the tap closes when the others stop, and reopens for another output or our
 }
 
 test "zeros for ten seconds mean a missing permission, then only short probes" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTaps, FakeProcesses } {
         let c = listening()
         let now: f64 = 100.2

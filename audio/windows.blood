@@ -1,0 +1,33 @@
+/// Now playing on Windows, from the media sessions of the system: any player, without a script or a
+/// permission. Only reached there; `audio_win.c` answers as if it were a program.
+namespace audio
+
+/// For any answer of the system.
+priv const SESSIONS_TIMEOUT: f64 = 5.0
+priv const BROWSERS: [str; 7] = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc"]
+
+priv fn is_browser(app: str) -> bool {
+    let low = std.text.ascii_lower_str(app)
+    for b in BROWSERS { if low.contains(b) { return true } }
+    false
+}
+
+/// Reads `app␟state␟title␟artist␟album␟album artist␟duration␟position␞` for each session. The first one
+/// that plays wins, then the first paused one.
+priv fn pick_session(output: str, o: PlayersOptions) -> Track {
+    let paused: Option<Track> = .None
+    for row in output.split("\u{1e}") {
+        let at = row.find("\u{1f}") catch { NotFound => continue }
+        let app: str = row[0..at].clone()
+        if !o.filter.matches(app) || (o.exclude_browsers && is_browser(app)) { continue }
+        let .Some(t) = parse_player(row[at + 1..row.len()].clone(), app) else { continue }
+        if !t.has_info() { continue }
+        if t.state is .Playing { return t }
+        if paused is .None { paused = .Some(t) }
+    }
+    paused ?? Track {}
+}
+
+priv fn session_order(c: Command) -> str {
+    match c { .Previous => "previous", .Next => "next", .Play => "play", .Pause => "pause", .Toggle => "toggle" }
+}

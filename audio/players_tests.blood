@@ -76,6 +76,8 @@ test "the scripts ask for exact positions and filter tabs in one event per windo
 }
 
 test "only Music and Spotify take commands" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     assert transport_script(controlled_app("AppleMusic") ?? "", .Next) == "tell application \"Music\" to next track"
     assert transport_script(controlled_app("Spotify") ?? "", .Toggle) == "tell application \"Spotify\" to playpause"
     assert !can_control("chrome")
@@ -155,6 +157,8 @@ test "clicks not sent yet collapse to the last target" {
 }
 
 test "play/pause without a known state toggles and shows nothing" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     let stopped = showing(song("Spotify", .Stopped, 0.0))
     stopped.send(.PlayPause, 1.0)
     assert stopped.commands == [Command.Toggle]
@@ -168,6 +172,8 @@ test "play/pause without a known state toggles and shows nothing" {
 }
 
 test "only running players are asked, every ten seconds or when they post a change" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTools, FakeProcesses } {
         let p = Players.new(PlayersOptions {})
         p.tick(100.0)
@@ -208,6 +214,8 @@ test "only running players are asked, every ten seconds or when they post a chan
 }
 
 test "a playing source wins over a paused one, and tabs are kept between scans" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTools, FakeProcesses } {
         ProcessesControl.set_names(["Spotify", "Safari"])
         let p = Players.new(PlayersOptions {})
@@ -237,6 +245,8 @@ test "a playing source wins over a paused one, and tabs are kept between scans" 
 }
 
 test "filters and browser exclusion leave sources unasked" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTools, FakeProcesses } {
         ProcessesControl.set_names(["Music", "Safari"])
         let p = Players.new(PlayersOptions { filter: .Spotify })
@@ -249,6 +259,8 @@ test "filters and browser exclusion leave sources unasked" {
 }
 
 test "a failing player is asked less and less until it posts a change" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTools, FakeProcesses } {
         ProcessesControl.set_names(["Music"])
         let p = Players.new(PlayersOptions {})
@@ -272,6 +284,8 @@ test "a failing player is asked less and less until it posts a change" {
 }
 
 test "a short gap between tracks keeps the last one" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTools, FakeProcesses } {
         let p = showing(song("Spotify", .Playing, 10.0))
         p.tick(100.0)
@@ -284,6 +298,8 @@ test "a short gap between tracks keeps the last one" {
 }
 
 test "a new Music track brings its cover, and the same track keeps it" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTools, FakeProcesses } {
         ProcessesControl.set_names(["Music"])
         let hex = std.bytes.Bytes.new()
@@ -327,6 +343,8 @@ test "a new Music track brings its cover, and the same track keeps it" {
 }
 
 test "an answer that overlaps a command is dropped, and the player is asked again" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTools, FakeProcesses } {
         ProcessesControl.set_names(["Spotify"])
         let p = showing(song("Spotify", .Playing, 10.0))
@@ -350,6 +368,8 @@ test "an answer that overlaps a command is dropped, and the player is asked agai
 }
 
 test "a click after the queue was taken starts a new target" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTools, FakeProcesses } {
         ProcessesControl.set_names(["Spotify"])
         let p = showing(song("Spotify", .Playing, 10.0))
@@ -367,6 +387,8 @@ test "a click after the queue was taken starts a new target" {
 }
 
 test "clicks that cancel out and commands without a player still finish" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTools, FakeProcesses } {
         let p = showing(song("Spotify", .Playing, 10.0))
         p.set_paused(true)
@@ -384,6 +406,8 @@ test "clicks that cancel out and commands without a player still finish" {
 }
 
 test "nothing is asked while paused, and a query in progress is killed" {
+    // The scripts and permissions of macOS; `windows_tests.blood` has what is asked there.
+    if std.os.target() is .Windows { return }
     provide { FakeTools, FakeProcesses } {
         ProcessesControl.set_names(["Spotify"])
         let p = Players.new(PlayersOptions {})

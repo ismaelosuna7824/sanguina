@@ -60,6 +60,7 @@ test "only real sound from another app counts, and it holds for two seconds" {
 }
 
 test "ignored apps are matched by executable or bundle id" {
+    if std.os.target() is .Windows { return }
     provide { FakeTaps, FakeTools, FakeProcesses } {
         let o = OtherAudio.new(["COM.example.player", "mpv"])
         ProcessesControl.set_running(12, 900, PLAYER)
@@ -134,5 +135,16 @@ test "pausing releases everything, and a tap that fails is not opened in a loop"
         for i in 0u64..100 { o.tick(9.2 + i.to_f64() * 0.1) }
         assert TapsControl.count() == 2
         assert !o.is_playing(20.0)
+    }
+}
+
+test "Windows tells programs apart by their files, whatever their case" {
+    if !(std.os.target() is .Windows) { return }
+    provide { FakeTaps, FakeTools, FakeProcesses } {
+        let o = OtherAudio.new(["game.exe"])
+        ProcessesControl.set_running(12, 900, "C:/Games/Game.EXE")
+        ProcessesControl.set_running(14, 902, "C:/Windows/player.exe")
+        o.tick(1.0)
+        assert TapsControl.opened(1) == ([14], true)
     }
 }

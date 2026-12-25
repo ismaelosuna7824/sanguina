@@ -1,0 +1,57 @@
+/// What only Windows has.
+namespace audio
+
+priv fn row(app: str, state: str, title: str) -> str { "$app\u{1f}$state\u{1f}$title\u{1f}Artist\u{1f}Album\u{1f}\u{1f}200.000\u{1f}12.500\u{1e}" }
+
+test "the session that plays wins, and then one that is paused" {
+    let spotify = row("Spotify.exe", "paused", "Quiet")
+    let chrome = row("Chrome", "playing", "Loud")
+    let all = pick_session("$spotify$chrome", PlayersOptions {})
+    assert all.title == "Loud" && all.source_name() == "Chrome" && all.position == 12.5 && all.duration == 200.0
+    assert pick_session("$spotify$chrome", PlayersOptions { exclude_browsers: true }).title == "Quiet"
+    assert pick_session("$chrome$spotify", PlayersOptions { filter: .Spotify }).title == "Quiet"
+    assert pick_session(chrome, PlayersOptions { filter: .AppleMusic }).title.is_empty()
+    assert !pick_session(row("a.exe", "stopped", "Old"), PlayersOptions {}).has_info()
+    for odd in ["", "\u{1e}", "\u{1f}\u{1f}", "a.exe\u{1f}playing\u{1e}"] { assert !pick_session(odd, PlayersOptions {}).has_info() }
+}
+
+test "Windows answers about its sessions, and to nothing else" {
+    if !(std.os.target() is .Windows) { return }
+    provide { Bridge, Live, std.sys.Clock.Live } {
+        let output: Vec<u8> = []
+        assert outcome(Tools.start(["media", "ask", ""], 5.0, 65536, false), 6.0, mut output) is .Done | .Failed
+        assert outcome(Tools.start(["media", "play", "no such player"], 5.0, 64, false), 6.0, mut output) is .Failed
+        assert outcome(Tools.start(["cmd.exe", "/c", "exit"], 5.0, 64, false), 1.0, mut output) is .Failed
+        assert outcome(Tools.start([], 5.0, 64, false), 1.0, mut output) is .Failed
+    }
+}
+
+test "Windows is asked for its sessions, for a new cover, and takes commands for any player" {
+    if !(std.os.target() is .Windows) { return }
+    provide { FakeTools, FakeProcesses } {
+        let p = Players.new(PlayersOptions {})
+        p.tick(0.0)
+        assert ToolsControl.command(1) == "media ask "
+        ToolsControl.finish(1, row("Spotify.exe", "playing", "Song"), 0.1)
+        p.tick(0.2)
+        assert ToolsControl.command(2) == "media cover Spotify.exe" && p.track().title.is_empty()
+        // Not a picture: the track is shown without one.
+        ToolsControl.finish(2, "nonsense", 0.3)
+        p.tick(0.4)
+        assert p.track().title == "Song" && p.track().cover is .None && p.track().artwork_rev == 1
+        // Nothing more until something changes, and the same track keeps its cover.
+        p.tick(5.0)
+        assert ToolsControl.count() == 2
+        ToolsControl.post_change()
+        p.tick(5.1)
+        assert ToolsControl.command(3) == "media ask "
+        ToolsControl.finish(3, row("Spotify.exe", "paused", "Song"), 5.2)
+        p.tick(5.3)
+        assert ToolsControl.count() == 3 && p.track().state is .Paused && p.track().artwork_rev == 1
+        assert can_control("Spotify.exe") && !can_control("")
+        p.send(.PlayPause, 6.0)
+        p.tick(6.1)
+        assert ToolsControl.command(4) == "media play Spotify.exe" && p.track().state is .Playing
+        p.stop()
+    }
+}

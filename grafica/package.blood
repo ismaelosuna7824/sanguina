@@ -1,4 +1,4 @@
-/// `grafica`: the Metal layer of scenes: textures, targets, pipelines, frame submission and text.
+/// `grafica`: the layer of scenes over Metal, or Direct3D 11 on Windows: textures, targets, pipelines, frame submission and text.
 Package {
     name: "grafica"
     version: "0.1.0"
@@ -14,6 +14,12 @@ Package {
             include_dirs: ["."]
             c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
             frameworks: ["AVFoundation", "CoreGraphics", "CoreMedia", "CoreText", "CoreVideo", "Foundation", "Metal", "QuartzCore"]
+        }
+        windows: Link {
+            c_sources: ["gpu_win.c", "video_win.c", "font_win.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DCOBJMACROS", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: ["d3d11", "dxgi", "dxguid", "user32"]
         }
     }
 }

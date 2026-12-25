@@ -1,0 +1,32 @@
+/// What the package has of its own on Windows. Only reached there.
+///
+/// In these shaders a matrix that Blood writes by columns is `row_major`: its rows are the columns, so
+/// a vector goes on its left.
+namespace grafica
+
+priv const TEXT_HLSL: str = r#"
+cbuffer Uniforms : register(b0) { row_major float4x4 mvp; float4 tint; };
+Texture2D<float4> t : register(t0);
+SamplerState s : register(s0);
+struct In { float3 at : ATTRIBUTE0; float2 uv : ATTRIBUTE1; };
+struct Out { float4 at : SV_Position; float2 uv : UV; };
+Out text_vertex(In v) {
+    Out o;
+    o.at = mul(float4(v.at, 1), mvp);
+    o.uv = v.uv;
+    return o;
+}
+float4 text_fragment(Out v) : SV_Target0 { return t.Sample(s, v.uv) * tint; }
+"#
+
+/// Instead of a font that is nowhere. Names without a folder are the fonts of Windows.
+priv const WINDOWS_FONTS: [str; 2] = ["arial.ttf", "segoeui.ttf"]
+/// For characters that a font lacks: Chinese, Japanese and Korean, and most symbols.
+priv const WINDOWS_FALLBACKS: [str; 6] = ["msyh.ttc", "YuGothM.ttc", "malgun.ttf", "simsun.ttc", "msgothic.ttc", "seguisym.ttf"]
+
+priv fn windows_font(mut g: Gpu, path: str) -> Font needs { Metal } fails { Error } {
+    let asked = file_name(path).to_owned()
+    if !(asked.is_empty() || asked == ".." || asked.contains(":")) && open_font(mut g, asked) is .Some(font) { return font }
+    for name in WINDOWS_FONTS { if open_font(mut g, name) is .Some(font) { return font } }
+    fail Error.Font { why: "neither `$path` nor a system font can be opened" }
+}

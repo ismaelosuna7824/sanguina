@@ -95,7 +95,7 @@ fn Scene.float_target(mut s: Scene, mut g: grafica.Gpu, size: (u32, u32), sample
 /// The pipeline that writes the depth of meshes.
 fn Scene.depth_pipeline(mut s: Scene, mut g: grafica.Gpu, fragment: str, bias: f32) -> grafica.Pipeline needs { grafica.Metal } {
     let p = g.pipeline(grafica.PipelineDesc {
-        msl: DEPTH_MSL, vertex: "mesh", fragment: fragment.clone()
+        source: DEPTH_MSL, vertex: "mesh", fragment: fragment.clone()
         layout: grafica.VertexLayout { attributes: [grafica.Attribute { location: 0, format: .Float3, offset: 0 }], stride: VERTEX_STRIDE }
         format: .Rgba16f, depth: .Some(grafica.Depth { compare: .LessEqual, write: true, bias, bias_slope: bias }), cull_back: true
     })
@@ -105,7 +105,7 @@ fn Scene.depth_pipeline(mut s: Scene, mut g: grafica.Gpu, fragment: str, bias: f
 
 /// A pipeline that covers its target with one fragment shader.
 fn Scene.full_pipeline(mut s: Scene, mut g: grafica.Gpu, source: str, fragment: str, format: grafica.Format, blend: grafica.Blend) -> grafica.Pipeline needs { grafica.Metal } {
-    let p = g.pipeline(grafica.PipelineDesc { msl: "$FULLSCREEN_MSL$source", vertex: "fullscreen", fragment: fragment.clone(), format, blend })
+    let p = g.pipeline(grafica.PipelineDesc { source: "$FULLSCREEN_MSL$source", vertex: "fullscreen", fragment: fragment.clone(), format, blend })
     s.pipelines.push(p)
     p
 }

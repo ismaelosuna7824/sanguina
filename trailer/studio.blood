@@ -34,8 +34,8 @@ pub fn Studio.open(mut g: grafica.Gpu, root: str, material: Option<str>, scale: 
         one: g.target(grafica.TargetDesc { width, height })?
         light: g.target(grafica.TargetDesc { width, height, format: .Rgba16f })?
         result: g.target(grafica.TargetDesc { width, height })?
-        gather: g.pipeline(grafica.PipelineDesc { msl: LIGHT_MSL, vertex: "full_vertex", fragment: "gather_fragment", format: .Rgba16f, blend: grafica.Blend { color: light_blend, alpha: light_blend } })
-        resolve: g.pipeline(grafica.PipelineDesc { msl: LIGHT_MSL, vertex: "full_vertex", fragment: "resolve_fragment" })
+        gather: g.pipeline(grafica.PipelineDesc { source: LIGHT_MSL, vertex: "full_vertex", fragment: "gather_fragment", format: .Rgba16f, blend: grafica.Blend { color: light_blend, alpha: light_blend } })
+        resolve: g.pipeline(grafica.PipelineDesc { source: LIGHT_MSL, vertex: "full_vertex", fragment: "resolve_fragment" })
         frame: grafica.Frame.new()
     }
     g.wait_pipelines()

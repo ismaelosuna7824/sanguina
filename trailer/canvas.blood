@@ -82,7 +82,7 @@ pub fn Canvas.open(mut g: grafica.Gpu, fonts: str, scale: f32) -> Canvas needs {
     Canvas {
         fonts: opened, plain: g.solid([255, 255, 255, 255])?, smooth: g.sampler(grafica.SamplerDesc.CLAMP), scale
         pipeline: g.pipeline(grafica.PipelineDesc {
-            msl: SHAPE_MSL, vertex: "shape_vertex", fragment: "shape_fragment", blend: grafica.Blend.ALPHA
+            source: SHAPE_MSL, vertex: "shape_vertex", fragment: "shape_fragment", blend: grafica.Blend.ALPHA
             layout: grafica.VertexLayout { attributes: move attributes, instance_stride: STRIDE }
         })
         shapes: std.bytes.Bytes.new()

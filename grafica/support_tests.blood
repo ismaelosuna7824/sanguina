@@ -2,7 +2,7 @@
 namespace grafica
 
 /// Draws `rect` (left, bottom, right, top in clip space, then depth) in one color, from uniforms.
-fn flat_msl() -> str { r#"
+fn flat_source() -> str { native(r#"
 #include <metal_stdlib>
 using namespace metal;
 struct U { float4 rect; float4 color; float depth; };
@@ -12,10 +12,10 @@ vertex V vs(uint i [[vertex_id]], constant U &u [[buffer(0)]]) {
     return {float4(mix(u.rect.xy, u.rect.zw, c), u.depth, 1)};
 }
 fragment float4 fs(V v [[stage_in]], constant U &u [[buffer(0)]]) { return u.color; }
-"# }
+"#, FLAT_HLSL) }
 
 /// Covers the target with texture 0, whose top left texel goes to the top left. `level` is a uniform.
-fn picture_msl() -> str { r#"
+fn picture_source() -> str { native(r#"
 #include <metal_stdlib>
 using namespace metal;
 struct U { float level; float scale; };
@@ -27,7 +27,7 @@ vertex V vs(uint i [[vertex_id]]) {
 fragment float4 fs(V v [[stage_in]], constant U &u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
     return t.sample(s, v.uv * u.scale, metal::level(u.level));
 }
-"# }
+"#, PICTURE_HLSL) }
 
 fn floats(xs: [f32]) -> Vec<u8> {
     let out: Vec<u8> = []
@@ -36,10 +36,10 @@ fn floats(xs: [f32]) -> Vec<u8> {
 }
 
 fn flat(blend: Blend, depth: Option<Depth>) -> PipelineDesc {
-    PipelineDesc { msl: flat_msl(), vertex: "vs", fragment: "fs", blend, depth }
+    PipelineDesc { source: flat_source(), vertex: "vs", fragment: "fs", blend, depth }
 }
 
-fn picture() -> PipelineDesc { PipelineDesc { msl: picture_msl(), vertex: "vs", fragment: "fs" } }
+fn picture() -> PipelineDesc { PipelineDesc { source: picture_source(), vertex: "vs", fragment: "fs" } }
 
 /// Compiles a pipeline that must work.
 fn ready(mut g: Gpu, d: PipelineDesc) -> Pipeline needs { Metal, std.test.Asserts } {

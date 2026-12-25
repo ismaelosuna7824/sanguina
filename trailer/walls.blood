@@ -80,7 +80,7 @@ pub fn Walls.open(mut g: grafica.Gpu, root: str, material: Option<str>, width: u
     }
     Walls {
         size: (width, height), is_bare: material is .None, gray
-        sky: g.pipeline(grafica.PipelineDesc { msl, vertex: "shader_vs", fragment: "shader_fs" })
+        sky: g.pipeline(grafica.PipelineDesc { source: msl, vertex: "shader_vs", fragment: "shader_fs" })
         sky_params: shader.pack_params(schema, shader.default_values(schema))
         sky_target: g.target(grafica.TargetDesc { width, height })?
         player: open_player(mut g, width, height)?

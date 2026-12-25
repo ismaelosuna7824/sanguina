@@ -3,14 +3,13 @@ namespace audio
 
 priv fn row(app: str, state: str, title: str) -> str { "$app\u{1f}$state\u{1f}$title\u{1f}Artist\u{1f}Album\u{1f}\u{1f}200.000\u{1f}12.500\u{1e}" }
 
-fn heard(rows: str, move o: PlayersOptions) -> Track {
+fn heard(rows: str, given: PlayersOptions) -> Track {
     provide { FakeTools, FakeProcesses } {
-        o.artwork = false
-        let p = Players.new(move o)
+        let p = Players.new(PlayersOptions { artwork: false, ..given })
         p.tick(0.0)
         ToolsControl.finish(1, rows, 0.1)
         p.tick(0.2)
-        let t = p.track().clone()
+        let t = p.track().to_owned()
         p.stop()
         t
     }

@@ -1263,7 +1263,6 @@ int32_t grafica_submit(uint64_t host, const uint8_t *cmds, size_t n, const uint8
     grafica_videos_show(g);
     encode(g, cmds, n, data_n, r);
     stop_timer(g, timer);
-    ID3D11DeviceContext4_Signal(g->ctx, g->fence, ++g->serial);
     bool shown = false;
     for (uint32_t i = 0; i < g->count; i++) {
         GTexture *t = (GTexture *)g->slots[i];
@@ -1273,6 +1272,8 @@ int32_t grafica_submit(uint64_t host, const uint8_t *cmds, size_t n, const uint8
         if (FAILED(IDXGISwapChain2_Present(t->chain, 1, 0))) r->presented = 0;
         else atomic_fetch_add(&t->layer->frames, 1);
     }
+    // After the frame is shown, so that the driver wakes once for both.
+    ID3D11DeviceContext4_Signal(g->ctx, g->fence, ++g->serial);
     if (!shown) ID3D11DeviceContext4_Flush(g->ctx);
     return 0;
 }

@@ -185,7 +185,7 @@ test "3D textures only go in 3D slots" {
         let flat_one = g.solid([1, 2, 3, 4])?
         let deep = ready(mut g, lookup())
         let show = ready(mut g, picture())
-        let cube = ready(mut g, PipelineDesc { source: lookup().msl.replace(native("texture3d", "Texture3D"), native("texturecube", "TextureCube")), ..lookup() })
+        let cube = ready(mut g, PipelineDesc { msl: lookup().msl.replace(native("texture3d", "Texture3D"), native("texturecube", "TextureCube")), ..lookup() })
         let f = Frame.new()
         for c in [(deep, flat_one, "a 2D texture is in a 3D slot"), (show, v, "a 3D texture is in a 2D slot"), (deep, v, ""), (show, flat_one, ""), (cube, v, "")] {
             f.begin_pass(Pass { color: t })

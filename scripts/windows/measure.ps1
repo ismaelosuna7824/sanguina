@@ -1,0 +1,23 @@
+# Measures `fondo.exe` and frame-rust in turns, in the session of the person at the PC, and appends a row of
+# bench\out.csv for each run. Everything is below one folder: probe\fondo.exe, rival\ (the portable
+# frame-rust), scenes\ and assets\ (never part of this repository), bench\ (this script and media\).
+#
+# Columns: round, case, program, state, ms to the first frame, then with the helper processes added:
+# private commit, private working set, working set, dedicated and shared GPU memory (MB), CPU (% of a core,
+# too coarse: use the next one), millions of cycles per second, context switches per second, GPU 3D, decoder
+# and copy (% of the time), GPU 3D and CPU of dwm.exe, power of the graphics card (W), CPU of everything
+# else (% of a core), processes, and millions of pixels of the desktop that its windows cover.
+param([int]$rounds=3,[string]$only='',[int]$settle=8,[int]$secs=10,[string]$who='both')
+$d='C:\sanguina-dev'; Add-Type -ReferencedAssemblies System.Management,System.Core -TypeDefinition ([IO.File]::ReadAllText("$d\bench\measure.cs"))
+$ours="$d\probe\fondo.exe"; $rival="$d\rival\bin\frame-tools.exe"; $out="$d\bench\out.csv"
+$env:APPDATA="$d\rival\data\r"; $env:LOCALAPPDATA="$d\rival\data\l"; New-Item -ItemType Directory -Force $env:APPDATA,$env:LOCALAPPDATA | Out-Null
+$m="$d\bench\media"; $s="$d\scenes"; $a="$d\assets"
+$cases=[ordered]@{ gif="$m\anim.gif"; v1080="$m\v1080.mp4"; v4k="$m\v4k.mp4"; webm="$m\v1080.webm"; page="$d\probe\page"; picture="$m\pic.png"
+ s1959="$s\1959836574"; s2447="$s\2447397404"; s3085="$s\3085606089"; s3477="$s\3477054430" }
+for ($r=1;$r -le $rounds;$r++) { foreach ($k in $cases.Keys) { if ($only -and $k -notmatch $only) { continue }
+  $f=$cases[$k]; $order = if (($r % 2)) { 'ours','rival' } else { 'rival','ours' }
+  foreach ($w in $order) { if ($who -ne 'both' -and $who -ne $w) { continue }
+    if ($w -eq 'ours') { $g=if($k -eq 'page'){"$f\index.html"}else{$f}; $l=[Measure]::One("$r,$k,ours",$ours,"`"$g`" pausa=no fps=30 idioma=en volumen=0 recursos=$($a.Replace('\','/'))",$settle,$secs,$true) }
+    else { $c=if($k -match '^(gif|v|webm|picture)'){"run-video `"$f`" --mute"}elseif($k -eq 'page'){"run-web `"$f`""}else{"run-scene `"$f`" --we-assets `"$a`""}; $l=[Measure]::One("$r,$k,rival",$rival,"$c --fps 30 --no-pause --no-tray --all-displays",$settle,$secs,$false) }
+    Add-Content $out $l; Start-Sleep 2 } } }
+Add-Content $out 'done'

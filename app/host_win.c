@@ -942,8 +942,6 @@ static void step_back(void) {
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     PROCESS_POWER_THROTTLING_STATE eco = {PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_EXECUTION_SPEED};
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &eco, sizeof eco);
-    // What only the load needed leaves memory.
-    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 
 void fondo_reveal(uint32_t ident) {

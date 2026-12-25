@@ -80,7 +80,7 @@ uint64_t gestor_update_macos(uint8_t *out, size_t cap) {
 enum { MAX_ENTRIES = 32, LONG_PATH = 2048 };
 typedef struct { WCHAR name[128]; } Entry;
 
-// What is in a folder; -1 when there is too much for one of ours.
+// What is in a folder; -1 when there is more than in one of ours.
 static int entries(const WCHAR *folder, Entry out[MAX_ENTRIES]) {
     WCHAR all[LONG_PATH];
     WIN32_FIND_DATAW d;
@@ -106,25 +106,32 @@ static bool move(const WCHAR *from, const WCHAR *to, const WCHAR *name) {
     return false;
 }
 
-// Two folders of one volume change what is in them. Windows does not rename a folder with a program that
-// runs, but it renames the program. Every step is undone when one fails. 0 or an error.
+// The application in `a` and the one in `b` change places, on one volume. Windows does not rename a folder with
+// a program that runs, but it renames the program: so everything that is in `b` changes with what has the same
+// name in `a`. What else is in `a` may be of the user, and stays. Every step is undone when one fails. 0 or an
+// error.
 int32_t gestor_update_swap(const uint8_t *a, size_t aLen, const uint8_t *b, size_t bLen) {
-    WCHAR *one = gestor_path(a, aLen), *two = gestor_path(b, bLen), aside[LONG_PATH] = L"";
-    Entry mine[MAX_ENTRIES], theirs[MAX_ENTRIES];
-    int n = one ? entries(one, mine) : -1, m = two ? entries(two, theirs) : -1, out = 0, in = 0, last = 0;
-    bool ok = n >= 0 && m >= 0;
+    WCHAR *one = gestor_path(a, aLen), *two = gestor_path(b, bLen), aside[LONG_PATH] = L"", old[LONG_PATH];
+    Entry names[MAX_ENTRIES];
+    struct { const WCHAR *from, *to, *name; } done[3 * MAX_ENTRIES];
+    int n = one && two ? entries(two, names) : -1, steps = 0;
+    DWORD kind = one ? GetFileAttributesW(one) : INVALID_FILE_ATTRIBUTES;
+    bool ok = n > 0 && kind != INVALID_FILE_ATTRIBUTES && kind & FILE_ATTRIBUTE_DIRECTORY;
     if (ok) {
         swprintf(aside, LONG_PATH, L"%ls.old", two);
         ok = CreateDirectoryW(aside, NULL);
     }
-    for (; ok && out < n; out++) if (!move(one, aside, mine[out].name)) { ok = false; break; }
-    for (; ok && in < m; in++) if (!move(two, one, theirs[in].name)) { ok = false; break; }
-    for (; ok && last < n; last++) if (!move(aside, two, mine[last].name)) { ok = false; break; }
-    if (!ok) {
-        while (last--) move(two, aside, mine[last].name);
-        while (in--) move(one, two, theirs[in].name);
-        while (out--) move(aside, one, mine[out].name);
+    for (int i = 0; ok && i < n; i++) {
+        const WCHAR *name = names[i].name;
+        swprintf(old, LONG_PATH, L"%ls\\%ls", one, name);
+        bool had = GetFileAttributesW(old) != INVALID_FILE_ATTRIBUTES;
+        for (int step = 0; ok && step < 3; step++) {
+            if (step != 1 && !had) continue;
+            const WCHAR *from = step == 0 ? one : step == 1 ? two : aside, *to = step == 0 ? aside : step == 1 ? one : two;
+            if ((ok = move(from, to, name))) { done[steps].from = from; done[steps].to = to; done[steps++].name = name; }
+        }
     }
+    if (!ok) while (steps--) move(done[steps].to, done[steps].from, done[steps].name);
     if (*aside) RemoveDirectoryW(aside);
     free(one);
     free(two);

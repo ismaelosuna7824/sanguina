@@ -45,6 +45,11 @@ foreach ($f in 'index.html', 'youtube.js') {
     if (!$text.Contains('brew install yt-dlp')) { throw "$f no longer says how to install yt-dlp" }
     [IO.File]::WriteAllText("$app\assets\$f", $text.Replace('brew install yt-dlp', 'winget install yt-dlp'), $utf8)
 }
+# The keys that macOS writes as signs.
+$text = [IO.File]::ReadAllText("$app\assets\index.html")
+$signs = '>' + [char]0x2303 + [char]0x2325
+if (!$text.Contains($signs)) { throw 'index.html no longer shows the shortcuts of macOS' }
+[IO.File]::WriteAllText("$app\assets\index.html", $text.Replace($signs, '>Ctrl+Alt+'), $utf8)
 foreach ($l in Get-ChildItem "$here\windows\i18n\*.json") {
     $lines = [IO.File]::ReadAllLines("$app\assets\i18n\$($l.Name)")
     # Both files have one text per line, and the same way to write them.

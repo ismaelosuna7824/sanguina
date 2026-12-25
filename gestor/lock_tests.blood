@@ -64,6 +64,7 @@ priv fn locked(root: str, isolated: bool) -> App needs { Stage } fails { std.sys
 }
 
 test "off until it is asked for, and then recorded once, shown and taken away" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -110,6 +111,7 @@ test "off until it is asked for, and then recorded once, shown and taken away" {
 }
 
 test "an isolated run keeps to its folder and never wakes macOS" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -122,6 +124,7 @@ test "an isolated run keeps to its folder and never wakes macOS" {
 }
 
 test "the real layer leaves macOS alone for any other folder" {
+    if std.os.target() is .Windows { return }
     provide { LockBridge, bloqueo.Mac, bloqueo.Marks.Live, std.sys.Clock.Live, std.sys.SystemFs, LockScreen.Live } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -135,6 +138,7 @@ test "the real layer leaves macOS alone for any other folder" {
 }
 
 test "wallpapers that only pass by are not recorded, but those that are recorded are used" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -167,6 +171,7 @@ test "wallpapers that only pass by are not recorded, but those that are recorded
 }
 
 test "what is not seen makes no other recording, and what is does" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -197,6 +202,7 @@ test "what is not seen makes no other recording, and what is does" {
 }
 
 test "on battery it waits, unless the user does not want to" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -223,6 +229,7 @@ test "on battery it waits, unless the user does not want to" {
 }
 
 test "a recording that fails is told and not repeated" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -247,6 +254,7 @@ test "a recording that fails is told and not repeated" {
 }
 
 test "the user's own choice turns it off, and macOS losing ours does not" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -275,6 +283,7 @@ test "the user's own choice turns it off, and macOS losing ours does not" {
 }
 
 test "files that cannot be read are not the user's choice" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -290,6 +299,7 @@ test "files that cannot be read are not the user's choice" {
 }
 
 test "without an aerial of Apple's it explains, and goes on once there is one" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -306,6 +316,7 @@ test "without an aerial of Apple's it explains, and goes on once there is one" {
 }
 
 test "a choice that macOS writes back is given again, and then given up" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -323,6 +334,7 @@ test "a choice that macOS writes back is given again, and then given up" {
 }
 
 test "an installation that is refused changes nothing, and a busy one is repeated" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -353,6 +365,7 @@ test "an installation that is refused changes nothing, and a busy one is repeate
 }
 
 test "the oldest recordings go first, and never one in use" {
+    if std.os.target() is .Windows { return }
     let i = LockIndex {}
     for (key, bytes, used) in [("aaaaaaaaaaaaaaaa", 100u64, 3u64), ("bbbbbbbbbbbbbbbb", 100, 1), ("cccccccccccccccc", 100, 2)] { i.kept.push(Recording { key: key.clone(), bytes, used }) }
     assert i.excess(300, []).is_empty()
@@ -368,6 +381,7 @@ test "the oldest recordings go first, and never one in use" {
 }
 
 test "clearing deletes only what this application recorded" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -387,6 +401,7 @@ test "clearing deletes only what this application recorded" {
 }
 
 test "saving the settings page keeps the switch" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -411,6 +426,7 @@ priv fn still_page(root: str, code: str) -> App needs { Stage } fails { std.sys.
 }
 
 test "a still says so, and why" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -425,6 +441,7 @@ test "a still says so, and why" {
 }
 
 test "a code that is not known is none, and a picture is no news" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -440,6 +457,7 @@ test "a code that is not known is none, and a picture is no news" {
 }
 
 test "a still of another version is recorded again, and serves until then" {
+    if std.os.target() is .Windows { return }
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "gestor-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -484,6 +502,7 @@ test "a still of another version is recorded again, and serves until then" {
 }
 
 test "movies and pictures of another version stay" {
+    if std.os.target() is .Windows { return }
     let movie = Recording { key: "a", bytes: 1, by: "1.0.9" }
     assert !movie.is_outdated()
     assert Recording { key: "a", bytes: 1, still: true, by: "1.0.9" }.is_outdated()

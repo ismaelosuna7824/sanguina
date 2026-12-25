@@ -14,8 +14,8 @@ test "our files live under local application data" {
         std.sys.Env.Test.set("LOCALAPPDATA", "relative")
         assert folder("") is .None
         std.sys.Env.Test.set("LOCALAPPDATA", "C:\\Users\\me\\AppData\\Local")
-        assert folder("") == .Some("C:\\Users\\me\\AppData\\Local\\Sanguina")
-        assert folder("logs") == .Some("C:\\Users\\me\\AppData\\Local\\Sanguina\\logs")
+        assert folder("") == .Some("C:/Users/me/AppData/Local/Sanguina")
+        assert folder("logs") == .Some("C:/Users/me/AppData/Local/Sanguina/logs")
     }
 }
 

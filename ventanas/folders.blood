@@ -4,10 +4,12 @@ namespace ventanas
 /// The folder of the application in `%LOCALAPPDATA%`.
 priv const APP_DIR: str = "Sanguina"
 
-/// A folder under `%LOCALAPPDATA%\Sanguina`, or that folder itself for `""`.
+/// A folder under `%LOCALAPPDATA%\Sanguina`, or that folder itself for `""`. With `/` between its parts,
+/// as every path has in the shared code.
 pub fn folder(name: str) -> Option<str> needs { std.sys.Env } {
     let .Some(root) = local_folder(APP_DIR) else { return .None }
-    .Some(if name.is_empty() { root } else { std.path.join_in(.Windows, root, name) })
+    let clean = root.replace("\\", "/")
+    .Some(if name.is_empty() { clean } else { std.path.join(clean, name) })
 }
 
 priv fn local_folder(name: str) -> Option<str> needs { std.sys.Env } {

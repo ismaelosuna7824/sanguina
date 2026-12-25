@@ -42,7 +42,7 @@ test "the page gets the state only once it asks" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = App.start(launch_in(root))?
         assert DesktopControl.take_scripts() == ""
         app.request("{\"cmd\":\"bootstrap\"}")
@@ -60,7 +60,7 @@ test "a new folder starts in English and the choice holds" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         assert app.settings.language == "en" && DesktopControl.language() == "en"
         app.request("{\"cmd\":\"setLanguage\",\"language\":\"es\"}")
@@ -86,7 +86,7 @@ test "a wallpaper is saved, shown and there after a restart" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
         assert told(app, "Starting a…")
@@ -109,7 +109,7 @@ test "a tried wallpaper goes back by itself and is not saved" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
         play(mut app, 1)
@@ -129,7 +129,7 @@ test "keeping a tried wallpaper saves it, and only with its own number" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"tryCatalogItem\",\"id\":\"bokeh-drift\"}")
         let tried = ChildrenControl.argv(1)[1].clone()
@@ -151,7 +151,7 @@ test "a tried wallpaper that fails is told and undone" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"tryWallpaper\",\"path\":\"$root/downloads/b.png\"}")
         ChildrenControl.finish(1, false, "no puedo leer b")
@@ -167,7 +167,7 @@ test "searches run in a helper and answer with their number" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"fetchExternalSource\",\"query\":{\"source\":\"wallhaven\",\"search\":\"x\",\"request\":5}}")
         assert ChildrenControl.argv(1) == ["/x/gestor", "--tarea"]
@@ -189,7 +189,7 @@ test "an item is downloaded once and applied when asked meanwhile" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"downloadExternalWallpaper\",\"item\":$ITEM,\"apply\":false}")
         app.request("{\"cmd\":\"downloadExternalWallpaper\",\"item\":$ITEM,\"apply\":true}")
@@ -210,7 +210,7 @@ test "leaving a trial stops its download" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let app = staged(tmp.path())?
+        let app = staged(slashes(tmp.path()))?
         app.request("{\"cmd\":\"tryExternalWallpaper\",\"item\":$ITEM}")
         assert told(app, "\"downloading\":\"wh-1\"")
         app.request("{\"cmd\":\"tryGoBack\",\"id\":1}")
@@ -222,7 +222,7 @@ test "playlists rotate after their interval, but not once stopped" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.settings.playlist_shuffle = false
         app.settings.playlist_interval_minutes = 1
@@ -245,7 +245,7 @@ test "the menu pauses, mutes and offers playlists that have something" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
         play(mut app, 1)
@@ -267,7 +267,7 @@ test "closing the window ends the page, and the application only when asked" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let app = staged(tmp.path())?
+        let app = staged(slashes(tmp.path()))?
         app.happened(.WindowClosed)
         app.happened(.Menu { id: "mute" })
         assert app.running && DesktopControl.take_scripts() == ""
@@ -281,9 +281,9 @@ test "starting with the session is written only when asked, and hotkeys stay out
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
-        let agent = launch_agent_path("$root/home")
+        let agent = if std.os.target() is .Windows { "$root/home/run.txt" } else { launch_agent_path("$root/home") }
         assert !exists(agent) && DesktopControl.hotkeys() == 0
         app.request("{\"cmd\":\"setAutostart\",\"enabled\":true}")
         assert exists(agent) && saved(root)?.start_with_windows
@@ -304,7 +304,7 @@ test "wallpapers listen only once the user allows it" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         let form = "\"cmd\":\"saveSettings\",\"target_fps\":30,\"master_volume\":100,\"muted\":false,\"pause_on_fullscreen\":true,\"pause_on_maximized\":true,\"pause_on_battery_saver\":true,\"extra_library_dirs\":[]"
         app.request("{$form}")
@@ -325,7 +325,7 @@ test "span and freeing memory reach the player" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
         play(mut app, 1)
@@ -345,7 +345,7 @@ test "how much of the desktop has to be hidden is saved and reaches the player" 
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
         play(mut app, 1)
@@ -364,7 +364,7 @@ test "dropped files are imported and folders are looked through" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         write_file("$root/mine/x.mp4", "x")?
         write_file("$root/mine/notes.txt", "x")?
@@ -389,7 +389,7 @@ test "panels answer the question that opened them" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         write_file("$root/song.mp3", "x")?
         write_file("$root/more/z.png", "x")?
@@ -411,7 +411,7 @@ test "displays that come and go" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         DesktopControl.plug(["1", "2"])
         let app = staged(root)?
         for (display, name) in [("1", "a"), ("2", "b")] { app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/$name.png\",\"monitor_key\":\"$display\"}") }
@@ -431,7 +431,7 @@ test "only what the application downloaded is deleted" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         write_file("$root/mine/x.mp4", "x")?
         app.request("{\"cmd\":\"deleteDownloadedWallpaper\",\"path\":\"$root/mine\"}")
@@ -446,7 +446,7 @@ test "a wallpaper that something else deleted can be deleted here too" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
         std.sys.Fs.remove("$root/downloads/a.png")?
@@ -460,7 +460,7 @@ test "wallpapers that disappear leave the library, and the choice stays" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         app.request("{\"cmd\":\"applyWallpaper\",\"path\":\"$root/downloads/a.png\"}")
         std.sys.Fs.rename("$root/downloads", "$root/away")?
@@ -482,7 +482,7 @@ test "Steam jobs show their code, end once and can be stopped" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = staged(root)?
         // Without an account a download starts with the sign-in.
         app.request("{\"cmd\":\"workshopDownload\",\"id_or_link\":\"123456\"}")
@@ -510,7 +510,7 @@ test "damaged settings are kept aside and told" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         write_file("$root/settings.json", "{nope")?
         let app = App.start(launch_in(root))?
         app.request("{\"cmd\":\"bootstrap\"}")

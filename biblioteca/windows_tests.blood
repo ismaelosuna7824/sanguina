@@ -7,8 +7,8 @@ test "our files live under local application data" {
         assert DataPaths.for_user() is .None
         std.sys.Env.Test.set("LOCALAPPDATA", "C:\\Users\\me\\AppData\\Local")
         assert slashes(default_settings_path()) == "C:/Users/me/AppData/Local/Sanguina/settings.json"
-        assert caches() == .Some("C:\\Users\\me\\AppData\\Local\\Sanguina\\cache")
-        assert logs() == .Some("C:\\Users\\me\\AppData\\Local\\Sanguina\\logs")
+        assert caches() == .Some("C:/Users/me/AppData/Local/Sanguina/cache")
+        assert logs() == .Some("C:/Users/me/AppData/Local/Sanguina/logs")
         let .Some(d) = DataPaths.for_user() else { fail std.NotFound {} }
         assert slashes(d.downloads()) == "C:/Users/me/AppData/Local/Sanguina/downloads"
     }

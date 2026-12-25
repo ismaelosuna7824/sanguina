@@ -1,10 +1,22 @@
 namespace gestor
 
 /// Made for these tests; the private halves are gone.
-priv const TEST_KEY: str = "043f0bd051be4eb33c7a3dcea39c206e00e966fb7ef80fcfd1e1f299a9e6eedc4b0cfe2a14288c3fdc18d88bdafbf1e8a545a99c6733a630befccb9e30cceed479"
+priv const TEST_KEY: str = if std.os.target() is .Windows { "046f60139c18994083229353e7955b75670fa9bac468040f261f2c41028574bb917d8c436f127a9b658ae03558495f5b1ae18860f9a52d4f5c552d634c26aa1855" } else { "043f0bd051be4eb33c7a3dcea39c206e00e966fb7ef80fcfd1e1f299a9e6eedc4b0cfe2a14288c3fdc18d88bdafbf1e8a545a99c6733a630befccb9e30cceed479" }
 priv const OTHER_KEY: str = "042d53adfb899f86fcb0b4918e19d1aecc6637152e2157f800c89cb53a75d34eb86e728a476dde8f877543f37886f91b191bec72814f24ee07991ce60ed8e11e96"
-priv const SIGNED: str = "{\"version\":\"1.0.1\",\"minimum_macos\":\"15.0\",\"file\":\"Sanguina-1.0.1-macos-arm64.zip\",\"size\":10,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n"
-priv const TEST_SIGNATURE: str = "3044022010fee84c5db9d8939a91e1357e95ad606e36cd2572dc7014caaf4b2901ec441302202390a703bf2b528a5fa34a65a71875e908fa0ca1c731b87773817ec6fe1b2f8a"
+priv const SIGNED: str = if std.os.target() is .Windows { "{\"version\":\"1.0.1\",\"minimum_windows\":\"10.0.17763\",\"file\":\"Sanguina-1.0.1-windows-x86_64.zip\",\"size\":10,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n" } else { "{\"version\":\"1.0.1\",\"minimum_macos\":\"15.0\",\"file\":\"Sanguina-1.0.1-macos-arm64.zip\",\"size\":10,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n" }
+priv const TEST_SIGNATURE: str = if std.os.target() is .Windows { "304402201b9091f2438b9a7ba9de3ac72ef6773f440f2f8e0fcfaab65826e6a6c159753102205ce3efdae5999c7c372017828d655e0695872894b49e279195b600268fcfa8f1" } else { "3044022010fee84c5db9d8939a91e1357e95ad606e36cd2572dc7014caaf4b2901ec441302202390a703bf2b528a5fa34a65a71875e908fa0ca1c731b87773817ec6fe1b2f8a" }
+
+/// The name of the application, which is a folder on both systems, and where its files are in it.
+priv const BUNDLE: str = if std.os.target() is .Windows { "Sanguina" } else { "Sanguina.app" }
+priv const RESOURCES: str = if std.os.target() is .Windows { "assets" } else { "Contents/Resources" }
+/// The least version of the system in [[SIGNED]], and one that is newer than the one of [[FakePlatform]].
+priv const LEAST: str = if std.os.target() is .Windows { "\"10.0.17763\"" } else { "\"15.0\"" }
+
+/// Our program in it.
+priv const OUR_PROGRAM: str = if std.os.target() is .Windows { "sanguina.exe" } else { "Contents/MacOS/sanguina" }
+
+/// The archive of a release.
+priv fn zip_of(version: str) -> str { if std.os.target() is .Windows { ventanas_gestor.update_file(version) } else { update_file(version) } }
 
 priv fn after(a: str, b: str) -> bool {
     let .Some(x) = Version.parse(a) else { return false }
@@ -22,19 +34,19 @@ test "versions are read strictly and compared by value" {
 }
 
 priv fn release_json(tag: str, extra: str, zip: str) -> str {
-    "{\"tag_name\":\"$tag\",\"body\":\"news\",$extra\"unknown\":[1],\"assets\":[{\"name\":\"update.json\",\"size\":1,\"browser_download_url\":\"https://evil.example/\"},{\"name\":\"update.json.sig\",\"size\":1},{\"name\":\"$zip\",\"size\":7}]}"
+    "{\"tag_name\":\"$tag\",\"body\":\"news\",$extra\"unknown\":[1],\"assets\":[{\"name\":\"$MANIFEST_NAME\",\"size\":1,\"browser_download_url\":\"https://evil.example/\"},{\"name\":\"$SIGNATURE_NAME\",\"size\":1},{\"name\":\"$zip\",\"size\":7}]}"
 }
 
 test "the newest whole release is offered" {
-    let one = release_json("v1.2.0", "", "Sanguina-1.2.0-macos-arm64.zip")
+    let one = release_json("v1.2.0", "", zip_of("1.2.0"))
     assert pick_release(one, false, "1.0.0")? == .Some(Offer { version: "1.2.0", notes: "news", size: 7 })
     assert pick_release(one, false, "1.2.0")? is .None && pick_release(one, false, "2.0.0")? is .None
     // Without its files, or not for everybody.
     assert pick_release(release_json("v1.2.0", "", "other.zip"), false, "1.0.0")? is .None
     assert pick_release("{\"tag_name\":\"v1.2.0\",\"body\":null}", false, "1.0.0")? is .None
     assert pick_release(release_json("nightly", "", "x"), false, "1.0.0")? is .None
-    let early = release_json("v1.3.0-rc.1", "\"prerelease\":true,", "Sanguina-1.3.0-rc.1-macos-arm64.zip")
-    let draft = release_json("v9.0.0", "\"draft\":true,", "Sanguina-9.0.0-macos-arm64.zip")
+    let early = release_json("v1.3.0-rc.1", "\"prerelease\":true,", zip_of("1.3.0-rc.1"))
+    let draft = release_json("v9.0.0", "\"draft\":true,", zip_of("9.0.0"))
     assert pick_release(early, false, "1.0.0")? is .None
     assert pick_release("[$one,$draft,$early]", true, "1.0.0")? is .Some(o) && o.version == "1.3.0-rc.1"
     for bad in ["", "{", "[]", "{\"message\":\"Not Found\"}", "{\"tag_name\":5}"] { assert (try pick_release(bad, false, "1.0.0")) is .Err(_) }
@@ -86,9 +98,9 @@ test "what a manifest says is checked" {
     provide { FakePlatform } {
         assert why(SIGNED, "00", "k", "1.0.1", "1.0.0") == "ok"
         for (from, to, code) in [
-            ("macos-arm64.zip", "macos-x86.zip", "file"), ("\"Sanguina-1.0.1", "\"../Sanguina-1.0.1", "file"),
+            (".zip", ".dmg", "file"), ("\"Sanguina-1.0.1", "\"../Sanguina-1.0.1", "file"),
             ("\"size\":10", "\"size\":0", "too_large"), ("\"size\":10", "\"size\":268435457", "too_large"), ("\"size\":10", "\"size\":-1", "manifest"),
-            ("\"15.0\"", "\"15.1\"", "macos"), ("\"15.0\"", "\"\"", "manifest"), ("aaaa\"", "\"", "manifest"),
+            (LEAST, "\"15.1\"", "macos"), (LEAST, "\"\"", "manifest"), ("aaaa\"", "\"", "manifest"),
             ("\"version\":\"1.0.1\"", "\"version\":\"latest\"", "manifest"), ("\"size\"", "\"length\"", "manifest"), ("{", "[", "manifest"),
         ] { assert why(SIGNED.replace(from, to), "00", "k", "1.0.1", "1.0.0") == code }
         assert why("$SIGNED${" ".repeat(70_000)}", "00", "k", "1.0.1", "1.0.0") == "signature"
@@ -107,6 +119,8 @@ test "every reason has its text" {
 // ---- installing -----------------------------------------------------------------------------------
 
 test "an application knows its place" {
+    // The one of Windows is in the tests of `ventanas_gestor`.
+    if std.os.target() is .Windows { return }
     assert Place.of("/Applications/Sanguina.app/Contents/MacOS/sanguina") == .Some(Place { app: "/Applications/Sanguina.app", work: "/Applications/.org.sanguina.wallpapers.update" })
     for bad in ["/x/gestor", "/x/Sanguina.app/Contents/Resources/sanguina", "/x/y/Contents/MacOS/sanguina", "sanguina", ""] { assert Place.of(bad) is .None }
 }
@@ -121,11 +135,17 @@ priv fn run(program: str, args: Vec<str>) needs { std.sys.Process } fails { std.
 }
 
 /// A signed application in `folder` that says `says` when it is asked for its version.
-priv fn make_app(folder: str, id: str, version: str, says: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn make_app(folder: str, id: str, version: str, says: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    write_file("$folder/main.c", "#include <stdio.h>\nint main(void) { return puts(\"$says\") < 0; }\n")?
+    if std.os.target() is .Windows {
+        let app = "$folder/$BUNDLE"
+        for name in ["assets/index.html", "assets/about.txt", "vcruntime140.dll"] { write_file("$app/$name", version)? }
+        for name in ["fondo", "sanguina"] { run(std.sys.Env.var("BLOOD_CC") ?? "clang.exe", ["-w", "-o", "$app/$name.exe", "$folder/main.c"])? }
+        return
+    }
     let c = "$folder/Sanguina.app/Contents"
     write_file("$c/Info.plist", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>$id</string><key>CFBundleShortVersionString</key><string>$version</string><key>CFBundleExecutable</key><string>sanguina</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>")?
     write_file("$c/Resources/about.txt", version)?
-    write_file("$folder/main.c", "#include <stdio.h>\nint main(void) { return puts(\"$says\") < 0; }\n")?
     std.sys.Fs.make_dir_all("$c/MacOS")?
     for name in ["fondo", "sanguina"] {
         run("/usr/bin/cc", ["-o", "$c/MacOS/$name", "$folder/main.c"])?
@@ -140,9 +160,9 @@ priv fn try_install(place: Place, version: str, from: str, options: Vec<str>) ->
     let zip = "${place.work}/a.zip"
     let args: Vec<str> = ["--no-xattrs", "--format", "zip", "-cf", zip.clone()]
     for o in options { args.push(o.clone()) }
-    for a in ["-C", from.clone(), "Sanguina.app"] { args.push(a.clone()) }
-    run("/usr/bin/bsdtar", args)?
-    let m = Manifest { version: version.clone(), minimum_macos: "15.0", file: update_file(version), size: bytes_in(zip), sha256: Platform.sha256(zip) ?? "" }
+    for a in ["-C", from.clone(), BUNDLE] { args.push(a.clone()) }
+    run(if std.os.target() is .Windows { "tar.exe" } else { "/usr/bin/bsdtar" }, args)?
+    let m = Manifest { version: version.clone(), minimum_macos: "15.0", file: zip_of(version), size: bytes_in(zip), sha256: Platform.sha256(zip) ?? "" }
     outcome(place, m, zip)
 }
 
@@ -154,21 +174,21 @@ priv fn outcome(place: Place, m: Manifest, zip: str) -> str needs { Machine } {
 }
 
 test "only a whole application of this name and version is installed" {
-    provide { UpdateBridge, Platform.Live, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
-        let tmp = std.r#test.TempDir.new_in("/private/tmp", "gestor-install")?
+    provide { UpdateBridge, Platform.Live, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = if std.os.target() is .Windows { std.r#test.TempDir.with_prefix("gestor-install")? } else { std.r#test.TempDir.new_in("/private/tmp", "gestor-install")? }
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
-        let app = "$root/Apps/Sanguina.app"
+        let root = slashes(tmp.path())
+        let app = "$root/Apps/$BUNDLE"
         let place = Place { app: app.clone(), work: "$root/Apps/.update" }
         make_app("$root/Apps", APP_ID, "1.0.0", "1.0.0")?
         make_app("$root/good", APP_ID, "1.0.1", "1.0.1")?
         assert try_install(place, "1.0.1", "$root/good", [])? == "ok"
-        assert is_file("${place.staged()}/Contents/MacOS/fondo") && !exists("${place.work}/a.zip")
+        assert is_file("${place.staged()}/$RESOURCES/about.txt") && !exists("${place.work}/a.zip")
 
         // The two change places and back, whole each time.
         assert Platform.swap(app, place.staged())
-        assert std.sys.Fs.read_text("$app/Contents/Resources/about.txt")? == "1.0.1"
-        assert std.sys.Fs.read_text("${place.staged()}/Contents/Resources/about.txt")? == "1.0.0"
+        assert std.sys.Fs.read_text("$app/$RESOURCES/about.txt")? == "1.0.1"
+        assert std.sys.Fs.read_text("${place.staged()}/$RESOURCES/about.txt")? == "1.0.0"
         check_bundle(app, "1.0.1")?
         assert Platform.swap(app, place.staged())
         check_bundle(app, "1.0.0")?
@@ -180,21 +200,28 @@ test "only a whole application of this name and version is installed" {
         assert outcome(place, m, "$root/x.zip") == "checksum"
         assert outcome(place, Manifest { size: 4, ..m }, "$root/x.zip") == "checksum"
 
-        assert try_install(place, "1.0.2", "$root/good", [])? == "bundle"
-        make_app("$root/other", "org.example.other", "1.0.1", "1.0.1")?
-        assert try_install(place, "1.0.1", "$root/other", [])? == "bundle"
+        // On Windows only the programs say which application and version they are.
+        let other = if std.os.target() is .Windows { "broken" } else { "bundle" }
+        assert try_install(place, "1.0.2", "$root/good", [])? == other
+        make_app("$root/other", "org.example.other", "1.0.1", "other")?
+        assert try_install(place, "1.0.1", "$root/other", [])? == other
         make_app("$root/dead", APP_ID, "1.0.1", "no")?
         assert try_install(place, "1.0.1", "$root/dead", [])? == "broken"
 
         // Entries that lead out of the folder, or beside the application.
-        for to in ["../about.txt", "/private/tmp/gestor-evil.txt", "beside.txt", "Sanguina.app/../../about.txt", "Sanguina.app/._about"] {
-            assert try_install(place, "1.0.1", "$root/good", ["-P", "-s", ",^Sanguina.app/Contents/Resources/about.txt,$to,"])? == "archive"
+        for to in ["../about.txt", "/private/tmp/gestor-evil.txt", "beside.txt", "$BUNDLE/../../about.txt", "$BUNDLE/._about"] {
+            assert try_install(place, "1.0.1", "$root/good", ["-P", "-s", ",^$BUNDLE/$RESOURCES/about.txt,$to,"])? == "archive"
         }
         assert !exists("$root/Apps/about.txt") && !exists("/private/tmp/gestor-evil.txt")
 
-        write_file("$root/good/Sanguina.app/Contents/Resources/about.txt", "changed")?
+        if std.os.target() is .Windows {
+            std.sys.Fs.remove("$root/good/$BUNDLE/fondo.exe")?
+            assert try_install(place, "1.0.1", "$root/good", [])? == "bundle"
+            return
+        }
+        write_file("$root/good/$BUNDLE/$RESOURCES/about.txt", "changed")?
         assert try_install(place, "1.0.1", "$root/good", [])? == "codesign"
-        std.sys.Fs.symlink("/etc/passwd", "$root/good/Sanguina.app/Contents/Resources/link")?
+        put_link("/etc/passwd", "$root/good/$BUNDLE/$RESOURCES/link")?
         assert try_install(place, "1.0.1", "$root/good", [])? == "archive"
     }
 }
@@ -210,17 +237,21 @@ test "a place that cannot change says why" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-place")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
-        std.sys.Fs.make_dir_all("$root/closed")?
-        run("/bin/chmod", ["555", "$root/closed"])?
-        assert refusal(Place { app: "$root/closed/S.app", work: "$root/closed/.u" }) == "folder"
-        run("/bin/chmod", ["755", "$root/closed"])?
-        assert refusal(Place { app: "/private/var/x/AppTranslocation/1/d/S.app", work: "$root/.u" }) == "translocated"
-        // The system's volume is as read-only as a disk image.
-        assert refusal(Place { app: "/S.app", work: "/.gestor-u" }) == "disk_image"
+        let root = slashes(tmp.path())
+        write_file("$root/file", "x")?
+        assert refusal(Place { app: "$root/file/S.app", work: "$root/file/.u" }) == "folder"
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.make_dir_all("$root/closed")?
+            run("/bin/chmod", ["555", "$root/closed"])?
+            assert refusal(Place { app: "$root/closed/S.app", work: "$root/closed/.u" }) == "folder"
+            run("/bin/chmod", ["755", "$root/closed"])?
+            assert refusal(Place { app: "/private/var/x/AppTranslocation/1/d/S.app", work: "$root/.u" }) == "translocated"
+            // The system's volume is as read-only as a disk image.
+            assert refusal(Place { app: "/S.app", work: "/.gestor-u" }) == "disk_image"
+        }
         // A link in the place of the work folder goes, not what it points to.
         write_file("$root/kept/file", "x")?
-        std.sys.Fs.symlink("$root/kept", "$root/.u")?
+        put_link("$root/kept", "$root/.u")?
         assert refusal(Place { app: "$root/S.app", work: "$root/.u" }) == "ok"
         assert is_file("$root/kept/file") && std.sys.Fs.list("$root/.u")?.is_empty()
     }
@@ -230,7 +261,7 @@ test "a place that cannot change says why" {
 
 priv fn updatable(root: str) -> App needs { Stage } fails { biblioteca.SettingsError } {
     let l = launch_in(root)
-    l.program = "$root/Apps/Sanguina.app/Contents/MacOS/sanguina"
+    l.program = "$root/Apps/$BUNDLE/$OUR_PROGRAM"
     l.isolated = false
     let app = App.start(l)?
     app.request("{\"cmd\":\"bootstrap\"}")
@@ -246,7 +277,7 @@ test "GitHub is asked by itself once a day, and quietly" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         pass_ms(2_000_000_000)
         let app = updatable(root)?
         app.tick()
@@ -290,7 +321,7 @@ test "with the switch off only the user asks, and hears of a failure" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         write_file("$root/settings.json", "{\"check_for_updates\":false}")?
         let app = updatable(root)?
         pass_ms(90_000_000)
@@ -329,7 +360,7 @@ test "the old version leaves only once the new one works" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let app = restarting(root)?
         assert PlatformControl.swaps().len() == 1 && !PlatformControl.holding() && !Desktop.window_open()
         assert PlatformControl.relaunch_args() == ["--tras-actualizar"]
@@ -360,7 +391,7 @@ test "a new version that ends gives its place back" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        goes_back(tmp.path(), .Ended, 0)?
+        goes_back(slashes(tmp.path()), .Ended, 0)?
     }
 }
 
@@ -368,7 +399,7 @@ test "a new version that hangs gives its place back" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        goes_back(tmp.path(), .Running, 61_000)?
+        goes_back(slashes(tmp.path()), .Running, 61_000)?
     }
 }
 
@@ -377,7 +408,7 @@ test "when the change of places fails nothing is started" {
         let tmp = std.r#test.TempDir.with_prefix("gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         PlatformControl.break_swaps()
-        let app = restarting(tmp.path())?
+        let app = restarting(slashes(tmp.path()))?
         assert app.running && PlatformControl.holding() && Desktop.window_open() && PlatformControl.relaunch_args().is_empty()
     }
 }
@@ -386,12 +417,12 @@ test "a version that was just installed says so and cleans up later" {
     provide { FakeChildren, FakeDesktop, FakePlatform, FakeLock, std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         std.sys.Fs.make_dir_all("$root/cache/update")?
-        let old = "$root/Apps/.$APP_ID.update/new/Sanguina.app"
+        let old = "$root/Apps/.$APP_ID.update/new/$BUNDLE"
         std.sys.Fs.make_dir_all(old)?
         let l = launch_in(root)
-        l.program = "$root/Apps/Sanguina.app/Contents/MacOS/sanguina"
+        l.program = "$root/Apps/$BUNDLE/$OUR_PROGRAM"
         l.updated = true
         let app = App.start(l)?
         app.tick()

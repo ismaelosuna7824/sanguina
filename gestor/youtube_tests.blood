@@ -67,7 +67,7 @@ test "an import with a stand-in for the tool" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-yt")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         let tool = "$root/yt-dlp"
         write_file(tool, """
         #!/bin/sh

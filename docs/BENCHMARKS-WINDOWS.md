@@ -66,7 +66,8 @@ application in front: this says what it does here, not that it never pauses.
 
 ## Also tried
 
-- **An hour of scene 2447397404**: still running.
+- **59 minutes of scene 2447397404** on both displays, looked at once a minute: the private commit stayed between 158.8 and 159.2 MB, the
+  memory of the graphics card at 143.4 MB, and the handles went from 568 to 469.
 - **Messages of Windows** (`scripts/windows/messages.c`), with a video, two scenes, a page and a picture: a display more and one less, one after
   the other 20 times, displays that change, a locked session, displays that sleep, windows that disappear with Explorer and an Explorer that
   comes back. It went on each time, with the same windows, memory and handles as before. A scene that loses a display keeps the

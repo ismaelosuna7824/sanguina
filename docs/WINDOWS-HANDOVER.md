@@ -86,8 +86,18 @@ The share of the 3D engine that Windows gives by process misses work that arrive
 stamps, showed as 0.08 %. Take the clock multiplied by the time that it was busy, and the energy, both of the driver (`measure.ps1` has them), and
 use the counter only to compare with the Task Manager. All displays are presented together at the end of a frame, so that the GPU wakes once.
 
+## Not tried
+
+- The sound of a video through loudspeakers, how well it stays with the picture, and the gap when it starts again: the PC had to be silent.
+- Whether an animated WebP or APNG looks right: both start without a failure, nobody compared their frames with others.
+- WMV, ASF, AVI and MPEG go to Media Foundation, and no file of those was opened.
+- A real display that is unplugged, a computer that sleeps and a real new Explorer: only their messages were sent.
+- A video that Windows cannot decode and that ends in the page.
+- Other graphics cards. The plain way needs swap chains in NV12: without them the drawn one is used, and that was only seen by forcing it.
+
 ## Next
 
+- A scene keeps the memory of the most displays that it had until the next change or pause (302 MB instead of 165 MB in one of them).
 - Drawing a scene for the second display at its own size would save most of its cost, but the picture is not the same: a decision of the owner.
 - The page costs what it costs in frame-rust: both are WebView2 with the same page. Its options and its kind of window change nothing.
 - `.exe` wallpapers fail with a typed error that says so. The lock screen is a feature of macOS.

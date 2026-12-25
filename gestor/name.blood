@@ -8,7 +8,7 @@ pub const APP_NAME: str = "Sanguina"
 pub const APP_ID: str = "org.sanguina.wallpapers"
 
 /// The only place with the version. A release is tagged `v` and this.
-pub const VERSION: str = "1.1.0"
+pub const VERSION: str = "1.1.1"
 
 /// Where the page lives. Only its documents may send messages.
 pub const ORIGIN: str = if std.os.target() is .Windows { "https://app.sanguina.example" } else { "sanguina://localhost" }

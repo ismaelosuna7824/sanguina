@@ -25,7 +25,8 @@ jobs:
     name: macos unchanged
     # Once the branch is in `main` there is nothing left to compare.
     if: github.ref_type != 'tag'
-    runs-on: macos-15
+    # The video for the lock screen needs the SDK of macOS 26.
+    runs-on: macos-26
     timeout-minutes: 40
     env:
       BLOOD_MACOS_SHA256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4

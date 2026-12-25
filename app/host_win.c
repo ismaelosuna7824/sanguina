@@ -8,7 +8,7 @@
 enum { S_QUIT = 1, S_TICK = 2, S_CHANGED = 4, S_DISPLAYS = 8, S_INPUT = 16 };
 enum { D_ASLEEP = 1, D_OCCLUDED = 2, D_PRIMARY = 4 };
 enum { SYS_LOCKED = 1, SYS_LOW_POWER = 2, SYS_BATTERY = 4 };
-enum { K_NONE, K_IMAGE, K_VIDEO, K_WEB, K_CANVAS };
+enum { K_NONE, K_IMAGE, K_VIDEO, K_WEB, K_CANVAS, K_SHADER };
 enum { MAX_DISPLAYS = 16, MAX_PARTS = 8 };
 
 typedef struct { double now; uint32_t flags; uint32_t displays; } FondoState;
@@ -75,7 +75,7 @@ typedef struct {
     IUnknown *shown;             // the content of the visual, only to compare it
     bool is_layered;             // the window has its pixels in GDI: it is a still picture
     bool paused, painted, revealed, fresh;
-    Place place;
+    Place place, put;            // what Blood asked for, and where the video is now
 } Display;
 
 static struct {
@@ -319,11 +319,12 @@ static void show_black(Display *d, const Place *p) {
     Visual_SetTransform(d->black, (&(Matrix){(float)width_of(d) / SIDE, 0, 0, (float)height_of(d) / SIDE, 0, 0}));
 }
 
-// Puts content of `w` x `h` pixels where the display wants it.
-static void show_content(Display *d, IUnknown *content, uint32_t w, uint32_t h) {
+static Place whole(const Display *d) { return (Place){0, 0, width_of(d), height_of(d), false, false}; }
+
+// Puts content of `w` x `h` pixels in a place of the display.
+static void put_content(Display *d, IUnknown *content, uint32_t w, uint32_t h, Place p) {
     if (!d->visual || !content || !w || !h) return;
     if (content != d->shown) { Visual_SetContent(d->visual, content); d->shown = content; }
-    Place p = d->place.w ? d->place : (Place){0, 0, width_of(d), height_of(d), false, false};
     Matrix m = {(float)p.w / (float)w, 0, 0, (float)p.h / (float)h, (float)p.x, (float)p.y};
     if (p.flip_x) { m.m11 = -m.m11; m.dx += (float)p.w; }
     if (p.flip_y) { m.m22 = -m.m22; m.dy += (float)p.h; }
@@ -332,9 +333,27 @@ static void show_content(Display *d, IUnknown *content, uint32_t w, uint32_t h) 
     Device_Commit(H.device);
 }
 
-// The video is shown through one surface, as large as its largest place, that every display shares.
-static IUnknown *G_video;
-static uint32_t G_video_w, G_video_h;
+static void show_content(Display *d, IUnknown *content, uint32_t w, uint32_t h) { put_content(d, content, w, h, d->place.w ? d->place : whole(d)); }
+
+IUnknown *content_of(HANDLE surface) {
+    IUnknown *out = NULL;
+    return SUCCEEDED(Device_CreateSurfaceFromHandle(H.device, surface, &out)) ? out : NULL;
+}
+
+static void show_shader(Display *d) {
+    uint32_t w, h;
+    RECT part;
+    IUnknown *content = shader_content(d->ident);
+    if (!d->visual || !d->place.w || !content || !shader_part(d->ident, &w, &h, &part)) return;
+    if (content != d->shown) { Visual_SetContent(d->visual, content); d->shown = content; }
+    const Place *p = &d->place;
+    float kx = (float)p->w / (float)w, ky = (float)p->h / (float)h;
+    Matrix m = {kx, 0, 0, ky, (float)p->x + (float)part.left * kx, (float)p->y + (float)part.top * ky};
+    if (p->flip_x) { m.m11 = -m.m11; m.dx = (float)p->x + (float)p->w - (float)part.left * kx; }
+    if (p->flip_y) { m.m22 = -m.m22; m.dy = (float)p->y + (float)p->h - (float)part.top * ky; }
+    Visual_SetTransform(d->visual, &m);
+    Device_Commit(H.device);
+}
 
 static void refresh(Display *d) {
     if (H.kind == K_WEB && d->window) {
@@ -342,7 +361,7 @@ static void refresh(Display *d) {
         web_page(d->ident, d->window, d->scale, &(RECT){p.x, p.y, p.x + (LONG)p.w, p.y + (LONG)p.h});
     }
     if (H.kind == K_CANVAS && d->layer && d->layer->content) show_content(d, d->layer->content, width_of(d), height_of(d));
-    if (H.kind == K_VIDEO && G_video) show_content(d, G_video, G_video_w, G_video_h);
+    if (H.kind == K_SHADER) show_shader(d);
     if (H.kind == K_IMAGE) {
         uint32_t w = 0, h = 0;
         IUnknown *moving = picture_content(&w, &h);
@@ -352,19 +371,34 @@ static void refresh(Display *d) {
 }
 
 static void refresh_video(void) {
-    if (H.kind != K_VIDEO || !movie_is_ready()) return;
-    uint32_t w = 0, h = 0;
-    for (uint32_t i = 0; i < H.count; i++) { w = MAX(w, H.all[i].place.w); h = MAX(h, H.all[i].place.h); }
-    if (!w || !h || (G_video && w == G_video_w && h == G_video_h)) return;
-    HANDLE surface = movie_surface(w, h);
-    IUnknown *next = NULL;
-    if (!surface || FAILED(Device_CreateSurfaceFromHandle(H.device, surface, &next))) return;
-    IUnknown *old = G_video;
-    G_video = next;
-    G_video_w = w;
-    G_video_h = h;
-    for (uint32_t i = 0; i < H.count; i++) refresh(&H.all[i]);
-    RELEASE(old);
+    MovieScreen all[MAX_DISPLAYS];
+    MovieContent contents[MAX_DISPLAYS] = {0};
+    if (H.kind != K_VIDEO) return;
+    for (uint32_t i = 0; i < H.count; i++) {
+        const Display *d = &H.all[i];
+        // Nothing is known of its place until Blood has seen it.
+        if (!d->place.w) return;
+        all[i] = (MovieScreen){width_of(d), height_of(d), d->place, !d->paused};
+    }
+    movie_show(all, H.count, contents);
+    for (uint32_t i = 0; i < H.count; i++) {
+        Display *d = &H.all[i];
+        const MovieContent *c = &contents[i];
+        Place p = c->is_placed ? whole(d) : d->place;
+        if (!c->what || (c->what == d->shown && !memcmp(&p, &d->put, sizeof p))) continue;
+        d->put = p;
+        put_content(d, c->what, c->w, c->h, p);
+    }
+}
+
+// Shows what the renderer drew since the last time, on all displays at once.
+static void present_layers(void) {
+    for (uint32_t i = 0; i < H.count; i++) {
+        GraficaLayer *l = H.all[i].layer;
+        if (!l || !l->is_due || !l->content) continue;
+        l->is_due = false;
+        if (SUCCEEDED(IDXGISwapChain1_Present((IDXGISwapChain1 *)l->content, 1, 0))) atomic_fetch_add(&l->frames, 1);
+    }
 }
 
 // Renderers make their swap chains and drop them when they like.
@@ -405,7 +439,7 @@ static void arm(void) {
 }
 
 static void update_playback(void) {
-    bool runs = !all_paused(), ticks = runs && !H.still && H.kind == K_CANVAS;
+    bool runs = !all_paused(), ticks = runs && !H.still && (H.kind == K_CANVAS || H.kind == K_SHADER);
     if (ticks && !H.ticks) { H.next = 0; H.ticks = true; arm(); }
     if (!ticks && H.ticks) { H.ticks = false; CancelWaitableTimer(H.timer); }
     if (H.kind == K_VIDEO) movie_play(runs);
@@ -465,13 +499,14 @@ static void sync_displays(void) {
         for (uint32_t k = 0; k < H.count; k++) if (H.all[k].ident == d->ident) {
             Display *old = &H.all[k];
             d->window = old->window; d->target = old->target; d->root = old->root; d->black = old->black; d->visual = old->visual; d->layer = old->layer; d->shown = old->shown; d->is_layered = old->is_layered;
-            d->paused = old->paused; d->painted = old->painted; d->revealed = old->revealed; d->place = old->place;
+            d->paused = old->paused; d->painted = old->painted; d->revealed = old->revealed; d->place = old->place; d->put = old->put;
             old->window = NULL; old->target = old->root = old->black = old->visual = NULL; old->layer = NULL;
         }
-        if (!d->layer) d->layer = calloc(1, sizeof *d->layer);
+        if (!d->layer && (d->layer = calloc(1, sizeof *d->layer))) d->layer->is_held = true;
     }
     for (uint32_t k = 0; k < H.count; k++) {
         if (H.kind == K_WEB && H.all[k].window) web_close(H.all[k].ident);
+        if (H.kind == K_SHADER) shader_forget(H.all[k].ident);
         close_window(&H.all[k]);
         // The renderer may still hold it.
         if (H.all[k].layer && G_retired_count < MAX_DISPLAYS * 4) G_retired[G_retired_count++] = H.all[k].layer;
@@ -783,6 +818,8 @@ static void pump(void) {
 // Waits for a frame, a signal or `timeout` seconds, which may be infinite.
 void fondo_wait(double timeout, FondoState *out) {
     double end = fondo_clock() + timeout;
+    present_layers();
+    shader_present();
     bind_layers();
     restore_layers();
     if (H.kind == K_IMAGE) picture_let_go();
@@ -915,6 +952,7 @@ void fondo_pause(uint32_t ident, int32_t paused) {
     if (!d || d->paused == (paused != 0)) return;
     d->paused = paused != 0;
     if (H.kind == K_WEB) web_pause(ident, d->paused);
+    refresh_video();
     update_playback();
 }
 
@@ -957,20 +995,36 @@ void fondo_place(uint32_t ident, int32_t x, int32_t y, uint32_t w, uint32_t h, i
     Display *d = display(ident);
     if (!d) return;
     d->place = (Place){x, y, w, h, flip_x != 0, flip_y != 0};
-    refresh_video();
-    refresh(d);
+    if (H.kind == K_VIDEO) refresh_video(); else refresh(d);
 }
 
-void fondo_stats(FondoStats *out) { *out = (FondoStats){0, 0}; }
+// ---- shaders of the user -----------------------------------------------------------------------
 
-// ---- what is missing ---------------------------------------------------------------------------
-
-// Wallpapers written in WGSL: `shader` only gives MSL. Blood refuses them before they get here.
 int32_t fondo_shader(const uint8_t *text, size_t n, double fps, uint8_t *log, size_t cap) {
-    (void)text; (void)n; (void)fps;
-    snprintf((char *)log, cap, "not on Windows yet");
-    return E_SHADER;
+    int32_t status = shader_open(text, n, log, cap);
+    if (status) return status;
+    H.fps = fps;
+    H.kind = K_SHADER;
+    sync_displays();
+    return 0;
 }
-void fondo_free_shader(void) {}
-void fondo_surface(uint32_t ident, uint32_t w, uint32_t h, uint32_t x, uint32_t y, uint32_t cw, uint32_t ch) { (void)ident; (void)w; (void)h; (void)x; (void)y; (void)cw; (void)ch; }
-void fondo_draw(uint32_t ident, const uint8_t *frame, size_t nf, const uint8_t *params, size_t np) { (void)ident; (void)frame; (void)nf; (void)params; (void)np; }
+
+// Lets go of what draws the shader. The displays keep its last picture.
+void fondo_free_shader(void) { fondo_trim_layers(); shader_close(); }
+
+void fondo_surface(uint32_t ident, uint32_t w, uint32_t h, uint32_t x, uint32_t y, uint32_t cw, uint32_t ch) { shader_size(ident, w, h, x, y, cw, ch); }
+
+void fondo_draw(uint32_t ident, const uint8_t *frame, size_t nf, const uint8_t *params, size_t np) {
+    Display *d = display(ident);
+    if (!d || !shader_draw(ident, frame, nf, params, np)) return;
+    d->painted = true;
+    if (!d->is_layered) { refresh(d); return; }
+    // The window that kept the last picture stays until the new one has something to show.
+    HWND old = d->window;
+    d->window = NULL;
+    shader_present();
+    if (open_window(d, false)) refresh(d);
+    S.DestroyWindow(old);
+}
+
+void fondo_stats(FondoStats *out) { shader_stats(&out->gpu_seconds, &out->gpu_frames); }

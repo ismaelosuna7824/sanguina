@@ -25,7 +25,7 @@
     F(FindWindowW) F(GetAsyncKeyState) F(GetClassNameW) F(GetCursorPos) F(GetDC) F(GetForegroundWindow) F(GetLastInputInfo) F(GetMonitorInfoW) F(GetParent) F(GetWindow) \
     F(GetWindowLongPtrW) F(GetWindowRect) F(GetWindowThreadProcessId) F(IsIconic) F(IsWindow) F(IsWindowVisible) F(GetLayeredWindowAttributes) F(LoadCursorW) \
     F(MapWindowPoints) F(MsgWaitForMultipleObjectsEx) F(PeekMessageW) F(PostMessageW) F(RegisterClassW) F(RegisterPowerSettingNotification) \
-    F(RegisterWindowMessageW) F(ReleaseDC) F(SendMessageTimeoutW) F(SetParent) F(SetProcessDpiAwarenessContext) F(SetWinEventHook) F(SetWindowLongPtrW) F(SetWindowPos) \
+    F(RegisterWindowMessageW) F(ReleaseDC) F(SendMessageTimeoutW) F(SetParent) F(SetLayeredWindowAttributes) F(SetProcessDpiAwarenessContext) F(SetWinEventHook) F(SetWindowLongPtrW) F(SetWindowPos) \
     F(TranslateMessage) F(UnhookWinEvent) F(UpdateLayeredWindow)
 #define GDI32(F) F(CreateCompatibleDC) F(CreateDIBSection) F(DeleteDC) F(DeleteObject) F(SelectObject)
 #define DWM(F) F(DwmGetCompositionTimingInfo) F(DwmGetWindowAttribute)
@@ -46,6 +46,7 @@ HMODULE fondo_library(const WCHAR *name);
 typedef struct {
     IUnknown *content;           // a swap chain for DirectComposition, or NULL
     _Atomic uint32_t frames;     // presented so far
+    bool is_held, is_due;        // this file's side presents it; it has a frame to present
 } GraficaLayer;
 
 // What Blood reads as a cause of failure.
@@ -56,6 +57,8 @@ typedef struct { int32_t x, y; uint32_t w, h; bool flip_x, flip_y; } Place;
 
 void fondo_wake(void);                                    // ends the current wait; from any thread
 void fondo_signal(void);                                  // the same, and the signals are read again
+double fondo_clock(void);                                 // seconds
+IUnknown *content_of(HANDLE surface);                     // the content that a swap chain gives to it
 bool fondo_text(const uint8_t *s, size_t n, WCHAR *out, size_t cap);
 
 // Pages (`host_web_win.c`).
@@ -86,5 +89,20 @@ bool movie_has_failed(void);
 void movie_play(bool on);
 void movie_sound(double volume);
 void movie_rate(double rate);
+// What a display shows of it, and whether it moves there.
+typedef struct { uint32_t w, h; Place place; bool runs; } MovieScreen;
+// What to put there: a picture as large as the display, or the one of the video to be placed. None yet without `what`.
+typedef struct { IUnknown *what; uint32_t w, h; bool is_placed; } MovieContent;
+void movie_show(const MovieScreen *all, uint32_t n, MovieContent *contents);
 ID3D11Device *movie_device(void);
-HANDLE movie_surface(uint32_t w, uint32_t h);             // what it is shown through, once it is ready
+
+// Shaders of the user (`shader_win.c`).
+int32_t shader_open(const uint8_t *text, size_t n, uint8_t *log, size_t cap);
+void shader_close(void);
+void shader_size(uint32_t ident, uint32_t w, uint32_t h, uint32_t x, uint32_t y, uint32_t cw, uint32_t ch);
+bool shader_part(uint32_t ident, uint32_t *w, uint32_t *h, RECT *part);   // false before it is drawn
+void shader_forget(uint32_t ident);
+bool shader_draw(uint32_t ident, const uint8_t *frame, size_t nf, const uint8_t *params, size_t np);
+IUnknown *shader_content(uint32_t ident);                // what it is shown through, or NULL
+void shader_present(void);
+void shader_stats(double *seconds, uint64_t *frames);

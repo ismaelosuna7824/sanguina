@@ -25,7 +25,7 @@ Package {
             frameworks: ["AppKit", "AVFoundation", "CoreImage", "CoreMedia", "ImageIO", "IOKit", "IOSurface", "Metal", "QuartzCore", "UniformTypeIdentifiers", "VideoToolbox", "WebKit"]
         }
         windows: Link {
-            c_sources: ["host_win.c", "image_win.c", "video_win.c", "host_web_win.c"]
+            c_sources: ["host_win.c", "image_win.c", "video_win.c", "shader_win.c", "host_web_win.c"]
             include_dirs: ["."]
             c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DCOBJMACROS", "-D_CRT_SECURE_NO_WARNINGS"]
             // Only for the identifiers in them: every function is looked up by name.

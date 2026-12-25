@@ -147,13 +147,19 @@ static void on_new_window(uint32_t ident, void *view, void *args) { (void)ident;
 // Nobody can answer a question on the desktop: the camera, the place, notices and the rest are refused.
 static void on_permission(uint32_t ident, void *view, void *args) { (void)ident; (void)view; CALL(args, 7, (void *, int), 2); }
 
+// Nothing can be shown any more: the wallpaper ends and says why, and the manager starts it again.
+static void fail(const char *why) {
+    if (!W.has_failed) fprintf(stderr, "fondo: %s\n", why);
+    W.has_failed = true;
+    fondo_wake();
+}
+
 static void on_failure(uint32_t ident, void *view, void *args) {
     (void)ident;
     int kind = 0;
     CALL(args, 3, (void *, int *), &kind);
     if (kind == 1) { View_Reload(view); return; }
-    // The whole browser ended. The manager starts the wallpaper again.
-    if (kind == 0) { W.has_failed = true; fondo_wake(); }
+    if (kind == 0) fail("the browser that shows the page has ended");
 }
 
 static void on_message(uint32_t ident, void *view, void *args) {
@@ -206,7 +212,7 @@ static void on_script(uint32_t ident, void *a, void *b) {
 
 static void on_controller(uint32_t ident, void *hr, void *controller) {
     Page *p = page_of(ident);
-    if ((HRESULT)(intptr_t)hr < 0 || !controller) { W.has_failed = true; fondo_wake(); return; }
+    if ((HRESULT)(intptr_t)hr < 0 || !controller) { fail("the browser did not open the page"); return; }
     IUnknown_AddRef((IUnknown *)controller);
     if (!p) { Ctl_Close(controller); RELEASE(controller); return; }
     p->opening = false;
@@ -255,7 +261,7 @@ static void open_page(Page *p) {
 
 static void on_environment(uint32_t ident, void *hr, void *env) {
     (void)ident;
-    if ((HRESULT)(intptr_t)hr < 0 || !env) { W.has_failed = true; fondo_wake(); return; }
+    if ((HRESULT)(intptr_t)hr < 0 || !env) { fail("WebView2 did not start"); return; }
     IUnknown_AddRef((IUnknown *)env);
     W.env = env;
     for (uint32_t i = 0; i < W.count; i++) open_page(&W.pages[i]);
@@ -309,6 +315,21 @@ static HMODULE open_runtime(void) {
     return NULL;
 }
 
+// The folder of the browser. Two processes that share one share the browser too, and it ends with the
+// first of them: so each takes the first folder that nobody has locked.
+static bool take_folder(WCHAR *path) {
+    size_t base = wcslen(path);
+    for (int i = 0; i < 64; i++) {
+        WCHAR lock[MAX_PATH + 96];
+        swprintf(path + base, 8, L"\\%d", i);
+        CreateDirectoryW(path, NULL);
+        swprintf(lock, MAX_PATH + 96, L"%ls\\lock", path);
+        // Windows lets go of it when this process ends, however it ends.
+        if (CreateFileW(lock, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, NULL) != INVALID_HANDLE_VALUE) return true;
+    }
+    return false;
+}
+
 static WCHAR *wide(const uint8_t *s, size_t n, const WCHAR *before) {
     size_t head = wcslen(before);
     WCHAR *out = malloc((head + n + 1) * sizeof *out);
@@ -342,7 +363,7 @@ int32_t fondo_web_redirects(int32_t on) {
 
 // `page`, when not empty, is served as the entry instead of a file.
 int32_t fondo_web(const uint8_t *root, size_t nr, const uint8_t *entry, size_t ne, const uint8_t *page, size_t np, const uint8_t *preload, size_t nj) {
-    WCHAR given[2048], file[4096], data[MAX_PATH + 64];
+    WCHAR given[2048], file[4096], data[MAX_PATH + 80];
     if (!fondo_text(root, nr, given, 2048) || !GetFullPathNameW(given, 2048, W.root, NULL) || !address(entry, ne)) return E_NO_ENTRY;
     if (!np) {
         WCHAR *name = wide(entry, ne, L"");
@@ -363,6 +384,8 @@ int32_t fondo_web(const uint8_t *root, size_t nr, const uint8_t *entry, size_t n
     wcscat(data, L"\\Sanguina");
     CreateDirectoryW(data, NULL);
     wcscat(data, L"\\pages");
+    CreateDirectoryW(data, NULL);
+    if (!take_folder(data)) return E_NO_PAGES;
     fondo_show_web();
     HRESULT hr = E_FAIL;
     WITH(handler(on_environment, 0), hr = create(true, 0, data, &G_options, it));

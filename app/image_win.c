@@ -5,6 +5,13 @@
 #include <math.h>
 #include <wincodec.h>
 
+// Where a frame of an animation goes, and what becomes of it afterwards, with the numbers of GIF: 2 leaves
+// its place empty, 3 brings back what was there.
+typedef struct { uint32_t x, y, w, h, disposal; bool is_over; double seconds; } Step;
+
+// A frame of an animated PNG: its control chunk and the first chunk of its data.
+typedef struct { const uint8_t *control, *data; } Part;
+
 struct Picture {
     WCHAR path[2048];
     IWICImagingFactory *wic;
@@ -18,10 +25,14 @@ struct Picture {
     ID3D11Device *device;
     ID3D11DeviceContext *ctx;
     IDXGISwapChain1 *chain;
+    GUID kind;
     uint32_t canvas_w, canvas_h, index;
     uint8_t *canvas, *kept;      // the frame, and the one to go back to
     RECT last;
     uint32_t disposal;
+    // Of an animated PNG, whose frames Windows does not see: the file, and where they are.
+    const uint8_t *file, *file_end;
+    Part *parts;
 };
 
 static Picture P;
@@ -42,6 +53,48 @@ static IWICBitmapDecoder *open_file(HRESULT *hr) {
     return d;
 }
 
+static uint32_t big(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+// The chunk after one, or NULL at the end. A chunk is its length, four letters, its data and a checksum.
+static const uint8_t *chunk_after(const uint8_t *c) {
+    c += (size_t)big(c) + 12;
+    return c + 12 <= P.file_end && c + (size_t)big(c) + 12 <= P.file_end ? c : NULL;
+}
+
+static bool is_chunk(const uint8_t *c, const char *name) { return !memcmp(c + 4, name, 4); }
+
+// Looks for the frames of an animated PNG, and leaves the file open if there are several.
+static void find_parts(void) {
+    HANDLE f = CreateFileW(P.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    LARGE_INTEGER size = {0};
+    HANDLE map = f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &size) && size.QuadPart > 45 ? CreateFileMappingW(f, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+    P.file = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (map) CloseHandle(map);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    if (!P.file) return;
+    P.file_end = P.file + size.QuadPart;
+    uint32_t count = 0, most = 0;
+    for (const uint8_t *c = P.file + 8; c && !P.parts; c = chunk_after(c)) {
+        if (is_chunk(c, "IDAT")) break;
+        if (is_chunk(c, "acTL") && big(c) == 8 && (most = big(c + 8)) > 1 && most < 100000) P.parts = calloc(most, sizeof *P.parts);
+    }
+    uint32_t w = big(P.file + 16), h = big(P.file + 20);
+    for (const uint8_t *c = P.file + 8, *control = NULL; c && P.parts && count < most; c = chunk_after(c)) {
+        if (is_chunk(c, "fcTL") && big(c) == 26) {
+            uint64_t right = (uint64_t)big(c + 12) + big(c + 20), low = (uint64_t)big(c + 16) + big(c + 24);
+            control = big(c + 12) && big(c + 16) && right <= w && low <= h ? c + 8 : NULL;
+        } else if (control && (is_chunk(c, "IDAT") || is_chunk(c, "fdAT"))) {
+            P.parts[count++] = (Part){control, c};
+            control = NULL;
+        }
+    }
+    if (count > 1) { P.frames = count; return; }
+    free(P.parts);
+    P.parts = NULL;
+    UnmapViewOfFile(P.file);
+    P.file = NULL;
+}
+
 // Tells the size of an image as shown and how many frames it has.
 int32_t picture_open(const uint8_t *path, size_t n, uint32_t *w, uint32_t *h, uint32_t *frames) {
     HRESULT hr;
@@ -55,7 +108,9 @@ int32_t picture_open(const uint8_t *path, size_t n, uint32_t *w, uint32_t *h, ui
     P.frames = 1;
     IWICBitmapDecoder_GetContainerFormat(d, &kind);
     // The pages of other formats are not an animation.
-    if (IsEqualGUID(&kind, &GUID_ContainerFormatGif)) IWICBitmapDecoder_GetFrameCount(d, &P.frames);
+    if (IsEqualGUID(&kind, &GUID_ContainerFormatGif) || IsEqualGUID(&kind, &GUID_ContainerFormatWebp)) IWICBitmapDecoder_GetFrameCount(d, &P.frames);
+    if (IsEqualGUID(&kind, &GUID_ContainerFormatPng)) find_parts();
+    P.kind = kind;
     *w = *h = 0;
     if (SUCCEEDED(IWICBitmapDecoder_GetFrame(d, 0, &first))) {
         IWICBitmapFrameDecode_GetSize(first, w, h);
@@ -64,7 +119,7 @@ int32_t picture_open(const uint8_t *path, size_t n, uint32_t *w, uint32_t *h, ui
         RELEASE(m);
     }
     if (P.frames > 1) {
-        if (SUCCEEDED(IWICBitmapDecoder_GetMetadataQueryReader(d, &m))) {
+        if (IsEqualGUID(&kind, &GUID_ContainerFormatGif) && SUCCEEDED(IWICBitmapDecoder_GetMetadataQueryReader(d, &m))) {
             *w = MAX(number(m, L"/logscrdesc/Width", *w), 1);
             *h = MAX(number(m, L"/logscrdesc/Height", *h), 1);
         }
@@ -246,6 +301,66 @@ static void present(void) {
     IDXGISwapChain1_Present(P.chain, 1, 0);
 }
 
+// A chunk of a PNG with its checksum.
+static uint8_t *put_chunk(uint8_t *to, const char *name, const uint8_t *data, uint32_t n) {
+    uint32_t sum = 0xFFFFFFFF;
+    for (int i = 0; i < 4; i++) *to++ = (uint8_t)(n >> (24 - 8 * i));
+    memcpy(to, name, 4);
+    memcpy(to + 4, data, n);
+    for (uint32_t i = 0; i < n + 4; i++) {
+        sum ^= *to++;
+        for (int k = 0; k < 8; k++) sum = sum >> 1 ^ (0xEDB88320 & (0 - (sum & 1)));
+    }
+    for (int i = 0; i < 4; i++) *to++ = (uint8_t)(~sum >> (24 - 8 * i));
+    return to;
+}
+
+// A frame of an animated PNG as a PNG of its own: the header with its size, the chunks that say what the
+// colors mean, and its data under the name that it has in a still one.
+static IWICBitmapSource *png_frame(const Part *part, Step *s) {
+    static uint8_t *made;        // the last one, which its decoder reads
+    const uint8_t *f = part->control;
+    uint32_t num = (uint32_t)f[20] << 8 | f[21], den = (uint32_t)f[22] << 8 | f[23];
+    *s = (Step){.w = big(f + 4), .h = big(f + 8), .x = big(f + 12), .y = big(f + 16), .seconds = (double)num / (den ? den : 100), .disposal = f[24] == 1 ? 2 : f[24] == 2 ? 3 : 0, .is_over = f[25] == 1};
+    size_t room = 57;
+    for (const uint8_t *c = chunk_after(P.file + 8); c && !is_chunk(c, "IDAT"); c = chunk_after(c)) room += (size_t)big(c) + 12;
+    for (const uint8_t *c = part->data; c && !is_chunk(c, "fcTL"); c = chunk_after(c)) room += (size_t)big(c) + 12;
+    free(made);
+    if (!(made = malloc(room))) return NULL;
+    uint8_t header[13], *to = made + 8;
+    memcpy(made, P.file, 8);
+    memcpy(header, f + 4, 8);
+    memcpy(header + 8, P.file + 24, 5);
+    to = put_chunk(to, "IHDR", header, 13);
+    for (const uint8_t *c = chunk_after(P.file + 8); c && !is_chunk(c, "IDAT"); c = chunk_after(c))
+        if (!is_chunk(c, "acTL") && !is_chunk(c, "fcTL")) { memcpy(to, c, (size_t)big(c) + 12); to += (size_t)big(c) + 12; }
+    for (const uint8_t *c = part->data; c && !is_chunk(c, "fcTL"); c = chunk_after(c)) {
+        if (is_chunk(c, "IDAT")) to = put_chunk(to, "IDAT", c + 8, big(c));
+        // Each one starts with its number.
+        else if (is_chunk(c, "fdAT") && big(c) >= 4) to = put_chunk(to, "IDAT", c + 12, big(c) - 4);
+    }
+    to = put_chunk(to, "IEND", header, 0);
+    IWICStream *stream = NULL;
+    IWICBitmapDecoder *d = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    if (SUCCEEDED(IWICImagingFactory_CreateStream(P.wic, &stream)) && SUCCEEDED(IWICStream_InitializeFromMemory(stream, made, (DWORD)(to - made))) &&
+        SUCCEEDED(IWICImagingFactory_CreateDecoderFromStream(P.wic, (IStream *)stream, NULL, WICDecodeMetadataCacheOnDemand, &d))) IWICBitmapDecoder_GetFrame(d, 0, &frame);
+    RELEASE(d); RELEASE(stream);
+    return (IWICBitmapSource *)frame;
+}
+
+// A frame of a GIF, or of a WebP, which Windows hands on already over the ones before.
+static IWICBitmapSource *plain_frame(Step *s) {
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICMetadataQueryReader *m = NULL;
+    if (FAILED(IWICBitmapDecoder_GetFrame(P.decoder, P.index, &frame)) || FAILED(IWICBitmapFrameDecode_GetSize(frame, &s->w, &s->h))) { RELEASE(frame); return NULL; }
+    IWICBitmapFrameDecode_GetMetadataQueryReader(frame, &m);
+    if (IsEqualGUID(&P.kind, &GUID_ContainerFormatWebp)) s->seconds = number(m, L"/ANMF/FrameDuration", 0) / 1000.0;
+    else *s = (Step){number(m, L"/imgdesc/Left", 0), number(m, L"/imgdesc/Top", 0), s->w, s->h, number(m, L"/grctlext/Disposal", 0), true, number(m, L"/grctlext/Delay", 0) / 100.0};
+    RELEASE(m);
+    return (IWICBitmapSource *)frame;
+}
+
 // Puts frame `P.index` over what the one before left, and tells how long it lasts. Very short ones mean
 // "as usual", as in browsers.
 static double next_frame(void) {
@@ -253,35 +368,37 @@ static double next_frame(void) {
     if (!P.index) memset(P.canvas, 0, row * P.canvas_h);
     else if (P.disposal == 2) for (LONG y = P.last.top; y < P.last.bottom; y++) memset(P.canvas + (size_t)y * row + (size_t)P.last.left * 4, 0, (size_t)(P.last.right - P.last.left) * 4);
     else if (P.disposal == 3 && P.kept) memcpy(P.canvas, P.kept, row * P.canvas_h);
-    IWICBitmapFrameDecode *frame = NULL;
-    IWICMetadataQueryReader *m = NULL;
+    Step s = {0};
+    IWICBitmapSource *frame = P.parts ? png_frame(&P.parts[P.index], &s) : plain_frame(&s);
     IWICFormatConverter *plain = NULL;
-    double seconds = 0.1;
-    uint32_t w = 0, h = 0;
-    if (SUCCEEDED(IWICBitmapDecoder_GetFrame(P.decoder, P.index, &frame)) && SUCCEEDED(IWICBitmapFrameDecode_GetSize(frame, &w, &h))) {
-        IWICBitmapFrameDecode_GetMetadataQueryReader(frame, &m);
-        uint32_t left = number(m, L"/imgdesc/Left", 0), top = number(m, L"/imgdesc/Top", 0), delay = number(m, L"/grctlext/Delay", 0);
-        P.disposal = number(m, L"/grctlext/Disposal", 0);
-        if (delay > 1) seconds = delay / 100.0;
-        P.last = (RECT){(LONG)MIN(left, P.canvas_w), (LONG)MIN(top, P.canvas_h), (LONG)MIN((uint64_t)left + w, P.canvas_w), (LONG)MIN((uint64_t)top + h, P.canvas_h)};
+    P.disposal = 0;
+    if (frame) {
+        P.disposal = s.disposal;
+        P.last = (RECT){(LONG)MIN(s.x, P.canvas_w), (LONG)MIN(s.y, P.canvas_h), (LONG)MIN((uint64_t)s.x + s.w, P.canvas_w), (LONG)MIN((uint64_t)s.y + s.h, P.canvas_h)};
         if (P.disposal == 3) {
             if (!P.kept) P.kept = malloc(row * P.canvas_h);
             if (P.kept) memcpy(P.kept, P.canvas, row * P.canvas_h);
         }
-        uint8_t *px = (uint64_t)w * h <= 1u << 28 ? malloc((size_t)w * h * 4) : NULL;
+        uint8_t *px = (uint64_t)s.w * s.h <= 1u << 28 ? malloc((size_t)s.w * s.h * 4) : NULL;
         if (px && SUCCEEDED(IWICImagingFactory_CreateFormatConverter(P.wic, &plain)) &&
-            SUCCEEDED(IWICFormatConverter_Initialize(plain, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom)) &&
-            SUCCEEDED(IWICFormatConverter_CopyPixels(plain, NULL, w * 4, w * h * 4, px))) {
-            for (LONG y = P.last.top; y < P.last.bottom; y++) for (LONG x = P.last.left; x < P.last.right; x++) {
-                const uint8_t *from = px + ((size_t)(y - (LONG)top) * w + (size_t)(x - (LONG)left)) * 4;
-                if (from[3]) memcpy(P.canvas + (size_t)y * row + (size_t)x * 4, from, 4);
+            SUCCEEDED(IWICFormatConverter_Initialize(plain, frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom)) &&
+            SUCCEEDED(IWICFormatConverter_CopyPixels(plain, NULL, s.w * 4, s.w * s.h * 4, px))) {
+            size_t across = (size_t)(P.last.right - P.last.left);
+            for (LONG y = P.last.top; y < P.last.bottom; y++) {
+                const uint8_t *from = px + (size_t)(y - (LONG)s.y) * s.w * 4;
+                uint8_t *to = P.canvas + (size_t)y * row + (size_t)P.last.left * 4;
+                if (!s.is_over) { memcpy(to, from, across * 4); continue; }
+                for (size_t x = 0; x < across; x++, from += 4, to += 4) {
+                    if (from[3] == 255) memcpy(to, from, 4);
+                    else if (from[3]) for (int i = 0; i < 4; i++) to[i] = (uint8_t)(from[i] + (to[i] * (255 - from[3]) + 127) / 255);
+                }
             }
         }
         free(px);
     }
-    RELEASE(plain); RELEASE(m); RELEASE(frame);
+    RELEASE(plain); RELEASE(frame);
     P.index = (P.index + 1) % P.frames;
-    return seconds;
+    return s.seconds > 0.0101 ? s.seconds : 0.1;
 }
 
 bool picture_moves(void) { return P.frames > 1; }

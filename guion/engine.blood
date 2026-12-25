@@ -3,7 +3,7 @@
 /// All of them share a JavaScript context, in a process of its own. What the scene tells them waits
 /// until something needs an answer, so a frame costs one or two exchanges with that process however
 /// many scripts there are.
-/// In a host that sleeps between frames, 100 small scripts take about 1.5 ms of each one.
+/// In a host that sleeps between frames, 100 small scripts take about 2 ms of each one.
 ///
 /// A script that fails is disabled: its property keeps the value it had. A loop that takes too long
 /// is a failure too. If nothing but ending the process stops a script, or it takes too much memory, a

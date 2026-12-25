@@ -2,6 +2,9 @@ namespace guion
 
 priv const COUNT: str = "let n = 0; export function update() { shared.n = ++n; return n; }"
 
+/// Milliseconds after which a script that should have been stopped was not. Slow systems need many.
+priv const HANGS: u64 = 60000
+
 priv fn elapsed_ms(since: u64) -> u64 { (std.perf.now_ns() - since) / 1000000 }
 
 /// An engine whose first script counts its updates, which were `updates`.
@@ -28,11 +31,12 @@ test "a loop that never ends disables its script and no other" {
             let evil = compile_on(mut e, "Evil", sources[i], .Float(0.75))?.script
             let start_ns = std.perf.now_ns()
             assert e.update_f32(evil, 0.75) == 0.75
-            assert elapsed_ms(start_ns) < 500
+            assert elapsed_ms(start_ns) < HANGS
             assert e.take_reports() == ["script `Evil.test` disabled: interrupted"]
-            let again_ns = std.perf.now_ns()
+            // It does not run again, so there is nothing to ask.
+            frame(mut e, 1.0)
             assert e.update_f32(evil, 0.5) == 0.5
-            assert elapsed_ms(again_ns) < 5
+            assert e.waiting.len() == 1
             // The same process goes on.
             assert e.update_f32(count, 0.0) == (4 + i).to_f32()
         }
@@ -72,7 +76,8 @@ test "what has no loop to stop ends the process, and the others start again" {
             "export function update(v) { return update(v); }",
             "export function update(v) { const again = () => { Promise.resolve().then(again); }; again(); return 1; }",
             "export function update(v) { [1].forEach(new Function('for (;;) {}')); }",
-            "const all = []; export function update(v) { for (;;) all.push(new Array(1e5).fill(0.5)); }",
+            // Without a loop of its own, time or memory can end first.
+            "export function update(v) { return Array.from({ length: 1e9 }, (_, i) => [i, i]).length; }",
             "export function update(v) { return new Array(1e9).fill(0.5).length; }",
         ]
         for source in sources {
@@ -96,7 +101,7 @@ test "what has no loop to stop ends the process, and the others start again" {
                 Step.Property { script: evil, current: .Float(0.75) },
                 Step.Property { script: reads, current: .Str("") },
             ])
-            assert elapsed_ms(start_ns) < 2500
+            assert elapsed_ms(start_ns) < HANGS
             assert f.values == [Value.Float(1.0), Value.Float(0.75), Value.Str("0.5,2,8,2")]
             // The layers of the process that ended go away, and the new ones have other names.
             assert f.ops.layers == [LayerOp.Destroy { name: "__dyn_1" }, LayerOp.Create { name: "__dyn_2", asset: "a.json" }]
@@ -308,30 +313,45 @@ test "properties of a script take the choices of the user" {
     assert resolve_properties(.Some(std.json.Value.Null), user) == "{}"
 }
 
-/// The turn 0 is of no script.
-priv fn seen(now: f64, cpu: f64, turn: i32, footprint: u64) -> GuionState {
-    GuionState { now, cpu, footprint, size: 0, script: turn - 1, turn, flags: 0, pad: 0 }
+/// A process whose turn 0 is of no script.
+priv fn seen(now: f64, cpu: f64, turn: i32) -> GuionState {
+    GuionState { now, cpu, footprint: 0, before: 0, took: 0, size: 0, script: turn - 1, hog: -1, turn, flags: 0 }
 }
 
 test "time only counts against the script that runs" {
-    let t = Turn { number: 1, since: 0.0, cpu: 0.0 }
-    assert judge(mut t, seen(0.04, 0.04, 1, 0), 0.0) == Verdict.Wait
-    assert judge(mut t, seen(0.06, 0.055, 1, 0), 0.0) == Verdict.Interrupt
+    let w = watch_from(seen(0.0, 0.0, 1))
+    assert judge(mut w, seen(0.04, 0.04, 1)) == Verdict.Wait
+    assert judge(mut w, seen(0.06, 0.055, 1)) == Verdict.Interrupt
     // The next one starts from zero.
-    assert judge(mut t, seen(0.08, 0.08, 2, 0), 0.0) == Verdict.Wait
-    assert judge(mut t, seen(0.34, 0.33, 2, 0), 0.0) == Verdict.End
-    // A script that waits for the processor has more time, but not all of it.
-    assert judge(mut t, seen(0.4, 0.33, 3, 0), 0.0) == Verdict.Wait
-    assert judge(mut t, seen(0.8, 0.34, 3, 0), 0.0) == Verdict.Wait
-    assert judge(mut t, seen(0.9, 0.34, 3, 0), 0.0) == Verdict.Interrupt
-    assert judge(mut t, seen(1.5, 0.34, 3, 0), 0.0) == Verdict.End
-    assert judge(mut t, seen(1.51, 0.34, 4, MAX_FOOTPRINT + 1), 0.0) == Verdict.End
-    // A process that is slow to start.
-    let idle = Turn { number: 0, since: 0.0, cpu: 0.0 }
-    assert judge(mut idle, seen(5.0, 0.3, 0, 0), 0.0) != Verdict.End
-    assert judge(mut idle, seen(5.0, 1.0, 0, 0), 0.0) == Verdict.End
+    assert judge(mut w, seen(0.08, 0.08, 2)) == Verdict.Wait
+    assert judge(mut w, seen(0.34, 0.34, 2)) == Verdict.End { script: 1 }
+    // Other threads work at the same time.
+    assert judge(mut w, seen(0.4, 0.4, 3)) == Verdict.Wait
+    assert judge(mut w, seen(0.42, 0.7, 3)) == Verdict.Wait
     // Many scripts that are all slow.
-    assert judge(mut t, seen(10.0, 0.34, 5, 0), 0.0) == Verdict.End
+    assert judge(mut w, seen(10.0, 9.9, 4)) == Verdict.Wait
+    assert judge(mut w, seen(10.2, 10.1, 5)) == Verdict.End { script: 4 }
+}
+
+test "waiting for the processor is not running" {
+    let w = watch_from(seen(0.0, 0.0, 0))
+    // A process that is slow to start, and a script that hardly gets a turn.
+    assert judge(mut w, seen(20.0, 0.01, 0)) == Verdict.Wait
+    assert judge(mut w, seen(45.0, 0.02, 1)) == Verdict.Wait
+    assert judge(mut w, seen(70.0, 0.05, 1)) == Verdict.Wait
+    // A process that hangs, which no script can cause.
+    assert judge(mut w, seen(99.0, 0.05, 1)) == Verdict.Wait
+    assert judge(mut w, seen(100.0, 0.05, 1)) == Verdict.End { script: -1 }
+}
+
+test "memory only counts against the script that took it" {
+    let full = GuionState { footprint: MAX_FOOTPRINT + 1, before: MAX_FOOTPRINT - 1000, ..seen(0.01, 0.01, 1) }
+    let w = watch_from(seen(0.0, 0.0, 1))
+    // The script that runs only added the last drop.
+    assert judge(mut w, full) == Verdict.End { script: -1 }
+    assert judge(mut w, GuionState { before: MAX_FOOTPRINT / 2, ..full }) == Verdict.End { script: 0 }
+    // Another one of the same request had taken most of it.
+    assert judge(mut w, GuionState { took: MAX_FOOTPRINT / 2, hog: 7, ..full }) == Verdict.End { script: 7 }
 }
 
 test "scripts have the time zone of the system" {

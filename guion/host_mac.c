@@ -10,6 +10,7 @@
 #include <libproc.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <poll.h>
 #include <pthread.h>
@@ -21,8 +22,10 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,8 +42,14 @@ typedef struct {
     _Atomic int32_t script;  // number of the script that runs, or -1
     _Atomic int32_t turn;    // changes whenever a script starts to run
     _Atomic int32_t stop;    // the turn that has to end
-    int32_t pad;
+    _Atomic int32_t hog;     // the script that took the most memory in a command of this request
+    _Atomic uint64_t took;   // how much it took
+    _Atomic uint64_t before; // memory of the process when the last command started
 } GuionBoard;
+// The second process ends by itself with this much memory, if a host without a turn to look has not
+// ended it with half of it. It looks after every slice of processor that it uses.
+#define WORKER_MEMORY (512ull * 1024 * 1024)
+#define WORKER_SLICE_US 20000
 
 // ---- the second process ------------------------------------------------------------------------
 
@@ -88,7 +97,40 @@ static void reply(JSContextRef ctx, JSValueRef value, bool failed) {
     free(text);
 }
 
-static void *serve(void *board) {
+static uint64_t footprint(void) {
+    struct rusage_info_v2 use;
+    return proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *)&use) ? 0 : use.ri_phys_footprint;
+}
+
+// The same for much less time, but a signal cannot ask for it.
+static uint64_t memory(void) {
+    task_vm_info_data_t info = {0};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n);
+    return info.phys_footprint;
+}
+
+static void look_at_memory(int signal) {
+    (void)signal;
+    int kept = errno;
+    if (footprint() > WORKER_MEMORY) _exit(1);
+    errno = kept;
+}
+
+// Runs the next command, and notes the memory that its script takes.
+static JSValueRef next(JSContextRef ctx, JSObjectRef run, GuionBoard *board, const JSValueRef *arg, JSValueRef *error) {
+    JSValueRef value = JSObjectCallAsFunction(ctx, run, NULL, arg ? 1 : 0, arg, error);
+    uint64_t before = atomic_load(&board->before), after = memory();
+    if (after > before && after - before > atomic_load(&board->took)) {
+        atomic_store(&board->took, after - before);
+        atomic_store(&board->hog, atomic_load(&board->script));
+    }
+    atomic_store(&board->before, after);
+    return value;
+}
+
+static void *serve(void *shared) {
+    GuionBoard *board = shared;
     JSGlobalContextRef ctx = JSGlobalContextCreate(NULL);
     JSObjectRef run = NULL;
     for (int idle = 0;;) {
@@ -126,10 +168,13 @@ static void *serve(void *board) {
             value = NULL;
         } else {
             JSValueRef arg = JSValueMakeString(ctx, s);
-            value = JSObjectCallAsFunction(ctx, run, NULL, 1, &arg, &error);
+            atomic_store(&board->hog, -1);
+            atomic_store(&board->took, 0);
+            atomic_store(&board->before, memory());
+            value = next(ctx, run, board, &arg, &error);
             // It returns `true` between commands: promises settle there, on the account of the
             // script that made them.
-            while (!error && JSValueIsBoolean(ctx, value)) value = JSObjectCallAsFunction(ctx, run, NULL, 0, NULL, &error);
+            while (!error && JSValueIsBoolean(ctx, value)) value = next(ctx, run, board, NULL, &error);
         }
         JSStringRelease(s);
         reply(ctx, error ? error : value, error != NULL);
@@ -156,6 +201,9 @@ __attribute__((constructor)) static void guion_worker(void) {
     if (board == MAP_FAILED) _exit(1);
     close(WORKER_BOARD);
     signal(SIGPIPE, SIG_IGN);
+    struct sigaction look = {.sa_handler = look_at_memory, .sa_flags = SA_RESTART};
+    struct itimerval slice = {{0, WORKER_SLICE_US}, {0, WORKER_SLICE_US}};
+    if (!footprint() || sigaction(SIGVTALRM, &look, NULL) || setitimer(ITIMER_VIRTUAL, &slice, NULL)) _exit(1);
     // No script runs out of the sandbox.
     if (open("/private/etc/passwd", O_RDONLY) >= 0) _exit(1);
     pthread_attr_t attr;
@@ -188,9 +236,9 @@ typedef struct {
 // error, 4 the process has ended.
 typedef struct {
     double now, cpu;
-    uint64_t footprint, size;
-    int32_t script, turn;
-    uint32_t flags, pad;
+    uint64_t footprint, before, took, size;
+    int32_t script, hog, turn;
+    uint32_t flags;
 } GuionState;
 
 static void free_host(GuionHost *h) {
@@ -306,6 +354,8 @@ uint64_t guion_start(int32_t *code) {
 
 static double now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
 
+enum { SEND_MS = 30000 };
+
 static bool put(GuionHost *h, const void *data, size_t n) {
     for (const uint8_t *p = data; n;) {
         ssize_t sent = write(h->fd, p, n);
@@ -313,7 +363,8 @@ static bool put(GuionHost *h, const void *data, size_t n) {
         if (sent < 0 && errno == EINTR) continue;
         if (sent == 0 || errno != EAGAIN) return false;
         struct pollfd w = {.fd = h->fd, .events = POLLOUT};
-        if (poll(&w, 1, 2000) == 0) return false;
+        // The other process may still be starting. If it ended, this does not wait.
+        if (poll(&w, 1, SEND_MS) == 0) return false;
     }
     return true;
 }
@@ -373,6 +424,9 @@ void guion_wait(uint64_t host, int32_t ms, uint64_t max, GuionState *s) {
     }
     s->script = atomic_load(&h->board->script);
     s->turn = atomic_load(&h->board->turn);
+    s->hog = atomic_load(&h->board->hog);
+    s->took = atomic_load(&h->board->took);
+    s->before = atomic_load(&h->board->before);
     s->now = now();
 }
 

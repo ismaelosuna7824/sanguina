@@ -1,8 +1,10 @@
 name: Release for Windows
 
-# Adds the files for Windows to a release that exists. Started by hand on its tag:
-# gh workflow run release-windows.yml --ref v1.2.3
-on: workflow_dispatch
+# The files for Windows, for the same release as those of release.yml: the first to end makes it.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -123,5 +125,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $files = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'release') | ForEach-Object FullName
+          gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE) {
+            gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --verify-tag --latest=false --title "Sanguina $($env:GITHUB_REF_NAME -replace '^v')" --generate-notes
+          }
           gh release upload $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

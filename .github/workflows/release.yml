@@ -1,8 +1,12 @@
 name: Release
 
+# The files for macOS. Machines with macOS are scarce, so the ones for Windows (release-windows.yml) do not wait
+# for these: the first to end makes the release and the other adds to it. By hand, on main, it makes the files of a
+# tag whose program is the same as that of main.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,9 +36,18 @@ jobs:
       - name: Check that the tag is the version of the application
         run: |
           version="$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' gestor/name.blood)"
-          if [[ -z "$version" || "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::The tag has to be v$version, the VERSION in gestor/name.blood"
-            exit 1
+          if [[ -z "$version" ]]; then echo "::error::No VERSION in gestor/name.blood"; exit 1; fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+              echo "::error::The tag has to be v$version, the VERSION in gestor/name.blood"
+              exit 1
+            fi
+          else
+            git fetch --quiet --depth 1 origin "refs/tags/v$version"
+            if ! git diff --quiet FETCH_HEAD HEAD -- . ':(exclude).github' ':(exclude)README.md' ':(exclude)docs'; then
+              echo "::error::The program is not that of the tag v$version"
+              exit 1
+            fi
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
@@ -91,5 +104,10 @@ jobs:
           printf '%s\n' "${template//@REPO@/$GITHUB_REPOSITORY}" > "$RUNNER_TEMP/notes.md"
           kind=--latest
           if [[ "$VERSION" == *-* ]]; then kind=--prerelease; fi
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release/* --repo "$GITHUB_REPOSITORY" --verify-tag "$kind" \
-            --title "Sanguina $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+          if ! gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+              --title "Sanguina $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+          fi
+          gh release upload "v$VERSION" "$RUNNER_TEMP"/release/* --repo "$GITHUB_REPOSITORY"
+          # Installed copies look at the latest release, so it becomes that once their files are there.
+          gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" "$kind"

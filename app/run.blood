@@ -16,7 +16,14 @@ pub fn play(mut x: Session, o: Options) needs {
         .Shader => run_shader(mut x, src.path, o.given)?
         .Image => run_image(mut x, src.path)?
         .Video => run_video(mut x, src.path)?
-        .Page | .PageVideo => run_page(mut x, src)?
+        .Page | .PageVideo => {
+            if std.os.target() is .Windows && src.kind == .PageVideo {
+                // Windows plays them by itself with an extension of its store that most PCs have. The page has its own decoders.
+                let played = try run_video(mut x, std.path.join(src.root, src.entry))
+                if played is .Err(e) { if !(e.cause is .BrokenVideo | .UnsupportedVideo) { fail failure(e.cause, e.detail) } } else { return }
+            }
+            run_page(mut x, src)?
+        }
         .Scene | .Model | .Music => {
             Host.canvas(x.now.fps)
             let c = x.first()

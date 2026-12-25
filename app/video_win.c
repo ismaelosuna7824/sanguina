@@ -77,9 +77,14 @@ int32_t movie_open(const uint8_t *path, size_t n, uint32_t *w, uint32_t *h) {
         hr = IMFMediaEngine_SetSource(V.engine, url.text);
     }
     RELEASE(factory); RELEASE(a); RELEASE(locks);
-    if (FAILED(hr) || WaitForSingleObject(V.opened, 15000) != WAIT_OBJECT_0 || movie_has_failed()) return E_BROKEN_VIDEO;
     DWORD cx = 0, cy = 0;
-    if (!IMFMediaEngine_HasVideo(V.engine) || FAILED(IMFMediaEngine_GetNativeVideoSize(V.engine, &cx, &cy)) || !cx || !cy) return E_BROKEN_VIDEO;
+    if (FAILED(hr) || WaitForSingleObject(V.opened, 15000) != WAIT_OBJECT_0 || movie_has_failed() || !IMFMediaEngine_HasVideo(V.engine) ||
+        FAILED(IMFMediaEngine_GetNativeVideoSize(V.engine, &cx, &cy)) || !cx || !cy) {
+        // A page may still play it, and then nothing of this stays.
+        if (V.engine) IMFMediaEngine_Shutdown(V.engine);
+        RELEASE(V.more); RELEASE(V.engine); RELEASE(V.manager); RELEASE(V.device);
+        return E_BROKEN_VIDEO;
+    }
     *w = cx;
     *h = cy;
     return 0;

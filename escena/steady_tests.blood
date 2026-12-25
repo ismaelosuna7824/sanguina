@@ -63,6 +63,8 @@ test "steady scenes with the same seed draw the same" {
 }
 
 test "a frame of a steady scene shows its videos at its own time" {
+    // Windows has no videos inside a scene yet.
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemEnv, std.sys.SystemFs, grafica.Metal, guion.Js } {
         let g = grafica.Gpu.open()?
         defer grafica.Gpu.close(move g)

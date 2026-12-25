@@ -176,6 +176,9 @@ static void on_message(uint32_t ident, void *view, void *args) {
 // Only the entry of a wallpaper without a page of its own is asked here.
 static void on_request(uint32_t ident, void *view, void *args) {
     (void)ident; (void)view;
+    // The page of a video asks for the video under the same address, and that comes from the folder.
+    int context = 0;
+    if (FAILED(CALL(args, 7, (void *, int *), &context)) || context != 1) return;
     __typeof__(&CreateStreamOnHGlobal) new_stream = (void *)GetProcAddress(GetModuleHandleW(L"combase.dll"), "CreateStreamOnHGlobal");
     IStream *stream = NULL;
     void *response = NULL;

@@ -96,11 +96,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
             return 2
         }
         // Only macOS has a lock screen that plays our movies.
-        if std.os.target() is .Windows && o.recording is .Some(_) {
-            std.sys.Stdio.eprintln("fondo: ${failure(.BadArgument, "bloqueo").say(l)}")
-            return 2
-        }
-        if o.recording is .Some(what) {
+        if std.os.target() is .Windows {
+            if o.recording is .Some(_) {
+                std.sys.Stdio.eprintln("fondo: ${failure(.BadArgument, "bloqueo").say(l)}")
+                return 2
+            }
+        } else if o.recording is .Some(what) {
             try { let _ = record(o, what)? } catch {
                 Cancelled {} => { return 1 }
                 Failure { cause, detail } => {

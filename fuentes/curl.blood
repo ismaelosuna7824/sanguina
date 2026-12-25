@@ -1,4 +1,4 @@
-/// HTTPS requests through the `curl` of the system (system trust store and proxy settings). Only
+/// HTTPS requests through the system `/usr/bin/curl` (system trust store and proxy settings). Only
 /// `https://` URLs are accepted, also across redirects.
 namespace fuentes.curl
 
@@ -8,35 +8,17 @@ pub const USER_AGENT: str = if std.os.target() is .Windows { "sanguina/0.1.0 (Wi
 priv const TRAILER: str = "fuentes-final "
 /// How often a silent transfer looks at its cancellation.
 priv const TICK_NS: u64 = 100_000_000
-/// More headers than any server sends, where they arrive with the body.
-priv const MAX_HEADERS: u64 = 1_048_576
 
 /// Arguments shared by every request. `url` must already be checked with [[check_url]]; it follows
 /// `--` so it is never read as an option. `-q` must come first: it stops curl from reading
 /// `~/.curlrc`, which could add `--insecure` or a proxy. `--globoff` keeps `{}` and `[]` in a URL
 /// from naming more than one request. Headers and the final URL go to stderr, the body to stdout.
-///
-/// On Windows nothing names the stderr of curl, so there the headers come before the body.
 pub fn args(url: str, timeout_s: u64, extra: Vec<str>) -> Vec<str> {
-    if std.os.target() is .Windows { return windows_args(url, timeout_s, extra) }
     let out: Vec<str> = [
         "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--fail", "--silent",
         "--show-error", "--location", "--max-redirs", "5", "--max-time",
-        "${std.num.max(timeout_s, 1u64)}", "--user-agent", USER_AGENT, "--globoff", "--dump-header",
-        "/dev/stderr", "--write-out", "%{stderr}\\n$TRAILER%{http_code} %{url_effective}\\n",
-    ]
-    for e in extra { out.push(e.clone()) }
-    out.push("--")
-    out.push(url.clone())
-    out
-}
-
-priv fn windows_args(url: str, timeout_s: u64, extra: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = [
-        "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--fail", "--silent",
-        "--show-error", "--location", "--max-redirs", "5", "--max-time",
-        "${std.num.max(timeout_s, 1u64)}", "--user-agent", USER_AGENT, "--globoff", "--include",
-        "--suppress-connect-headers", "--write-out", "%{stderr}\\n$TRAILER%{http_code} %{url_effective}\\n",
+        "${std.num.max(timeout_s, 1u64)}", "--user-agent", USER_AGENT, "--globoff", if std.os.target() is .Windows { "--verbose" } else { "--dump-header" },
+        if std.os.target() is .Windows { "--no-progress-meter" } else { "/dev/stderr" }, "--write-out", "%{stderr}\\n$TRAILER%{http_code} %{url_effective}\\n",
     ]
     for e in extra { out.push(e.clone()) }
     out.push("--")
@@ -187,7 +169,6 @@ priv fn Transfer.open(url: str, argv: Vec<str>, form: str, max_bytes: u64) -> Tr
 
 /// Reads one piece of the body onto `into`, waiting [[TICK_NS]] at most.
 priv fn Transfer.next(mut t: Transfer, mut into: std.bytes.Bytes) -> Step fails { fuentes.Error } {
-    if std.os.target() is .Windows && t.received == 0 { return t.next_after_headers(mut into)? }
     let n = try { t.child.read_stdout_within(mut into, TICK_NS)? } catch {
         std.sys.IoError { kind: .TimedOut, .. } => return .Idle,
         e => fail fuentes.Error.local("curl read failed", e),
@@ -196,34 +177,13 @@ priv fn Transfer.next(mut t: Transfer, mut into: std.bytes.Bytes) -> Step fails 
     if t.received == 0 {
         // Headers are flushed before the body starts.
         let _ = try t.child.read_stderr_within(mut t.notes, 0)
-        t.total = content_length(std.text.from_utf8_lossy(t.notes))
+        t.total = content_length(if std.os.target() is .Windows { ventanas_sistema.headers(std.text.from_utf8_lossy(t.notes)) } else { std.text.from_utf8_lossy(t.notes) })
     }
     t.received += n
     if t.received > t.max_bytes || t.total > t.max_bytes {
         fail .TooLarge { why: "response from `${t.url}` is larger than ${t.max_bytes} bytes" }
     }
     .Data
-}
-
-/// [[Transfer.next]] while the headers of `--include` arrive, which go to the notes.
-priv fn Transfer.next_after_headers(mut t: Transfer, mut into: std.bytes.Bytes) -> Step fails { fuentes.Error } {
-    let n = try { t.child.read_stdout_within(mut t.notes, TICK_NS)? } catch {
-        std.sys.IoError { kind: .TimedOut, .. } => return .Idle,
-        e => fail fuentes.Error.local("curl read failed", e),
-    }
-    if n == 0 { return .End }
-    let .Some(at) = fuentes.windows.body_start(t.notes) else {
-        if t.notes.len() > MAX_HEADERS { fail .TooLarge { why: "the headers from `${t.url}` are too large" } }
-        return .Idle
-    }
-    t.received = t.notes.len() - at
-    into.push_bytes(t.notes.view_of()[at..t.notes.len()].to_vec())
-    t.notes.truncate(at)
-    t.total = fuentes.windows.content_length(std.text.from_utf8_lossy(t.notes))
-    if t.received > t.max_bytes || t.total > t.max_bytes {
-        fail .TooLarge { why: "response from `${t.url}` is larger than ${t.max_bytes} bytes" }
-    }
-    if t.received == 0 { .Idle } else { .Data }
 }
 
 priv fn Transfer.abort(move t: Transfer) needs { std.sys.Process } {

@@ -1,0 +1,29 @@
+namespace ventanas_gestor
+
+test "an application is the folder of its program" {
+    assert place("C:/Users/me/Programs/Sanguina/sanguina.exe", "x") == .Some(("C:/Users/me/Programs/Sanguina", "C:/Users/me/Programs/.x.update"))
+    for bad in ["C:/x/gestor.exe", "C:/x/Sanguina.exe", "sanguina.exe", "/sanguina.exe", ""] { assert place(bad, "x") is .None }
+}
+
+test "a manifest of Windows names its own least version" {
+    let good = "{\"version\":\"1.0.1\",\"minimum_windows\":\"10.0.17763\",\"file\":\"f.zip\",\"size\":10,\"sha256\":\"aa\"}"
+    assert read_manifest(good) is .Some((version, least, file, 10, hash)) && version == "1.0.1" && least == "10.0.17763" && file == "f.zip" && hash == "aa"
+    for bad in ["", "[]", good.replace("minimum_windows", "minimum_macos"), good.replace("10,", "-1,")] { assert read_manifest(bad) is .None }
+}
+
+test "starting with the session of a folder of its own never reaches the registry" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        let on = false
+        let program = "C:/Some folder/sanguina.exe"
+        assert set_start_with_session("", program, true, mut on) is .Some(_) && !on
+        assert set_start_with_session("/data/home", program, false, mut on) is .None && !std.sys.Fs.exists("/data")?
+        assert set_start_with_session("/data/home", program, true, mut on) is .None && on && starts_with_session("/data/home")
+        assert std.sys.Fs.read_text("/data/home/run.txt")? == "\"C:\\Some folder\\sanguina.exe\" --minimizado"
+        assert set_start_with_session("/data/home", program, false, mut on) is .None && !on && !starts_with_session("/data/home")
+        // The real one is what the application said at its start.
+        std.sys.Env.Test.set("USERPROFILE", "C:\\Users\\me")
+        assert !starts_with_session("C:\\Users\\me")
+        std.sys.Env.Test.set(STARTS, "1")
+        assert starts_with_session("C:\\Users\\me") && !starts_with_session("/data/home")
+    }
+}

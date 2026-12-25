@@ -20,10 +20,12 @@ static struct {
     HWND window;                 // never shown: it hears the system and the icon of the taskbar
     UINT taskbar_created;
     WCHAR *root, *name;
+    bool is_spanish;             // of the few texts that are written here
     NOTIFYICONDATAW tray;
     HICON icon, dim;
     Bytes menu;                  // the entries as they came: id, title, id, title
     bool has_tray;
+    ULONGLONG rest_at;           // when `rest` is due, or 0
 } A;
 
 // ---- bytes and texts -------------------------------------------------------------------------------
@@ -101,6 +103,18 @@ void gestor_wake(void) { if (A.woken) SetEvent(A.woken); }
 
 void gestor_on_main(void (*work)(void *), void *data) { PostMessageW(A.window, WM_WORK, (WPARAM)work, (LPARAM)data); }
 
+void gestor_rest(void) { A.rest_at = GetTickCount64() + 3000; }
+
+// What was needed to start, or for the window that closed, is not needed again.
+static void rest(void) {
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION how = {.Version = HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION};
+    A.rest_at = 0;
+    if (gestor_window()) return;
+    HeapSetInformation(NULL, HeapOptimizeResources, &how, sizeof how);
+    HeapCompact(GetProcessHeap(), 0);
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
 void gestor_app_wait(double seconds) {
     ULONGLONG end = GetTickCount64() + (ULONGLONG)(MIN(MAX(seconds, 0), 86400) * 1000);
     for (bool woken = false;;) {
@@ -111,8 +125,9 @@ void gestor_app_wait(double seconds) {
             DispatchMessageW(&m);
         }
         ULONGLONG now = GetTickCount64();
+        if (A.rest_at && now >= A.rest_at) rest();
         if (woken || A.first || now >= end) return;
-        DWORD got = MsgWaitForMultipleObjectsEx(A.woken ? 1 : 0, &A.woken, (DWORD)(end - now), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        DWORD got = MsgWaitForMultipleObjectsEx(A.woken ? 1 : 0, &A.woken, (DWORD)((A.rest_at ? MIN(end, A.rest_at) : end) - now), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         woken = got == WAIT_OBJECT_0 && A.woken;
         if (got == WAIT_FAILED) return;
     }
@@ -217,6 +232,78 @@ static LRESULT CALLBACK on_message(HWND window, UINT message, WPARAM w, LPARAM l
     }
 }
 
+// ---- what the registry says ----------------------------------------------------------------------------
+
+// Reads a text; empty when there is none.
+static void registry_text(HKEY root, const WCHAR *key, const WCHAR *name, WCHAR *out, DWORD chars) {
+    DWORD size = chars * sizeof *out;
+    if (RegGetValueW(root, key, name, RRF_RT_REG_SZ, NULL, out, &size)) *out = 0;
+}
+
+// Adds the folders of the Steam client to `STEAM_PATH`, which can name several here.
+static void find_steam(void) {
+    static const struct { HKEY root; const WCHAR *key, *name; } PLACES[] = {
+        {HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath"},
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", L"InstallPath"},
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath"},
+    };
+    WCHAR all[8192] = L"", one[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"STEAM_PATH", all, 4096);
+    if (n >= 4096) return;
+    for (int i = 0; i < 3; i++) {
+        registry_text(PLACES[i].root, PLACES[i].key, PLACES[i].name, one, MAX_PATH);
+        if (!*one) continue;
+        if (*all) wcscat(all, L";");
+        wcscat(all, one);
+    }
+    if (*all) SetEnvironmentVariableW(L"STEAM_PATH", all);
+}
+
+// Tells the rest of the program, in the variable that `ventanas_gestor/session.blood` reads, whether the
+// session starts it. After the folder of the application moved, the value starts the program that runs now.
+static void find_start(void) {
+    static const WCHAR RUN[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", APPROVED[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+    WCHAR command[2048], program[1024], self[1024];
+    BYTE state[16] = {0};
+    DWORD size = sizeof state, n = GetModuleFileNameW(NULL, self, ARRAYSIZE(self));
+    registry_text(HKEY_CURRENT_USER, RUN, A.name, command, ARRAYSIZE(command));
+    if (*command == '"' && n && n < ARRAYSIZE(self)) {
+        wcsncpy(program, command + 1, ARRAYSIZE(program) - 1);
+        program[ARRAYSIZE(program) - 1] = 0;
+        program[wcscspn(program, L"\"")] = 0;
+        // A program that is there, or a run on a data folder of its own, leaves it alone.
+        WCHAR usual[MAX_PATH] = L"";
+        ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Sanguina", usual, MAX_PATH);
+        if (GetFileAttributesW(program) == INVALID_FILE_ATTRIBUTES && !_wcsicmp(usual, gestor_root())) {
+            swprintf(command, ARRAYSIZE(command), L"\"%ls\" --minimizado", self);
+            RegSetKeyValueW(HKEY_CURRENT_USER, RUN, A.name, REG_SZ, command, (DWORD)((wcslen(command) + 1) * sizeof *command));
+        }
+    }
+    // The Task Manager turns it off without touching the value: the first byte is odd then.
+    bool is_off = !RegGetValueW(HKEY_CURRENT_USER, APPROVED, A.name, RRF_RT_REG_BINARY, NULL, state, &size) && state[0] & 1;
+    SetEnvironmentVariableW(L"SANGUINA_STARTS_WITH_SESSION", *command && !is_off ? L"1" : L"0");
+}
+
+// The list of programs in the settings of Windows says the version that was installed, also after an update of
+// our own. `id` is the one of the installer.
+static void tell_version(const WCHAR *id) {
+    WCHAR key[256], folder[MAX_PATH], self[1024], known[64], version[64];
+    DWORD n = GetModuleFileNameW(NULL, self, ARRAYSIZE(self)), size;
+    if (!n || n == ARRAYSIZE(self)) return;
+    swprintf(key, ARRAYSIZE(key), L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%ls_is1", id);
+    registry_text(HKEY_CURRENT_USER, key, L"InstallLocation", folder, MAX_PATH);
+    if (!*folder || _wcsnicmp(self, folder, wcslen(folder))) return;
+    void *info = (size = GetFileVersionInfoSizeW(self, NULL)) ? malloc(size) : NULL;
+    VS_FIXEDFILEINFO *v = NULL;
+    UINT length = 0;
+    if (info && GetFileVersionInfoW(self, 0, size, info) && VerQueryValueW(info, L"\\", (void **)&v, &length) && length >= sizeof *v) {
+        swprintf(version, ARRAYSIZE(version), L"%u.%u.%u", HIWORD(v->dwProductVersionMS), LOWORD(v->dwProductVersionMS), HIWORD(v->dwProductVersionLS));
+        registry_text(HKEY_CURRENT_USER, key, L"DisplayVersion", known, ARRAYSIZE(known));
+        if (wcscmp(known, version)) RegSetKeyValueW(HKEY_CURRENT_USER, key, L"DisplayVersion", REG_SZ, version, (DWORD)((wcslen(version) + 1) * sizeof *version));
+    }
+    free(info);
+}
+
 // ---- start -------------------------------------------------------------------------------------------
 
 #define CLASS_NAME L"SanguinaManager"
@@ -228,9 +315,35 @@ static void name_of(const WCHAR *root, WCHAR out[32]) {
     swprintf(out, 32, L"%016llx", hash);
 }
 
+// What Windows calls in a program with a console, and Blood's signals hear. A helper has no console, so it is
+// called here. A program that hears no signals, such as the tests, does not have it.
+extern int32_t blood_win_console_ctrl_handler(uint32_t event);
+int32_t gestor_no_signals(uint32_t event) { (void)event; return 0; }
+#pragma comment(linker, "/alternatename:blood_win_console_ctrl_handler=gestor_no_signals")
+
+// The end of its input asks a helper to stop. The task in it is read elsewhere, so this only looks whether
+// somebody still holds the other end.
+static DWORD WINAPI watch_input(void *input) {
+    while (PeekNamedPipe(input, NULL, 0, NULL, NULL, NULL)) Sleep(100);
+    if (GetLastError() == ERROR_BROKEN_PIPE) blood_win_console_ctrl_handler(CTRL_C_EVENT);
+    return 0;
+}
+
+static void become_helper(void) {
+    static const WCHAR *const PYTHON[] = {L"PYTHONPATH", L"PYTHONHOME", L"PYTHONSTARTUP"};
+    WCHAR folder[MAX_PATH + 1];
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE thread = GetFileType(input) == FILE_TYPE_PIPE ? CreateThread(NULL, 65536, watch_input, input, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL) : NULL;
+    if (thread) CloseHandle(thread);
+    // The tools that it runs start where nobody misses a file, and Python runs no code that these name.
+    if (GetTempPathW(ARRAYSIZE(folder), folder)) SetCurrentDirectoryW(folder);
+    for (int i = 0; i < 3; i++) SetEnvironmentVariableW(PYTHON[i], NULL);
+}
+
 // Tells the program that runs with the data folder `root` to show its window. With `--salir` for `id` it
-// quits instead, and this waits for it.
+// quits instead, and this waits for it. With `--tarea` nobody is told: this one is a helper.
 void gestor_app_poke(const uint8_t *id, size_t idLen, const uint8_t *root, size_t len) {
+    if (idLen == 7 && !memcmp(id, "--tarea", 7)) { become_helper(); return; }
     bool quits = idLen == 7 && !memcmp(id, "--salir", 7);
     WCHAR title[32], *path = gestor_path(root, len);
     if (!path) return;
@@ -259,11 +372,17 @@ void gestor_app_start(const uint8_t *name, size_t nameLen, const uint8_t *id, si
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     // The taskbar keeps its window apart from others, and under this name.
-    if (wide_id) SetCurrentProcessExplicitAppUserModelID(wide_id);
-    free(wide_id);
+    if (wide_id) {
+        SetCurrentProcessExplicitAppUserModelID(wide_id);
+        tell_version(wide_id);
+        free(wide_id);
+    }
     A.woken = CreateEventW(NULL, FALSE, FALSE, NULL);
+    gestor_rest();
     A.root = gestor_path(root, rootLen);
     A.name = gestor_wide(name, nameLen);
+    find_steam();
+    find_start();
     name_of(gestor_root(), title);
     RegisterClassW(&(WNDCLASSW){.lpfnWndProc = on_message, .hInstance = me, .lpszClassName = CLASS_NAME});
     // A window of the desktop, not one only for messages: those hear nothing of displays, Explorer or the end of the session.
@@ -296,12 +415,11 @@ void gestor_main_menu_set(const uint8_t *titles, size_t len) { (void)titles; (vo
 
 // Control and Alt with P, M and N, in the order of `HOTKEYS`.
 int32_t gestor_hotkeys_set(int32_t on) {
+    int32_t set = !on;
     for (int i = 0; i < 3; i++) UnregisterHotKey(A.window, i);
-    for (int i = 0; on && i < 3; i++) {
-        if (RegisterHotKey(A.window, i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (UINT) "PMN"[i])) continue;
-        return gestor_hotkeys_set(0), 0;
-    }
-    return 1;
+    // Another program may have one of them already: that one is lost, not the others.
+    for (int i = 0; on && i < 3; i++) set |= RegisterHotKey(A.window, i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (UINT) "PMN"[i]) != 0;
+    return set;
 }
 
 // ---- panels ----------------------------------------------------------------------------------------
@@ -402,9 +520,12 @@ uint64_t gestor_displays(uint8_t *out, size_t cap) {
     return gestor_hand_over(&text, out, cap);
 }
 
+bool gestor_is_spanish(void) { return A.is_spanish; }
+
 // For this process only.
 void gestor_set_language(const uint8_t *code, size_t len) {
     WCHAR *text = gestor_wide(code, len), list[64] = L"";
+    A.is_spanish = len >= 2 && !memcmp(code, "es", 2);
     if (text) wcsncpy(list, text, 62);
     free(text);
     SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, list, NULL);
@@ -461,11 +582,11 @@ uint64_t gestor_running_apps(uint8_t *out, size_t cap) {
     return gestor_hand_over(&a.text, out, cap);
 }
 
-// Only addresses that a browser or Steam opens: Windows would also start a program that is named here.
+// Only addresses that a browser, Steam or the settings open: Windows would also start a program that is named here.
 int32_t gestor_open_url(const uint8_t *url, size_t len) {
-    static const char *const KNOWN[] = {"https://", "http://", "steam://"};
+    static const char *const KNOWN[] = {"https://", "http://", "steam://", "ms-settings:"};
     bool known = false;
-    for (int i = 0; i < 3; i++) known |= len > strlen(KNOWN[i]) && !_strnicmp((const char *)url, KNOWN[i], strlen(KNOWN[i]));
+    for (int i = 0; i < 4; i++) known |= len > strlen(KNOWN[i]) && !_strnicmp((const char *)url, KNOWN[i], strlen(KNOWN[i]));
     WCHAR *text = known ? gestor_wide(url, len) : NULL;
     bool ok = text && (INT_PTR)ShellExecuteW(NULL, L"open", text, NULL, NULL, SW_SHOWNORMAL) > 32;
     free(text);

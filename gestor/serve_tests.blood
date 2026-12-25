@@ -26,7 +26,7 @@ test "pictures are found by key alone" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-serve")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         write_file("$root/a.png", "x")?
         write_file("$root/a.mp4", "x")?
         let s = Server { assets: "/assets", thumbs: "/t" }
@@ -48,7 +48,7 @@ test "an SVG is sent as it is, small, and unable to run anything" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-svg")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path().clone()
+        let root = slashes(tmp.path())
         write_file("$root/a.SVG", "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")?
         write_file("$root/big.svg", "x".repeat(2_097_153))?
         let s = Server { assets: ASSETS, thumbs: "/t" }

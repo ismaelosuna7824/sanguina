@@ -41,6 +41,21 @@ Sanguina / frame-rust, medians of three rounds.
 | Scene 3085606089 | 226 / 367 | 28 / 61 | 216 / 297 | 128 / 195 | 313 / 514 | 21.8 / 26.1 | 0.0 / 0.0 | 407 / 1045 |
 | Scene 3477054430 | 150 / 255 | 22 / 31 | 147 / 224 | 109 / 149 | 311 / 511 | 12.7 / 13.6 | 0.0 / 0.0 | 290 / 598 |
 
+## The manager
+
+One run each on the same PC, 30 seconds at rest without a wallpaper (20 for Sanguina), with every process of the web view. A single run, so
+small differences mean nothing.
+
+| Sanguina / frame-rust | Private commit, MB | Working set, MB | Private working set, MB | CPU, Mcycles/s | Switches/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Started next to the clock | 4.6 / 3.3 | 0.8 / 15.9 | 0.2 / 1.8 | 0.11 / 0.25 | 0 / 1.0 |
+| Window open | 226 / 201 | 375 / 108 | 96 / 39 | 7.2 / 21.4 | 13 / 77 |
+| Window closed again | 6.2 / 4.9 | 1.5 / 3.5 | 0.6 / 1.1 | 0.11 / 0.18 | 0 / 2.0 |
+
+frame-rust has less private commit in every state, and less memory with its window open, where it empties working sets. The two windows did not
+show the same screen. Sanguina empties its own working set once, three seconds after it starts or its window closes, so its two small working
+sets are the result of that and not of needing less.
+
 ## How
 
 - Windows 11, Ryzen 7 5700X, GeForce RTX 3080, displays of 3440x1440 and 1920x1080, both covered by the wallpaper, 30 fps, without sound,
@@ -54,5 +69,4 @@ Sanguina / frame-rust, medians of three rounds.
 - The first frame is when the window of Sanguina is visible, which waits for it, and the `--ready-event` of frame-rust.
 - The power of the whole graphics card (`nvidia-smi`) differs by less than 5 % in scenes. The processor gives its own only to a driver.
 - No picture test yet: the scenes were not compared with captures of macOS by number.
-- Not measured: covered, paused, closed to the tray against frame-rust (Sanguina there: 4.5 MB private commit, 11.5 MB working set),
-  shaders, Live2D, Now Playing, an hour without growth.
+- Not measured: covered, paused, shaders, Live2D, Now Playing, an hour without growth.

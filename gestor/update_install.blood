@@ -19,13 +19,7 @@ pub struct Place {
 }
 
 /// The application that `program` belongs to; `.None` for a program outside of one.
-pub fn Place.of(program: str) -> Option<Place> {
-    if std.os.target() is .Windows {
-        // There the application is the folder with the program.
-        let dir = parent_dir(program)?
-        if file_name(program) != "sanguina.exe" { return .None }
-        return .Some(Place { app: dir, work: std.path.join(parent_dir(dir)?, ".$APP_ID.update") })
-    }
+pub fn Place.of(program: str) -> Option<Place> { if std.os.target() is .Windows { return if ventanas_gestor.place(program, APP_ID) is .Some((app, work)) { .Some(Place { app, work }) } else { .None } }
     let app = ancestor(program, 3)?
     if !app.ends_with(".app") || parent_dir(program) != .Some("$app/Contents/MacOS") { return .None }
     let parent = parent_dir(app)?
@@ -33,7 +27,7 @@ pub fn Place.of(program: str) -> Option<Place> {
 }
 
 /// The new application, and after the change the old one.
-pub fn Place.staged(p: Place) -> str { std.path.join(p.work, if std.os.target() is .Windows { "new/$APP_NAME" } else { "new/$APP_NAME.app" }) }
+pub fn Place.staged(p: Place) -> str { if std.os.target() is .Windows { return std.path.join(p.work, "new/$APP_NAME") }; std.path.join(p.work, "new/$APP_NAME.app") }
 
 /// Deletes what an update left; never follows a link.
 pub fn Place.clear(p: Place) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(p.work) }
@@ -56,7 +50,7 @@ pub fn Place.prepare(p: Place) needs { std.sys.Fs } fails { UpdateError } {
 priv fn fetch(url: str, dest: str, max: u64, timeout_s: u64, follow: |str| -> bool, cancelled: || -> bool, on_bytes: |u64| -> ()) needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
     let at = url.clone()
     for _ in 0..HOPS {
-        let cmd = std.sys.command(if std.os.target() is .Windows { "curl.exe" } else { "/usr/bin/curl" })
+        let cmd = std.sys.command("/usr/bin/curl")
         // `-q` first keeps the user's `.curlrc` out; without `--location` curl follows nothing.
         cmd.args = [
             "-q", "--proto", "=$UPDATE_PROTOCOL", "--tlsv1.2", "--silent", "--show-error", "--globoff",
@@ -107,7 +101,7 @@ priv fn bytes_in(path: str) -> u64 needs { std.sys.Fs } {
 }
 
 /// Asks GitHub for a release after `current`.
-pub fn check_release(prereleases: bool, current: str, folder: str, cancelled: || -> bool) -> Option<Offer> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+pub fn check_release(prereleases: bool, current: str, folder: str, cancelled: || -> bool) -> Option<Offer> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } { if std.os.target() is .Windows { let (json, code, detail) = ventanas_gestor.fetch_text(releases_url(prereleases), std.path.join(folder, "releases.json"), MAX_RELEASES_BYTES, "$APP_NAME/$VERSION", { to => to.starts_with("$UPDATE_API/") }, cancelled); if code == "server" && detail == "404" { return .None }; if !code.is_empty() { fail refused(code, detail) }; return pick_release(json, prereleases, current)? }
     try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail refused("disk", "$e") }
     let file = std.path.join(folder, "releases.json")
     let _ = try std.sys.Fs.remove(file)
@@ -124,7 +118,7 @@ pub fn check_release(prereleases: bool, current: str, folder: str, cancelled: ||
 
 /// Downloads version `offered`, checks it and leaves it ready in [[Place.staged]]. `say` hears the
 /// stage, `downloading`, `verifying` or `unpacking`, and the bytes that are there of how many.
-pub fn prepare_update(place: Place, offered: str, current: str, cancelled: || -> bool, say: |str, u64, u64| -> ()) needs { Platform, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+pub fn prepare_update(place: Place, offered: str, current: str, cancelled: || -> bool, say: |str, u64, u64| -> ()) needs { Platform, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } { if std.os.target() is .Windows { if Version.parse(offered) is .None { fail refused("manifest", "") }; place.prepare()?; errdefer place.clear(); let (raw, signature, why, detail) = ventanas_gestor.fetch_manifest(release_file_url(offered, MANIFEST_NAME), place.work, MAX_MANIFEST_BYTES, "$APP_NAME/$VERSION", { u => is_release_host(u) }, cancelled); if !why.is_empty() { fail refused(why, detail) }; let m = accept_manifest(raw, signature, UPDATE_KEY, offered, current)?; let zip = std.path.join(place.work, "update.zip"); say("downloading", 0, m.size); let (code, status) = ventanas_gestor.fetch(release_file_url(offered, ventanas_gestor.update_file(offered)), zip, m.size, 1800, "$APP_NAME/$VERSION", { u => is_release_host(u) }, cancelled, { n => say("downloading", n, m.size) }); if !code.is_empty() { fail refused(code, status) }; install_archive(place, m, zip, cancelled, say)?; return }
     if Version.parse(offered) is .None { fail refused("manifest", "") }
     place.prepare()?
     errdefer place.clear()
@@ -169,12 +163,7 @@ pub fn install_archive(place: Place, m: Manifest, zip: str, cancelled: || -> boo
 
 /// Whether `app` is this application in `version`, whole, and able to run here.
 pub fn check_bundle(app: str, version: str) needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
-    if !is_real_dir(app) { fail refused("bundle", "") }
-    if std.os.target() is .Windows {
-        if !is_file(std.path.join(app, "fondo.exe")) { fail refused("bundle", "fondo.exe") }
-        if run_quietly(std.path.join(app, "sanguina.exe"), ["--comprobar"]) is .Some(said) && trim(said) == version { return }
-        fail refused("broken", "")
-    }
+    if !is_real_dir(app) { fail refused("bundle", "") }; if std.os.target() is .Windows { let (code, detail) = ventanas_gestor.check_application(app, version); if code.is_empty() { return }; fail refused(code, detail) }
     let program = std.path.join(app, "Contents/MacOS/${std.text.ascii_lower_str(APP_NAME)}")
     let plist = std.path.join(app, "Contents/Info.plist")
     for (key, want) in [("CFBundleIdentifier", APP_ID.clone()), ("CFBundleShortVersionString", version.clone()), ("CFBundleExecutable", file_name(program))] {

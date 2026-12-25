@@ -1,0 +1,57 @@
+namespace ventanas_sistema
+
+test "steam folders keep the order: chosen, ours, then the usual ones" {
+    let found = steam_roots(.Some("c:/program files (x86)/steam; D:\\Games\\Steam ;;"), .Some("E:\\Data\\steam"))
+    assert found[0..4] == ["c:\\program files (x86)\\steam", "D:\\Games\\Steam", "E:\\Data\\steam", "C:\\Program Files\\Steam"]
+    // The registry and the usual place are the same folder.
+    assert found.len() == 12
+    assert steam_roots(.None, .None)[0] == "C:\\Program Files (x86)\\Steam"
+}
+
+test "our files live under local application data" {
+    provide { std.sys.Env.Test } {
+        assert folder("") is .None
+        std.sys.Env.Test.set("LOCALAPPDATA", "relative")
+        assert folder("") is .None
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:\\Users\\me\\AppData\\Local")
+        assert folder("") == .Some("C:/Users/me/AppData/Local/Sanguina")
+        assert folder("logs") == .Some("C:/Users/me/AppData/Local/Sanguina/logs")
+    }
+}
+
+test "tools come from absolute folders, ours first" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.Test.set("TEMP", "C:\\Windows\\Temp")
+        let path = "relative;C:\\Windows\\..\\Windows\\System32;C:\\Windows\\System32"
+        assert find_tool("curl", .None, path) == .Some("C:\\Windows\\System32\\curl.exe")
+        assert find_tool("curl", .None, "") is .None && find_tool("no-such-tool", .Some("C:\\Windows"), path) is .None
+        assert is_program("C:\\Windows\\System32\\curl.exe") && !is_program("curl.exe") && !is_program("C:\\Windows")
+    }
+}
+
+test "the headers of verbose curl read as plain ones" {
+    let said = "* Trying\r\n> GET / HTTP/1.1\r\n< HTTP/1.1 302 Found\r\n< Content-Length: 9\r\n< \r\n< HTTP/1.1 200 OK\r\n< Content-Length: 4\r\n"
+    assert headers(said).contains("\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n")
+}
+
+test "the hash is on the second line of certutil in any language" {
+    let hash = "a1".repeat(32)
+    assert hash_line("Hash SHA256 de x:\r\n${std.text.ascii_upper_str(hash)}\r\nCertUtil: ok\r\n") == hash
+    assert hash_line("CertUtil: -hashfile FAILED") == "" && hash_line("a\r\nb\r\n") == ""
+}
+
+test "the sign-in of .NET is in the same home" {
+    assert isolated_storage("C:/Users/me/Library/Application Support/IsolatedStorage") == "C:/Users/me/AppData/Local/IsolatedStorage"
+    assert isolated_storage("C:\\x\\store") == "C:\\x\\store"
+}
+
+test "a tool runs without env, and where it says" {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["-u", "PYTHONPATH", "-u", "PYTHONHOME", "C:/t/yt-dlp.exe", "-u", "x"]
+    cmd.cwd = "C:/data"
+    let out = without_env(cmd)
+    assert out.program == "C:/t/yt-dlp.exe" && out.args == ["-u", "x"] && out.cwd == "C:/data"
+    cmd.cwd = "/tmp"
+    assert without_env(cmd).cwd.is_empty()
+}

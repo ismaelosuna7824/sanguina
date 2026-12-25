@@ -2,14 +2,15 @@ name: Windows
 
 on:
   push:
-    branches: [windows]
+    branches: [windows, windows-app]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.ref }}
+  group: windows-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -22,8 +23,9 @@ jobs:
   # Windows costs the macOS application nothing: not a function, not a byte.
   macos:
     name: macos unchanged
-    # `bloqueo` needs the SDK of macOS 26.
-    runs-on: macos-26
+    # Once the branch is in `main` there is nothing left to compare.
+    if: github.ref_type != 'tag'
+    runs-on: macos-15
     timeout-minutes: 40
     env:
       BLOOD_MACOS_SHA256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
@@ -46,7 +48,6 @@ jobs:
       - name: Compare with the macOS application before the branch
         run: |
           blood pkg fetch
-          # The last commit of `main` that this branch has; `origin/main` once it is there.
           scripts/macos_unchanged.sh origin/main
 
   test:
@@ -57,12 +58,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { group: data, packages: "formatos biblioteca simulacion fuentes" }
+          - { group: data, packages: "formatos ventanas_sistema biblioteca simulacion fuentes" }
           - { group: shaders, packages: "traductor" }
           - { group: graphics, packages: "grafica live2d sonando" }
           - { group: scenes, packages: "guion escena" }
           - { group: sound, packages: "audio" }
           - { group: application, packages: "fondo" }
+          - { group: manager, packages: "ventanas_gestor gestor" }
+          - { group: package, packages: "" }
     defaults:
       run:
         shell: pwsh
@@ -134,7 +137,12 @@ jobs:
       - name: Fetch the packages in package.lock
         run: blood pkg fetch
 
+      - name: Package, install and uninstall
+        if: matrix.group == 'package'
+        run: scripts/windows/try-package.ps1
+
       - name: Test
+        if: matrix.packages
         run: |
           $failed = @()
           foreach ($package in '${{ matrix.packages }}' -split ' ') {

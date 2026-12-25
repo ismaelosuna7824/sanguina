@@ -41,12 +41,12 @@ test "deleting stays inside the trial folder" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-trial")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = "${tmp.path()}/trial"
-        let outside = "${tmp.path()}/library/keep.mp4"
+        let root = "${slashes(tmp.path())}/trial"
+        let outside = "${slashes(tmp.path())}/library/keep.mp4"
         put(outside)?
         prepare_trial_root(root)?
         put("$root/1/item/wallpaper.mp4")?
-        for bad in [root.clone(), "${tmp.path()}/library", "$root/../library", "$root/1/../../library"] {
+        for bad in [root.clone(), "${slashes(tmp.path())}/library", "$root/../library", "$root/1/../../library"] {
             assert (try remove_in_root(root, bad)) is .Err(_)
         }
         assert is_file(outside)
@@ -57,23 +57,23 @@ test "deleting stays inside the trial folder" {
 }
 
 test "deleting never follows a link out" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-links")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = "${tmp.path()}/trial"
-        let library = "${tmp.path()}/library"
+        let root = "${slashes(tmp.path())}/trial"
+        let library = "${slashes(tmp.path())}/library"
         put("$library/keep.mp4")?
         prepare_trial_root(root)?
-        std.sys.Fs.symlink(library, "$root/link")?
+        put_link(library, "$root/link")?
         assert (try remove_in_root(root, "$root/link/keep.mp4")) is .Err(_)
         put("$root/2/a")?
-        std.sys.Fs.symlink(library, "$root/2/deeper")?
+        put_link(library, "$root/2/deeper")?
         clear_trial_root(root)
         assert is_file("$library/keep.mp4")
         assert std.sys.Fs.list(root)?.is_empty()
         // A trial folder that is a link itself is left alone.
         std.sys.Fs.remove_tree(root)?
-        std.sys.Fs.symlink(library, root)?
+        put_link(library, root)?
         assert (try prepare_trial_root(root)) is .Err(_)
         clear_trial_root(root)
         assert is_file("$library/keep.mp4")
@@ -84,15 +84,15 @@ test "keeping moves the download, and never over a complete one" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-keep")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let library = "${tmp.path()}/downloads"
+        let library = "${slashes(tmp.path())}/downloads"
         put("$library/item/wallpaper.mp4.tmp")?
-        let from = "${tmp.path()}/trial/1/item"
+        let from = "${slashes(tmp.path())}/trial/1/item"
         put("$from/wallpaper.mp4")?
         put("$from/project.json")?
         assert move_into_library(from, library)? == "$library/item"
         assert is_file("$library/item/wallpaper.mp4") && is_file("$library/item/project.json")
         assert !exists(from)
-        let again = "${tmp.path()}/trial/2/item"
+        let again = "${slashes(tmp.path())}/trial/2/item"
         put("$again/project.json")?
         std.sys.write_text("$again/project.json", "newer")?
         assert move_into_library(again, library)? == "$library/item"

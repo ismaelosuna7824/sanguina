@@ -1,11 +1,11 @@
-/// HLSL every library starts with, the counterpart of `runtime.blood`. Only reached on Windows.
+/// HLSL every library starts with, the counterpart of `runtime.blood` of `traductor`. Only reached on Windows.
 ///
 /// A GLSL matrix of `c` columns and `r` rows is an HLSL one of `c` rows and `r` columns: `m[i]` is the
 /// same vector in both, constructors take the same arguments, and `a * b` turns into `mul(b, a)`.
 ///
 /// `LOOPS_WITHOUT_GRADIENTS` is for a second try with a shader whose loops sample textures and do
 /// not unroll: Direct3D refuses the derivatives there, so those textures read their largest level.
-namespace traductor
+namespace ventanas_hlsl
 
 priv const HLSL_RUNTIME: str = r#"
 uint we_at(int i, uint n) { return min((uint)i, n - 1u); }

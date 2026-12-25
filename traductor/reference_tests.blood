@@ -50,10 +50,10 @@ priv fn combo_map(list: Vec<(str, i64)>) -> std.BTreeMap<str, i64> {
 
 priv fn translate_sample(s: Sample) -> Shader fails { Error } { translate_sample_to(s, false)? }
 
-priv fn translate_sample_to(s: Sample, hlsl: bool) -> Shader fails { Error } {
+priv fn translate_sample_to(s: Sample, to_hlsl: bool) -> Shader fails { Error } {
     let vertex = Source { name: "${s.name}.vert", text: s.vertex.clone() }
     let fragment = Source { name: "${s.name}.frag", text: s.fragment.clone() }
-    if hlsl { return translate_hlsl(vertex, fragment, combo_map(s.combos)) { path => include_file(path) }? }
+    if to_hlsl { return ventanas_hlsl.translate(vertex, fragment, combo_map(s.combos)) { path => include_file(path) }? }
     translate(vertex, fragment, combo_map(s.combos)) { path => include_file(path) }?
 }
 

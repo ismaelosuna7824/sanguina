@@ -37,10 +37,8 @@ pub service LockScreen default LockScreen.Live {
     fn saves_power() -> bool
 }
 
-/// Windows lets no program show a movie there, so nothing of `bloqueo` is reached on it.
 pub layer LockScreen.Live: LockScreen needs { LockBridge, bloqueo.Marks, std.sys.Clock, std.sys.Fs } {
-    fn state(p: bloqueo.Place) -> LockState fails { LockError } {
-        if std.os.target() is .Windows { return .NoAerial }
+    fn state(p: bloqueo.Place) -> LockState fails { LockError } { if std.os.target() is .Windows { return .NoAerial }
         let s = try { bloqueo.state(p)? } catch { e => fail disk_error(e) }
         match s.phase {
             .NoList | .NoAerial => .NoAerial,
@@ -50,8 +48,7 @@ pub layer LockScreen.Live: LockScreen needs { LockBridge, bloqueo.Marks, std.sys
             .Damaged { .. } | .Replaced => .Ours { chosen: s.chosen, whole: false },
         }
     }
-    fn install(p: bloqueo.Place, video: str, thumb: str) fails { LockError } {
-        if std.os.target() is .Windows { fail LockError { code: "no_aerial" } }
+    fn install(p: bloqueo.Place, video: str, thumb: str) fails { LockError } { if std.os.target() is .Windows { fail LockError { code: "no_aerial" } }
         if parent_dir(p.backup) is .Some(d) { let _ = try std.sys.Fs.make_dir_all(d) }
         try { bloqueo.install(p, video, thumb, std.sys.Clock.wall().ns)? } catch {
             bloqueo.MacError { why } => fail LockError { code: "disk", detail: why },
@@ -59,8 +56,7 @@ pub layer LockScreen.Live: LockScreen needs { LockBridge, bloqueo.Marks, std.sys
             e => fail store_error(e),
         }
     }
-    fn repair(p: bloqueo.Place, video: str) -> bool fails { LockError } {
-        if std.os.target() is .Windows { return false }
+    fn repair(p: bloqueo.Place, video: str) -> bool fails { LockError } { if std.os.target() is .Windows { return false }
         try { bloqueo.repair(p, .Some(video.clone()), std.sys.Clock.wall().ns)? } catch {
             bloqueo.MacError { why } => fail LockError { code: "disk", detail: why },
             std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }),
@@ -68,7 +64,6 @@ pub layer LockScreen.Live: LockScreen needs { LockBridge, bloqueo.Marks, std.sys
         }
     }
     fn remove(p: bloqueo.Place) fails { LockError } {
-        if std.os.target() is .Windows { return }
         try { bloqueo.remove(p, std.sys.Clock.wall().ns)? } catch {
             std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }),
             e => fail store_error(e),

@@ -5,7 +5,7 @@ namespace traductor
 priv enum Kind { Bool, Int, Uint, Float }
 
 @derive(Copy, Eq)
-priv enum Ty {
+pub enum Ty {
     Void
     /// Scalar when `n` is 1.
     Num { k: Kind, n: u8 }
@@ -18,12 +18,12 @@ priv enum Ty {
     Sampler(Dimension)
 }
 
-priv const BOOL: Ty = .Num { k: .Bool, n: 1 }
-priv const INT: Ty = .Num { k: .Int, n: 1 }
+pub const BOOL: Ty = .Num { k: .Bool, n: 1 }
+pub const INT: Ty = .Num { k: .Int, n: 1 }
 priv const UINT: Ty = .Num { k: .Uint, n: 1 }
 priv const FLOAT: Ty = .Num { k: .Float, n: 1 }
 
-priv fn floats(n: u8) -> Ty { .Num { k: .Float, n } }
+pub fn floats(n: u8) -> Ty { .Num { k: .Float, n } }
 
 @derive(Copy, Eq)
 priv struct ArrayTy { of: Ty, len: u32, bytes: u64 }
@@ -161,7 +161,7 @@ priv struct AttributeDecl { sym: u32, location: u32 }
 @derive(Copy)
 priv struct Meaning { sym: Option<u32> = .None, func: Option<u32> = .None, ty: Option<Ty> = .None }
 
-priv struct Unit {
+pub struct Unit {
     stage: Stage
     text: Text
     names: Names
@@ -200,11 +200,11 @@ priv struct Unit {
     alpha_mode: i64 = 0
 }
 
-priv fn node(u: Unit, id: u32) -> Node { u.nodes[id.to_u64()] }
-priv fn type_of(u: Unit, id: u32) -> Ty { u.nodes[id.to_u64()].ty }
-priv fn name_text(u: Unit, id: u32) -> view str { u.names.text[id.to_u64()] }
+pub fn node(u: Unit, id: u32) -> Node { u.nodes[id.to_u64()] }
+pub fn type_of(u: Unit, id: u32) -> Ty { u.nodes[id.to_u64()].ty }
+pub fn name_text(u: Unit, id: u32) -> view str { u.names.text[id.to_u64()] }
 
-priv fn unit_error(u: Unit, line: u32, kind: Error.Kind, message: str) -> Error {
+pub fn unit_error(u: Unit, line: u32, kind: Error.Kind, message: str) -> Error {
     line_error(u.text, line, kind, message)
 }
 
@@ -213,7 +213,7 @@ priv fn kind_prefix(k: Kind) -> str {
 }
 
 /// GLSL spelling of a type.
-priv fn type_text(u: Unit, ty: Ty) -> str {
+pub fn type_text(u: Unit, ty: Ty) -> str {
     match ty {
         .Void => "void"
         .Num { k, n: 1 } => match k { .Bool => "bool", .Int => "int", .Uint => "uint", .Float => "float" }

@@ -6,7 +6,7 @@ priv const MAX_EXPANSION: u64 = 2_000_000
 priv const MAX_MACRO_NESTING: u64 = 64
 
 @derive(Copy, Eq)
-priv enum P {
+pub enum P {
     OpenParen, CloseParen, OpenBrace, CloseBrace, OpenBracket, CloseBracket
     Semi, Comma, Dot, Colon, Question
     Set, AddSet, SubSet, MulSet, DivSet, RemSet, AndSet, OrSet, XorSet, ShlSet, ShrSet

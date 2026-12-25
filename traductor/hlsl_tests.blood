@@ -381,7 +381,7 @@ test "what HLSL does in another way draws the same" {
 
 test "what Direct3D cannot do is refused with its line" {
     let text = "float n = 0.0;\nbool f() { n += 1.0; return true; }\nvoid main() {\n    for (int i = 0; i < 3; i += (n > 5.0 || f()) ? 1 : 2) {}\n    gl_FragColor = vec4(n);\n}"
-    let r = try translate_stage_hlsl(.Fragment, Source { name: "f", text }, std.BTreeMap.new()) { _ => .None }
+    let r = try ventanas_hlsl.translate_stage(.Fragment, Source { name: "f", text }, std.BTreeMap.new()) { _ => .None }
     let .Err(e) = r else { assert false; return }
     assert e.kind == .Unsupported && e.line == 4
 }

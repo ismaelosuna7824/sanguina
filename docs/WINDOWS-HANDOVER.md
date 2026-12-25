@@ -6,15 +6,14 @@ For whoever goes on with the branch `windows`. The design and its reasons are in
 
 | Package | Windows code | What it answers |
 | --- | --- | --- |
-| `biblioteca` | `windows.blood` | Data folder, registry, Steam's folders. `steam_clients()` has to be added to `STEAM_PATH` by the entry points: `gestor` does not do it yet |
-| `fuentes` | `windows.blood`, constants for tools (moved on `windows-app`) | `curl.exe`, `tar.exe`, `certutil`, `rundll32` |
-| `traductor` | `hlsl.blood`, `hlsl_runtime.blood` | GLSL of Wallpaper Engine to HLSL |
+| `biblioteca`, `fuentes` | in the package `ventanas_sistema` | Data folder, Steam's folders (from `STEAM_PATH`, which `gestor` fills from the registry), `curl.exe`, `tar.exe`, `certutil`, `rundll32` |
+| `traductor` | in the package `ventanas_hlsl` | GLSL of Wallpaper Engine to HLSL |
 | `grafica` | `gpu_win.c`, `font_win.c`, `video_win.c` | Direct3D 11.1, DirectWrite; videos inside a scene fail with a typed error |
 | `escena`, `live2d`, `sonando` | in the package `ventanas` | Their shaders in HLSL |
 | `guion` | `host_win.c`, `quickjs_win.c`, `quickjs/` | Scripts in a second process of the same program, in an AppContainer |
 | `audio` | `audio_win.c`, `ventanas` | WASAPI, media sessions, Media Foundation |
 | `app` (`fondo`) | `host_win.c`, `image_win.c`, `video_win.c`, `host_web_win.c`, `system_win.h`, `ventanas` | The window behind the icons and what is in it |
-| `gestor` | `host_app_win.c`, `host_page_win.c`, `host_child_win.c`, `host_update_win.c`, `windows/` | Events, tray, hotkeys, dialogs, WebView2 window, child processes, updates; texts, icon, resources, installer |
+| `gestor` | `host_app_win.c`, `host_page_win.c`, `host_child_win.c`, `host_update_win.c`, `windows/` | Events, tray, hotkeys, dialogs, WebView2 window, child processes, updates; texts, icon, resources, installer. In Blood, the package `ventanas_gestor`: start with the session, the manifest and the downloads of an update |
 
 `fondo.exe` must not import `user32.dll` or anything that does, or the process of the scripts dies with 0xC0000142: its functions
 are looked up by name (`system_win.h`). `gestor` has no scripts and imports what it likes.
@@ -29,9 +28,14 @@ The rules, from experiments with fresh builds (delete `.blood` first; the increm
   `if std.os.target() is .Windows { ... }; <the line of main>`.
 - `package.blood`, tests and empty files are free.
 
-`grafica`, `escena`, `live2d`, `sonando`, `guion`, `audio` and `app` follow both rules on this branch: the functions of `fondo` add up to the same
-bytes as on `main`, but 20 of them still differ and the file has 448 bytes more. `gestor`, `biblioteca`, `fuentes` and `traductor` are done, byte for byte, on the
-branch `windows-app`, with a script that compares bytes. Merge it, and shape the remaining branches with it.
+`scripts/macos_unchanged.sh [branch]` builds the last commit of `main` that this branch has and this tree at the same path, compares the two
+applications byte for byte, and names the functions that differ. What works and what does not, each measured:
+
+- `if W { return ... };` in front of the first statement of a function, or around a whole condition (`a || (if W { b } else { c })`), keeps the bytes
+  more often than a branch inside of an argument. When no shape does, branch in the callers.
+- No service more in the `needs` of a shared function: `gestor` reads the registry in C and hands it over in environment variables
+  (`STEAM_PATH`, `SANGUINA_STARTS_WITH_SESSION`), and writes it with `reg.exe`.
+- The length of the path and of the output's name are in the signature of the file, so both builds need the same.
 
 ## On the PC
 
@@ -39,8 +43,7 @@ Everything is below one folder with the sources, Blood, LLVM, caches, the scenes
 is touched, and what changes is written down in the list kept outside of the repository. Nothing that shows the user's desktop is kept.
 
 - Build: `blood build fondo.main --release -o ..\probe\fondo.exe` with the environment of Visual Studio and `BLOOD_CC` set.
-- Tests: `blood test <package>`. `gestor` as a whole never ends there: some test spins inside `blood` itself, whose own limit does not reach
-  it. File by file it ends. `GRAFICA_WARP=1` draws on the processor.
+- Tests: `blood test <package>`. `GRAFICA_WARP=1` draws on the processor.
 - A session over SSH has no desktop. A visible run goes through a scheduled task: `schtasks /create /tn <name> /tr <command> /sc once /st 00:00 /it
   /ru <user> /f`, `/run`, wait for a file, `/delete`. A program that is started hidden never shows its first window (`STARTUPINFO`).
 - Captures of the window include the icons of the desktop for everything but pictures: read colours by number and delete them.
@@ -67,13 +70,18 @@ is touched, and what changes is written down in the list kept outside of the rep
 - WGSL wallpapers, animated WebP and APNG, and `.exe` wallpapers fail with a typed error. The lock screen is a feature of macOS.
 - Numbers against frame-rust: see `BENCHMARKS-WINDOWS.md` once it is there.
 
-## What `gestor` needs
+## `gestor`
 
-- From `app`: the same `display_id` in both `host_win.c` and `host_app_win.c`. Commands go through stdin in lines, and its end quits.
-- Works: window with the page and its messages, tray, single instance, children, `--comprobar`, `--salir`.
-- Written and not tried: dialogs, dropped files, small pictures, hotkeys, updates, `empaquetar.ps1`, `windows/setup.iss`.
-- Missing: starting with the session (typed error; `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), YouTube import (typed error), the end of
-  stdin as the sign to cancel a helper (`interrupted` in `task.blood` only knows signals, so a cancelled one is ended after three seconds),
-  Windows' own field for the least version in `update-windows.json` (it is `minimum_macos` with a version of Windows now), the group in CI.
-- Tests: `playlist`, `request`, `serve`, `supervisor`, `i18n` and `wire` pass. Of the rest, those with links need a privilege that Windows gives only to
-  administrators and developers, those of updates expect a bundle of macOS, and `app_tests` has 15 failures that have not been looked at.
+- It is installed in `%LOCALAPPDATA%\Programs\Sanguina\app` and what uninstalls it is one folder up: an update changes the files of `app` one by one,
+  because Windows renames a program that runs but not its folder, and undoes every step when one fails. A power cut in those milliseconds can leave
+  files of two versions; the installer repairs that.
+- The updater downloads `Sanguina-<version>-windows-x86_64.zip`, which `update-windows.json` describes: like the one of macOS, with `minimum_windows`
+  (`MINIMUM` in `ventanas_gestor/update.blood`, which the scripts read too). `scripts/package-windows.ps1` makes and signs it.
+- Data is in `%LOCALAPPDATA%\Sanguina`, and in another folder with `--raiz`. Such a run keeps its hands off everything else: no hotkeys, and
+  starting with the session is only written in its own folder.
+- A page of the interface for tests: start it with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` and drive it from outside with
+  the protocol of the browser's tools, also through SSH. That is how every screen was looked at.
+- Three seconds after the window closes, the heap and the working set go back to Windows.
+- The page is the one of macOS: `empaquetar.ps1` puts the texts of `windows/i18n` over its own, hides what Windows has not (`windows.css`) and changes the
+  keys and the command for yt-dlp. It stops when a text that it changes is no longer there.
+- Not there: the lock screen (a feature of macOS); a signature of the programs, so SmartScreen warns; Windows on ARM.

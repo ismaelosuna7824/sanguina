@@ -70,7 +70,7 @@ test "starting with the session writes one file, repairs it and removes it" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-agent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let home = tmp.path().clone()
+        let home = slashes(tmp.path())
         let here = "$home/gestor"
         std.sys.write_text(here, "x")?
         // Nothing is written while the user did not ask.

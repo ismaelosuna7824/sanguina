@@ -205,7 +205,7 @@ priv fn run_jobs(dir: str, jobs: str) -> Vec<str> needs { std.sys.Env, std.sys.F
 }
 
 priv fn translate_one(stage: Stage, source: Source, combos: std.BTreeMap<str, i64>) -> StageShader fails { Error } {
-    if std.os.target() is .Windows { return translate_stage_hlsl(stage, source, combos) { path => include_file(path) }? }
+    if std.os.target() is .Windows { return ventanas_hlsl.translate_stage(stage, source, combos) { path => include_file(path) }? }
     translate_stage(stage, source, combos) { path => include_file(path) }?
 }
 

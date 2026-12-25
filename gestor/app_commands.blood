@@ -32,12 +32,12 @@ pub fn App.handle(mut a: App, request: UiRequest) needs { System } {
             a.trim_recordings()
             a.push_lock()
         }
-        .OpenWallpaperSettings => { let _ = Desktop.open_url("x-apple.systempreferences:com.apple.Wallpaper-Settings.extension") }
+        .OpenWallpaperSettings => { let _ = Desktop.open_url(if std.os.target() is .Windows { "ms-settings:personalization-background" } else { "x-apple.systempreferences:com.apple.Wallpaper-Settings.extension" }) }
         .RefreshLibrary => {
             a.rescan()
             a.say_ok("toast.libraryRefreshed", [("count", "${a.library.len()}")])
         }
-        .OpenDisplaySettings => if !Desktop.open_url("x-apple.systempreferences:com.apple.Displays-Settings.extension") {
+        .OpenDisplaySettings => if !Desktop.open_url(if std.os.target() is .Windows { "ms-settings:display" } else { "x-apple.systempreferences:com.apple.Displays-Settings.extension" }) {
             a.say_error("toast.displaySettingsFailed", [("error", "")])
         },
         .ApplyWallpaper { path, title, monitor_key } => {
@@ -167,7 +167,7 @@ pub fn App.handle(mut a: App, request: UiRequest) needs { System } {
         .CompleteOnboarding { form } => {
             form.apply(mut a.settings)
             let failed: Option<str> = .None
-            if form.start_with_windows is .Some(on) { failed = a.set_start_with_session(on) }
+            if form.start_with_windows is .Some(on) { failed = if std.os.target() is .Windows { ventanas_gestor.set_start_with_session(a.launch.home, a.launch.program, on, mut a.settings.start_with_windows) } else { a.set_start_with_session(on) } }
             a.save()
             a.sup.update(a.settings)
             if failed is .Some(why) {
@@ -178,7 +178,7 @@ pub fn App.handle(mut a: App, request: UiRequest) needs { System } {
             a.say_ok("toast.setupComplete", [("preset", a.texts.get("preset.$preset")), ("fps", "${a.settings.target_fps}")])
         }
         .SetAutostart { enabled } => {
-            if a.set_start_with_session(enabled) is .Some(why) {
+            if (if std.os.target() is .Windows { ventanas_gestor.set_start_with_session(a.launch.home, a.launch.program, enabled, mut a.settings.start_with_windows) } else { a.set_start_with_session(enabled) }) is .Some(why) {
                 a.show(.Some(Toast.error(why)))
                 return
             }
@@ -435,7 +435,7 @@ fn App.save_settings_form(mut a: App, form: SettingsForm) needs { System } {
     form.apply(mut a.settings)
     a.move_default(new_main)
     let failed: Option<str> = .None
-    if form.start_with_windows is .Some(on) { failed = a.set_start_with_session(on) }
+    if form.start_with_windows is .Some(on) { failed = if std.os.target() is .Windows { ventanas_gestor.set_start_with_session(a.launch.home, a.launch.program, on, mut a.settings.start_with_windows) } else { a.set_start_with_session(on) } }
     if a.settings.playlist_interval_minutes != old.playlist_interval_minutes {
         // The form always sends the interval; only a change starts it again.
         for key in a.changed_at.keys_cloned() {

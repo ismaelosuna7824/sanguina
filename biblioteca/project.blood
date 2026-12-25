@@ -369,10 +369,7 @@ pub fn WallpaperProject.all_properties(p: WallpaperProject) -> view std.BTreeMap
 /// of `dir`; a missing file keeps its path, so that the caller reports it as missing.
 pub fn WallpaperProject.resolve_entry_path(p: WallpaperProject, dir: str) -> str needs { std.sys.Fs } fails { ProjectError } {
     let file = trim(p.file)
-    if file.is_empty() || std.path.is_abs(file) || has_parent_part(file) {
-        fail ProjectError.InvalidEntryPath { file: p.file.clone() }
-    }
-    if std.os.target() is .Windows && !is_inside_relative(file.to_owned()) {
+    if file.is_empty() || std.path.is_abs(file) || has_parent_part(file) || (std.os.target() is .Windows && !is_inside_relative(file.to_owned())) {
         fail ProjectError.InvalidEntryPath { file: p.file.clone() }
     }
     let path = std.path.join(dir, file.to_owned())

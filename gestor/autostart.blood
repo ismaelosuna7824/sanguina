@@ -45,7 +45,6 @@ pub fn agent_program(plist: str) -> Option<str> {
 
 /// Turns starting with the session on or off for the user whose home is `home`.
 pub fn set_autostart(home: str, program: str, on: bool) needs { std.sys.Fs } fails { AutostartError } {
-    if std.os.target() is .Windows { fail AutostartError { why: "starting with the session is not supported on Windows yet" } }
     let path = launch_agent_path(home)
     try {
         if on {
@@ -60,7 +59,6 @@ pub fn set_autostart(home: str, program: str, on: bool) needs { std.sys.Fs } fai
 /// After the application moved, an agent that starts a program which is gone starts this one. An
 /// agent that works, or none, is left alone.
 pub fn repair_autostart(home: str, program: str) needs { std.sys.Fs } {
-    if std.os.target() is .Windows { return }
     let path = launch_agent_path(home)
     let plist = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
     if agent_program(plist) is .Some(old) && !is_file(old) { let _ = try set_autostart(home, program, true) }

@@ -801,7 +801,7 @@ typedef struct Voice {
     IAudioClient *client;
     IAudioRenderClient *render;
     IAudioStreamVolume *level;
-    UINT32 frames;
+    UINT32 frames, outputs;    // `outputs`: channels of the device, which can be more than those of the file
     bool loops, started, draining;
     float set;
     _Atomic float volume;
@@ -925,6 +925,7 @@ static HRESULT open_output(Voice *v) {
     if (SUCCEEDED(hr)) hr = IAudioClient_GetBufferSize(v->client, &v->frames);
     if (SUCCEEDED(hr)) hr = IAudioClient_GetService(v->client, &IID_IAudioRenderClient, (void **)&v->render);
     if (SUCCEEDED(hr)) hr = IAudioClient_GetService(v->client, &IID_IAudioStreamVolume, (void **)&v->level);
+    if (SUCCEEDED(hr)) hr = IAudioStreamVolume_GetChannelCount(v->level, &v->outputs);
     v->set = -1;
     RELEASE(device);
     RELEASE(e);
@@ -944,9 +945,8 @@ static bool play(Voice *v) {
     }
     float volume = atomic_load(&v->volume);
     if (volume != v->set) {
-        float all[8];
-        for (int i = 0; i < 8; i++) all[i] = volume;
-        IAudioStreamVolume_SetAllVolumes(v->level, v->source.format.nChannels, all);
+        // One by one, for any number of them. Never louder than what was asked for.
+        for (UINT32 i = 0; i < v->outputs; i++) if (FAILED(hr = IAudioStreamVolume_SetChannelVolume(v->level, i, volume))) goto fail;
         v->set = volume;
     }
     UINT32 waiting = 0;

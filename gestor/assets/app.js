@@ -2628,8 +2628,7 @@
     const hasColor = ["Scene", "Video", "Image", "GIF", "Web", "Preset"].includes(wp.wallpaperType);
     const card = document.getElementById("wp-display-card");
     if (card) {
-      const supportsDisplay =
-        hasColor || wp.wallpaperType === "Live2D";
+      const supportsDisplay = hasColor || wp.wallpaperType === "Live2D";
       card.hidden = !supportsDisplay;
       if (supportsDisplay) {
         const alignSel = document.getElementById("wp-alignment");
@@ -2646,6 +2645,7 @@
         speedVal.textContent = `${num(speedInp.value, 2)}×`;
         updateSliderFill(speedInp);
         if (flipRow) flipRow.hidden = wp.wallpaperType === "Live2D";
+        document.getElementById("wp-speed-row").hidden = wp.wallpaperType === "Image";
         if (flipXInp) flipXInp.checked = Boolean(wp.flipX);
         if (flipYInp) flipYInp.checked = Boolean(wp.flipY);
       }

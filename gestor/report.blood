@@ -82,7 +82,7 @@ priv fn replace_folded(text: str, what: str, with: str, whole: bool) -> str {
         let end = at + key.len()
         let is_word = (at == 0 || !is_name_byte(low.byte(at - 1))) && (end == low.len() || !is_name_byte(low.byte(end)))
         out.push(text[from..at])
-        out.push(if whole && !is_word { text[at..end].clone() } else { with.clone() })
+        if whole && !is_word { out.push(text[at..end]) } else { out.push(with) }
         from = end
     }
     out.push(text[from..])

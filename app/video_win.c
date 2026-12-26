@@ -228,6 +228,7 @@ static HRESULT ask_for(bool deep) {
 static HRESULT open_file(void) {
     UINT token = 0;
     ID3D11Multithread *locks = NULL;
+    ID3D11VideoDevice *decoder = NULL;
     IMFAttributes *a = NULL;
     IMFMediaType *t = NULL;
     // A thread of the driver for so little work costs more than it saves.
@@ -239,9 +240,12 @@ static HRESULT open_file(void) {
     if (SUCCEEDED(hr)) hr = F.manager(&token, &V.manager);
     if (SUCCEEDED(hr)) hr = IMFDXGIDeviceManager_ResetDevice(V.manager, (IUnknown *)V.device, token);
     if (SUCCEEDED(hr)) hr = F.attributes(&a, 3);
-    if (SUCCEEDED(hr)) hr = IMFAttributes_SetUnknown(a, &MF_SOURCE_READER_D3D_MANAGER, (IUnknown *)V.manager);
+    // Without a graphics card Windows draws on the processor, also when it was asked for a card. That device decodes
+    // nothing, and a reader that gets it fails at the first picture.
+    if (SUCCEEDED(hr)) ID3D11Device_QueryInterface(V.device, &IID_ID3D11VideoDevice, (void **)&decoder);
+    if (SUCCEEDED(hr) && decoder) hr = IMFAttributes_SetUnknown(a, &MF_SOURCE_READER_D3D_MANAGER, (IUnknown *)V.manager);
     // So that a shader can read them.
-    if (SUCCEEDED(hr)) hr = IMFAttributes_SetUINT32(a, &MF_SOURCE_READER_D3D11_BIND_FLAGS, D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE);
+    if (SUCCEEDED(hr) && decoder) hr = IMFAttributes_SetUINT32(a, &MF_SOURCE_READER_D3D11_BIND_FLAGS, D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE);
     // The decoder keeps no pictures ahead, only the ones that others refer to.
     if (SUCCEEDED(hr)) hr = IMFAttributes_SetUINT32(a, &MF_LOW_LATENCY, TRUE);
     if (SUCCEEDED(hr)) hr = F.reader(G_url.text, a, &V.reader);
@@ -253,7 +257,7 @@ static HRESULT open_file(void) {
     V.has_sound = SUCCEEDED(hr) && SUCCEEDED(IMFSourceReader_GetNativeMediaType(V.reader, AUDIO, 0, &t));
     RELEASE(t);
     if (SUCCEEDED(hr)) hr = read_format();
-    RELEASE(a); RELEASE(locks);
+    RELEASE(a); RELEASE(decoder); RELEASE(locks);
     return hr;
 }
 

@@ -1,0 +1,344 @@
+/// Unpacks the ZIP of a wallpaper. The `tar.exe` of Windows ends with an access violation at names in UTF-8 that
+/// its code page does not have, and reads those in other code pages as wrong letters.
+///
+/// What the archive says of itself is never trusted: every member lies between the one before and the central
+/// directory, and gives exactly the bytes and the CRC-32 that it promises. Memory does not grow with the files.
+namespace ventanas_gestor
+
+priv const LOCAL_MARK: u32 = 0x0403_4B50
+priv const MEMBER_MARK: u32 = 0x0201_4B50
+priv const END_MARK: u32 = 0x0605_4B50
+priv const END64_MARK: u32 = 0x0606_4B50
+priv const LOCATOR64_MARK: u32 = 0x0706_4B50
+/// The sizes of those records without what varies.
+priv const LOCAL_BYTES: u64 = 30
+priv const MEMBER_BYTES: u64 = 46
+priv const END_BYTES: u64 = 22
+priv const END64_BYTES: u64 = 56
+priv const LOCATOR64_BYTES: u64 = 20
+/// Stands for a number that is in a field of ZIP64.
+priv const IN_ZIP64: u64 = 0xFFFF_FFFF
+/// Extra fields: ZIP64, and the name in UTF-8 of Info-ZIP.
+priv const ZIP64_FIELD: u64 = 0x0001
+priv const UNICODE_PATH_FIELD: u64 = 0x7075
+/// The directory is read at once. This is room for ten times the files of the largest wallpaper.
+priv const MAX_DIRECTORY_BYTES: u64 = 16_777_216
+/// Most programs of Windows open no path above 260 letters, and each `/` of one is a folder to make.
+priv const MAX_PATH_BYTES: u64 = 1024
+/// How much is read, unpacked and written at a time.
+priv const STEP: u64 = 131_072
+/// `std` unpacks a stream piece by piece only in the form of gzip, so a member gets the head and the end of one.
+priv const GZIP_HEAD: [u8; 10] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF]
+
+/// An archive that is not unpacked; `why` is for the user.
+priv struct Refused { why: str }
+
+priv fn damaged() -> Refused { Refused { why: "The archive is damaged" } }
+
+/// Where the central directory is.
+@derive(Copy)
+priv struct Directory {
+    at: u64
+    len: u64
+    count: u64
+    /// Bytes in front of the archive, which its offsets do not count.
+    shift: u64
+}
+
+/// A file or folder to write.
+priv struct Member {
+    path: str
+    is_dir: bool
+    stored: bool
+    /// Its local header.
+    at: u64
+    packed: u64
+    size: u64
+    crc: u32
+}
+
+/// Unpacks `archive` below the folder `dest`, at most `max_files` files with `max_bytes` bytes together. `place`
+/// gives the path of a member below `dest`, or `.None` to leave it out, and `letters` the text of a code page, as
+/// [[page_text]] does. The result says why the archive is refused; it is empty when everything is there.
+pub fn unpack_zip(archive: str, dest: str, max_bytes: u64, max_files: u64, place: |str| -> Option<str>, letters: |[u8], u32| -> Option<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let zip = std.sys.Fs.open(archive, .Read)?
+    defer std.sys.Fs.close_quiet(move zip)
+    try {
+        let dir = find_directory(zip)?
+        let members = read_directory(zip, dir, max_files, place, letters)?
+        members.sort_by { a, b => a.at.cmp(b.at) }
+        write_members(zip, members, dir.at, dest, max_bytes)?
+        ""
+    } catch {
+        Refused { why } => why
+        _ => ?
+    }
+}
+
+/// Reads exactly `len` bytes into `into`.
+priv fn read_part(zip: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    into.clear()
+    while into.len() < len {
+        let have = into.len()
+        if std.sys.Fs.read_at(zip, at + have, len - have, mut into)? == 0 { fail damaged() }
+    }
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+
+priv fn u32_at(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+// ---- directory ------------------------------------------------------------------------------------
+
+priv fn find_directory(zip: std.os.Fd) -> Directory needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let size = std.sys.Fs.size(zip)?
+    if size < END_BYTES { fail damaged() }
+    // A comment of at most 65,535 bytes follows the last record.
+    let tail = std.bytes.Bytes.new()
+    let from = size - std.num.min(size, END_BYTES + 65_535 + LOCATOR64_BYTES)
+    read_part(zip, from, size - from, mut tail)?
+    let at = tail.len() - END_BYTES
+    while std.bytes.load_u32_le(tail, at) != END_MARK || u16_at(tail, at + 20) > tail.len() - at - END_BYTES {
+        if at == 0 { fail damaged() }
+        at -= 1
+    }
+    let (disk, count, len, start) = (u16_at(tail, at + 4), u16_at(tail, at + 10), u32_at(tail, at + 12), u32_at(tail, at + 16))
+    let end = from + at
+    let is_zip64 = at >= LOCATOR64_BYTES && std.bytes.load_u32_le(tail, at - LOCATOR64_BYTES) == LOCATOR64_MARK
+    if is_zip64 {
+        let record = std.bytes.load_u64_le(tail, at - LOCATOR64_BYTES + 8)
+        if end < LOCATOR64_BYTES + END64_BYTES || record > end - LOCATOR64_BYTES - END64_BYTES { fail damaged() }
+        read_part(zip, record, END64_BYTES, mut tail)?
+        if std.bytes.load_u32_le(tail, 0) != END64_MARK { fail damaged() }
+        disk = u32_at(tail, 16)
+        count = std.bytes.load_u64_le(tail, 32)
+        len = std.bytes.load_u64_le(tail, 40)
+        start = std.bytes.load_u64_le(tail, 48)
+        end = record
+    }
+    if disk != 0 { fail Refused { why: "The archive is only one part of several" } }
+    if len > end || start > end - len { fail damaged() }
+    // A program that unpacks itself stands in front of its archive.
+    let shift = if is_zip64 || count == 0 { 0 } else { end - len - start }
+    if shift > 0 {
+        read_part(zip, start, 4, mut tail)?
+        if std.bytes.load_u32_le(tail, 0) == MEMBER_MARK { shift = 0 }
+    }
+    Directory { at: start + shift, len, count, shift }
+}
+
+priv fn read_directory(zip: std.os.Fd, dir: Directory, max_files: u64, place: |str| -> Option<str>, letters: |[u8], u32| -> Option<str>) -> Vec<Member> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let too_many = "Archive exceeds maximum supported file count ($max_files)"
+    if dir.len > MAX_DIRECTORY_BYTES { fail Refused { why: too_many } }
+    let raw = std.bytes.Bytes.new()
+    read_part(zip, dir.at, dir.len, mut raw)?
+    let out: Vec<Member> = []
+    let files: u64 = 0
+    let next: u64 = 0
+    for _ in 0..dir.count {
+        if raw.len() - next < MEMBER_BYTES { fail damaged() }
+        let h = raw.view_of()[next..]
+        if std.bytes.load_u32_le(h, 0) != MEMBER_MARK { fail damaged() }
+        let name_end = MEMBER_BYTES + u16_at(h, 28)
+        let extra_end = name_end + u16_at(h, 30)
+        // A comment ends it.
+        let whole = extra_end + u16_at(h, 32)
+        if whole > h.len() { fail damaged() }
+        next += whole
+        let extra = h[name_end..extra_end]
+        let flags = u16_at(h, 8)
+        let method = u16_at(h, 10)
+        let said = name_text(h[MEMBER_BYTES..name_end], (flags & 0x800) != 0, extra, letters)
+        let .Some(safe) = place(said) else { continue }
+        // The kind of file on Unix, when that or macOS made the archive.
+        let system = h[5]
+        let kind = if system == 3 || system == 19 { u16_at(h, 40) & 0xF000 } else { 0 }
+        let is_dir = said.ends_with("/") || said.ends_with("\\") || kind == 0x4000
+        // A link could lead out of the folder.
+        if !is_dir && kind != 0 && kind != 0x8000 { continue }
+        let sizes = [u32_at(h, 24), u32_at(h, 20), u32_at(h, 42)]
+        if extra_field(extra, ZIP64_FIELD) is .Some(field) {
+            let wide = std.bytes.Reader.new(field)
+            for n in mut sizes { if n == IN_ZIP64 { n = wide.u64_le() ?? IN_ZIP64 } }
+        }
+        let (size, packed, at) = (sizes[0], sizes[1], sizes[2])
+        if at > dir.at - dir.shift || safe.len() > MAX_PATH_BYTES { fail damaged() }
+        if !is_dir {
+            files += 1
+            if (flags & 0x2001) != 0 { fail Refused { why: "The archive is protected with a password" } }
+            if method != 0 && method != 8 { fail Refused { why: "The archive uses a compression that is not supported: ${method_name(method)}" } }
+        }
+        // No wallpaper has more folders than files.
+        if files > max_files || out.len() == 2 * max_files { fail Refused { why: too_many } }
+        out.push(Member { path: windows_path(safe), is_dir, stored: method == 0 || (packed == 0 && size == 0), at: at + dir.shift, packed, size, crc: std.bytes.load_u32_le(h, 16) })
+    }
+    out
+}
+
+/// The data of the extra field `id`.
+priv fn extra_field(extra: [u8], id: u64) -> Option<[u8]> {
+    let at: u64 = 0
+    while at + 4 <= extra.len() {
+        let end = at + 4 + u16_at(extra, at + 2)
+        if end > extra.len() { return .None }
+        if u16_at(extra, at) == id { return .Some(extra[at + 4..end]) }
+        at = end
+    }
+    .None
+}
+
+priv fn method_name(method: u64) -> str {
+    match method {
+        9 => "Deflate64",
+        12 => "BZip2",
+        14 => "LZMA",
+        93 => "Zstandard",
+        95 => "XZ",
+        98 => "PPMd",
+        _ => "$method",
+    }
+}
+
+// ---- names ----------------------------------------------------------------------------------------
+
+/// The name of a member. Few archives say in which letters it is, so the rest is a guess from the surest to the
+/// least sure.
+priv fn name_text(raw: [u8], says_utf8: bool, extra: [u8], letters: |[u8], u32| -> Option<str>) -> str {
+    let is_utf8 = std.bytes.is_valid_utf8(raw)
+    if !(says_utf8 && is_utf8) && extra_field(extra, UNICODE_PATH_FIELD) is .Some(f) {
+        // It belongs to another name when a tool changed that one alone.
+        if f.len() > 5 && f[0] == 1 && std.bytes.load_u32_le(f, 1) == std.hash.crc32(raw) && std.bytes.is_valid_utf8(f[5..]) { return std.text.from_utf8_lossy(f[5..]) }
+    }
+    if is_utf8 { return std.text.from_utf8_lossy(raw) }
+    if is_gb2312(raw) && letters(raw, PAGE_GBK) is .Some(name) { return name }
+    letters(raw, PAGE_OEM) ?? ventanas_sistema.console_text(raw)
+}
+
+/// Whether every byte above ASCII is in a pair of GB2312, where both are above 0xA0.
+priv fn is_gb2312(raw: [u8]) -> bool {
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw[at] < 0x80 { at += 1; continue }
+        if raw[at] < 0xA1 || at + 1 == raw.len() || raw[at + 1] < 0xA1 { return false }
+        at += 2
+    }
+    true
+}
+
+/// `path` without what Windows takes for something else: signs that no name has, of which `:` opens a stream of
+/// the file, devices such as `nul.txt`, and a dot or space at the end, which it drops.
+priv fn windows_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for part in std.text.split_views(path, "/") {
+        if !out.is_empty() { out.push_byte('/') }
+        if is_device(part) { out.push_byte('_') }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let is_sign = b < 0x20 || b == '<' || b == '>' || b == ':' || b == '"' || b == '|' || b == '?' || b == '*'
+            out.push_byte(if is_sign || (i + 1 == part.len() && (b == '.' || b == ' ')) { '_' } else { b })
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_device(part: str) -> bool {
+    let stem: view str = part
+    for s in std.text.split_views(part, ".") { stem = s; break }
+    let name = std.text.ascii_lower_str(std.text.trim_view(stem).to_owned())
+    if name == "con" || name == "prn" || name == "aux" || name == "nul" || name == "conin$$" || name == "conout$$" { return true }
+    if !name.starts_with("com") && !name.starts_with("lpt") { return false }
+    let port: view str = name[3..]
+    port == "¹" || port == "²" || port == "³" || (port.len() == 1 && port.byte(0) >= '1' && port.byte(0) <= '9')
+}
+
+// ---- files ----------------------------------------------------------------------------------------
+
+/// Writes the members, which are in the order of the archive; their data ends before `end`.
+priv fn write_members(zip: std.os.Fd, members: Vec<Member>, end: u64, dest: str, max_bytes: u64) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let too_large = "Archive exceeds maximum extracted size (${max_bytes / 1_073_741_824} GiB)"
+    let left = max_bytes
+    // Where the member before ends.
+    let taken: u64 = 0
+    let buffer = std.bytes.Bytes.new()
+    let plain: Vec<u8> = []
+    for m in members {
+        let path = std.path.join(dest, m.path)
+        if m.is_dir {
+            std.sys.Fs.make_dir_all(path)?
+            continue
+        }
+        // The same data for many files would be a small archive with a huge content.
+        if m.at < taken || end - m.at < LOCAL_BYTES { fail damaged() }
+        read_part(zip, m.at, LOCAL_BYTES, mut buffer)?
+        if std.bytes.load_u32_le(buffer, 0) != LOCAL_MARK { fail damaged() }
+        let from = m.at + LOCAL_BYTES + u16_at(buffer, 26) + u16_at(buffer, 28)
+        if from > end || m.packed > end - from { fail damaged() }
+        taken = from + m.packed
+        if std.path.parent_view(path) is .Some(folder) { std.sys.Fs.make_dir_all(folder.to_owned())? }
+        let file = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        let whole = if m.stored { copy(zip, m, from, file, mut left, mut buffer)? } else { inflate(zip, m, from, file, mut left, mut buffer, mut plain)? }
+        if !whole { fail Refused { why: too_large } }
+    }
+}
+
+/// Writes `bytes` unless they are more than `left`.
+priv fn put(file: std.os.Fd, bytes: [u8], mut left: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if bytes.len() > left { return false }
+    left -= bytes.len()
+    std.sys.Fs.write_all(file, bytes)?
+    true
+}
+
+/// Writes a member that is not compressed; false when it is more than `left`.
+priv fn copy(zip: std.os.Fd, m: Member, from: u64, file: std.os.Fd, mut left: u64, mut buffer: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    if m.packed != m.size { fail damaged() }
+    let crc: u32 = 0
+    let done: u64 = 0
+    while done < m.size {
+        read_part(zip, from + done, std.num.min(m.size - done, STEP), mut buffer)?
+        done += buffer.len()
+        crc = std.hash.crc32_from(crc, buffer)
+        if !put(file, buffer, mut left)? { return false }
+    }
+    if crc != m.crc { fail damaged() }
+    true
+}
+
+/// Unpacks a member; false when it is more than `left`.
+priv fn inflate(zip: std.os.Fd, m: Member, from: u64, file: std.os.Fd, mut left: u64, mut buffer: std.bytes.Bytes, mut plain: Vec<u8>) -> bool needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: m.size })
+    if !push(mut d, GZIP_HEAD, file, mut left, mut plain)? { return false }
+    let done: u64 = 0
+    while done < m.packed {
+        read_part(zip, from + done, std.num.min(m.packed - done, STEP), mut buffer)?
+        done += buffer.len()
+        if !push(mut d, buffer, file, mut left, mut plain)? { return false }
+    }
+    // The decoder compares both with what it has unpacked.
+    buffer.clear()
+    buffer.push_u32_le(m.crc)
+    buffer.push_u32_le((m.size & 0xFFFF_FFFF).to_u32())
+    if !push(mut d, buffer, file, mut left, mut plain)? { return false }
+    // It keeps the last bytes back until it knows that nothing follows.
+    while !d.is_finished() {
+        plain.clear()
+        let _ = d.finish_bounded(STEP, mut plain) catch { _ => fail damaged() }
+        if !put(file, plain, mut left)? { return false }
+    }
+    // The data could hold an end and a second stream of its own.
+    if d.members() != 1 || d.bytes_out() != m.size { fail damaged() }
+    true
+}
+
+/// Unpacks `packed` and writes what it gives, piece by piece; false when it is more than `left`.
+priv fn push(mut d: std.compress.gzip.Decoder, packed: [u8], file: std.os.Fd, mut left: u64, mut plain: Vec<u8>) -> bool needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let next = packed
+    loop {
+        plain.clear()
+        let (_, made) = d.push_bounded(next, STEP, mut plain) catch { _ => fail damaged() }
+        if !put(file, plain, mut left)? { return false }
+        if made < STEP { return true }
+        next = packed[0..0]
+    }
+}

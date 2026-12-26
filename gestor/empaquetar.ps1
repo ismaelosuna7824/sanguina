@@ -56,6 +56,11 @@ foreach ($l in Get-ChildItem "$here\windows\i18n\*.json") {
     foreach ($line in [IO.File]::ReadAllLines($l.FullName)) {
         if ($line -notmatch '^\s*("[^"]+":)\s') { continue }
         $key = $Matches[1]
+        # What only Windows says is one more text.
+        if ($key.StartsWith('"phrase.windows.')) {
+            $lines = @($lines[0], ($line.TrimEnd().TrimEnd(',') + ',')) + $lines[1..($lines.Count - 1)]
+            continue
+        }
         $at = 0..($lines.Count - 1) | Where-Object { $lines[$_].TrimStart().StartsWith($key) }
         if (@($at).Count -ne 1) { throw "$($l.Name) has no text $key" }
         $lines[$at] = $line.TrimEnd().TrimEnd(',') + $(if ($lines[$at].TrimEnd().EndsWith(',')) { ',' })

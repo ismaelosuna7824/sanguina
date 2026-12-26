@@ -63,7 +63,7 @@ pub fn TaskEvent.parse(line: str) -> Option<TaskEvent> { try { .Some(std.json.de
 
 /// Runs the helper: reads the task from stdin and works until it is done. The exit code is always 0:
 /// a failure is an event.
-pub fn run_task() -> u8 needs { Platform, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, fuentes.steam.WriteCounter } {
+pub fn run_task() -> u8 needs { Platform, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, fuentes.steam.WriteCounter, ventanas_gestor.CodePages } {
     let task = try { std.json.decode<Task>(first_line())? } catch { e => {
         say(.Failed { why: "bad task: ${e.format()}" })
         return 2
@@ -100,7 +100,7 @@ priv fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } 
 priv fn say(e: TaskEvent) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${std.json.encode(e)}\n") }
 
 /// Does the task; the result is its last event.
-priv fn work(task: Task, cancelled: || -> bool) -> TaskEvent needs { Platform, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, fuentes.steam.WriteCounter } {
+priv fn work(task: Task, cancelled: || -> bool) -> TaskEvent needs { Platform, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, fuentes.steam.WriteCounter, ventanas_gestor.CodePages } {
     match task {
         .SearchExternal { search, installed } => try { .ExternalPage { page: fuentes.search(search.query, set_of(installed))? } } catch { e => failure(e) },
         .SearchWorkshop { search, installed } => try { .WorkshopPage { page: fuentes.workshop.search(search.query, set_of(installed))? } } catch { e => failure(e) },

@@ -3,4 +3,12 @@ Package {
     name: "ventanas_gestor"
     version: "0.1.0"
     caps: [.Fs, .Env, .Process]
+    deps: [Dep { name: "ventanas_sistema", caps: [.Fs, .Env] }]
+    ffi: Ffi {
+        symbols: ["ventanas_*"]
+        windows: Link {
+            c_sources: ["letters_win.c"]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra"]
+        }
+    }
 }

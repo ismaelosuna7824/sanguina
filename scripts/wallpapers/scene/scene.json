@@ -1,0 +1,4 @@
+{
+  "general": {"orthogonalprojection": {"width": 64, "height": 48}, "clearcolor": "0 0 0"},
+  "objects": [{"id": 1, "name": "All of it", "image": "models/flat.json", "origin": "32 24 0", "size": "64 48"}]
+}

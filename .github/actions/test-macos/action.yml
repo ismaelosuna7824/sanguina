@@ -48,3 +48,14 @@ runs:
           echo "::warning::some tests failed and run once more"
           blood test --failed --show-output
         }
+
+    # `fondo` has the recorder of the lock screen, which does not build with the SDK of macOS 15.
+    - name: Play a wallpaper of each kind and look at the screen
+      shell: bash
+      run: |
+        if [[ "$(xcrun --sdk macosx --show-sdk-version)" == 15.* ]]; then
+          echo "::notice::The SDK of this machine cannot build fondo: nobody looked at the screen"
+          exit 0
+        fi
+        blood build fondo.main --release -o "$RUNNER_TEMP/fondo"
+        scripts/screen_macos.py "$RUNNER_TEMP/fondo"

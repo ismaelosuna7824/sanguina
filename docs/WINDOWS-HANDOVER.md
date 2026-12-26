@@ -13,7 +13,7 @@ For whoever goes on with the branch `windows`. The design and its reasons are in
 | `guion` | `host_win.c`, `quickjs_win.c`, `quickjs/` | Scripts in a second process of the same program, in an AppContainer |
 | `audio` | `audio_win.c`, `ventanas` | WASAPI, media sessions, Media Foundation |
 | `app` (`fondo`) | `host_win.c`, `image_win.c`, `video_win.c`, `shader_win.c`, `host_web_win.c`, `system_win.h`, `ventanas` | The window behind the icons and what is in it |
-| `gestor` | `host_app_win.c`, `host_page_win.c`, `host_child_win.c`, `host_update_win.c`, `windows/` | Events, tray, hotkeys, dialogs, WebView2 window, child processes, updates; texts, icon, resources, installer. In Blood, the package `ventanas_gestor`: start with the session, the manifest and the downloads of an update |
+| `gestor` | `host_app_win.c`, `host_page_win.c`, `host_child_win.c`, `host_update_win.c`, `windows/` | Events, tray, hotkeys, dialogs, WebView2 window, child processes, updates; texts, icon, resources, installer. In Blood, the package `ventanas_gestor`: start with the session, the manifest and the downloads of an update, the ZIP of a wallpaper |
 
 `fondo.exe` must not import `user32.dll` or anything that does, or the process of the scripts dies with 0xC0000142: its functions
 are looked up by name (`system_win.h`). `gestor` has no scripts and imports what it likes.
@@ -38,6 +38,9 @@ applications byte for byte, and names the functions that differ. What works and 
   and keep one call, compare texts with `match` or `||`, and build a value in the branch instead of calling the function that makes it.
 - No service more in the `needs` of a shared function: `gestor` reads the registry in C and hands it over in environment variables
   (`STEAM_PATH`, `SANGUINA_STARTS_WITH_SESSION`), and writes it with `reg.exe`.
+  An `extern service` of a `ventanas_*` package is the exception: `ventanas_gestor.CodePages` in four of them changed nothing.
+- A module of the standard library that macOS does not use, also behind the branch: `std.compress.gzip`, which `ventanas_gestor/zip.blood` needs,
+  gives other bytes to the manager of macOS, in the same size and with the same functions. The rest of that file changes nothing.
 - The length of the path and of the output's name are in the signature of the file, so both builds need the same.
 
 ## On the PC
@@ -116,6 +119,9 @@ use the counter only to compare with the Task Manager. All displays are presente
   starting with the session is only written in its own folder.
 - A page of the interface for tests: start it with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` and drive it from outside with
   the protocol of the browser's tools, also through SSH. That is how every screen was looked at.
+- A `.zip` wallpaper is unpacked by `ventanas_gestor/zip.blood`: `tar.exe` (bsdtar 3.8.9) ends with 0xC0000005 at names in UTF-8 that its code page
+  does not have, and no option of it reads GBK. A `.7z` still goes through `tar.exe`.
+- A text that only Windows has is a key `phrase.windows.*` in `windows/i18n`; any other key there takes the place of one of macOS.
 - The window is painted by the processor, and its lists are layers of their own (`windows.css`): without that a scroll paints everything again.
 - `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` names another WebView2, or none, to see the message.
 - The page is the one of macOS: `empaquetar.ps1` puts the texts of `windows/i18n` over its own, hides what Windows has not (`windows.css`) and changes the

@@ -1,6 +1,6 @@
-/// Imports a wallpaper from a `.zip` or `.7z`. The system's own `bsdtar` reads the archive and
-/// writes it as one plain stream, so nothing is written to disk but what is checked here: no path
-/// leaves the folder, links are skipped, and size and number of files are bounded.
+/// Imports a wallpaper from a `.zip` or `.7z`. The system's own `bsdtar` writes it as one plain stream, so nothing is
+/// written to disk but what is checked here: no path leaves the folder, links are skipped, and size and number of
+/// files are bounded. On Windows, `ventanas_gestor` unpacks a `.zip` under the same rules.
 namespace gestor
 
 priv const MAX_EXTRACT_BYTES: u64 = 1_073_741_824
@@ -27,7 +27,7 @@ pub fn is_supported_archive(path: str) -> bool {
 
 /// Unpacks `archive` into a folder of `downloads`. The folder of an earlier import of the same file
 /// is replaced only once the new one is complete.
-pub fn import_archive(archive: str, downloads: str) -> Imported needs { std.sys.Fs, std.sys.Process } fails { ArchiveError } {
+pub fn import_archive(archive: str, downloads: str) -> Imported needs { std.sys.Fs, std.sys.Process, ventanas_gestor.CodePages } fails { ArchiveError } {
     if !is_supported_archive(archive) { fail ArchiveError { why: "Unsupported archive format" } }
     if !is_file(archive) { fail ArchiveError { why: "Archive not found: `$archive`" } }
     let stem = file_stem(archive)
@@ -78,7 +78,7 @@ priv fn load_project(dir: str) -> Option<biblioteca.WallpaperProject> needs { st
 }
 
 /// Runs `bsdtar` and writes its stream below `dest`.
-priv fn unpack(archive: str, dest: str) needs { std.sys.Fs, std.sys.Process } fails { ArchiveError, std.sys.IoError } {
+priv fn unpack(archive: str, dest: str) needs { std.sys.Fs, std.sys.Process, ventanas_gestor.CodePages } fails { ArchiveError, std.sys.IoError } { if std.os.target() is .Windows && extension(archive) == "zip" { let why = ventanas_gestor.unpack_zip(archive, dest, MAX_EXTRACT_BYTES, MAX_EXTRACT_FILES, { path => safe_relative_path(path) }, { raw, page => ventanas_gestor.page_text(raw, page) })?; if !why.is_empty() { fail ArchiveError { why } }; return }
     unpack_with(archive, Unpacker { dest: dest.clone(), reader: tar.Reader.with_options(tar.Options.raw()) })?
 }
 

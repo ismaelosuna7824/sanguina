@@ -1,0 +1,266 @@
+namespace ventanas_gestor
+
+/// A member of an archive that a test writes.
+priv struct Part {
+    name: Vec<u8>
+    /// As it is in the archive.
+    data: Vec<u8>
+    size: u64
+    crc: u32
+    method: u16 = 0
+    flags: u16 = 0
+    /// The kind of file on Unix.
+    mode: u32 = 0
+    extra: Vec<u8> = []
+}
+
+priv fn stored(name: [u8], plain: [u8]) -> Part { Part { name: name.to_vec(), data: plain.to_vec(), size: plain.len(), crc: std.hash.crc32(plain) } }
+
+priv fn deflated(name: [u8], plain: [u8]) -> Part { Part { data: std.compress.deflate.deflate_level(plain, 6), method: 8, ..stored(name, plain) } }
+
+priv fn pack(parts: Vec<Part>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let directory: Vec<u8> = []
+    for p in parts {
+        let at = out.len()
+        let common: Vec<u8> = []
+        for n in [20u16, p.flags, p.method, 0u16, 0u16] { common.push_u16_le(n) }
+        for n in [p.crc, p.data.len().to_u32(), p.size.to_u32()] { common.push_u32_le(n) }
+        common.push_u16_le(p.name.len().to_u16())
+        out.push_u32_le(LOCAL_MARK)
+        out.push_bytes(common)
+        out.push_u16_le(0)
+        out.push_bytes(p.name)
+        out.push_bytes(p.data)
+        directory.push_u32_le(MEMBER_MARK)
+        directory.push_u16_le(0x0314)
+        directory.push_bytes(common)
+        for n in [p.extra.len().to_u16(), 0u16, 0u16, 0u16] { directory.push_u16_le(n) }
+        directory.push_u32_le(p.mode << 16)
+        directory.push_u32_le(at.to_u32())
+        directory.push_bytes(p.name)
+        directory.push_bytes(p.extra)
+    }
+    let start = out.len()
+    out.push_bytes(directory)
+    out.push_u32_le(END_MARK)
+    for n in [0u16, 0u16, parts.len().to_u16(), parts.len().to_u16()] { out.push_u16_le(n) }
+    out.push_u32_le(directory.len().to_u32())
+    out.push_u32_le(start.to_u32())
+    out.push_u16_le(0)
+    out
+}
+
+/// Stands for Windows: it knows five letters of Chinese, and no page for old programs.
+priv fn few_letters(raw: [u8], page: u32) -> Option<str> {
+    if page != PAGE_GBK { return .None }
+    let text = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw[at] < 0x80 {
+            std.text.push_char(mut text, std.text.Char(raw[at].to_u32()))
+            at += 1
+            continue
+        }
+        match std.bytes.load_u16_be(raw, at) {
+            0xB1DA => text.push("壁"),
+            0xD6BD => text.push("纸"),
+            0xD2F4 => text.push("音"),
+            0xC0D6 => text.push("乐"),
+            0xB8E8 => text.push("歌"),
+            _ => return .None,
+        }
+        at += 2
+    }
+    .Some(text)
+}
+
+/// Unpacks `zip` to `/out`; paths with `..` are left out.
+priv fn unpack(zip: [u8], max_bytes: u64, max_files: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove_tree("/out")
+    std.sys.Fs.make_dir_all("/out")?
+    std.sys.Fs.write("/a.zip", zip.to_vec())?
+    unpack_zip("/a.zip", "/out", max_bytes, max_files, { path => if path.contains("..") { Option<str>.None } else { .Some(path.clone()) } }, { raw, page => few_letters(raw, page) })?
+}
+
+priv fn unpacked(zip: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } { unpack(zip, 1_073_741_824, 100)? }
+
+/// Text that needs a code of its own for each block, and repeats what is 30,000 bytes before.
+priv fn long_text() -> Vec<u8> {
+    let part: Vec<u8> = []
+    let n: u64 = 7
+    while part.len() < 30_000 {
+        n = (n * 1_103_515_245 + 12_345) & 0x7FFF_FFFF
+        let r = (n >> 16) & 0xFF
+        part.push(if r < 128 { 'e' } else if r < 192 { 'a' + ((r >> 2) & 7).to_u8() } else { 32 + (r & 63).to_u8() })
+    }
+    let out: Vec<u8> = []
+    for _ in 0..12 { out.push_bytes(part) }
+    out
+}
+
+test "names have the letters that they were written with" {
+    provide { std.sys.MemFs } {
+        let utf8 = std.bytes.of_str("壁纸/音乐/歌.txt")
+        let gbk: Vec<u8> = [0xB1, 0xDA, 0xD6, 0xBD, '/', 0xD2, 0xF4, 0xC0, 0xD6, '/', 0xB8, 0xE8, '.', 't', 'x', 't']
+        for p in [Part { flags: 0x800, ..stored(utf8, "x") }, stored(utf8, "x"), stored(gbk, "x")] {
+            assert unpacked(pack([p.clone()]))? == ""
+            assert std.sys.Fs.read_text("/out/壁纸/音乐/歌.txt")? == "x"
+        }
+        // The code page 850, for one that is neither.
+        assert unpacked(pack([stored(b"ni\xA4o.txt", "x")]))? == "" && std.sys.Fs.exists("/out/niño.txt")?
+        // The field of Info-ZIP, until another tool changes the name and not the field.
+        let field: Vec<u8> = []
+        field.push_u16_le(0x7075)
+        field.push_u16_le(5 + "日.txt".len().to_u16())
+        field.push_byte(1)
+        field.push_u32_le(std.hash.crc32(b"?.txt"))
+        field.push_bytes("日.txt")
+        assert unpacked(pack([Part { extra: field.clone(), ..stored(b"?.txt", "x") }]))? == "" && std.sys.Fs.exists("/out/日.txt")?
+        assert unpacked(pack([Part { extra: field, ..stored(b"b.txt", "x") }]))? == "" && std.sys.Fs.exists("/out/b.txt")?
+    }
+}
+
+test "files come out as they went in" {
+    provide { std.sys.MemFs } {
+        let long = long_text()
+        let packed = deflated(b"packed.bin", long)
+        // A block with its own codes, and distances near the size of the window.
+        assert (packed.data[0] >> 1) & 3 == 2 && packed.data.len() < 40_000
+        let zip = pack([stored(b"dir/", ""), stored(b"stored.bin", long), packed, deflated(b"empty.txt", ""), Part { method: 8, ..stored(b"none.txt", "") }])
+        // Also behind something else, such as the program that would unpack it.
+        let behind: Vec<u8> = b"MZ and more".to_vec()
+        behind.push_bytes(zip)
+        for z in [zip, behind] {
+            assert unpacked(z)? == ""
+            assert std.sys.Fs.read("/out/stored.bin")? == long && std.sys.Fs.read("/out/packed.bin")? == long
+            assert std.sys.Fs.stat("/out/empty.txt")?.len == 0 && std.sys.Fs.stat("/out/none.txt")?.len == 0
+            assert std.sys.Fs.stat("/out/dir")?.kind == .Dir
+        }
+    }
+}
+
+test "ZIP64 says the same with larger numbers" {
+    provide { std.sys.MemFs } {
+        let zip = pack([stored(b"first.txt", "1"), deflated(b"second.txt", "a text of some length")])
+        let end = zip.len() - END_BYTES
+        let start = std.bytes.load_u32_le(zip, end + 16).to_u64()
+        // The offset of the second member moves to an extra field.
+        let second = start + MEMBER_BYTES + "first.txt".len()
+        let offset = std.bytes.load_u32_le(zip, second + 42).to_u64()
+        let wide = zip[..end].to_vec()
+        wide.put_u16_le(second + 30, 12)
+        wide.put_u32_le(second + 42, 0xFFFF_FFFF)
+        wide.push_u16_le(1)
+        wide.push_u16_le(8)
+        wide.push_u64_le(offset)
+        let record = wide.len()
+        wide.push_u32_le(END64_MARK)
+        wide.push_u64_le(44)
+        wide.push_u32_le(0x002D_002D)
+        wide.push_u64_le(0)
+        for n in [2u64, 2u64, record - start, start] { wide.push_u64_le(n) }
+        wide.push_u32_le(LOCATOR64_MARK)
+        wide.push_u32_le(0)
+        wide.push_u64_le(record)
+        wide.push_u32_le(1)
+        wide.push_u32_le(END_MARK)
+        wide.push_u32_le(0)
+        for _ in 0..3 { wide.push_u32_le(0xFFFF_FFFF) }
+        wide.push_u16_le(0)
+        assert unpacked(wide)? == ""
+        assert std.sys.Fs.read_text("/out/first.txt")? == "1" && std.sys.Fs.read_text("/out/second.txt")? == "a text of some length"
+        // Numbers that no file has.
+        for at in [record + 32, record + 40, record + 48, record + 64, second + MEMBER_BYTES + "second.txt".len() + 4] {
+            let bad = wide.clone()
+            bad.put_u64_le(at, std.u64.MAX)
+            assert unpacked(bad)? != ""
+        }
+    }
+}
+
+test "what does not hold what it promises is damaged" {
+    provide { std.sys.MemFs } {
+        let text = "some text ".repeat(50)
+        let good = deflated(b"a.txt", text)
+        let double = good.data.clone()
+        double.push_u32_le(good.crc)
+        double.push_u32_le(good.size.to_u32())
+        double.push_bytes(GZIP_HEAD)
+        double.push_bytes(good.data)
+        let bad: Vec<Part> = [
+            Part { crc: good.crc ^ 1, ..good.clone() },
+            Part { crc: 1, ..stored(b"a.txt", text) },
+            Part { size: good.size - 1, ..good.clone() },
+            Part { size: good.size + 1, ..good.clone() },
+            Part { size: good.size + 1, ..stored(b"a.txt", text) },
+            // Two streams, the way that gzip allows.
+            Part { data: double, ..good.clone() },
+            Part { data: good.data[..good.data.len() - 3].to_vec(), ..good.clone() },
+        ]
+        for p in bad { assert unpacked(pack([p.clone()]))? == "The archive is damaged" }
+        // Two names for the same data.
+        let twice = pack([good.clone(), Part { name: b"b.txt", ..good.clone() }])
+        let second = twice.len() - END_BYTES - MEMBER_BYTES - 5
+        twice.put_u32_le(second + 42, 0)
+        assert unpacked(twice)? == "The archive is damaged"
+    }
+}
+
+test "no cut or changed byte does more than refuse an archive" {
+    provide { std.sys.MemFs } {
+        let zip = pack([stored(b"a/one.txt", "1"), deflated(b"b/two.txt", "a text, a text, a text")])
+        for n in 0..zip.len() { assert unpacked(zip[..n])? != "" }
+        for i in 0..zip.len() {
+            for bits in [0x01u8, 0x80u8, 0xFFu8] {
+                let changed = zip.clone()
+                changed[i] = changed[i] ^ bits
+                // It may still be whole: a date says nothing here.
+                let _ = try unpacked(changed)
+            }
+        }
+    }
+}
+
+test "links and paths that are left out are not written" {
+    provide { std.sys.MemFs } {
+        assert unpacked(pack([Part { mode: 0xA1FF, ..stored(b"link", "/etc/passwd") }, stored(b"../evil.txt", "x"), Part { mode: 0x81A4, ..stored(b"a.txt", "x") }, Part { mode: 0x41ED, ..stored(b"dir", "") }]))? == ""
+        let names = [e.name.clone() for e in std.sys.Fs.list("/out")?]
+        names.sort()
+        assert names == ["a.txt", "dir"]
+        assert !std.sys.Fs.exists("/evil.txt")?
+    }
+}
+
+test "a name is a plain file for Windows" {
+    let names: Vec<(str, str)> = [
+        ("音乐/歌.txt", "音乐/歌.txt"), ("a.txt:stream", "a.txt_stream"), ("what?/a*b.png", "what_/a_b.png"), ("dir./end ", "dir_/end_"), ("a/.. /b", "a/.._/b"),
+        ("nul", "_nul"), ("a/Com1.tar.gz", "a/_Com1.tar.gz"), ("aux .txt", "_aux .txt"), ("LPT³", "_LPT³"), ("com", "com"), ("com10", "com10"), ("console.log", "console.log"), ("Icon\r", "Icon_"),
+    ]
+    for (raw, want) in names { assert windows_path(raw) == want }
+}
+
+test "an archive that cannot be unpacked says why" {
+    provide { std.sys.MemFs } {
+        let one = stored(b"a.txt", "x")
+        assert unpacked(pack([Part { flags: 1, ..one.clone() }]))? == "The archive is protected with a password"
+        assert unpacked(pack([Part { method: 14, ..one.clone() }]))? == "The archive uses a compression that is not supported: LZMA"
+        assert unpack(pack([one.clone(), stored(b"b.txt", "x"), stored(b"dir/", "")]), 100, 1)? == "Archive exceeds maximum supported file count (1)"
+        assert unpack(pack([stored(b"a/", ""), stored(b"b/", ""), stored(b"c/", "")]), 100, 1)?.contains("file count")
+        assert unpacked(pack([stored("a/".repeat(600), "")]))? == "The archive is damaged"
+        // It counts what is written, over all the files.
+        let long = "x".repeat(700_000)
+        let zip = pack([deflated(b"a.txt", long), deflated(b"b.txt", long)])
+        assert unpack(zip, 1_400_000, 2)? == ""
+        assert unpack(zip, 1_399_999, 2)?.starts_with("Archive exceeds maximum extracted size")
+    }
+}
+
+test "Windows knows the letters of its code pages" {
+    if !(std.os.target() is .Windows) { return }
+    provide { CodePages } {
+        assert page_text([0xB1, 0xDA, 'a'], PAGE_GBK) == .Some("壁a")
+        // Which letter it is depends on the country.
+        assert page_text([0xA4, 'a'], PAGE_OEM) is .Some(s) && s.ends_with("a") && s.len() > 2
+    }
+}

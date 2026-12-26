@@ -14,7 +14,7 @@ priv fn pack(dir: str, archive: str) needs { std.sys.Process } fails { std.sys.I
 }
 
 test "a packed folder keeps its project file, from zip and 7z" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, ventanas_gestor.CodePages } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-pack")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = slashes(tmp.path())
@@ -35,8 +35,48 @@ test "a packed folder keeps its project file, from zip and 7z" {
     }
 }
 
+/// The folder `壁纸` with `index.html`, `音乐/歌.txt` and `ascii.txt`: names marked as UTF-8, in GBK, and in UTF-8
+/// without the mark.
+priv const CHINESE_NAMES: [str; 3] = [
+    "UEsDBBQAAAgIAGNRml1FDuwBDwAAABEAAAARAAAA5aOB57q4L2luZGV4Lmh0bWyzySjJzbHLyM9JtNEHMwFQSwMEFAAACAgAY1GaXYMW3IwDAAAAAQAAABUAAADlo4Hnurgv6Z+z5LmQL+atjC50eHSrAABQSwMEFAAACAgAY1GaXRUm2/sDAAAAAQAAABAAAADlo4HnurgvYXNjaWkudHh0qwQAUEsBAhQDFAAACAgAY1GaXUUO7AEPAAAAEQAAABEAAAAAAAAAAAAAAIABAAAAAOWjgee6uC9pbmRleC5odG1sUEsBAhQDFAAACAgAY1GaXYMW3IwDAAAAAQAAABUAAAAAAAAAAAAAAIABPgAAAOWjgee6uC/pn7PkuZAv5q2MLnR4dFBLAQIUAxQAAAgIAGNRml0VJtv7AwAAAAEAAAAQAAAAAAAAAAAAAACAAXQAAADlo4HnurgvYXNjaWkudHh0UEsFBgAAAAADAAMAwAAAAKUAAAAAAA==",
+    "UEsDBBQAAAAAAAAAIVpFDuwBEQAAABEAAAAPAAAAsdrWvS9pbmRleC5odG1sPGh0bWw+aG9sYTwvaHRtbD5QSwMEFAAAAAAAAAAhWoMW3IwBAAAAAQAAABAAAACx2ta9L9L0wNYvuOgudHh0eFBLAwQUAAAAAAAAACFaFSbb+wEAAAABAAAADgAAALHa1r0vYXNjaWkudHh0eVBLAQIUABQAAAAAAAAAIVpFDuwBEQAAABEAAAAPAAAAAAAAAAAAAAAAAAAAAACx2ta9L2luZGV4Lmh0bWxQSwECFAAUAAAAAAAAACFagxbcjAEAAAABAAAAEAAAAAAAAAAAAAAAAAA+AAAAsdrWvS/S9MDWL7joLnR4dFBLAQIUABQAAAAAAAAAIVoVJtv7AQAAAAEAAAAOAAAAAAAAAAAAAAAAAG0AAACx2ta9L2FzY2lpLnR4dFBLBQYAAAAAAwADALcAAACaAAAAAAA=",
+    "UEsDBBQAAAAAAAAAIVpFDuwBEQAAABEAAAARAAAA5aOB57q4L2luZGV4Lmh0bWw8aHRtbD5ob2xhPC9odG1sPlBLAwQUAAAAAAAAACFagxbcjAEAAAABAAAAFQAAAOWjgee6uC/pn7PkuZAv5q2MLnR4dHhQSwMEFAAAAAAAAAAhWhUm2/sBAAAAAQAAABAAAADlo4HnurgvYXNjaWkudHh0eVBLAQIUABQAAAAAAAAAIVpFDuwBEQAAABEAAAARAAAAAAAAAAAAAAAAAAAAAADlo4HnurgvaW5kZXguaHRtbFBLAQIUABQAAAAAAAAAIVqDFtyMAQAAAAEAAAAVAAAAAAAAAAAAAAAAAEAAAADlo4Hnurgv6Z+z5LmQL+atjC50eHRQSwECFAAUAAAAAAAAACFaFSbb+wEAAAABAAAAEAAAAAAAAAAAAAAAAAB0AAAA5aOB57q4L2FzY2lpLnR4dFBLBQYAAAAAAwADAMAAAACjAAAAAAA=",
+]
+/// `../evil.txt` and `index.html`.
+priv const LEAVES_FOLDER: str = "UEsDBBQAAAAAAAAAIQCDFtyMAQAAAAEAAAALAAAALi4vZXZpbC50eHR4UEsDBBQAAAAAAAAAIQBBDEPHBgAAAAYAAAAKAAAAaW5kZXguaHRtbDxodG1sPlBLAQIUAxQAAAAAAAAAIQCDFtyMAQAAAAEAAAALAAAAAAAAAAAAAACAAQAAAAAuLi9ldmlsLnR4dFBLAQIUAxQAAAAAAAAAIQBBDEPHBgAAAAYAAAAKAAAAAAAAAAAAAACAASoAAABpbmRleC5odG1sUEsFBgAAAAACAAIAcQAAAFgAAAAAAA=="
+
+test "names in Chinese are the ones that a page asks for" {
+    // `bsdtar` on macOS cannot tell GBK.
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, ventanas_gestor.CodePages } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-names")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = slashes(tmp.path())
+        for raw in CHINESE_NAMES {
+            std.sys.Fs.write("$root/a.zip", std.enc.base64_decode_vec(raw, .Standard)?)?
+            let got = import_archive("$root/a.zip", "$root/downloads")?
+            assert got.kind == "Web" && biblioteca.WallpaperProject.load_from_dir(got.dir)?.file == "壁纸/index.html"
+            assert std.sys.Fs.read_text("${got.dir}/壁纸/index.html")? == "<html>hola</html>"
+            assert std.sys.Fs.read_text("${got.dir}/壁纸/音乐/歌.txt")? == "x" && std.sys.Fs.read_text("${got.dir}/壁纸/ascii.txt")? == "y"
+            assert std.sys.Fs.list("${got.dir}/壁纸")?.len() == 3
+        }
+    }
+}
+
+test "an archive writes nothing beside its folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, ventanas_gestor.CodePages } {
+        let tmp = std.r#test.TempDir.with_prefix("gestor-leaves")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = slashes(tmp.path())
+        std.sys.Fs.write("$root/a.zip", std.enc.base64_decode_vec(LEAVES_FOLDER, .Standard)?)?
+        let got = import_archive("$root/a.zip", "$root/downloads")?
+        assert is_file("${got.dir}/index.html") && !exists("${got.dir}/evil.txt")
+        assert std.sys.Fs.list("$root/downloads")?.len() == 1 && std.sys.Fs.list(root)?.len() == 2
+    }
+}
+
 test "a model without a project file gets one" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, ventanas_gestor.CodePages } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-model")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = slashes(tmp.path())
@@ -50,7 +90,7 @@ test "a model without a project file gets one" {
 }
 
 test "a damaged archive keeps what an earlier import made" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, ventanas_gestor.CodePages } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-again")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = slashes(tmp.path())
@@ -70,7 +110,7 @@ test "a damaged archive keeps what an earlier import made" {
 }
 
 test "a broken project file is replaced, and programs alone are refused" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, ventanas_gestor.CodePages } {
         let tmp = std.r#test.TempDir.with_prefix("gestor-broken")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = slashes(tmp.path())

@@ -10,7 +10,7 @@ Package {
         Dep { name: "fuentes", caps: [.Fs, .Env, .Process, .Clock, .Stdio], allow_ffi: true }
         Dep { name: "tar", source: .Blood }
         Dep { name: "ventanas_sistema", caps: [.Fs, .Env] }
-        Dep { name: "ventanas_gestor", caps: [.Fs, .Env, .Process] }
+        Dep { name: "ventanas_gestor", caps: [.Fs, .Env, .Process], allow_ffi: true }
     ]
     ffi: Ffi {
         symbols: ["gestor_*"]

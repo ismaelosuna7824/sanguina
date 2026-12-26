@@ -1,0 +1,19 @@
+/// Text in the code pages of Windows, which knows the letters of all of them.
+namespace ventanas_gestor
+
+/// Simplified Chinese: GB2312 and more.
+priv const PAGE_GBK: u32 = 936
+/// Whatever page this Windows has for old programs.
+priv const PAGE_OEM: u32 = 0
+
+pub extern service CodePages {
+    priv fn text(page: u32, raw: [u8], mut out: [u8]) -> u64 = "ventanas_page_text"
+}
+
+/// `raw`, text of the code page `page`; `.None` when it is not.
+pub fn page_text(raw: [u8], page: u32) -> Option<str> needs { CodePages } {
+    // No letter takes more than three bytes in UTF-8.
+    let out: Vec<u8> = Vec.filled(raw.len() * 3, 0u8)
+    let n = CodePages.text(page, raw, mut out)
+    if n == 0 { .None } else { .Some(std.text.from_utf8_lossy(out[..n])) }
+}

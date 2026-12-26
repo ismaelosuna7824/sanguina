@@ -140,7 +140,16 @@ jobs:
 
       - name: Package, install and uninstall
         if: matrix.group == 'package'
-        run: scripts/windows/try-package.ps1
+        run: scripts/windows/try-package.ps1 (Join-Path $env:RUNNER_TEMP 'release')
+
+      - name: Hand the archive to the jobs that look at the screen
+        if: matrix.group == 'package'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-archive
+          path: ${{ runner.temp }}/release/*.zip
+          if-no-files-found: error
+          retention-days: 7
 
       - name: End an update at every step
         if: matrix.group == 'manager'
@@ -163,3 +172,32 @@ jobs:
           }
           if ($failed) { throw "failed: $failed" }
           $global:LASTEXITCODE = 0
+
+  # Both ways in which Explorer builds the desktop: the one since Windows 11 24H2, and the one before.
+  screen:
+    name: screen of ${{ matrix.os }}
+    needs: test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-archive
+          path: ${{ runner.temp }}
+
+      - name: Play a wallpaper of each kind and look at the screen
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP 'application'
+          Expand-Archive (Join-Path $env:RUNNER_TEMP '*.zip') $folder
+          scripts/windows/screen.ps1 (Join-Path $folder 'Sanguina\fondo.exe')

@@ -51,6 +51,15 @@ is touched, and what changes is written down in the list kept outside of the rep
   /ru <user> /f`, `/run`, wait for a file, `/delete`. A program that is started hidden never shows its first window (`STARTUPINFO`).
 - Captures of the window include the icons of the desktop for everything but pictures: read colours by number and delete them.
 
+## Looking at the screen
+
+A window can be there, and every call succeed, with nothing on the screen: in 1.1.1 still pictures were like that on Windows 11 24H2. So
+`scripts/windows/screen.ps1` plays a wallpaper of each kind with the packaged `fondo.exe`, reads the pixels of the desktop before, while
+it plays, on a pause that gives back its memory and after it, and says what it saw. CI runs it on Windows Server 2025, whose desktop is
+the one of 24H2, and on 2022, which has the one before; `scripts/screen_macos.py` does the same on macOS 26 for each release. The
+wallpapers are flat colors of ours in `scripts/wallpapers`. Those machines have no graphics card, so videos go there through the processor
+and the drawn way: a card is not tried.
+
 ## Measuring
 
 `scripts/windows/measure.ps1` alternates both programs and writes a CSV; its head explains the columns. Traps:

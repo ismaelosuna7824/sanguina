@@ -9,8 +9,49 @@ pub enum Outcome {
     NotOwned
     /// No stored sign-in, or it was revoked: sign in again with a QR code.
     LoginRequired
-    /// Another error, with DepotDownloader's line.
+    /// Another error, with DepotDownloader's line; see [[reason_of]].
     Failed { line: str }
+}
+
+/// Why a run failed, where the user can do something about it.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    /// No connection to Steam or to its download servers.
+    Unreachable
+    /// Steam takes no sign-in for a while.
+    TooManyTries
+    /// Nobody confirmed the sign-in, or Steam refused it.
+    NotConfirmed
+    /// The item was removed, or its author hides it.
+    Gone
+    DiskFull
+    CannotWrite
+    /// It ended without a word.
+    Silent
+}
+
+priv fn says(low: str, any: [str]) -> bool {
+    for p in any { if low.contains(p) { return true } }
+    false
+}
+
+/// What a line of DepotDownloader, or of [[exit_outcome]], says about the reason of a failure.
+pub fn reason_of(line: str) -> Option<Reason> {
+    let low = std.text.ascii_lower_str(line)
+    // Before the ones of the network: a full disk ends in the same "unhandled exception".
+    if says(low, ["not enough space", "no space left", "disk full"]) { return .Some(.DiskFull) }
+    if says(low, ["unable to create install directories", "access to the path", "permission denied", "read-only file system", "failed to allocate file", "failed to resize file"]) { return .Some(.CannotWrite) }
+    if says(low, ["ratelimitexceeded", "throttle"]) { return .Some(.TooManyTries) }
+    // Steam's number 9 is "file not found" and 15 "access denied".
+    if says(low, ["unable to locate manifest id for published file", "eresult 9 ", "eresult 15 "]) { return .Some(.Gone) }
+    if says(low, ["failed to authenticate with steam", "accountlogondenied", "accessdenied"]) { return .Some(.NotConfirmed) }
+    if says(low, [
+        "could not connect to steam", "failed to retrieve any download servers", "unable to login to steam3", "initializesteam failed", "unable to get steam3 credentials", "encountered error downloading",
+        "encountered unexpected error downloading", "connection timeout", "failed to find any server", "unable to download manifest", "no such host", "nodename nor servname", "connection refused",
+        "ssl connection could not be established", "a task was canceled", "timed out", "stopped responding",
+    ]) { return .Some(.Unreachable) }
+    if low.starts_with("depotdownloader exited") { return .Some(.Silent) }
+    .None
 }
 
 /// What one output line means.
@@ -26,7 +67,7 @@ pub enum Event {
     Account { name: str }
     /// 0 to 100.
     Progress { percent: f64 }
-    /// An error line, kept as the reason if the run fails.
+    /// An error line, kept as the reason if the run fails. A later try may still work.
     Error { line: str }
     /// The run must stop with this outcome.
     End { outcome: Outcome }
@@ -68,7 +109,7 @@ pub fn Parser.line(mut p: Parser, line: str) -> Event {
     let incomplete = lower.contains("was not completely downloaded")
     if incomplete { p.incomplete = .Some(text.clone()) }
     if incomplete || lower.starts_with("error") || lower.starts_with("unable to") || lower.starts_with("failed")
-        || lower.starts_with("download failed") || lower.contains("aborting") {
+        || lower.starts_with("download failed") || lower.starts_with("unhandled exception") || lower.contains("aborting") || reason_of(text).is_some() {
         return .Error { line: text }
     }
     .Other
@@ -109,10 +150,10 @@ priv fn percent(text: str) -> Option<f64> {
 }
 
 /// Result of a run whose output did not decide it: a zero exit with an incomplete download still
-/// failed.
+/// failed. `last_error` tells more than `incomplete`.
 pub fn exit_outcome(status: std.sys.Exit, incomplete: Option<str>, last_error: Option<str>) -> Outcome {
     if status == .Code(0) {
-        return match incomplete { .None => .Done, .Some(line) => .Failed { line: line.clone() } }
+        return match incomplete { .None => .Done, .Some(line) => .Failed { line: last_error.clone() ?? line.clone() } }
     }
     if last_error is .Some(line) { return .Failed { line: line.clone() } }
     let how = match status {

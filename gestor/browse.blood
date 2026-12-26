@@ -106,7 +106,7 @@ priv fn project_item(dir: str, root: str, folder: str) -> Option<FoundItem> need
     try {
         let entry = biblioteca.WallpaperLibraryEntry.from_dir(dir, .CustomFolder)?
         kind = match entry.wallpaper_type {
-            .Video => "Video",
+            .Video => media_kind(entry.entry_file ?? ""),
             .Web => "Web",
             .Live2D => "Live2D",
             _ => "Scene",

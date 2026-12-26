@@ -123,6 +123,7 @@ priv layer FakeDesktop: Desktop, DesktopControl {
         let ids = Shared.with_mutex(state, { mut s => s.displays.clone() })
         [Display { id: id.clone(), x: 0, y: 0, width: 100, height: 50, pixel_width: 200, pixel_height: 100, primary: id == "1" } for id in ids]
     }
+    fn machine() -> str { "Test chip" }
     fn set_language(code: str) { Shared.with_mutex(state, { mut s => s.language = code.clone() }) }
     fn language() -> str { Shared.with_mutex(state, { mut s => s.language.clone() }) }
     fn running_apps() -> Vec<RunningApp> { [] }

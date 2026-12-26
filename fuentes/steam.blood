@@ -275,7 +275,7 @@ priv fn run(
     run_program(bin, args, paths.install_dir, idle_ns, watch, cancelled, on_event)?
 }
 
-/// Runs `bin` in its own process group; `on_event` gets QR, account and progress events. Stops when a
+/// Runs `bin` in its own process group; `on_event` gets QR, account, progress and error events. Stops when a
 /// line decides the outcome, after `idle_ns` without output or written bytes, or when cancelled.
 /// `watch`, when not empty, is the download folder measured for progress.
 priv fn run_program(
@@ -316,7 +316,12 @@ priv fn run_program(
                     outcome = .Some(o.clone())
                     break
                 },
-                .Error { line } => last_error = .Some(line.clone()),
+                .Error { line } => {
+                    on_event(event)
+                    // The last one often says only that the download is not complete.
+                    let is_vague = reason_of(line) is .None
+                    if !(is_vague && last_error is .Some(told) && reason_of(told) is .Some(_)) { last_error = .Some(line.clone()) }
+                },
                 .Other => {},
                 _ => on_event(event),
             }

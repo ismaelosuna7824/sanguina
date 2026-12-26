@@ -21,6 +21,7 @@ pub extern service Bridge {
     priv fn hotkeys_set(on: i32) -> i32 = "gestor_hotkeys_set"
     priv fn pick(tag: u64, kind: i32, title: [u8], button: [u8], extensions: [u8]) = "gestor_pick"
     priv fn displays(mut out: [u8]) -> u64 = "gestor_displays"
+    priv fn machine(mut out: [u8]) -> u64 = "gestor_machine"
     priv fn set_language(code: [u8]) = "gestor_set_language"
     priv fn running_apps(mut out: [u8]) -> u64 = "gestor_running_apps"
     priv fn open_url(url: [u8]) -> i32 = "gestor_open_url"
@@ -219,6 +220,8 @@ pub service Desktop default Desktop.Live {
     /// Asks for a file or folder; [[Happened.Picked]] brings the answer.
     fn pick(tag: u64, kind: PickKind, title: str, button: str, extensions: [str])
     fn displays() -> Vec<Display>
+    /// What draws: the chip of a Mac, the graphics cards of a PC.
+    fn machine() -> str
     /// The language of what macOS itself writes in our panels and menus.
     fn set_language(code: str)
     fn running_apps() -> Vec<RunningApp>
@@ -281,6 +284,11 @@ pub layer Desktop.Live: Desktop needs { Bridge } {
     }
     fn displays() -> Vec<Display> {
         parse_displays(buffer_text(8192, { mut out => Bridge.displays(mut out) }))
+    }
+    fn machine() -> str {
+        let out: Vec<u8> = Vec.filled(512, 0u8)
+        let n = Bridge.machine(mut out)
+        std.text.from_utf8_lossy(out[0..std.num.min(n, 512)])
     }
     fn set_language(code: str) { Bridge.set_language(std.bytes.of_str(code)) }
     fn running_apps() -> Vec<RunningApp> {

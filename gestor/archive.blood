@@ -16,7 +16,7 @@ pub struct ArchiveError { pub why: str }
 pub struct Imported {
     pub dir: str
     pub title: str
-    /// `Live2D`, `Scene`, `Web` or `Video`.
+    /// `Live2D`, `Scene`, `Web`, `Video`, `Image` or `GIF`.
     pub kind: str
 }
 
@@ -47,7 +47,7 @@ pub fn import_archive(archive: str, downloads: str) -> Imported needs { std.sys.
         let kind = ""
         if load_project(work) is .Some(p) {
             if !trim(p.title).is_empty() { title = trim(p.title).to_owned() }
-            kind = type_label(p.wallpaper_type())
+            kind = if p.wallpaper_type() is .Video { media_kind(p.file) } else { type_label(p.wallpaper_type()) }
         } else {
             let .Some(entry) = detect_entry(work) else {
                 fail ArchiveError { why: "No supported wallpaper (project.json, .pkg, .model3.json, index.html, video or image) found inside `${file_name(archive)}`" }
@@ -223,7 +223,7 @@ priv fn detect_entry(root: str) -> Option<FoundEntry> needs { std.sys.Fs } {
     for f in files {
         if extension(f) == "html" || extension(f) == "htm" { return .Some(FoundEntry { file: f.clone(), project_type: "web", kind: "Web" }) }
     }
-    for f in files { if is_video(f) || is_image(f) { return .Some(FoundEntry { file: f.clone(), project_type: "video", kind: "Video" }) } }
+    for f in files { if is_video(f) || is_image(f) { return .Some(FoundEntry { file: f.clone(), project_type: "video", kind: media_kind(f) }) } }
     .None
 }
 

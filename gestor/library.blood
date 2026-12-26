@@ -86,7 +86,7 @@ priv fn entry_item(entry: biblioteca.WallpaperLibraryEntry) -> LibraryItem needs
         key: stable_key(norm),
         id: entry.id.clone(),
         title: entry.title.clone(),
-        kind: entry.wallpaper_type.label(),
+        kind: if entry.wallpaper_type is .Video { media_kind(entry.entry_file ?? "") } else { entry.wallpaper_type.label() },
         source: entry.source.label(),
         path: entry.dir.clone(),
         norm_key: norm,
@@ -141,6 +141,7 @@ priv fn imported_file(path: str) -> Option<LibraryItem> {
         title = file_stem(title)
     } else if is_video(path) || is_image(path) {
         preview = .Some(path.clone())
+        kind = media_kind(path)
     } else if ext == "html" || ext == "htm" {
         kind = "Web"
     } else if ext == "pkg" || ext == "json" {

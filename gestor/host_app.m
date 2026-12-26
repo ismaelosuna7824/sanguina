@@ -4,6 +4,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <mach-o/dyld.h>
 #import <stdatomic.h>
+#import <sys/sysctl.h>
 
 @interface GestorEvent : NSObject
 @property int kind;
@@ -316,6 +317,15 @@ uint64_t gestor_displays(uint8_t *out, size_t cap) {
             [text appendFormat:@"%u %d %d %d %d %zu %zu %d\n", ids[i], (int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height, pw, ph, CGDisplayIsMain(ids[i]) ? 1 : 0];
         }
         return gestor_copy(text, out, cap);
+    }
+}
+
+uint64_t gestor_machine(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        char name[256] = "";
+        size_t n = sizeof name;
+        if (sysctlbyname("machdep.cpu.brand_string", name, &n, NULL, 0)) return 0;
+        return gestor_copy(@(name), out, cap);
     }
 }
 

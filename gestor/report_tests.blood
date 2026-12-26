@@ -1,0 +1,27 @@
+namespace gestor
+
+test "a report has neither the home folder nor the names" {
+    let s = Secrets { home: "C:\\Users\\Ana Paz", account: "anapaz_99" }
+    let text = "open C:\\Users\\ana paz\\x.mp4, C:/Users/Ana Paz/y and \"C:\\\\Users\\\\Ana Paz\\\\z\"; Ana Paz as ANAPAZ_99, not anapaz_990"
+    assert without_secrets(text, s) == "open ~\\x.mp4, ~/y and \"~\\\\z\"; <user> as <account>, not anapaz_990"
+    assert without_secrets("/Users/bo/a of bo", Secrets { home: "/Users/bo/", account: "" }) == "~/a of bo"
+    assert without_secrets("nothing", Secrets { home: "", account: "" }) == "nothing"
+}
+
+test "a report keeps the last lines of a log that say something" {
+    let log = "fondo: display 1: playing\nfondo: cannot read x\nfondo: display 1: paused: a full-screen window covers it\nfondo: cannot read y\nfondo: cannot read x\n\nsteam: Error: z\n"
+    assert telling_lines(log, 10) == ["fondo: cannot read y", "fondo: cannot read x", "steam: Error: z"]
+    assert telling_lines(log, 1) == ["steam: Error: z"]
+    assert telling_lines("", 3).is_empty()
+}
+
+test "a report tells the versions, the machine and what was shown" {
+    let text = report_text(ReportParts {
+        system: "15.2.0", machine: "Test chip"
+        displays: [Display { id: "1", x: 0, y: 0, width: 1512, height: 982, pixel_width: 3024, pixel_height: 1964, primary: true }]
+        settings: biblioteca.AppSettings {}
+        playing: ["Scene"], errors: ["Steam cannot be reached"], logs: [("fondo.log", "fondo: display 1: playing"), ("tareas.log", "steam: Error: z")]
+    }, Secrets { home: "/Users/someone", account: "" })
+    for part in ["$APP_NAME $VERSION, ", " 15.2.0, Test chip\n", "Displays: 3024x1964 at 200%\n", "Playing: Scene\n", "Messages:\nSteam cannot be reached\n", "tareas.log:\nsteam: Error: z\n"] { assert text.contains(part) }
+    assert !text.contains("fondo.log")
+}

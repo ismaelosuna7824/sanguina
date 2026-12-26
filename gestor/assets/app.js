@@ -2625,14 +2625,11 @@
   }
 
   function renderWallpaperDisplayControl(wp) {
+    const hasColor = ["Scene", "Video", "Image", "GIF", "Web", "Preset"].includes(wp.wallpaperType);
     const card = document.getElementById("wp-display-card");
     if (card) {
       const supportsDisplay =
-        wp.wallpaperType === "Scene" ||
-        wp.wallpaperType === "Video" ||
-        wp.wallpaperType === "Web" ||
-        wp.wallpaperType === "Live2D" ||
-        wp.wallpaperType === "Preset";
+        hasColor || wp.wallpaperType === "Live2D";
       card.hidden = !supportsDisplay;
       if (supportsDisplay) {
         const alignSel = document.getElementById("wp-alignment");
@@ -2656,13 +2653,8 @@
 
     const colorCard = document.getElementById("wp-color-card");
     if (!colorCard) return;
-    const supportsColor =
-      wp.wallpaperType === "Scene" ||
-      wp.wallpaperType === "Video" ||
-      wp.wallpaperType === "Web" ||
-      wp.wallpaperType === "Preset";
-    colorCard.hidden = !supportsColor;
-    if (!supportsColor) return;
+    colorCard.hidden = !hasColor;
+    if (!hasColor) return;
 
     const sat = Number(wp.saturation != null ? wp.saturation : 1.0);
     const hue = Number(wp.hue != null ? wp.hue : 0.0);

@@ -268,6 +268,7 @@ pub fn App.handle(mut a: App, request: UiRequest) needs { System } {
         .OpenExternalUrl { url } => {
             try { fuentes.workshop.open_link(url)? } catch { e => a.show(.Some(Toast.error(e.message()))) }
         }
+        .PrepareReport => a.prepare_report(),
         .OpenLogsFolder => { let _ = Desktop.open_folder(std.path.join(a.launch.root, "logs")) }
         .CheckYtdlp => { let _ = a.start_task(.YoutubeTools { own_dir: a.program_dir() }, .Tools) }
         .ProbeYouTubeUrl { url } => {

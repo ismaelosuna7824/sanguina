@@ -186,6 +186,8 @@ priv fn steam_work(job: str, id: str, paths: fuentes.steam.Paths, user: str, can
                 .QrLine { row } => say(.SteamQrLine { row: row.clone() }),
                 .Account { name } => say(.SteamAccount { name: name.clone() }),
                 .Progress { percent } => say(.SteamPercent { percent }),
+                // For the log.
+                .Error { line } => std.sys.Stdio.eprintln("steam: $line"),
                 _ => {}
             }
         })?

@@ -106,6 +106,7 @@ pub enum UiRequest {
     InstallCatalogItem { id: str, apply: bool = false }
     OpenExternalUrl { url: str }
     OpenLogsFolder
+    PrepareReport
     CheckYtdlp
     ProbeYouTubeUrl { url: str }
     DownloadYouTubeWallpaper { url: str, quality: str, include_audio: bool = false, apply: bool = true }

@@ -102,6 +102,8 @@ pub struct App {
     /// Those that another application has, one bit each.
     priv hotkeys_taken: u64 = 0,
     priv started_at: u64 = 0,
+    /// Messages of this run, for a report.
+    priv recent_errors: Vec<str> = [],
 }
 
 /// A message by its key.
@@ -281,6 +283,7 @@ fn App.push(a: App, name: str, json: str) needs { Desktop } {
 
 /// Sends the whole state, with a message.
 pub fn App.show(mut a: App, toast: Option<Toast>) needs { System } {
+    if toast is .Some(t) && t.kind == "error" { a.note_error(t.message) }
     if !a.page_ready { return }
     let message = with_save_error(toast, std.mem.replace(mut a.save_error, .None))
     // Most errors come from other parts, in English.

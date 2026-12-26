@@ -31,6 +31,31 @@
     });
   };
 
+  window.__frameReceiveReport = function (text) {
+    document.getElementById("report-body").hidden = false;
+    document.getElementById("report-text").value = text;
+    document.getElementById("report-text").scrollIntoView({ block: "nearest" });
+  };
+
+  // `navigator.clipboard` is missing in pages of an application's own scheme.
+  function copyReport() {
+    const box = document.getElementById("report-text");
+    box.focus();
+    box.select();
+    return document.execCommand("copy");
+  }
+
+  document.getElementById("btn-report").addEventListener("click", () => post({ cmd: "prepareReport" }));
+  document.getElementById("report-copy").addEventListener("click", () => {
+    if (copyReport()) showToast("info", t("report.copied"));
+  });
+  document.getElementById("report-github").addEventListener("click", () => {
+    copyReport();
+    // The report goes through the clipboard: it can be too long for an address.
+    const body = "**What happened?**\n\n\n**What did you expect?**\n\n\n**Report** (it is already copied: paste it between the lines)\n```\n\n```\n";
+    post({ cmd: "openExternalUrl", url: `https://github.com/ismaelosuna7824/sanguina/issues/new?body=${encodeURIComponent(body)}` });
+  });
+
   window.__frameReceiveUpdate = function (update) {
     state.update = update;
     renderUpdate();
@@ -366,7 +391,7 @@
       [null, ["#steam-card", "#set-we-assets", "#dir-list", "#hidden-wallpapers-card"]],
     ]],
     ["about", "mac.settings.section.about", [
-      [null, ["#about-version", "#update-card", "#set-check-updates", "#set-prereleases", "#credits-card", "#btn-open-logs", "@config"]],
+      [null, ["#about-version", "#update-card", "#set-check-updates", "#set-prereleases", "#btn-report", "#btn-open-logs", "#credits-card", "@config"]],
     ]],
   ];
 

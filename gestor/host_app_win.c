@@ -519,6 +519,20 @@ uint64_t gestor_displays(uint8_t *out, size_t cap) {
     return gestor_hand_over(&text, out, cap);
 }
 
+uint64_t gestor_machine(uint8_t *out, size_t cap) {
+    Bytes text = {0};
+    WCHAR last[128] = L"";
+    DISPLAY_DEVICEW d = {.cb = sizeof d};
+    // One for each output of a card, one after another.
+    for (DWORD i = 0; EnumDisplayDevicesW(NULL, i, &d, 0); i++) {
+        if (!(d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) || !wcscmp(d.DeviceString, last)) continue;
+        if (*last) gestor_add(&text, " + ", 3);
+        gestor_add_text(&text, d.DeviceString);
+        wcscpy(last, d.DeviceString);
+    }
+    return gestor_hand_over(&text, out, cap);
+}
+
 bool gestor_is_spanish(void) { return A.is_spanish; }
 
 // For this process only.

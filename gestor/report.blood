@@ -1,0 +1,126 @@
+/// What somebody can add to a report of a problem: the versions, the machine and the last errors. The
+/// page shows it to be read and changed; nothing is sent from here.
+namespace gestor
+
+/// Lines of each log, and how much of its end is read for them.
+priv const REPORT_LINES: u64 = 15
+priv const REPORT_TAIL: u64 = 65_536
+/// Messages that are kept.
+priv const REPORT_ERRORS: u64 = 10
+
+pub struct ReportParts {
+    pub system: str
+    pub machine: str
+    pub displays: Vec<Display>
+    pub settings: biblioteca.AppSettings
+    /// The types of the wallpapers that are on screen.
+    pub playing: Vec<str>
+    pub errors: Vec<str>
+    /// The ends of the logs, by name.
+    pub logs: Vec<(str, str)>
+}
+
+/// The home folder and the names that must not leave this computer.
+pub struct Secrets { pub home: str, pub account: str }
+
+/// The report, in English: whoever reads it may not know the user's language.
+pub fn report_text(p: ReportParts, secrets: Secrets) -> str {
+    let system = if std.os.target() is .Windows { "Windows" } else { "macOS" }
+    let out = "$APP_NAME $VERSION, $system ${p.system}, ${if p.machine.is_empty() { "unknown machine" } else { p.machine.clone() }}\n"
+    let screens = ["${d.pixel_width}x${d.pixel_height} at ${scale_percent(d)}%" for d in p.displays]
+    out.push("Displays: ${std.text.join(screens, ", ")}\n")
+    let s = p.settings
+    out.push("Settings: ${s.target_fps} FPS, ${s.quality_preset} quality, ${s.render_scale_percent}% resolution, displays ${s.display_mode}, language ${s.language}\n")
+    out.push("Playing: ${if p.playing.is_empty() { "nothing" } else { std.text.join(p.playing, ", ") }}\n")
+    if !p.errors.is_empty() { out.push("\nMessages:\n${std.text.join(p.errors, "\n")}\n") }
+    for (name, tail) in p.logs {
+        let lines = telling_lines(tail, REPORT_LINES)
+        if !lines.is_empty() { out.push("\n$name:\n${std.text.join(lines, "\n")}\n") }
+    }
+    without_secrets(out, secrets)
+}
+
+priv fn scale_percent(d: Display) -> u64 {
+    if d.width == 0 { return 100 }
+    std.f64.round(d.pixel_width.to_f64() * 100.0 / d.width.to_f64()).to_u64()
+}
+
+/// The last `most` lines of a log that say more than that a wallpaper plays or pauses, each once.
+pub fn telling_lines(log: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.split_views(log, "\n") {
+        let line = trim(l).to_owned()
+        if line.is_empty() || (line.starts_with("fondo: display ") && (line.ends_with(": playing") || line.contains(": paused"))) { continue }
+        out.retain { o => o != line }
+        out.push(one_line(line, 300))
+    }
+    if out.len() > most { out = out[out.len() - most..].to_vec() }
+    out
+}
+
+/// `text` with `~` for the home folder, however it is written, and without the names in it.
+pub fn without_secrets(text: str, secrets: Secrets) -> str {
+    let out = text.clone()
+    let home = secrets.home.replace("\\", "/")
+    while home.ends_with("/") { home = home[..home.len() - 1].clone() }
+    if home.len() > 3 {
+        for form in [home.replace("/", "\\\\"), home.replace("/", "\\"), home.clone()] { out = replace_folded(out, form, "~", false) }
+        out = replace_folded(out, file_name(home), "<user>", true)
+    }
+    replace_folded(out, secrets.account, "<account>", true)
+}
+
+/// Replaces `what`, whatever the case of its letters; with `whole` only where it is a word of its own.
+/// Very short names would take half of the text with them.
+priv fn replace_folded(text: str, what: str, with: str, whole: bool) -> str {
+    if what.len() < 3 { return text.clone() }
+    let low = std.text.ascii_lower_str(text)
+    let key = std.text.ascii_lower_str(what)
+    let out = ""
+    let from: u64 = 0
+    while index_of(low, key, from) is .Some(at) {
+        let end = at + key.len()
+        let is_word = (at == 0 || !is_name_byte(low.byte(at - 1))) && (end == low.len() || !is_name_byte(low.byte(end)))
+        out.push(text[from..at])
+        out.push(if whole && !is_word { text[at..end].clone() } else { with.clone() })
+        from = end
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b >= 0x80 }
+
+/// The last bytes of a log; empty when there is none.
+priv fn log_tail(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    let len = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => return "" }
+    if move (try std.sys.Fs.open(path, .Read)) is .Ok(fd) {
+        let _ = try std.sys.Fs.read_at(fd, len - std.num.min(len, REPORT_TAIL), REPORT_TAIL, mut raw)
+        std.sys.Fs.close_quiet(move fd)
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Remembers a message for the next report.
+fn App.note_error(mut a: App, message: str) {
+    a.recent_errors.retain { e => e != message }
+    a.recent_errors.push(message.clone())
+    if a.recent_errors.len() > REPORT_ERRORS { a.recent_errors = a.recent_errors[a.recent_errors.len() - REPORT_ERRORS..].to_vec() }
+}
+
+/// Hands the report to the page.
+fn App.prepare_report(a: App) needs { System } {
+    let logs = std.path.join(a.launch.root, "logs")
+    let live = a.sup.status(a.settings, a.texts).playing_paths
+    let text = report_text(ReportParts {
+        system: Platform.macos()
+        machine: Desktop.machine()
+        displays: a.displays.clone()
+        settings: a.settings.clone()
+        playing: [i.kind.clone() for i in a.library if live.contains(i.path)]
+        errors: a.recent_errors.clone()
+        logs: [(name.clone(), log_tail(std.path.join(logs, name))) for name in ["fondo.log", "tareas.log"]]
+    }, Secrets { home: a.launch.home.clone(), account: a.settings.steam_user.clone() ?? "" })
+    a.push("__frameReceiveReport", std.json.encode(text))
+}

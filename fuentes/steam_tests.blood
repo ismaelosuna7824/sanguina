@@ -407,3 +407,22 @@ test "the screen follows the job" {
         assert c.state(paths, "").owned == .Some(false)
     }
 }
+
+test "a failure names a reason that the user can act on" {
+    for (line, reason) in [
+        ("Could not connect to Steam after 10 tries", Reason.Unreachable),
+        ("Unable to login to Steam3: ServiceUnavailable", .Unreachable),
+        ("Unable to login to Steam3: RateLimitExceeded", .TooManyTries),
+        ("Failed to authenticate with Steam: The authentication expired", .NotConfirmed),
+        ("Unable to locate manifest ID for published file 123", .Gone),
+        ("Download failed to due to an unhandled exception: EResult 9 (FileNotFound) while retrieving file details for pubfile 123.", .Gone),
+        ("Failed to allocate file C:\\x\\a.mp4: There is not enough space on the disk. : 'C:\\x\\a.mp4'", .DiskFull),
+        ("Error: Unable to create install directories!", .CannotWrite),
+        ("DepotDownloader exited (exit status: 1)", .Silent),
+        ("DepotDownloader stopped responding", .Unreachable),
+    ] { assert reason_of(line) == .Some(reason) }
+    for line in ["App 431960 was not completely downloaded.", "Error: x", "Downloading depot 431960", ""] { assert reason_of(line) is .None }
+    let p = Parser.new()
+    assert p.line("Unhandled exception. System.DllNotFoundException: x") is .Error { .. }
+    assert p.line("Encountered error downloading chunk ab: 503") is .Error { .. }
+}

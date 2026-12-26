@@ -63,6 +63,11 @@ pub fn is_video(path: str) -> bool {
     false
 }
 
+/// What the page calls a video or a picture, by its file. Pictures come as projects of type `video` too.
+pub fn media_kind(path: str) -> str {
+    if extension(path) == "gif" { "GIF" } else if is_image(path) { "Image" } else { "Video" }
+}
+
 pub fn is_image(path: str) -> bool {
     match extension(path) {
         "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" => true,

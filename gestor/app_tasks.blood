@@ -438,7 +438,16 @@ fn App.steam_done(mut a: App, result: Result<fuentes.steam.Outcome, fuentes.Erro
             a.save()
             Toast.error(a.texts.get("steam.toast.login"))
         }
-        .Ok(.Failed { line }) => Toast.error("Steam: $line"),
+        .Ok(.Failed { line }) => Toast.error(match fuentes.steam.reason_of(line) {
+            .Some(.Unreachable) => a.texts.get("steam.toast.unreachable"),
+            .Some(.TooManyTries) => a.texts.get("steam.toast.tooManyTries"),
+            .Some(.NotConfirmed) => a.texts.get("steam.toast.notConfirmed"),
+            .Some(.Gone) => a.texts.get("steam.toast.gone"),
+            .Some(.DiskFull) => a.texts.get("steam.toast.diskFull"),
+            .Some(.CannotWrite) => a.texts.get("steam.toast.cannotWrite"),
+            .Some(.Silent) => a.texts.get("steam.toast.silent"),
+            .None => "Steam: $line",
+        }),
         .Err(.Cancelled) => Toast.info(a.texts.get("steam.toast.cancelled")),
         .Err(e) => Toast.error(e.message()),
     }

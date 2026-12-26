@@ -72,7 +72,7 @@ typedef struct {
     HWND window;
     void *target, *root, *black, *visual;   // DirectComposition: the window, and what goes from back to front
     GraficaLayer *layer;         // what a renderer draws into; its address stays
-    IUnknown *shown;             // the content of the visual, only to compare it
+    IUnknown *shown;             // the content of the visual, with a reference of ours: the visual may have none
     bool is_layered;             // the window has its pixels in GDI: it is a still picture
     bool paused, painted, revealed, fresh;
     Place place, put;            // what Blood asked for, and where the video is now
@@ -262,7 +262,7 @@ static void close_window(Display *d) {
     RELEASE(d->black);
     RELEASE(d->root);
     RELEASE(d->target);
-    d->shown = NULL;
+    RELEASE(d->shown);
     if (d->window && S.IsWindow(d->window)) S.DestroyWindow(d->window);
     d->window = NULL;
 }
@@ -271,7 +271,8 @@ static void close_window(Display *d) {
 static bool open_window(Display *d, bool layered) {
     close_window(d);
     d->is_layered = layered;
-    DWORD style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY | (layered ? WS_EX_LAYERED : WS_EX_NOREDIRECTIONBITMAP);
+    // Since Windows 11 24H2 a layered window that has a redirection bitmap shows nothing here, and no call fails.
+    DWORD style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY | WS_EX_NOREDIRECTIONBITMAP | (layered ? WS_EX_LAYERED : 0);
     d->window = S.CreateWindowExW(style, L"SanguinaWallpaper", L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 16, 16, H.parent, NULL, GetModuleHandleW(NULL), NULL);
     if (!d->window) return false;
     if (!layered && H.kind != K_WEB) {
@@ -322,10 +323,18 @@ static void show_black(Display *d, const Place *p) {
 
 static Place whole(const Display *d) { return (Place){0, 0, width_of(d), height_of(d), false, false}; }
 
+static void set_content(Display *d, IUnknown *content) {
+    if (content == d->shown) return;
+    Visual_SetContent(d->visual, content);
+    IUnknown_AddRef(content);
+    RELEASE(d->shown);
+    d->shown = content;
+}
+
 // Puts content of `w` x `h` pixels in a place of the display.
 static void put_content(Display *d, IUnknown *content, uint32_t w, uint32_t h, Place p) {
     if (!d->visual || !content || !w || !h) return;
-    if (content != d->shown) { Visual_SetContent(d->visual, content); d->shown = content; }
+    set_content(d, content);
     Matrix m = {(float)p.w / (float)w, 0, 0, (float)p.h / (float)h, (float)p.x, (float)p.y};
     if (p.flip_x) { m.m11 = -m.m11; m.dx += (float)p.w; }
     if (p.flip_y) { m.m22 = -m.m22; m.dy += (float)p.h; }
@@ -341,12 +350,23 @@ IUnknown *content_of(HANDLE surface) {
     return SUCCEEDED(Device_CreateSurfaceFromHandle(H.device, surface, &out)) ? out : NULL;
 }
 
+// Where the canvas of a shader goes, which has only the part of the picture that the display shows.
+static Place place_of_shader(const Display *d) {
+    uint32_t w, h;
+    RECT part;
+    const Place *p = &d->place;
+    if (!p->w || !shader_part(d->ident, &w, &h, &part)) return whole(d);
+    double kx = (double)p->w / w, ky = (double)p->h / h;
+    double x = (p->flip_x ? (LONG)w - part.right : part.left) * kx, y = (p->flip_y ? (LONG)h - part.bottom : part.top) * ky;
+    return (Place){p->x + (int32_t)lround(x), p->y + (int32_t)lround(y), (uint32_t)lround((part.right - part.left) * kx), (uint32_t)lround((part.bottom - part.top) * ky), p->flip_x, p->flip_y};
+}
+
 static void show_shader(Display *d) {
     uint32_t w, h;
     RECT part;
     IUnknown *content = shader_content(d->ident);
     if (!d->visual || !d->place.w || !content || !shader_part(d->ident, &w, &h, &part)) return;
-    if (content != d->shown) { Visual_SetContent(d->visual, content); d->shown = content; }
+    set_content(d, content);
     const Place *p = &d->place;
     float kx = (float)p->w / (float)w, ky = (float)p->h / (float)h;
     Matrix m = {kx, 0, 0, ky, (float)p->x + (float)part.left * kx, (float)p->y + (float)part.top * ky};
@@ -501,7 +521,7 @@ static void sync_displays(void) {
             Display *old = &H.all[k];
             d->window = old->window; d->target = old->target; d->root = old->root; d->black = old->black; d->visual = old->visual; d->layer = old->layer; d->shown = old->shown; d->is_layered = old->is_layered;
             d->paused = old->paused; d->painted = old->painted; d->revealed = old->revealed; d->place = old->place; d->put = old->put;
-            old->window = NULL; old->target = old->root = old->black = old->visual = NULL; old->layer = NULL;
+            old->window = NULL; old->target = old->root = old->black = old->visual = NULL; old->layer = NULL; old->shown = NULL;
         }
         if (!d->layer && (d->layer = calloc(1, sizeof *d->layer))) d->layer->is_held = true;
     }
@@ -674,10 +694,11 @@ void fondo_trim_layers(void) {
         if (!d->shown || d->is_layered) continue;
         uint32_t w, h;
         uint8_t *px = last_picture(d->shown, &w, &h);
+        Place p = H.kind == K_SHADER ? place_of_shader(d) : d->place.w ? d->place : whole(d);
         Display old = *d;
-        d->window = NULL; d->target = d->root = d->black = d->visual = NULL;
+        d->window = NULL; d->target = d->root = d->black = d->visual = NULL; d->shown = NULL;
         d->revealed = false;
-        bool painted = px && w == width_of(d) && h == height_of(d) && open_window(d, true) && layer_paint(d->window, px, w, h);
+        bool painted = px && open_window(d, true) && layer_paint(d->window, width_of(d), height_of(d), px, w, h, &p);
         free(px);
         d->revealed = old.revealed;
         if (painted && d->revealed) put_window(d);

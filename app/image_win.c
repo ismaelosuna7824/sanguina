@@ -229,32 +229,25 @@ static bool sheet_give(Sheet *s, HWND window, uint32_t w, uint32_t h) {
     return ok;
 }
 
-bool layer_paint(HWND window, const uint8_t *bgra, uint32_t w, uint32_t h) {
+// Puts `pw` x `ph` pixels at a place in a window of `w` x `h` pixels, black around it.
+static bool paint(HWND window, uint32_t w, uint32_t h, const uint8_t *px, uint32_t pw, uint32_t ph, const Place *p) {
     Sheet s;
-    if (sheet_open(&s, w, h)) memcpy(s.bits, bgra, (size_t)w * h * 4);
-    return sheet_give(&s, window, w, h);
-}
-
-// Puts the picture at its place in a window of `w` x `h` pixels, black around it.
-bool picture_paint(HWND window, uint32_t w, uint32_t h, const Place *p) {
-    Sheet s;
-    if (!P.w || !decode()) return false;
     if (!sheet_open(&s, w, h)) return sheet_give(&s, window, w, h);
     int32_t from_x = MAX(p->x, 0), to_x = MIN(p->x + (int32_t)p->w, (int32_t)w), from_y = MAX(p->y, 0), to_y = MIN(p->y + (int32_t)p->h, (int32_t)h);
-    bool as_is = p->w == P.w && p->h == P.h;
-    double kx = (double)P.w / p->w, ky = (double)P.h / p->h;
+    bool as_is = p->w == pw && p->h == ph;
+    double kx = (double)pw / p->w, ky = (double)ph / p->h;
     for (int32_t y = from_y; y < to_y; y++) {
         int32_t line = y - p->y;
         if (p->flip_y) line = (int32_t)p->h - 1 - line;
         uint8_t *to = s.bits + ((size_t)y * w + (size_t)from_x) * 4;
-        if (as_is && !p->flip_x) { memcpy(to, P.pixels + ((size_t)line * P.w + (size_t)(from_x - p->x)) * 4, (size_t)(to_x - from_x) * 4); continue; }
-        double v = fmin(fmax((line + 0.5) * ky - 0.5, 0), P.h - 1);
-        uint32_t y0 = (uint32_t)v, y1 = MIN(y0 + 1, P.h - 1), fy = (uint32_t)((v - y0) * 256);
-        const uint8_t *a = P.pixels + (size_t)y0 * P.w * 4, *b = P.pixels + (size_t)y1 * P.w * 4;
+        if (as_is && !p->flip_x) { memcpy(to, px + ((size_t)line * pw + (size_t)(from_x - p->x)) * 4, (size_t)(to_x - from_x) * 4); continue; }
+        double v = fmin(fmax((line + 0.5) * ky - 0.5, 0), ph - 1);
+        uint32_t y0 = (uint32_t)v, y1 = MIN(y0 + 1, ph - 1), fy = (uint32_t)((v - y0) * 256);
+        const uint8_t *a = px + (size_t)y0 * pw * 4, *b = px + (size_t)y1 * pw * 4;
         for (int32_t x = from_x; x < to_x; x++, to += 4) {
             int32_t column = p->flip_x ? (int32_t)p->w - 1 - (x - p->x) : x - p->x;
-            double u = fmin(fmax((column + 0.5) * kx - 0.5, 0), P.w - 1);
-            uint32_t x0 = (uint32_t)u, x1 = MIN(x0 + 1, P.w - 1), fx = (uint32_t)((u - x0) * 256);
+            double u = fmin(fmax((column + 0.5) * kx - 0.5, 0), pw - 1);
+            uint32_t x0 = (uint32_t)u, x1 = MIN(x0 + 1, pw - 1), fx = (uint32_t)((u - x0) * 256);
             for (int i = 0; i < 3; i++) {
                 uint32_t top = a[x0 * 4 + i] * (256 - fx) + a[x1 * 4 + i] * fx, low = b[x0 * 4 + i] * (256 - fx) + b[x1 * 4 + i] * fx;
                 to[i] = (uint8_t)((top * (256 - fy) + low * fy) >> 16);
@@ -262,6 +255,15 @@ bool picture_paint(HWND window, uint32_t w, uint32_t h, const Place *p) {
         }
     }
     return sheet_give(&s, window, w, h);
+}
+
+bool picture_paint(HWND window, uint32_t w, uint32_t h, const Place *p) {
+    return P.w && decode() && paint(window, w, h, P.pixels, P.w, P.h, p);
+}
+
+bool layer_paint(HWND window, uint32_t w, uint32_t h, uint8_t *px, uint32_t pw, uint32_t ph, const Place *p) {
+    if (P.has_colors) grade(px, (size_t)pw * ph, P.colors);
+    return paint(window, w, h, px, pw, ph, p);
 }
 
 // ---- animated images ---------------------------------------------------------------------------

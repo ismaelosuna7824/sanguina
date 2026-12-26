@@ -80,7 +80,7 @@ IUnknown *picture_content(uint32_t *w, uint32_t *h);      // whose swap chain is
 ID3D11Device *picture_device(void);                       // what draws it
 IDXGISwapChain1 *new_chain(ID3D11Device *device, uint32_t w, uint32_t h);      // for DirectComposition
 double picture_next(void);                                // shows its next frame and tells how long it lasts
-bool layer_paint(HWND window, const uint8_t *bgra, uint32_t w, uint32_t h);    // straight pixels as large as the window
+bool layer_paint(HWND window, uint32_t w, uint32_t h, uint8_t *px, uint32_t pw, uint32_t ph, const Place *p);    // pixels of a renderer, which get the user's colors
 
 // Videos (`video_win.c`).
 int32_t movie_open(const uint8_t *path, size_t n, uint32_t *w, uint32_t *h);

@@ -204,6 +204,7 @@ pub struct SettingsForm {
     pub mute_on_other_audio: Option<bool> = .None
     pub listen: Option<bool> = .None
     pub pause_hidden_percent: Option<u8> = .None
+    pub battery_fps: Option<u8> = .None
     pub display_mode: Option<str> = .None
     pub default_monitor: Option<str> = .None
     pub global_hotkeys_enabled: Option<bool> = .None

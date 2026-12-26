@@ -29,6 +29,8 @@ pub struct Session {
     /// The settings of the arguments.
     priv base: Settings
     pub w: Watch = Watch.new()
+    /// The frame rate right now: less than the settings say on a battery.
+    pub fps: f64 = 0.0
     pub s: FondoState = FondoState { now: 0.0, flags: 8, displays: 0 }
     pub clock: Reloj = Reloj {}
     pub sound: Sound = Sound {}
@@ -113,7 +115,6 @@ pub fn Session.turn(mut x: Session, wait: f64) -> Changes needs {
         Host.target(x.now.display)
         x.s.flags |= S_DISPLAYS
     }
-    if c.fps { Host.fps(x.now.fps) }
     x.settle(c)
 }
 
@@ -126,6 +127,12 @@ fn Session.settle(mut x: Session, so_far: Changes) -> Changes needs {
     c.paused = x.w.update(x.s, x.now.policy(), c.policy || x.was_resting != rests, rests, x.now.language)
     c.displays = x.w.has_moved
     x.was_resting = rests
+    let fps = if x.w.on_battery { std.f64.min(x.now.fps, x.now.battery_fps) } else { x.now.fps }
+    c.fps = fps != x.fps
+    if c.fps {
+        x.fps = fps
+        Host.fps(fps)
+    }
     x.w.reveal(x.s.now)
     if !x.is_announced && x.w.all_shown() {
         x.is_announced = true

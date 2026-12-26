@@ -249,3 +249,11 @@ test "the hidden percentage is limited and its change is noticed" {
     let _ = take_message(bytes("{\"op\":\"ajustes\",\"pausar\":{\"tapado\":\"x\"}}"), base, mut s)
     assert s.hidden_from == 95.0 && !s.changes(base).policy
 }
+
+test "a battery has a limit of its own" {
+    let base = Settings {}
+    assert base.battery_fps == 240.0
+    let s = read_settings(std.json.Value.parse("{\"fps\":60,\"fps_bateria\":24}")?, base)
+    assert s.fps == 60.0 && s.battery_fps == 24.0 && s.changes(base).fps
+    assert read_settings(std.json.Value.parse("{\"fps_bateria\":0}")?, base).battery_fps == 1.0
+}

@@ -153,6 +153,7 @@ priv fn write_settings(mut w: std.json.Writer, s: biblioteca.AppSettings, langua
     w.field_bool("muteOnOtherAudio", s.mute_on_other_audio)
     w.field_bool("listen", may_listen(s))
     w.field_u64("pauseHiddenPercent", pause_hidden(s))
+    w.field_u64("batteryFps", battery_fps(s))
     w.field_str("displayMode", s.display_mode)
     w.field_str("defaultMonitor", s.resolved_default_monitor())
     w.field_bool("globalHotkeysEnabled", s.global_hotkeys_enabled)

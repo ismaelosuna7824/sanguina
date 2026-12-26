@@ -49,6 +49,7 @@ A line that cannot be understood is ignored. To end the process, the manager clo
 | `espejo_x`, `espejo_y` | bool. |
 | `color` | `{"saturacion":0..2,"tono":-180..180,"brillo":0..2,"contraste":0..2,"gamma":0.25..2.5}`; neutral: 1, 0, 1, 1, 1. |
 | `fps` | 1 to 240. |
+| `fps_bateria` | 1 to 240, the most while the computer runs on its battery. |
 | `escala` | 0.5 to 1, drawing resolution. |
 | `calidad` | `{"nivel":"low|medium|high|ultra|custom","particulas":0.25..1,"bloom":bool,"sombras":"off|medium|high","reflejos":bool,"oclusion":bool}` |
 | `pausar` | `{"pantalla_completa":bool,"maximizada":bool,"bajo_consumo":bool,"bateria":bool,"tapado":80|95|100}`. `tapado`: percentage of a display that other windows have to cover before its wallpaper pauses. |

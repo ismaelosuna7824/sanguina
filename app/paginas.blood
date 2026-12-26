@@ -97,7 +97,7 @@ pub fn run_page(mut x: Session, src: Source) needs {
         if !first {
             let js = ""
             if c.flip || c.colors { js.push(look_js(x.now.flip_x, x.now.flip_y, x.now.colors)) }
-            if c.fps { js.push("${BRIDGE}applyGeneralProperties({\"fps\":${x.now.fps}});") }
+            if c.fps { js.push("${BRIDGE}applyGeneralProperties({\"fps\":${x.fps}});") }
             if c.properties {
                 let next = page_properties(project, src.choices(x.now.properties))
                 let changed = properties_object(next, sent)
@@ -145,7 +145,7 @@ pub fn run_page(mut x: Session, src: Source) needs {
             if !pages[i].is_paused { run_js(pages[i].id, news) }
         }
         let wait = std.f64.INFINITY
-        if running && x.now.listen { wait = feed_interval(wants, x.now.fps) ?? wait }
+        if running && x.now.listen { wait = feed_interval(wants, x.fps) ?? wait }
         c = x.turn(wait)
     }
     feeds.close()

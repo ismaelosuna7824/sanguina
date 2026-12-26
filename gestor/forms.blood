@@ -22,6 +22,7 @@ pub fn SettingsForm.apply(f: SettingsForm, mut s: biblioteca.AppSettings) {
     if f.mute_on_other_audio is .Some(v) { s.mute_on_other_audio = v }
     if f.listen is .Some(v) { set_listen(mut s, v) }
     if f.pause_hidden_percent is .Some(v) { set_pause_hidden(mut s, v) }
+    if f.battery_fps is .Some(v) { set_battery_fps(mut s, v) }
     if f.display_mode is .Some(v) { s.display_mode = v.clone() }
     if f.global_hotkeys_enabled is .Some(v) { s.global_hotkeys_enabled = v }
     if f.single_decode_clone is .Some(v) { s.single_decode_clone = v }

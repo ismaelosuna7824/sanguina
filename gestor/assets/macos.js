@@ -370,7 +370,7 @@
     ["display", "mac.settings.section.display", [
       ["settings.group.display", ["#set-default-monitor", "#set-single-decode", "#set-hide-icons"]],
       ["lock.group", ["#lock-enabled"]],
-      ["settings.group.graphics", ["#quality-presets", "#set-fps", "#set-render-scale", "#set-particle-density"]],
+      ["settings.group.graphics", ["#quality-presets", "#set-fps", "#set-battery-fps", "#set-render-scale", "#set-particle-density"]],
       ["@advanced", ["#set-bloom", "#set-shadow-quality", "#set-reflections", "#set-ssao"]],
     ]],
     ["pause", "mac.settings.section.pauseAudio", [

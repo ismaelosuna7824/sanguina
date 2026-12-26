@@ -151,6 +151,7 @@ pub struct Watch {
     seen: Vec<Seen> = []
     /// A rule of the app in front asks for silence.
     is_muted: bool = false
+    on_battery: bool = false
     sampled: f64 = -1000.0
     /// The last update found other displays, or in other places.
     has_moved: bool = false
@@ -271,6 +272,7 @@ pub fn Watch.update(mut w: Watch, s: FondoState, p: Policy, is_forced: bool, res
 fn Watch.sample(mut w: Watch, p: Policy, mut seen: Vec<Seen>, now: f64) -> Vec<Reason> needs { Host } {
     let f = Host.system()
     let sys = System { locked: (f & SYS_LOCKED) != 0, low_power: (f & SYS_LOW_POWER) != 0, battery: (f & SYS_BATTERY) != 0 }
+    w.on_battery = sys.battery
     let front: Option<Front> = .None
     if !p.rules.is_empty() {
         let name: Vec<u8> = Vec.filled(256, 0u8)

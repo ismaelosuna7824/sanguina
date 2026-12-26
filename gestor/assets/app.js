@@ -3235,6 +3235,7 @@
       false
     );
     document.getElementById("set-pause-hidden").value = String(state.settings.pauseHiddenPercent);
+    document.getElementById("set-battery-fps").value = String(state.settings.batteryFps);
     document.getElementById("set-pause-fs").checked = Boolean(state.settings.pauseOnFullscreen);
     document.getElementById("set-pause-max").checked = Boolean(state.settings.pauseOnMaximized);
     document.getElementById("set-pause-bat").checked = Boolean(state.settings.pauseOnBatterySaver);
@@ -3749,6 +3750,7 @@
       master_volume: vol,
       muted: document.getElementById("set-muted").checked,
       pause_hidden_percent: Number(document.getElementById("set-pause-hidden").value),
+      battery_fps: Number(document.getElementById("set-battery-fps").value) || 30,
       pause_on_fullscreen: document.getElementById("set-pause-fs").checked,
       pause_on_maximized: document.getElementById("set-pause-max").checked,
       pause_on_battery_saver: document.getElementById("set-pause-bat").checked,

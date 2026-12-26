@@ -45,6 +45,8 @@ pub struct Settings {
     pub flip_y: bool = false
     pub colors: Colors = Colors {}
     pub fps: f64 = 30.0
+    /// The most while the computer runs on its battery.
+    pub battery_fps: f64 = 240.0
     /// Drawing resolution; by default half for shaders and full for everything else.
     pub scale: Option<f64> = .None
     pub quality: Quality = Quality {}
@@ -148,6 +150,7 @@ pub fn read_settings(v: std.json.Value, base: Settings) -> Settings {
         }
     }
     s.fps = number_in(v, "fps", 1.0, 240.0, s.fps)
+    s.battery_fps = number_in(v, "fps_bateria", 1.0, 240.0, s.battery_fps)
     if v.get_view("escala") is .Some(_) { s.scale = .Some(number_in(v, "escala", 0.5, 1.0, s.scale ?? 1.0)) }
     if v.get_view("calidad") is .Some(q) {
         let usual = Quality {}
@@ -252,7 +255,7 @@ pub fn Settings.changes(s: Settings, old: Settings) -> Changes {
         flip: s.flip_x != old.flip_x || s.flip_y != old.flip_y
         colors: s.colors != old.colors
         rate: s.rate != old.rate
-        fps: s.fps != old.fps
+        fps: s.fps != old.fps || s.battery_fps != old.battery_fps
         scale: s.scale != old.scale
         quality: s.quality != old.quality
         properties: s.properties != old.properties

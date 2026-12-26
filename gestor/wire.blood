@@ -59,6 +59,18 @@ pub fn set_pause_hidden(mut settings: biblioteca.AppSettings, percent: u8) {
     let _ = settings.unknown_fields.insert(PAUSE_HIDDEN.clone(), std.json.Value.from_i64(percent.to_i64()))
 }
 
+/// The most frames per second on a battery.
+priv const BATTERY_FPS: str = "battery_fps"
+
+/// 1 to 240, the last for no limit of its own.
+pub fn battery_fps(settings: biblioteca.AppSettings) -> u64 {
+    if settings.unknown_fields.get_view(BATTERY_FPS) is .Some(v) && v.as_u64() is .Some(n) && n >= 1 && n <= 240 { n } else { 30 }
+}
+
+pub fn set_battery_fps(mut settings: biblioteca.AppSettings, fps: u8) {
+    let _ = settings.unknown_fields.insert(BATTERY_FPS.clone(), std.json.Value.from_i64(fps.to_i64()))
+}
+
 /// The arguments of `fondo` for the wallpaper at `path`.
 pub fn worker_args(settings: biblioteca.AppSettings, path: str, place: WorkerPlace) -> Vec<str> {
     let look = settings.display_override_for_path(path)
@@ -106,6 +118,7 @@ pub fn worker_config(settings: biblioteca.AppSettings, path: str, place: WorkerP
     w.field_f32("gamma", look.gamma)
     w.end_object()
     w.field_u64("fps", settings.target_fps.to_u64())
+    w.field_u64("fps_bateria", battery_fps(settings))
     w.field_f64("escala", percent(settings.render_scale_percent))
     w.key("calidad")
     w.begin_object()

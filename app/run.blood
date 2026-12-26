@@ -174,7 +174,7 @@ priv fn run_shader(mut x: Session, path: str, given: [shader.Setting]) needs {
             Host.free_shader()
             c = x.sleep()
             if x.is_over() { break }
-            let again = Host.shader(std.bytes.of_str(msl), x.now.fps, mut log)
+            let again = Host.shader(std.bytes.of_str(msl), x.fps, mut log)
             check(again, c_text(log))?
         }
     }

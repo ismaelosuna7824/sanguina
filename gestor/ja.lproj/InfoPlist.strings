@@ -1,0 +1,2 @@
+"NSAudioCaptureUsageDescription" = "壁紙を音に合わせて動かすために、@NAME@がMacの音を聞き取ります。録音や送信は行いません。";
+"NSAppleEventsUsageDescription" = "壁紙に曲を表示するために、@NAME@がミュージックプレーヤーまたはブラウザから再生中の曲の情報を読み取ります。";

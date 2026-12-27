@@ -109,8 +109,8 @@ test "what a manifest says is checked" {
 
 test "every reason has its text" {
     provide { std.sys.SystemFs } {
-        for l in ["en", "es"] {
-            let texts = Texts.load(ASSETS, l)
+        for l in languages(ASSETS) {
+            let texts = Texts.load(ASSETS, l.code)
             for code in UPDATE_ERRORS { assert texts.has("update.error.$code") }
         }
     }

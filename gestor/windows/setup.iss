@@ -27,10 +27,20 @@ ShowLanguageDialog=auto
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "de"; MessagesFile: "compiler:Languages\German.isl"
+Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
+Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "ptBR"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [CustomMessages]
 en.StillRunning={#Name} is still running. Quit it from its icon next to the clock and try again.
 es.StillRunning={#Name} sigue abierto. Sal desde su icono junto al reloj e inténtalo de nuevo.
+de.StillRunning={#Name} läuft noch. Beende es über das Symbol neben der Uhr und versuche es erneut.
+fr.StillRunning={#Name} est encore en cours d’exécution. Quittez l’app depuis son icône à côté de l’horloge, puis réessayez.
+ja.StillRunning={#Name}がまだ実行中です。時計の横のアイコンから終了して、もう一度お試しください。
+ptBR.StillRunning=O {#Name} ainda está em execução. Encerre-o pelo ícone ao lado do relógio e tente de novo.
+ru.StillRunning={#Name} ещё работает. Завершите её через значок рядом с часами и повторите попытку.
 
 [InstallDelete]
 ; What an older version had and this one does not, and an update that did not end.

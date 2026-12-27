@@ -1,0 +1,2 @@
+"NSAudioCaptureUsageDescription" = "@NAME@ 会聆听 Mac 的声音，让壁纸随之律动。不会录制或发送任何内容。";
+"NSAppleEventsUsageDescription" = "@NAME@ 会从音乐播放器或浏览器读取当前歌曲，以便在壁纸中显示。";

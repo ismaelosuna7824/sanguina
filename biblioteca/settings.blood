@@ -1110,13 +1110,17 @@ priv fn AppSettings.sanitize_playlists(mut s: AppSettings) {
 
 priv fn normalize_language(raw: str) -> str {
     let code = folded(raw)
-    match code {
-        "auto" => "auto",
-        "zh-cn" | "zh_cn" | "zh" | "zh-hans" => "zh-CN",
-        "tr" | "tr-tr" | "tr_tr" => "tr",
-        "ar" | "ar-sa" | "ar_sa" | "ar-eg" => "ar",
-        _ => if code == "es" || code.starts_with("es-") || code.starts_with("es_") { "es" } else { "en" },
-    }
+    if code == "auto" { code } else { language_code(code) ?? "en" }
+}
+
+/// The name in the settings for a language as a system writes it, such as `es-MX`, `pt_PT` or `zh-Hans-CN`;
+/// `.None` for one that has no name there. Chinese in traditional characters is another one.
+pub fn language_code(raw: str) -> Option<str> {
+    let code = folded(raw).replace("_", "-")
+    if code == "zh" || code == "zh-cn" || code == "zh-sg" || code == "zh-hans" || code.starts_with("zh-hans-") { return .Some("zh-CN") }
+    if code == "pt" || code.starts_with("pt-") { return .Some("pt-BR") }
+    for known in ["en", "es", "de", "fr", "ja", "ru", "tr", "ar"] { if code == known || code.starts_with("$known-") { return .Some(known.clone()) } }
+    .None
 }
 
 /// `raw` in lower case if it is in `known`, else `fallback`.

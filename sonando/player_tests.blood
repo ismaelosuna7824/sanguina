@@ -269,28 +269,31 @@ test "a resting wallpaper and one that plays do not allocate per frame" {
     }
 }
 
-test "the texts of both languages fit whole" {
+test "the texts of every language fit whole" {
     provide { grafica.Metal } {
         let g = grafica.Gpu.open()?
         defer grafica.Gpu.close(move g)
         let regular = g.system_font("Arial.ttf")?
         let bold = g.system_font("Arial Bold.ttf")?
+        let cut: Vec<str> = []
         for size in [(1280u32, 720u32), (1440, 932), (1470, 956), (1920, 1080), (2560, 1600), (3024, 1964), (3440, 1440), (1080, 1920), (720, 1280)] {
             for has_cover in [true, false] {
                 let room = stage_of(size.0, size.1, Options { cover: has_cover }).info
                 let (badge, title, artist) = inks(room[3])
-                for texts in [Texts.english(), Texts.spanish()] {
-                    for text in [texts.waiting.clone(), texts.untitled.clone()] { assert width_of(measured(mut g, bold, title, chars_of(text)), title.tracking) <= room[2] }
-                    assert width_of(measured(mut g, regular, artist, chars_of(texts.hint)), 0.0) <= room[2]
+                for code in LANGUAGES {
+                    let .Some(texts) = Texts.of_language(code) else { assert false; return }
+                    for text in [texts.waiting.clone(), texts.untitled.clone()] { if width_of(measured(mut g, bold, title, chars_of(text)), title.tracking) > room[2] { cut.push("${size.0}x${size.1} $text") } }
+                    if width_of(measured(mut g, regular, artist, chars_of(texts.hint)), 0.0) > room[2] { cut.push("${size.0}x${size.1} ${texts.hint}") }
                     for state in [texts.playing.clone(), texts.paused.clone(), texts.stopped.clone(), texts.idle.clone()] {
                         let line = measured(mut g, regular, badge, chars_of("$state  ·  APPLE MUSIC"))
                         assert dot_of(badge.px).1 + width_of(line, badge.tracking) <= room[2]
-                        // The fallback font would show another shape among the others.
-                        for c in line { assert c.id != 0 && c.font == regular }
+                        // The fallback font would show another shape among the others; Han and kana are only there.
+                        for c in line { assert c.id != 0 && (c.font == regular || code == "ja" || code == "zh-CN") }
                     }
                 }
             }
         }
+        assert cut == []
     }
 }
 

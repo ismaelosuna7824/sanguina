@@ -1,0 +1,2 @@
+"NSAudioCaptureUsageDescription" = "@NAME@ hört den Ton deines Mac mit, damit sich Hintergründe dazu bewegen können. Nichts wird aufgezeichnet oder gesendet.";
+"NSAppleEventsUsageDescription" = "@NAME@ liest den aktuellen Titel aus deinem Musikplayer oder Browser, damit Hintergründe ihn anzeigen können.";

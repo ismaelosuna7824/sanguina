@@ -559,6 +559,8 @@ summary::-webkit-details-marker { display: none; }
 .setting-title { font-size: 15px; }
 .setting-desc { font-size: 13px; line-height: 1.45; color: var(--text-tertiary); overflow-wrap: anywhere; }
 .fps-control, .range-inline { display: flex; align-items: center; gap: 14px; }
+/* Its buttons can wrap, so it would become narrower than they are. */
+.fps-control { flex-shrink: 0; }
 .range-inline { min-width: 210px; }
 .dir-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .dir-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 0; border-top: 1px solid var(--rule); font-size: 14px; color: var(--text-secondary); overflow-wrap: anywhere; }
@@ -743,7 +745,11 @@ summary::-webkit-details-marker { display: none; }
 @media (max-width: 720px) { .yt-preview-layout { flex-direction: column; } .yt-thumb-wrap { width: 100%; } }
 
 /* The condensed face has only plain Latin letters. */
-html:lang(es) { --font-head: var(--font-ui); }
+html:not(:lang(en)) { --font-head: var(--font-ui); }
+/* Ours have no Cyrillic, kana or Han: those come from the system, each language with its own shapes. */
+html:lang(ru) { --font-ui: "OpenMono Kinky", ui-monospace, Menlo, "Cascadia Mono", Consolas, monospace; }
+html:lang(ja) { --font-ui: "OpenMono Kinky", "Hiragino Sans", "Yu Gothic UI", Meiryo, sans-serif; }
+html:lang(zh) { --font-ui: "OpenMono Kinky", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; }
 
 /* A window in the background does not need its endless indicators to move. */
 .is-inactive :is(.ws-dl-spinner, .is-indeterminate) { animation-play-state: paused !important; }

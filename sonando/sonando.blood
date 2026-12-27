@@ -73,9 +73,36 @@ pub fn Texts.spanish() -> Texts {
 /// The set for a language code such as `es` or `es-MX`; `.None` if there is none.
 pub fn Texts.of_language(code: str) -> Option<Texts> {
     let low = std.text.ascii_lower_str(code.trim())
-    if low == "en" || low.starts_with("en-") { return .Some(Texts.english()) }
-    if low == "es" || low.starts_with("es-") { return .Some(Texts.spanish()) }
-    .None
+    let end = low.find("-") catch { NotFound => low.len() }
+    match low[..end].clone() {
+        "en" => .Some(Texts.english())
+        "es" => .Some(Texts.spanish())
+        "de" => .Some(Texts {
+            playing: "JETZT LÄUFT", paused: "PAUSIERT", stopped: "GESTOPPT", idle: "INAKTIV", waiting: "Warten auf Musik …"
+            hint: "Starte Spotify oder Apple Music", untitled: "Ohne Titel"
+        })
+        "fr" => .Some(Texts {
+            playing: "À L’ÉCOUTE", paused: "EN PAUSE", stopped: "ARRÊTÉ", idle: "INACTIF", waiting: "En attente…"
+            hint: "Lancez Spotify ou Apple Music", untitled: "Titre inconnu"
+        })
+        "ja" => .Some(Texts {
+            playing: "再生中", paused: "一時停止中", stopped: "停止中", idle: "待機中", waiting: "音楽を待機中…"
+            hint: "SpotifyかApple Musicで再生", untitled: "曲名不明"
+        })
+        "pt" => .Some(Texts {
+            playing: "TOCANDO AGORA", paused: "PAUSADO", stopped: "PARADO", idle: "INATIVO", waiting: "Aguardando…"
+            hint: "Toque algo no Spotify ou Apple Music", untitled: "Sem título"
+        })
+        "ru" => .Some(Texts {
+            playing: "СЕЙЧАС ИГРАЕТ", paused: "НА ПАУЗЕ", stopped: "ОСТАНОВЛЕНО", idle: "НЕАКТИВНО", waiting: "Ждём музыку…"
+            hint: "Включите Spotify или Apple Music", untitled: "Без названия"
+        })
+        "zh" => .Some(Texts {
+            playing: "正在播放", paused: "已暂停", stopped: "已停止", idle: "空闲", waiting: "等待音乐播放…"
+            hint: "打开 Spotify 或 Apple Music 播放", untitled: "未知标题"
+        })
+        _ => .None
+    }
 }
 
 @derive(Eq, Show)

@@ -1,12 +1,24 @@
-/// Every text of `fondo`, in English and Spanish, and the causes of a failure with the stable codes
+/// Every text of `fondo`, for the terminal, in English and Spanish, and the causes of a failure with the stable codes
 /// that the manager translates by itself.
 namespace fondo
 
 @derive(Copy, Eq, Show)
-pub enum Language { English, Spanish }
+pub enum Language { English, Spanish, German, French, Japanese, Portuguese, Russian, Chinese }
+
+/// With the codes of the manager. All of them have the words of the music wallpaper; the terminal speaks English
+/// where it has no Spanish.
+priv const LANGUAGES: [(str, Language); 8] = [
+    ("en", .English), ("es", .Spanish), ("de", .German), ("fr", .French), ("ja", .Japanese), ("pt-BR", .Portuguese), ("ru", .Russian), ("zh-CN", .Chinese)
+]
 
 pub fn Language.parse(raw: str) -> Option<Language> {
-    match raw { "en" => .Some(.English), "es" => .Some(.Spanish), _ => .None }
+    for l in LANGUAGES { if l.0 == raw { return .Some(l.1) } }
+    .None
+}
+
+pub fn Language.code(l: Language) -> str {
+    for known in LANGUAGES { if known.1 == l { return known.0.clone() } }
+    "en"
 }
 
 /// Why nothing can be shown. `{}` in its text is the file or the name of the failure.
@@ -120,8 +132,8 @@ pub fn Note.texts(n: Note) -> (str, str) {
     }
 }
 
-priv const USAGE_EN: str = "usage: fondo <video|image|shader.wgsl|page.html|folder> [modo=fill|fit|stretch|center] [fps=30] [escala=1] [recursos=folder] [volumen=0] [velocidad=1] [espejo=x|y|xy] [tapado=95] [pausa=no] [escuchar=si] [idioma=en|es] [parameter=value ...]\n       fondo <wallpaper> bloqueo=<folder> [segundos=15] [ancho=<px> alto=<px>] [...]   records it for the lock screen"
-priv const USAGE_ES: str = "uso: fondo <video|imagen|shader.wgsl|página.html|carpeta> [modo=fill|fit|stretch|center] [fps=30] [escala=1] [recursos=carpeta] [volumen=0] [velocidad=1] [espejo=x|y|xy] [tapado=95] [pausa=no] [escuchar=si] [idioma=en|es] [parámetro=valor ...]\n     fondo <fondo> bloqueo=<carpeta> [segundos=15] [ancho=<px> alto=<px>] [...]   lo graba para la pantalla de bloqueo"
+priv const USAGE_EN: str = "usage: fondo <video|image|shader.wgsl|page.html|folder> [modo=fill|fit|stretch|center] [fps=30] [escala=1] [recursos=folder] [volumen=0] [velocidad=1] [espejo=x|y|xy] [tapado=95] [pausa=no] [escuchar=si] [idioma=en|es|de|fr|ja|pt-BR|ru|zh-CN] [parameter=value ...]\n       fondo <wallpaper> bloqueo=<folder> [segundos=15] [ancho=<px> alto=<px>] [...]   records it for the lock screen"
+priv const USAGE_ES: str = "uso: fondo <video|imagen|shader.wgsl|página.html|carpeta> [modo=fill|fit|stretch|center] [fps=30] [escala=1] [recursos=carpeta] [volumen=0] [velocidad=1] [espejo=x|y|xy] [tapado=95] [pausa=no] [escuchar=si] [idioma=en|es|de|fr|ja|pt-BR|ru|zh-CN] [parámetro=valor ...]\n     fondo <fondo> bloqueo=<carpeta> [segundos=15] [ancho=<px> alto=<px>] [...]   lo graba para la pantalla de bloqueo"
 
 priv fn chosen(both: (str, str), l: Language) -> str { if l == .Spanish { both.1.clone() } else { both.0.clone() } }
 

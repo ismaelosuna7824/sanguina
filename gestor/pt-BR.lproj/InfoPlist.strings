@@ -1,0 +1,2 @@
+"NSAudioCaptureUsageDescription" = "O @NAME@ ouve o som do Mac para que os papéis de parede possam se mover com ele. Nada é gravado nem enviado.";
+"NSAppleEventsUsageDescription" = "O @NAME@ lê a música atual no seu reprodutor de música ou navegador para que os papéis de parede possam mostrá-la.";

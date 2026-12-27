@@ -22,6 +22,7 @@ pub extern service Bridge {
     priv fn pick(tag: u64, kind: i32, title: [u8], button: [u8], extensions: [u8]) = "gestor_pick"
     priv fn displays(mut out: [u8]) -> u64 = "gestor_displays"
     priv fn machine(mut out: [u8]) -> u64 = "gestor_machine"
+    priv fn system_languages(mut out: [u8]) -> u64 = "gestor_system_languages"
     priv fn set_language(code: [u8]) = "gestor_set_language"
     priv fn running_apps(mut out: [u8]) -> u64 = "gestor_running_apps"
     priv fn open_url(url: [u8]) -> i32 = "gestor_open_url"

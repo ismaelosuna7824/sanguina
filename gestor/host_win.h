@@ -49,8 +49,11 @@ uint64_t gestor_hand_over(Bytes *b, uint8_t *out, size_t cap);
 HICON gestor_icon(int side);
 // The data folder.
 const WCHAR *gestor_root(void);
-// Whether the user chose Spanish, for the few texts that are written in C.
-bool gestor_is_spanish(void);
+// The few texts that are written in C, in English, Spanish, German, French, Japanese, Portuguese, Russian and Chinese.
+enum { LANGUAGES = 8 };
+// The place there of a language such as `es-MX`, and of the one that the user chose.
+int gestor_language_of(const WCHAR *name);
+int gestor_language(void);
 // The window that people see, or NULL.
 HWND gestor_window(void);
 // The one that runs with the data folder `root`, or NULL.

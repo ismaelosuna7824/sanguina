@@ -174,6 +174,7 @@ test "old settings follow the system language" {
     assert AppSettings.parse(r#"{"target_fps": 45}"#)?.language == "auto"
     for pair in [
         ("zh-cn", "zh-CN"), ("tr-TR", "tr"), ("es", "es"), ("es-ES", "es"), ("es_CO", "es"), ("es-MX", "es"), ("ar-EG", "ar"),
+        ("pt_PT", "pt-BR"), ("zh-Hans-CN", "zh-CN"), ("zh-Hant-TW", "en"), ("de-AT", "de"), ("ja-JP", "ja"), ("ru", "ru"), ("fr-CA", "fr"),
         ("français", "en"), ("estonian", "en"),
     ] {
         let s = AppSettings { language: pair.0.clone() }

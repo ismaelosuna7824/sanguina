@@ -20,7 +20,7 @@ static struct {
     HWND window;                 // never shown: it hears the system and the icon of the taskbar
     UINT taskbar_created;
     WCHAR *root, *name;
-    bool is_spanish;             // of the few texts that are written here
+    int language;                // of the few texts that are written here
     NOTIFYICONDATAW tray;
     HICON icon, dim;
     Bytes menu;                  // the entries as they came: id, title, id, title
@@ -533,13 +533,34 @@ uint64_t gestor_machine(uint8_t *out, size_t cap) {
     return gestor_hand_over(&text, out, cap);
 }
 
-bool gestor_is_spanish(void) { return A.is_spanish; }
+// The user's languages, one per line, the preferred one first.
+uint64_t gestor_system_languages(uint8_t *out, size_t cap) {
+    WCHAR names[512];
+    ULONG n = 0, size = ARRAYSIZE(names);
+    Bytes text = {0};
+    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &n, names, &size)) return 0;
+    for (const WCHAR *name = names; *name; name += wcslen(name) + 1) {
+        if (name != names) gestor_add(&text, "\n", 1);
+        gestor_add_text(&text, name);
+    }
+    return gestor_hand_over(&text, out, cap);
+}
+
+int gestor_language_of(const WCHAR *name) {
+    static const WCHAR *const CODES[LANGUAGES] = {L"en", L"es", L"de", L"fr", L"ja", L"pt", L"ru", L"zh"};
+    // Traditional characters are not the ones that we write.
+    if (!_wcsnicmp(name, L"zh-Hant", 7) || !_wcsicmp(name, L"zh-TW") || !_wcsicmp(name, L"zh-HK") || !_wcsicmp(name, L"zh-MO")) return 0;
+    for (int i = 0; i < LANGUAGES; i++) if (!_wcsnicmp(name, CODES[i], 2)) return i;
+    return 0;
+}
+
+int gestor_language(void) { return A.language; }
 
 // For this process only.
 void gestor_set_language(const uint8_t *code, size_t len) {
     WCHAR *text = gestor_wide(code, len), list[64] = L"";
-    A.is_spanish = len >= 2 && !memcmp(code, "es", 2);
     if (text) wcsncpy(list, text, 62);
+    A.language = gestor_language_of(list);
     free(text);
     SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, list, NULL);
 }

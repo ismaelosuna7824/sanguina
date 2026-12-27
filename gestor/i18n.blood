@@ -35,8 +35,15 @@ pub fn languages(assets: str) -> Vec<Language> needs { std.sys.Fs } {
     out
 }
 
-/// `setting` when there is such a language, else English.
-pub fn pick_language(setting: str, known: [Language]) -> str {
+/// `setting` when there is such a language. `auto` is the first one of `system`, the user's languages in
+/// order, that there is. Else English.
+pub fn pick_language(setting: str, system: [str], known: [Language]) -> str {
+    if setting == "auto" {
+        for raw in system {
+            let .Some(code) = biblioteca.language_code(raw) else { continue }
+            for l in known { if l.code == code { return code } }
+        }
+    }
     for l in known { if l.code == setting { return setting.clone() } }
     DEFAULT_LANGUAGE.clone()
 }

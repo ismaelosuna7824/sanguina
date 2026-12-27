@@ -17,6 +17,8 @@ pub struct Launch {
     pub program: str = "",
     /// Where `Library/LaunchAgents` and DepotDownloader's sign-in are.
     pub home: str = "",
+    /// The user's languages in the system, the preferred one first.
+    pub languages: Vec<str> = [],
     /// Start without a window.
     pub minimized: bool = false,
     /// Show the saved wallpapers at once.
@@ -116,8 +118,8 @@ pub fn App.start(move launch: Launch) -> App needs { System } fails { biblioteca
     let data = biblioteca.DataPaths.new(launch.root)
     let (settings, damaged) = biblioteca.AppSettings.load_or_recover(data.settings())?
     let known = languages(launch.assets)
-    // New settings, and those with a language that is not there, start in the default one.
-    let language = pick_language(settings.language, known)
+    // New settings start in the language of the system.
+    let language = pick_language(settings.language, launch.languages, known)
     settings.language = language.clone()
     Desktop.set_language(language)
     let texts = Texts.load(launch.assets, language)
@@ -391,7 +393,7 @@ fn App.push_hotkeys(a: App) needs { Desktop } { a.push("__frameReceiveHotkeys", 
 
 /// Uses the language that the settings name.
 fn App.sync_language(mut a: App) needs { System } {
-    a.settings.language = pick_language(a.settings.language, a.languages)
+    a.settings.language = pick_language(a.settings.language, a.launch.languages, a.languages)
     let language = a.settings.language.clone()
     if language == a.texts.language { return }
     a.texts = Texts.load(a.launch.assets, language)

@@ -329,6 +329,11 @@ uint64_t gestor_machine(uint8_t *out, size_t cap) {
     }
 }
 
+// The user's languages, one per line, the preferred one first.
+uint64_t gestor_system_languages(uint8_t *out, size_t cap) {
+    @autoreleasepool { return gestor_copy([NSLocale.preferredLanguages componentsJoinedByString:@"\n"], out, cap); }
+}
+
 // For this process only: nothing is saved in the user's defaults.
 void gestor_set_language(const uint8_t *code, size_t len) {
     @autoreleasepool {

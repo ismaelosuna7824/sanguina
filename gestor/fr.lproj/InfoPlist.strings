@@ -1,0 +1,2 @@
+"NSAudioCaptureUsageDescription" = "@NAME@ écoute le son de votre Mac pour que les fonds d’écran puissent bouger avec lui. Rien n’est enregistré ni envoyé.";
+"NSAppleEventsUsageDescription" = "@NAME@ lit le morceau en cours dans votre lecteur de musique ou votre navigateur pour que les fonds d’écran puissent l’afficher.";

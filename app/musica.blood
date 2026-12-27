@@ -5,7 +5,7 @@ priv fn music_options(s: Settings) -> sonando.Options {
     sonando.Options {
         backdrop: sonando.Backdrop.parse(s.look.backdrop), style: sonando.Style.parse(s.look.style), visualizer: s.look.spectrum
         cover: s.look.cover, info: s.look.info, progress: s.look.progress, controls: s.look.controls
-        texts: if s.language == .Spanish { sonando.Texts.spanish() } else { sonando.Texts.english() }
+        texts: sonando.Texts.of_language(s.language.code()) ?? sonando.Texts.english()
     }
 }
 

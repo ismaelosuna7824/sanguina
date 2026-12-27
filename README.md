@@ -100,7 +100,9 @@ although the card takes no more power. Next to the clock, without a wallpaper, t
 - **Quiet by design:** pauses when the desktop is hidden, in Low Power Mode, when the screen is locked, or by app.
 - **Displays:** one wallpaper on each, the same on all, or one across all of them.
 - **Playlists**, own music, colour adjustments, shortcuts and a menu bar item.
-- **English and Spanish.**
+- **Eight languages** (six of them new in 1.3.0): English, Spanish, German, French, Japanese, Brazilian Portuguese, Russian and
+  Simplified Chinese. It starts in the one of your system. No native speaker has reviewed the six new ones yet: corrections are
+  welcome, and each language is one file in [`gestor/assets/i18n`](gestor/assets/i18n).
 - **Updates itself** from the releases of this repository. Every update is signed, and if a new version does not start, the one
   before comes back.
 - **Private:** no account, no telemetry. Listening to the sound of the Mac, for wallpapers that react to music, is off until you

@@ -459,9 +459,17 @@ void gestor_window_open(const uint8_t *url, size_t urlLen, const uint8_t *title,
     if (SUCCEEDED(hr)) return;
     // Windows 11 has it, and Windows 10 gets it with Edge. Without it there is only the icon of the taskbar.
     gestor_window_close();
-    const WCHAR *why = gestor_is_spanish() ? L"Sanguina necesita WebView2, un componente de Windows que hace Microsoft, y no está instalado.\n\n¿Abrir su página de descarga?"
-                                           : L"Sanguina needs WebView2, a part of Windows made by Microsoft, and it is not installed.\n\nOpen its download page?";
-    if (MessageBoxW(NULL, why, L"Sanguina", MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND) == IDOK) {
+    static const WCHAR *const WHY[LANGUAGES] = {
+        L"Sanguina needs WebView2, a part of Windows made by Microsoft, and it is not installed.\n\nOpen its download page?",
+        L"Sanguina necesita WebView2, un componente de Windows que hace Microsoft, y no está instalado.\n\n¿Abrir su página de descarga?",
+        L"Sanguina benötigt WebView2, einen Bestandteil von Windows von Microsoft, der nicht installiert ist.\n\nDownloadseite öffnen?",
+        L"Sanguina a besoin de WebView2, un composant de Windows conçu par Microsoft, qui n’est pas installé.\n\nOuvrir sa page de téléchargement ?",
+        L"SanguinaにはMicrosoft製のWindowsコンポーネントであるWebView2が必要ですが、インストールされていません。\n\nダウンロードページを開きますか?",
+        L"O Sanguina precisa do WebView2, um componente do Windows feito pela Microsoft, e ele não está instalado.\n\nAbrir a página de download?",
+        L"Для работы Sanguina нужен WebView2 — компонент Windows от Microsoft, а он не установлен.\n\nОткрыть страницу загрузки?",
+        L"Sanguina 需要 WebView2（Microsoft 提供的 Windows 组件），但尚未安装。\n\n要打开它的下载页面吗？",
+    };
+    if (MessageBoxW(NULL, WHY[gestor_language()], L"Sanguina", MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND) == IDOK) {
         static const char PAGE[] = "https://developer.microsoft.com/microsoft-edge/webview2/consumer/";
         extern int32_t gestor_open_url(const uint8_t *, size_t);
         gestor_open_url((const uint8_t *)PAGE, sizeof PAGE - 1);

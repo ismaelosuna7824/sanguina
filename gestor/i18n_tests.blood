@@ -16,21 +16,31 @@ priv fn names_in(text: str) -> Vec<str> {
 
 test "the languages are the files, English first" {
     provide { std.sys.SystemFs } {
-        assert languages(ASSETS) == [Language { code: "en", name: "English" }, Language { code: "es", name: "Español" }]
         let known = languages(ASSETS)
-        assert pick_language("es", known) == "es" && pick_language("en", known) == "en"
-        for other in ["auto", "tr", "ar", "", "../en"] { assert pick_language(other, known) == "en" }
+        assert [l.code.clone() for l in known] == ["en", "de", "es", "fr", "ja", "pt-BR", "ru", "zh-CN"]
+        for l in known { assert l.name != l.code }
+        assert pick_language("es", ["ja-JP"], known) == "es" && pick_language("en", ["ja-JP"], known) == "en"
+        for other in ["auto", "tr", "ar", "", "../en"] { assert pick_language(other, [], known) == "en" }
+        // Only new settings follow the system, to the first language that there is.
+        for c in [("ja-JP", "ja"), ("zh-Hans-CN", "zh-CN"), ("pt-PT", "pt-BR"), ("es-MX", "es"), ("en-GB", "en"), ("ko-KR", "en"), ("", "en")] { assert pick_language("auto", [c.0.clone()], known) == c.1 }
+        assert pick_language("auto", ["ko-KR", "tr-TR", "zh-Hant-TW", "de-CH", "fr-CH"], known) == "de"
+        assert pick_language("tr", ["ja-JP"], known) == "en"
     }
 }
 
-test "both languages have the same keys and names to fill in" {
+test "every language has the same keys and names to fill in, also on Windows" {
     provide { std.sys.SystemFs } {
-        let english = read_texts(ASSETS, "en")
-        let spanish = read_texts(ASSETS, "es")
-        assert english.keys_cloned() == spanish.keys_cloned() && english.len() > 700
-        for key in english.keys_cloned() {
-            assert names_in(english.get_cloned(key) ?? "") == names_in(spanish.get_cloned(key) ?? "")
-            assert !(spanish.get_cloned(key) ?? "").is_empty()
+        for folder in [ASSETS, "gestor/windows"] {
+            let english = read_texts(folder, "en")
+            assert english.len() > 20
+            for l in languages(ASSETS) {
+                let local = read_texts(folder, l.code)
+                assert english.keys_cloned() == local.keys_cloned()
+                for key in english.keys_cloned() {
+                    assert names_in(english.get_cloned(key) ?? "") == names_in(local.get_cloned(key) ?? "")
+                    assert !(local.get_cloned(key) ?? "").is_empty()
+                }
+            }
         }
     }
 }

@@ -76,6 +76,10 @@ test "a new folder starts in English and the choice holds" {
         app.request("{\"cmd\":\"setLanguage\",\"language\":\"es\"}")
         assert told(app, "\"toast\":null")
         assert App.start(launch_in(root))?.texts.language == "es"
+        // The one of the system, only while none was chosen.
+        let abroad = launch_in("$root/new")
+        abroad.languages = ["ko-KR", "ja-JP", "en-US"]
+        assert App.start(abroad)?.settings.language == "ja" && DesktopControl.language() == "ja"
         // A language that is no longer offered.
         write_file("$root/settings.json", "{\"version\":1,\"language\":\"tr\"}")?
         assert App.start(launch_in(root))?.settings.language == "en"

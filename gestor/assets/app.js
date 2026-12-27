@@ -1411,7 +1411,7 @@
       ? t(meta.noteKey)
       : item.description || "";
     document.getElementById("ws-insp-id").textContent =
-      `${item.author || t(meta.labelKey)} · ${item.license || t("common.open")} · ${t("common.idValue", { id: item.id })}`;
+      `${item.author || t(meta.labelKey)} · ${item.license || t("common.openLicense")} · ${t("common.idValue", { id: item.id })}`;
 
     const tagsEl = document.getElementById("ws-insp-tags");
     tagsEl.innerHTML = "";
@@ -3266,17 +3266,15 @@
     document.getElementById("set-hide-icons").value = String(state.settings.hideDesktopIconsMinutes || 0);
     document.getElementById("set-start-windows").checked = Boolean(state.settings.startWithWindows);
     const languages = document.getElementById("set-language");
-    languages.replaceChildren(...(state.settings.languages || []).map(({ code, name }) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "win-seg";
-      b.lang = code;
-      b.textContent = name;
-      b.dataset.language = code;
-      b.classList.toggle("is-active", code === state.settings.language);
-      b.setAttribute("aria-pressed", String(code === state.settings.language));
-      return b;
+    // Only once: a list that is open would close.
+    if (!languages.options.length) languages.replaceChildren(...(state.settings.languages || []).map(({ code, name }) => {
+      const option = document.createElement("option");
+      option.value = code;
+      option.lang = code;
+      option.textContent = name;
+      return option;
     }));
+    languages.value = state.settings.language;
     document.getElementById("set-we-assets").value = state.settings.weAssetsOverride || "";
     document.getElementById("about-version").textContent = `v${state.appVersion}`;
     const hiddenCard = document.getElementById("hidden-wallpapers-card");
@@ -4146,10 +4144,8 @@
       });
     }
 
-    document.getElementById("set-language").addEventListener("click", (e) => {
-      const chosen = e.target.closest("[data-language]");
-      if (!chosen) return;
-      post({ cmd: "setLanguage", language: chosen.dataset.language });
+    document.getElementById("set-language").addEventListener("change", (e) => {
+      post({ cmd: "setLanguage", language: e.target.value });
     });
 
 

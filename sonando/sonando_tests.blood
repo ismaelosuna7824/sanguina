@@ -33,14 +33,19 @@ priv fn all_of(t: Texts) -> [str; 7] {
     [playing, paused, stopped, idle, waiting, hint, untitled]
 }
 
-test "both languages have every text, and none in common" {
+pub const LANGUAGES: [str; 8] = ["en", "es", "de", "fr", "ja", "pt-BR", "ru", "zh-CN"]
+
+test "every language has every text, and none in English" {
     let en = all_of(Texts.english())
-    let es = all_of(Texts.spanish())
-    for i in 0u64..7 { assert !en[i].trim().is_empty() && !es[i].trim().is_empty() && en[i] != es[i] }
+    for code in LANGUAGES {
+        let .Some(t) = Texts.of_language(code) else { assert false; return }
+        let local = all_of(t)
+        for i in 0u64..7 { assert !local[i].trim().is_empty() && (code == "en" || en[i] != local[i]) }
+    }
     assert Texts.english() == Texts {} && Options {}.texts == Texts.english()
     for code in ["es", "ES", " es-MX "] { assert Texts.of_language(code) == .Some(Texts.spanish()) }
     assert Texts.of_language("en-GB") == .Some(Texts.english())
-    for code in ["", "auto", "fr", "est"] { assert Texts.of_language(code) is .None }
+    for code in ["", "auto", "ko", "est"] { assert Texts.of_language(code) is .None }
 }
 
 test "the words in Spanish" {
@@ -157,7 +162,7 @@ test "a broken spectrum does not stay in the bars" {
 test "the command line" {
     let c = parse_command(["--tamano", "800x600", "--tiempo", "1.5", "--estilo", "wave", "--fondo", "minimal", "--salida", "a.png", "--pausada"])
     assert c == .Some(Command { out: "a.png", width: 800, height: 600, seconds: 1.5, options: Options { style: .Wave, backdrop: .Minimal }, is_paused: true })
-    for bad in ["--salida", "--tamano 800x600", "--salida a --tamano 0x5", "--salida a --tamano 99999x9", "--salida a --tiempo nan", "--salida a --idioma fr", "--salida a --otro 1"] {
+    for bad in ["--salida", "--tamano 800x600", "--salida a --tamano 0x5", "--salida a --tamano 99999x9", "--salida a --tiempo nan", "--salida a --idioma ko", "--salida a --otro 1"] {
         assert parse_command(bad.split(" ")) is .None
     }
 }

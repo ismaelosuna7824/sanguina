@@ -166,7 +166,7 @@ test "arguments" {
     let s: view Settings = o.settings
     assert o.path == "a b.mp4" && s.fit == .Fit && s.volume == 0.5 && s.flip_x && !s.flip_y && s.language == .Spanish && s.never_pause
     assert o.given.len() == 1 && o.given[0].name == "color1"
-    let bad: Vec<str> = ["modo=nada", "tapado=49", "tapado=101", "fps=0", "volumen=2", "volumen=nan", "velocidad=0", "espejo=z", "escuchar=quiza", "idioma=fr", "pausa=", "b.mp4"]
+    let bad: Vec<str> = ["modo=nada", "tapado=49", "tapado=101", "fps=0", "volumen=2", "volumen=nan", "velocidad=0", "espejo=z", "escuchar=quiza", "idioma=ko", "pausa=", "b.mp4"]
     for b in bad {
         let cause = try { let _ = parse_args(["a.mp4", b.clone()])?; "" } catch { e => e.cause.code() }
         assert cause == "bad_argument"

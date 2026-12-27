@@ -116,15 +116,17 @@ priv fn run_app(o: Options) -> u8 needs { System, Bridge, std.sys.Stdio } {
         Bridge.app_poke(std.bytes.of_str(APP_ID), std.bytes.of_str(root))
         return 0
     }
-    // Before the first window, so that macOS writes in it too.
+    // Asked before it is set, and set before the first window, so that macOS writes in it too.
+    let system = [l.to_owned() for l in std.text.split_views(buffer_text(1024, { mut out => Bridge.system_languages(mut out) }), "\n")]
     let saved = try { biblioteca.AppSettings.load_or_default(std.path.join(root, "settings.json"))?.language } catch { _ => DEFAULT_LANGUAGE.clone() }
-    Bridge.set_language(std.bytes.of_str(pick_language(saved, languages(assets))))
+    Bridge.set_language(std.bytes.of_str(pick_language(saved, system, languages(assets))))
     Bridge.app_start(std.bytes.of_str(APP_NAME), std.bytes.of_str(APP_ID), std.bytes.of_str(root))
     let launch = Launch {
         root, assets,
         player: if o.player is .Some(p) { p.clone() } else { std.path.join(dir, if std.os.target() is .Windows { "fondo.exe" } else { "fondo" }) },
         program,
         home,
+        languages: system,
         minimized: o.minimized,
         resume: o.resume,
         isolated: o.root.is_some(),

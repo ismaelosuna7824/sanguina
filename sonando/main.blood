@@ -3,11 +3,11 @@ namespace sonando
 
 priv const USAGE_EN: str = """
     usage: sonando --salida <image.png> [--tamano 1920x1080] [--tiempo 2] [--estilo bars|mirror|wave]
-                   [--fondo blur|gradient|minimal] [--idioma en|es] [--cambio <second>] [--pausada] [--sin-pista]
+                   [--fondo blur|gradient|minimal] [--idioma en|es|de|fr|ja|pt|ru|zh] [--cambio <second>] [--pausada] [--sin-pista]
     """
 priv const USAGE_ES: str = """
     uso: sonando --salida <imagen.png> [--tamano 1920x1080] [--tiempo 2] [--estilo bars|mirror|wave]
-                 [--fondo blur|gradient|minimal] [--idioma en|es] [--cambio <segundo>] [--pausada] [--sin-pista]
+                 [--fondo blur|gradient|minimal] [--idioma en|es|de|fr|ja|pt|ru|zh] [--cambio <segundo>] [--pausada] [--sin-pista]
     """
 
 /// Whether the command speaks Spanish: also when the rest of its arguments are wrong.

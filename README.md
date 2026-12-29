@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/ismaelosuna7824/sanguina.svg)](https://bloodpkg.org/pkg/ismaelosuna7824/sanguina/)
+
 <p align="center"><img src="docs/images/icon.png" width="112" alt="Sanguina icon"></p>
 
 <h1 align="center">Sanguina</h1>
